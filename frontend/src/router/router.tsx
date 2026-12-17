@@ -24,14 +24,64 @@ const RUN_ID_RE = /^[\w-]+$/;
 
 function lazyScreen<P extends object>(
   loader: () => Promise<ComponentType<P>>,
-): (props: P) => ReactNode {
-  const LazyComponent = lazy(async () => ({ default: await loader() }));
-  return function LazyRouteWrapper(props: P) {
-    return (
-      <Suspense fallback={null}>
-        <LazyComponent {...props} />
-      </Suspense>
-    );
+): {
+  load: () => Promise<void>;
+  Component: (props: P) => ReactNode;
+} {
+  let loaded: ComponentType<P> | null = null;
+  let inflight: Promise<ComponentType<P>> | null = null;
+  let failed = false;
+
+  const ensure = (): Promise<ComponentType<P>> => {
+    if (loaded) {
+      return Promise.resolve(loaded);
+    }
+    if (!inflight) {
+      failed = false;
+      inflight = loader()
+        .then((mod) => {
+          loaded = mod;
+          return mod;
+        })
+        .catch((err: unknown) => {
+          inflight = null;
+          failed = true;
+          throw err;
+        });
+    }
+    return inflight;
+  };
+
+  const LazyComponent = lazy(async () => ({ default: await ensure() }));
+
+  return {
+    load: async () => {
+      try {
+        await ensure();
+      } catch {
+        // Vite already dispatched vite:preloadError for stale chunks; let the shell banner handle recovery.
+      }
+    },
+    Component: function LazyRouteWrapper(props: P) {
+      if (loaded) {
+        const Comp = loaded;
+        return <Comp {...props} />;
+      }
+      if (failed) {
+        return null;
+      }
+      return (
+        <Suspense
+          fallback={
+            <h1 className="sr" id="view-h" data-lazy-fallback="" tabIndex={-1}>
+              DownStream
+            </h1>
+          }
+        >
+          <LazyComponent {...props} />
+        </Suspense>
+      );
+    },
   };
 }
 
@@ -171,7 +221,8 @@ const indexRoute = createRoute({
 const seriesRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/series',
-  component: SeriesScreen,
+  loader: SeriesScreen.load,
+  component: SeriesScreen.Component,
 });
 
 const seriesDetailRoute = createRoute({
@@ -182,10 +233,11 @@ const seriesDetailRoute = createRoute({
       redirectToSeries();
     }
   },
+  loader: SeriesDetailScreen.load,
   component: function SeriesDetailRouteComponent() {
     const params: unknown = useParams({ strict: false });
     const tvdb = readStringRecord(params, 'tvdb') ?? '';
-    return <SeriesDetailScreen tvdb={tvdb} />;
+    return <SeriesDetailScreen.Component tvdb={tvdb} />;
   },
 });
 
@@ -197,10 +249,11 @@ const seriesEpisodesRoute = createRoute({
       redirectToSeries();
     }
   },
+  loader: SeriesDetailScreen.load,
   component: function SeriesEpisodesRouteComponent() {
     const params: unknown = useParams({ strict: false });
     const tvdb = readStringRecord(params, 'tvdb') ?? '';
-    return <SeriesDetailScreen tvdb={tvdb} view="episodes" />;
+    return <SeriesDetailScreen.Component tvdb={tvdb} view="episodes" />;
   },
 });
 
@@ -212,10 +265,11 @@ const seriesSetupRoute = createRoute({
       redirectToSeries();
     }
   },
+  loader: SeriesDetailScreen.load,
   component: function SeriesSetupRouteComponent() {
     const params: unknown = useParams({ strict: false });
     const tvdb = readStringRecord(params, 'tvdb') ?? '';
-    return <SeriesDetailScreen tvdb={tvdb} view="setup" />;
+    return <SeriesDetailScreen.Component tvdb={tvdb} view="setup" />;
   },
 });
 
@@ -223,8 +277,9 @@ const seriesSetupRoute = createRoute({
 const moviesRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/movies',
+  loader: MoviesScreen.load,
   component: function MoviesRouteComponent() {
-    return <MoviesScreen />;
+    return <MoviesScreen.Component />;
   },
 });
 
@@ -236,10 +291,11 @@ const movieDetailRoute = createRoute({
       redirectToSeries();
     }
   },
+  loader: MoviesScreen.load,
   component: function MovieDetailRouteComponent() {
     const params: unknown = useParams({ strict: false });
     const tmdb = readStringRecord(params, 'tmdb');
-    return <MoviesScreen {...(tmdb === undefined ? {} : { tmdb })} />;
+    return <MoviesScreen.Component {...(tmdb === undefined ? {} : { tmdb })} />;
   },
 });
 
@@ -247,23 +303,26 @@ const movieDetailRoute = createRoute({
 const scheduleRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/schedule',
-  component: ScheduleScreen,
+  loader: ScheduleScreen.load,
+  component: ScheduleScreen.Component,
 });
 
 // 4. Downloads & sub-screens
 const downloadsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/downloads',
+  loader: DownloadsScreen.load,
   component: function DownloadsRouteComponent() {
-    return <DownloadsScreen />;
+    return <DownloadsScreen.Component />;
   },
 });
 
 const downloadsWaitingRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/downloads/waiting',
+  loader: DownloadsScreen.load,
   component: function DownloadsWaitingRouteComponent() {
-    return <DownloadsScreen view="waiting" />;
+    return <DownloadsScreen.Component view="waiting" />;
   },
 });
 
@@ -275,35 +334,40 @@ const downloadsLogRoute = createRoute({
       redirectToSeries();
     }
   },
+  loader: DownloadsScreen.load,
   component: function DownloadsLogRouteComponent() {
     const params: unknown = useParams({ strict: false });
     const run = readStringRecord(params, 'run');
-    return <DownloadsScreen {...(run === undefined ? {} : { run })} />;
+    return <DownloadsScreen.Component {...(run === undefined ? {} : { run })} />;
   },
 });
 
 const catchUpRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/downloads/catchup',
-  component: CatchUpScreen,
+  loader: CatchUpScreen.load,
+  component: CatchUpScreen.Component,
 });
 
 const upgradesRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/downloads/upgrades',
-  component: UpgradesScreen,
+  loader: UpgradesScreen.load,
+  component: UpgradesScreen.Component,
 });
 
 const statsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/downloads/stats',
-  component: StatsScreen,
+  loader: StatsScreen.load,
+  component: StatsScreen.Component,
 });
 
 const languagesRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/downloads/languages',
-  component: LanguagesScreen,
+  loader: LanguagesScreen.load,
+  component: LanguagesScreen.Component,
 });
 
 // 5. Services & Devices
@@ -322,12 +386,13 @@ const servicesRoute = createRoute({
     }
     return validated;
   },
+  loader: ServicesScreen.load,
   component: function ServicesRouteComponent() {
     const search: unknown = useSearch({ strict: false });
     const signin = readStringRecord(search, 'signin');
     const returnTo = readStringRecord(search, 'return');
     return (
-      <ServicesScreen
+      <ServicesScreen.Component
         {...(signin === undefined ? {} : { signin })}
         {...(returnTo === undefined ? {} : { returnTo })}
       />
@@ -338,7 +403,8 @@ const servicesRoute = createRoute({
 const devicesRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/services/devices',
-  component: DevicesScreen,
+  loader: DevicesScreen.load,
+  component: DevicesScreen.Component,
 });
 
 // 6. Settings & sections
@@ -346,8 +412,9 @@ function createSettingsSectionRoute(part: SettingsPart) {
   return createRoute({
     getParentRoute: () => rootRoute,
     path: `/settings/${part}`,
+    loader: SettingsScreen.load,
     component: function SettingsSectionComponent() {
-      return <SettingsScreen part={part} />;
+      return <SettingsScreen.Component part={part} />;
     },
   });
 }
@@ -355,8 +422,9 @@ function createSettingsSectionRoute(part: SettingsPart) {
 const settingsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/settings',
+  loader: SettingsScreen.load,
   component: function SettingsRouteComponent() {
-    return <SettingsScreen />;
+    return <SettingsScreen.Component />;
   },
 });
 
@@ -371,16 +439,18 @@ const settingsAccountRoute = createSettingsSectionRoute('account');
 const qualityRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/settings/quality',
+  loader: QualityScreen.load,
   component: function QualityRouteComponent() {
-    return <QualityScreen />;
+    return <QualityScreen.Component />;
   },
 });
 
 const qualityNewRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/settings/quality/new',
+  loader: QualityScreen.load,
   component: function QualityNewRouteComponent() {
-    return <QualityScreen ladder="new" />;
+    return <QualityScreen.Component ladder="new" />;
   },
 });
 
@@ -392,18 +462,20 @@ const qualityLadderRoute = createRoute({
       redirectToSeries();
     }
   },
+  loader: QualityScreen.load,
   component: function QualityLadderRouteComponent() {
     const params: unknown = useParams({ strict: false });
     const ladder = readStringRecord(params, 'ladder');
-    return <QualityScreen {...(ladder === undefined ? {} : { ladder })} />;
+    return <QualityScreen.Component {...(ladder === undefined ? {} : { ladder })} />;
   },
 });
 
 const profilesRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/settings/profiles',
+  loader: ProfilesScreen.load,
   component: function ProfilesRouteComponent() {
-    return <ProfilesScreen />;
+    return <ProfilesScreen.Component />;
   },
 });
 
@@ -415,20 +487,22 @@ const profilesLadderRoute = createRoute({
       redirectToSeries();
     }
   },
+  loader: ProfilesScreen.load,
   component: function ProfilesLadderRouteComponent() {
     const params: unknown = useParams({ strict: false });
     const ladder = readStringRecord(params, 'ladder');
-    return <ProfilesScreen {...(ladder === undefined ? {} : { ladder })} />;
+    return <ProfilesScreen.Component {...(ladder === undefined ? {} : { ladder })} />;
   },
 });
 
 const profilesNewPresetRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/settings/profiles/new/$preset',
+  loader: ProfilesScreen.load,
   component: function ProfilesNewPresetRouteComponent() {
     const params: unknown = useParams({ strict: false });
     const preset = readStringRecord(params, 'preset');
-    return <ProfilesScreen {...(preset === undefined ? {} : { preset })} />;
+    return <ProfilesScreen.Component {...(preset === undefined ? {} : { preset })} />;
   },
 });
 
@@ -436,48 +510,55 @@ const profilesNewPresetRoute = createRoute({
 const audioRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/settings/audio',
-  component: AudioScreen,
+  loader: AudioScreen.load,
+  component: AudioScreen.Component,
 });
 
 const optionsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/settings/options',
-  component: OptionsScreen,
+  loader: OptionsScreen.load,
+  component: OptionsScreen.Component,
 });
 
 const downloaderRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/settings/downloader',
+  loader: DownloaderScreen.load,
   component: function DownloaderRouteComponent() {
-    return <DownloaderScreen />;
+    return <DownloaderScreen.Component />;
   },
 });
 
 const downloaderYamlRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/settings/downloader/yaml',
+  loader: DownloaderScreen.load,
   component: function DownloaderYamlRouteComponent() {
-    return <DownloaderScreen view="yaml" />;
+    return <DownloaderScreen.Component view="yaml" />;
   },
 });
 
 const backupsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/settings/backups',
-  component: BackupsScreen,
+  loader: BackupsScreen.load,
+  component: BackupsScreen.Component,
 });
 
 const notificationsRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/settings/notifications',
-  component: NotificationsScreen,
+  loader: NotificationsScreen.load,
+  component: NotificationsScreen.Component,
 });
 
 // 9. Inbox
 const inboxRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/inbox',
-  component: InboxScreen,
+  loader: InboxScreen.load,
+  component: InboxScreen.Component,
 });
 
 // Catch-all redirect to /series
@@ -535,15 +616,139 @@ export interface CreateAppRouterOptions {
   history?: RouterHistory;
 }
 
+let fallbackHistoryInstalled = false;
+let inputTrackerInstalled = false;
+let lastInputWasKeyboard = false;
+let suppressNextTransition = false;
+
+function installInputTracker(): void {
+  if (inputTrackerInstalled || typeof window === 'undefined') {
+    return;
+  }
+  inputTrackerInstalled = true;
+  window.addEventListener(
+    'keydown',
+    () => {
+      lastInputWasKeyboard = true;
+    },
+    true,
+  );
+  window.addEventListener(
+    'pointerdown',
+    () => {
+      lastInputWasKeyboard = false;
+    },
+    true,
+  );
+}
+
+export function isLastInputKeyboard(): boolean {
+  return lastInputWasKeyboard;
+}
+
+export function suppressNextViewTransition(): void {
+  suppressNextTransition = true;
+}
+
+function installFallbackHistoryIndex(): void {
+  if (
+    fallbackHistoryInstalled ||
+    typeof window === 'undefined' ||
+    ('navigation' in window && Boolean((window as { navigation?: unknown }).navigation))
+  ) {
+    return;
+  }
+  fallbackHistoryInstalled = true;
+  let maxIndex = -1;
+  let currentIndex = -1;
+  const origReplace = window.history.replaceState.bind(window.history);
+  window.history.replaceState = (
+    data: unknown,
+    unused: string,
+    url?: string | URL | null,
+  ) => {
+    const obj = data && typeof data === 'object' ? (data as Record<string, unknown>) : {};
+    const nextData =
+      'index' in obj ? obj : { ...obj, index: currentIndex >= 0 ? currentIndex : ++maxIndex };
+    origReplace(nextData, unused, url);
+  };
+  const mark = () => {
+    const s = window.history.state as { index?: unknown } | null;
+    if (typeof s?.index === 'number') {
+      currentIndex = s.index;
+      if (s.index > maxIndex) {
+        maxIndex = s.index;
+      }
+    } else {
+      currentIndex = ++maxIndex;
+      origReplace({ ...(s && typeof s === 'object' ? s : {}), index: currentIndex }, '');
+    }
+  };
+  mark();
+  window.addEventListener('popstate', mark);
+  window.addEventListener('hashchange', mark);
+}
+
+function createDownStreamHashHistory(): RouterHistory {
+  installFallbackHistoryIndex();
+  const history = createHashHistory();
+  const baseCreateHref = history.createHref.bind(history);
+  history.createHref = (path: string) => baseCreateHref(path).replace(/^\/(?=#)/, '');
+  return history;
+}
+
 export function createAppRouter(options: CreateAppRouterOptions = {}) {
-  return createRouter({
+  installInputTracker();
+  const router = createRouter({
     routeTree,
-    history: options.history ?? createHashHistory(),
+    history: options.history ?? createDownStreamHashHistory(),
     defaultPreload: 'intent',
     defaultPreloadStaleTime: ROUTER_PRELOAD_STALE_TIME_MS,
     parseSearch: parsePlainSearch,
     stringifySearch: stringifyPlainSearch,
   });
+
+  // Snapshot keyboard vs pointer intent synchronously when navigation begins, before async loaders run.
+  let navAllowTransition = true;
+  router.subscribe('onBeforeNavigate', () => {
+    if (suppressNextTransition) {
+      suppressNextTransition = false;
+      navAllowTransition = false;
+    } else {
+      navAllowTransition = !lastInputWasKeyboard;
+    }
+  });
+
+  const routerAny = router as unknown as {
+    shouldViewTransition?: unknown;
+    startViewTransition: (fn: () => unknown) => unknown;
+  };
+  routerAny.startViewTransition = (fn: () => unknown) => {
+    const requested = routerAny.shouldViewTransition ?? router.options.defaultViewTransition;
+    routerAny.shouldViewTransition = undefined;
+    const should = Boolean(requested) && navAllowTransition;
+    if (
+      should &&
+      typeof document !== 'undefined' &&
+      typeof document.startViewTransition === 'function'
+    ) {
+      const state = { ran: false };
+      const wrapped = () => {
+        state.ran = true;
+        return fn();
+      };
+      const vt = (
+        document.startViewTransition as (cb: () => unknown) => ViewTransition | undefined
+      )(wrapped);
+      if (!vt && !state.ran && typeof window !== 'undefined') {
+        window.dispatchEvent(new Event('downstream:transition-skipped'));
+      }
+      return vt?.updateCallbackDone;
+    }
+    return fn();
+  };
+
+  return router;
 }
 
 export type AppRouter = ReturnType<typeof createAppRouter>;

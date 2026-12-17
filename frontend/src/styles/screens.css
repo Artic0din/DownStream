@@ -821,3 +821,27 @@
   .inbox .cell { align-items: start; padding-block: var(--s3); } .inbox .glyph { margin-top: 2px; }
   .inbox time, .inbox .cell .s { font-size: var(--t-foot); font-weight: 400; }
 }
+
+/* Display preference overrides must win over scoped [data-screen] rules */
+@media (prefers-reduced-transparency: reduce) {
+  .app[data-screen] :is(.icon-btn.glass, .count, .flag.neutral, .air .time, .poster .line),
+  .app[data-screen] .stage .sc-in .btn {
+    background: #171717;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}
+
+@media (prefers-contrast: more) {
+  .app[data-screen] nav a[aria-current],
+  .app[data-screen] .seg label:has(:checked),
+  .app[data-screen] .dv-seg .seg label:has(:checked) {
+    background: var(--control);
+    color: var(--on-control);
+  }
+  .app[data-screen] .side a[aria-current] :is(.ic, .n),
+  .app[data-screen] .seg label:has(:checked) .n,
+  .app[data-screen] .dv-seg .seg label:has(:checked) .n {
+    color: inherit;
+  }
+}

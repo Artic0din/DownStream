@@ -1,6 +1,7 @@
 import { useBlocker } from '@tanstack/react-router';
 import { useEffect, useRef, useState } from 'react';
-import { HttpError } from '../../api/index';
+import { HttpError, UnauthorizedError } from '../../api/index';
+import { isLastInputKeyboard, suppressNextViewTransition } from '../../router/router';
 import { Field, Sheet } from '../../ui/index';
 import type { SettingsStore } from './settingsStore';
 import type { SettingsDraft } from './types';
@@ -24,6 +25,8 @@ export function SettingsLeaveSheet({
   >(null);
 
   const savingRef = useRef(false);
+  const nextHrefRef = useRef<string | null>(null);
+  const blockedByKeyboardRef = useRef(false);
   const onDiscardRef = useRef(onDiscard);
   const onRefuseRef = useRef(onRefuse);
 
@@ -45,6 +48,8 @@ export function SettingsLeaveSheet({
       }
       const pending = store.getPending();
       if (pending) {
+        nextHrefRef.current = typeof next.fullPath === 'string' ? next.fullPath : next.pathname;
+        blockedByKeyboardRef.current = isLastInputKeyboard();
         setCapturedDraft(pending);
         setPassword('');
         setError(null);
@@ -89,6 +94,9 @@ export function SettingsLeaveSheet({
     store.setDraft(null);
     onDiscardRef.current();
     if (blocker.status === 'blocked') {
+      if (blockedByKeyboardRef.current) {
+        suppressNextViewTransition();
+      }
       blocker.proceed();
     }
   };
@@ -140,6 +148,14 @@ export function SettingsLeaveSheet({
       }
       savingRef.current = false;
       setSaving(false);
+      if (caught instanceof UnauthorizedError) {
+        store.setDraft(null);
+        const dest = nextHrefRef.current;
+        if (dest && typeof window !== 'undefined') {
+          window.location.hash = `#${dest}`;
+        }
+        return false;
+      }
       const err = caught instanceof Error ? caught : new Error(String(caught));
       const status = caught instanceof HttpError ? caught.status : 0;
 

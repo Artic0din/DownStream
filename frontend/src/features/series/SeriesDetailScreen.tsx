@@ -1,3 +1,4 @@
+import { useRouterState } from '@tanstack/react-router';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { HttpError } from '../../api/index';
 import { useAppRuntime, useAppState } from '../../app/index';
@@ -18,10 +19,19 @@ let pendingRecheckTvdb = 0;
 
 export function SeriesDetailScreen({ tvdb, view }: SeriesDetailScreenProps) {
   const runtime = useAppRuntime();
-  const { state: rawState, isError, error, errorUpdatedAt, refetch } = useAppState();
+  const isLeaving = useRouterState({
+    select: (s) =>
+      s.status === 'pending' && (s.resolvedLocation?.pathname ?? '') !== s.location.pathname,
+  });
+  const { state: rawState, isError: rawIsError, error, errorUpdatedAt, refetch } = useAppState();
+  const isError = rawIsError && !isLeaving;
   const state = asAppState(rawState);
   const [configEpoch, setConfigEpoch] = useState(0);
   const lastAnnouncedErrAtRef = useRef(0);
+  const refreshedSetupKeyRef = useRef('');
+  const hadInflightStateOnMountRef = useRef(
+    runtime.queryClient.getQueryState(queryKeys.state)?.fetchStatus === 'fetching',
+  );
 
   useEffect(() => {
     return runtime.registerResetHook(() => {
@@ -37,16 +47,20 @@ export function SeriesDetailScreen({ tvdb, view }: SeriesDetailScreenProps) {
     }
   }, [state, isError, error, errorUpdatedAt]);
 
-  // If navigating here while an older /api/state request is still in-flight (e.g. hung on #/series),
-  // fetch a fresh state immediately and guard against the older in-flight query overwriting it later.
+  // If navigating here while an older /api/state request is still in-flight (e.g. hung on #/series,
+  // or a sibling screen's state refresh still running after a config change), fetch fresh state
+  // immediately and guard against the older in-flight query overwriting it later.
+  const hasState = Boolean(state);
   useEffect(() => {
-    if (state) {
+    const viewKey = `${tvdb}:${view ?? ''}`;
+    if (hasState && refreshedSetupKeyRef.current === viewKey) {
       return;
     }
     const qs = runtime.queryClient.getQueryState(queryKeys.state);
-    if (qs?.fetchStatus !== 'fetching') {
+    if (qs?.fetchStatus !== 'fetching' && !hadInflightStateOnMountRef.current) {
       return;
     }
+    refreshedSetupKeyRef.current = viewKey;
     let alive = true;
     let unsub: (() => void) | null = null;
     void runtime.http
@@ -85,7 +99,7 @@ export function SeriesDetailScreen({ tvdb, view }: SeriesDetailScreenProps) {
       alive = false;
       // Keep the one-shot stale-overwrite guard alive until the older fetch settles or a new query starts.
     };
-  }, [runtime, state, tvdb, view]);
+  }, [runtime, hasState, tvdb, view]);
 
   const handleSavedForRecheck = useCallback((tvdbId: number) => {
     pendingRecheckTvdb = tvdbId;
@@ -97,6 +111,7 @@ export function SeriesDetailScreen({ tvdb, view }: SeriesDetailScreenProps) {
 
   const handleConfigUpdated = useCallback(() => {
     setConfigEpoch((n) => n + 1);
+    window.dispatchEvent(new Event('downstream:redraw'));
   }, []);
 
   const numericTvdb = Number(tvdb);
@@ -117,7 +132,7 @@ export function SeriesDetailScreen({ tvdb, view }: SeriesDetailScreenProps) {
     );
   }
 
-  if (!state) {
+  if (!state || (isLeaving && !series)) {
     if (view === 'episodes') {
       return (
         <>

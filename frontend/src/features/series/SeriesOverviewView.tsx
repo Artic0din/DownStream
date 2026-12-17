@@ -746,7 +746,8 @@ export function SeriesOverviewView({
         </button>
       ) : null}
       <a
-        className={idleCount > 0 || !episodes ? 'btn lg' : 'btn lg primary'}
+        key={idleCount > 0 || (!episodes && !isUnmonitored) ? 'plain' : 'primary'}
+        className={idleCount > 0 || (!episodes && !isUnmonitored) ? 'btn lg' : 'btn lg primary'}
         href={`#/series/${String(series.tvdbId)}/episodes`}
       >
         All Episodes

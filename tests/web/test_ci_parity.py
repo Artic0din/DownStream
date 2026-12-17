@@ -32,7 +32,7 @@ GUARDS = {BETA + "test_beta_config_and_budget.py", BETA + "test_beta_csp_and_xss
         ("downstream/downloader/core/utils/collections.py", set()),
         ("downstream/services/TEN/__init__.py", set()),
         (
-            "downstream/web/static/js/movies.js",
+            "frontend/src/features/movies/MoviesScreen.tsx",
             {BETA + "test_beta_movies.py", BETA + "test_beta_stream_profiles.py", *GUARDS},
         ),
         ("frontend/src/features/inbox/InboxPage.tsx", {BETA + "test_beta_navigation.py", *GUARDS}),

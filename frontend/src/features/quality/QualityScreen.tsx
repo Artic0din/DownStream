@@ -705,6 +705,10 @@ function QualityAndProfilesView({ ladder, profiles, preset }: QualityAndProfiles
   const runtime = useAppRuntime();
   const navigate = useNavigate();
   const { state: appState } = useAppState();
+  const appStateRef = useRef(appState);
+  useEffect(() => {
+    appStateRef.current = appState;
+  }, [appState]);
   const baseId = useId();
 
   const [loading, setLoading] = useState(true);
@@ -763,8 +767,8 @@ function QualityAndProfilesView({ ladder, profiles, preset }: QualityAndProfiles
     let cancelled = false;
     void Promise.all([
       runtime.http.request<UiConfigResponse>('/api/ui/config'),
-      appState
-        ? Promise.resolve(appState)
+      appStateRef.current
+        ? Promise.resolve(appStateRef.current)
         : runtime.http
             .request<{
               config?: QualityConfig;
@@ -825,7 +829,7 @@ function QualityAndProfilesView({ ladder, profiles, preset }: QualityAndProfiles
     return () => {
       cancelled = true;
     };
-  }, [appState, ladder, preset, profiles, reloadTick, runtime]);
+  }, [ladder, preset, profiles, reloadTick, runtime]);
 
   // Shared save handler for LadderEditor and ProfileEditor
   const handleSaveEditorUnits = useCallback(

@@ -47,9 +47,10 @@ WEB_PY = ROOT / "web.py"
 
 
 def _frontend_sources() -> dict[str, str]:
-    sources = {
-        p.relative_to(REPO_ROOT).as_posix(): p.read_text(encoding="utf8") for p in sorted(STATIC_JS.glob("*.js"))
-    }
+    sources: dict[str, str] = {}
+    if STATIC_JS.is_dir():
+        for p in sorted(STATIC_JS.glob("*.js")):
+            sources[p.relative_to(REPO_ROOT).as_posix()] = p.read_text(encoding="utf8")
     if FRONTEND_SRC.is_dir():
         for p in sorted(FRONTEND_SRC.rglob("*")):
             if (

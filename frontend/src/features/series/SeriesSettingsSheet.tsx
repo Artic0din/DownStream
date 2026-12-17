@@ -316,7 +316,11 @@ function serializeFormValues(form: SettingsFormState): Record<string, string> {
 function navEntryIndex(): number | null {
   const nav = (window as { navigation?: { currentEntry?: { index?: number } } }).navigation;
   const idx = nav?.currentEntry?.index;
-  return typeof idx === 'number' ? idx : null;
+  if (typeof idx === 'number') {
+    return idx;
+  }
+  const stateIdx = (window.history.state as { index?: unknown } | null)?.index;
+  return typeof stateIdx === 'number' ? stateIdx : null;
 }
 
 export interface SeriesSettingsSheetProps {
@@ -1027,33 +1031,31 @@ function SeriesSettingsSheetContent({
           return true;
         }
         // Restore hash/history safely without letting @tanstack/history run history.go(NaN).
-        if (window.location.hash !== fromHashRef.current) {
-          const navCur = navEntryIndex();
-          const steps =
-            entryIndexRef.current !== null && navCur !== null
-              ? entryIndexRef.current - navCur
-              : 0;
-          if (steps !== 0) {
-            restoringHistoryRef.current = true;
-            await new Promise<void>((resolve) => {
-              let done = false;
-              const finish = () => {
-                if (done) {
-                  return;
-                }
-                done = true;
-                window.removeEventListener('popstate', finish);
-                window.clearTimeout(timer);
-                resolve();
-              };
-              const timer = window.setTimeout(finish, 150);
-              window.addEventListener('popstate', finish);
-              window.history.go(steps);
-            });
-            restoringHistoryRef.current = false;
-          } else {
-            window.history.replaceState(window.history.state, '', fromHashRef.current);
-          }
+        const navCur = navEntryIndex();
+        const steps =
+          entryIndexRef.current !== null && navCur !== null
+            ? entryIndexRef.current - navCur
+            : 0;
+        if (steps !== 0) {
+          restoringHistoryRef.current = true;
+          await new Promise<void>((resolve) => {
+            let done = false;
+            const finish = () => {
+              if (done) {
+                return;
+              }
+              done = true;
+              window.removeEventListener('popstate', finish);
+              window.clearTimeout(timer);
+              resolve();
+            };
+            const timer = window.setTimeout(finish, 150);
+            window.addEventListener('popstate', finish);
+            window.history.go(steps);
+          });
+          restoringHistoryRef.current = false;
+        } else if (window.location.hash !== fromHashRef.current) {
+          window.history.replaceState(window.history.state, '', fromHashRef.current);
         }
         return false;
       },

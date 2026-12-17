@@ -1,8 +1,8 @@
-"""An answer that arrives after its screen was left draws nothing and says nothing (LATE in app.js, #513).
+"""An answer that arrives after its screen was left draws nothing and says nothing (#513).
 
-One case for each view of each route in app.js's ROUTES, read from the file: a route added there, or a view added to
-its optional part, is a case here. Every request the screen makes on opening is held, the page leaves for another
-screen, then they are answered: each as the server answers it, and again each as a failure (a 500).
+One case for each view of each route in frontend/src/app/routeMeta.ts's ROUTE_RULES, read from the file: a route added
+there, or a view added to its optional part, is a case here. Every request the screen makes on opening is held, the page
+leaves for another screen, then they are answered: each as the server answers it, and again each as a failure (a 500).
 """
 
 import re
@@ -11,10 +11,9 @@ from pathlib import Path
 import pytest
 from playwright.sync_api import Page, expect
 
-import downstream.web
 from beta_harness import FAILED_RUN, PASSWORD, configured, on_screen, seed_downloads
 
-APP = Path(downstream.web.__file__).parent / "static" / "js" / "app.js"
+ROUTE_META = Path(__file__).resolve().parents[3] / "frontend" / "src" / "app" / "routeMeta.ts"
 # a param's value where the route takes more than a plain word: Harbor Lights, managed in configured(); the failed run
 # seed_downloads() leaves; the first built-in ladder; a built-in profile preset
 PARAMS = {
@@ -28,13 +27,18 @@ PARAMS = {
 ELSEWHERE = [
     "#/downloads/stats",
     "#/settings",
-]  # where the page goes: the first of another module, drawn once
-BLOCK = APP.read_text().split("const ROUTES = [", 1)[1].split("\n];", 1)[0]
-ROUTES = re.findall(r"^\s*\[/(.+)/, '[^']+', '([^']+)'", BLOCK, re.M)  # (its JS pattern, its module)
+]  # where the page goes: the first of another screen, drawn once
+BLOCK = ROUTE_META.read_text(encoding="utf8").split("const ROUTE_RULES:", 1)[1].split("];", 1)[0]
+ROUTES = re.findall(
+    r"\[\s*/(\^.+?\$)/,\s*\{\s*label:\s*'[^']+',\s*screen:\s*'([^']+)'",
+    BLOCK,
+    re.DOTALL,
+)  # (its JS pathname pattern, its screen token)
 
 
 def matches(pattern: str, hash: str) -> bool:
-    return bool(re.fullmatch(pattern.replace("(?<", "(?P<"), hash))  # a JS named group, as Python names it
+    path = hash.removeprefix("#").split("?", 1)[0]
+    return bool(re.fullmatch(pattern, path))
 
 
 def closing(rx: str, i: int) -> int:
@@ -47,9 +51,23 @@ def closing(rx: str, i: int) -> int:
         i += 2 if rx[i] == "\\" else 1
 
 
-def views(rx: str, name: str | None = None) -> list[str]:
-    """Each hash a route's pattern reads as: each alternative of a group, an optional group left out and put in, and in
-    the param `name`, an alternative that is not a plain word (letters, digits, - and _) given its PARAMS value."""
+def _param_for_token(token: str, prefix: str) -> str:
+    if token == r"\d+":
+        if "/movies" in prefix:
+            return PARAMS["tmdb"]
+        if "/quality" in prefix or "/profiles" in prefix:
+            return PARAMS["ladder"]
+        return PARAMS["tvdb"]
+    if token == r"[\w-]+":
+        return PARAMS["run"]
+    if token == r"[^/]+":
+        return PARAMS["preset"]
+    raise AssertionError(f"Unexpected route parameter pattern {token!r} after {prefix!r}")
+
+
+def views(rx: str, prefix: str = "") -> list[str]:
+    """Each pathname a route's pattern reads as: each alternative of a group, an optional group left out and put in,
+    and each dynamic token expanded with its PARAMS value."""
     alts, depth, last, i = [], 0, 0, 0
     while i < len(rx):
         if rx[i] == "|" and not depth:
@@ -57,31 +75,48 @@ def views(rx: str, name: str | None = None) -> list[str]:
             last = i + 1
         depth += {"(": 1, ")": -1}.get(rx[i], 0)
         i += 2 if rx[i] == "\\" else 1
-    hashes = []
+    paths = []
     for alt in [*alts, rx[last:]]:
-        if name and not re.fullmatch(r"[\w-]+", alt):
-            hashes.append(PARAMS[name])
-            continue
         heads, i = [""], 0
         while i < len(alt):
             if alt[i] == "(":
                 end = closing(alt, i)
-                group = re.match(r"\(\?(?:<(\w+)>|:)", alt[i:])
-                parts, i = views(alt[i + group.end() : end], group[1]), end + 1
-                if alt[i : i + 1] == "?":
-                    parts, i = ["", *parts], i + 1
+                group = re.match(r"\(\?:", alt[i:])
+                assert group is not None, f"Unexpected capture group in {alt[i:]}"
+                parts = []
+                for h in heads:
+                    for sub in views(alt[i + group.end() : end], prefix + h):
+                        parts.append((h, sub))
+                i = end + 1
+                optional = alt[i : i + 1] == "?"
+                if optional:
+                    i += 1
+                next_heads = []
+                if optional:
+                    next_heads.extend(heads)
+                next_heads.extend(h + sub for h, sub in parts)
+                heads = next_heads
+            elif alt.startswith(r"\d+", i):
+                heads = [h + _param_for_token(r"\d+", prefix + h) for h in heads]
+                i += 3
+            elif alt.startswith(r"[\w-]+", i):
+                heads = [h + _param_for_token(r"[\w-]+", prefix + h) for h in heads]
+                i += 6
+            elif alt.startswith(r"[^/]+", i):
+                heads = [h + _param_for_token(r"[^/]+", prefix + h) for h in heads]
+                i += 5
             else:
-                parts, i = (
-                    [alt[i + 1] if alt[i] == "\\" else alt[i]],
-                    i + (2 if alt[i] == "\\" else 1),
-                )
-            heads = [h + p for h in heads for p in parts]
-        hashes += heads
-    return hashes
+                ch = alt[i + 1] if alt[i] == "\\" else alt[i]
+                heads = [h + ch for h in heads]
+                i += 2 if alt[i] == "\\" else 1
+        paths += heads
+    return paths
 
 
 def every(pattern: str) -> list[str]:
-    hashes = views(pattern.strip("^$"))
+    hashes = [f"#{path}" for path in views(pattern.strip("^$"))]
+    if pattern == r"^\/services$":
+        hashes.append(f"#/services?{PARAMS['query']}")
     for hash in hashes:
         assert matches(pattern, hash), f"{hash} does not match its route {pattern}"
     return hashes
@@ -120,9 +155,7 @@ IDLE = (
 
 
 def test_every_route_is_read():
-    assert len(ROUTES) == len(
-        re.findall(r"^\s*\[", BLOCK, re.M)
-    )  # a route written another way would be left out without a case
+    assert len(ROUTES) == len(re.findall(r"label:\s*'[^']+'", BLOCK))  # no route silently skipped without a case
 
 
 def test_every_view_of_a_route_is_a_case():

@@ -99,6 +99,14 @@ export function Sheet({
   const isBusyRef = useRef(isBusy);
   const onCloseRef = useRef(onClose);
   const onBeforeDismissRef = useRef(onBeforeDismiss);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     isBusyRef.current = isBusy;
@@ -192,12 +200,18 @@ export function Sheet({
       .then(() => onSubmit(form))
       .then(
         (result) => {
+          if (!mountedRef.current) {
+            return;
+          }
           setSubmitting(false);
           if (result !== false) {
             onCloseRef.current();
           }
         },
         (caught: unknown) => {
+          if (!mountedRef.current) {
+            return;
+          }
           setSubmitting(false);
           const message = caught instanceof Error ? caught.message : String(caught);
           setSubmitError(message);

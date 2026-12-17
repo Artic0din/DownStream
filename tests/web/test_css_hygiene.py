@@ -1,4 +1,4 @@
-"""Static hygiene check: forbid unused CSS class selectors under downstream/web/static/css/."""
+"""Static hygiene check: forbid unused CSS class selectors under frontend/src/."""
 
 import re
 from pathlib import Path
@@ -24,8 +24,9 @@ def _css_files() -> list[Path]:
 
 
 def test_no_orphan_css_classes():
+    assert not CSS_DIR.exists(), f"Legacy static/css directory should be removed: {CSS_DIR}"
     css_files = _css_files()
-    assert css_files, "Missing CSS files under static/css and frontend/src"
+    assert css_files, "Missing CSS files under frontend/src"
     css_classes: dict[str, str] = {}
     for path in css_files:
         text = re.sub(r"/\*.*?\*/", "", path.read_text(encoding="utf8"), flags=re.S)
@@ -62,7 +63,7 @@ def test_no_orphan_css_classes():
 
 def test_no_css_at_import_waterfalls():
     css_files = _css_files()
-    assert css_files, "Missing CSS files under static/css and frontend/src"
+    assert css_files, "Missing CSS files under frontend/src"
     imports = []
     for path in css_files:
         text = re.sub(r"/\*.*?\*/", "", path.read_text(encoding="utf8"), flags=re.S)

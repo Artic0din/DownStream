@@ -1,3 +1,4 @@
+import { useRouterState } from '@tanstack/react-router';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { HttpError } from '../../api/index';
 import { useAppRuntime, useAppState } from '../../app/index';
@@ -241,7 +242,12 @@ function matchesFilter(
 
 export function SeriesScreen() {
   const runtime = useAppRuntime();
-  const { state: rawState, svc, isError, error, refetch } = useAppState();
+  const isLeaving = useRouterState({
+    select: (s) =>
+      s.status === 'pending' && (s.resolvedLocation?.pathname ?? '') !== s.location.pathname,
+  });
+  const { state: rawState, svc, isError: rawIsError, error, refetch } = useAppState();
+  const isError = rawIsError && !isLeaving;
   const state = asAppState(rawState);
   const cards = useLiveMergedRuns();
   const { ask, reviewSheet } = useDownloadAsk();

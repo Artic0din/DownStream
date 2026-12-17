@@ -95,13 +95,15 @@ export function SeriesSetupView({
   );
   const origUrl = useCallback((tag: string) => origUrls.get(tag) ?? '', [origUrls]);
 
-  // Restore draft once if returning from Sign In on Services.
-  const restoredDraft = useMemo(
-    () => drafts.takeSetupDraft(series.tvdbId),
-    // Take once on mount.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [series.tvdbId],
-  );
+  // Read draft non-destructively during render and consume it in an effect after commit
+  // so discarded concurrent renders / transitions never wipe the in-memory draft.
+  const [restoredDraft] = useState(() => drafts.getSetupDraft(series.tvdbId));
+
+  useEffect(() => {
+    if (restoredDraft) {
+      drafts.takeSetupDraft(series.tvdbId);
+    }
+  }, [drafts, restoredDraft, series.tvdbId]);
 
   const [service, setService] = useState<string>(
     () =>
@@ -125,6 +127,7 @@ export function SeriesSetupView({
   );
   const [srcDirty, setSrcDirty] = useState<boolean>(() => Boolean(restoredDraft?.srcDirty));
   const [prioDirty, setPrioDirty] = useState(false);
+  const [userEdited, setUserEdited] = useState<boolean>(() => Boolean(restoredDraft));
 
   const [results, setResults] = useState<SearchResultItem[] | null>(null);
   const [pickedIndex, setPickedIndex] = useState<number | null>(null);
@@ -174,6 +177,51 @@ export function SeriesSetupView({
   useEffect(() => {
     availRef.current = avail;
   }, [avail]);
+
+  // Sync with refreshed /api/state config when it arrives after opening Setup and the user hasn't edited yet.
+  const syncedConfigRef = useRef<SeriesConfigEntry | undefined>(u);
+  useEffect(() => {
+    if (
+      u === syncedConfigRef.current ||
+      userEdited ||
+      srcDirty ||
+      prioDirty ||
+      saving ||
+      results !== null ||
+      probe !== null
+    ) {
+      return;
+    }
+    syncedConfigRef.current = u;
+    baseConfigRef.current = state.config;
+    setService(u?.service ?? state.network_services[String(series.tvdbId)] ?? '');
+    setTitle(u?.title ?? series.title);
+    setSources(initSources);
+    setPriority([...(u?.service_priority ?? [])]);
+  }, [
+    u,
+    state.config,
+    state.network_services,
+    series.tvdbId,
+    series.title,
+    initSources,
+    userEdited,
+    srcDirty,
+    prioDirty,
+    saving,
+    results,
+    probe,
+  ]);
+
+  // Scroll the Numbering choice (or Save button) clear of floating bottom bars once a probe completes.
+  useEffect(() => {
+    if (!probe) {
+      return;
+    }
+    (numberingFieldsetRef.current ?? saveBtnRef.current)?.scrollIntoView({
+      block: 'nearest',
+    });
+  }, [probe]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -436,6 +484,7 @@ export function SeriesSetupView({
   };
 
   const handleTitleChange = (nextVal: string) => {
+    setUserEdited(true);
     setTitle(nextVal);
     setPickedIndex(null);
     setSearchError('');
@@ -450,6 +499,7 @@ export function SeriesSetupView({
     const idx = Number(event.currentTarget.dataset['result'] ?? -1);
     const val = event.currentTarget.value;
     setPickedIndex(idx >= 0 ? idx : null);
+    setUserEdited(true);
     setTitle(val);
     setSearchError('');
     dropPendingOps();
@@ -469,6 +519,7 @@ export function SeriesSetupView({
     if (!nextTag || nextTag === service) {
       return;
     }
+    setUserEdited(true);
     setService(nextTag);
     setResults(null);
     setPickedIndex(null);
@@ -621,11 +672,6 @@ export function SeriesSetupView({
           const moved = Object.keys(movedObj(service, title)).length > 0;
           setMapText(fmtKV({ ...(moved ? {} : u?.season_map), ...p.season_map }));
           say(p.titles.length ? listed(p.titles) : 'No Episodes Found');
-          window.setTimeout(() => {
-            (numberingFieldsetRef.current ?? saveBtnRef.current)?.scrollIntoView({
-              block: 'nearest',
-            });
-          }, 0);
         },
         (caught: unknown) => {
           if (!mountedRef.current || myOp !== opSeqRef.current) {

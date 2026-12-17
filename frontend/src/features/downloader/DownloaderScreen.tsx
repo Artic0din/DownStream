@@ -557,6 +557,10 @@ function DownloaderSettingsForm({ ds, note, onSaved, onError }: DownloaderSettin
 function DownloaderToolsView() {
   const runtime = useAppRuntime();
   const { svc } = useAppState();
+  const svcRef = useRef(svc);
+  useEffect(() => {
+    svcRef.current = svc;
+  }, [svc]);
   const confirm = useConfirm();
 
   const [loading, setLoading] = useState(true);
@@ -646,7 +650,9 @@ function DownloaderToolsView() {
         setLogText(logs.log);
         setLogError('');
       }
-      const sortedUsed = [...(cookies.used ?? [])].sort((a, b) => svc(a).localeCompare(svc(b)));
+      const sortedUsed = [...(cookies.used ?? [])].sort((a, b) =>
+        svcRef.current(a).localeCompare(svcRef.current(b)),
+      );
       setUsedServices(sortedUsed);
       setLoadError(null);
       setLoading(false);
@@ -661,7 +667,7 @@ function DownloaderToolsView() {
       setLoading(false);
       setLoadError(caught instanceof Error ? caught.message : String(caught));
     }
-  }, [runtime, svc, triggerRestart]);
+  }, [runtime, triggerRestart]);
 
   useEffect(() => {
     let cancelled = false;
@@ -1545,6 +1551,9 @@ function DownloaderYamlView() {
   };
 
   const handlePromptClose = () => {
+    if (!mountedRef.current) {
+      return;
+    }
     const wasOpen = prompt?.kind === 'open';
     const accepted = promptAcceptedRef.current;
     setPrompt(null);

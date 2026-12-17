@@ -103,17 +103,17 @@ export function InboxScreen() {
   const dirtyRef = useRef(false);
   const lastSnapRef = useRef('');
 
-  const load = useCallback(() => {
-    const run = () => {
+  const load = useCallback((): Promise<void> => {
+    const run = (): Promise<void> => {
       if (!mountedRef.current) {
-        return;
+        return Promise.resolve();
       }
       if (loadingRef.current) {
         dirtyRef.current = true;
-        return;
+        return Promise.resolve();
       }
       loadingRef.current = true;
-      void runtime.http
+      return runtime.http
         .request<InboxPayload>('/api/inbox')
         .then(
           (raw) => {
@@ -140,11 +140,11 @@ export function InboxScreen() {
           loadingRef.current = false;
           if (dirtyRef.current && mountedRef.current) {
             dirtyRef.current = false;
-            run();
+            void run();
           }
         });
     };
-    run();
+    return run();
   }, [runtime]);
 
   useEffect(() => {
@@ -157,12 +157,13 @@ export function InboxScreen() {
           ? next !== prevSig
           : loadingRef.current && cards.some((c) => Boolean(c.prompt))
       ) {
-        load();
+        void load();
       }
       prevSig = next;
     });
-    load();
-    const timer = window.setInterval(load, 15000);
+    void load();
+    const tick = load as unknown as () => void;
+    const timer = window.setInterval(tick, 15000);
     return () => {
       mountedRef.current = false;
       stopLive();
@@ -206,7 +207,9 @@ export function InboxScreen() {
         label="Inbox"
         title="Can’t Load the Inbox"
         message={loadError}
-        onRetry={load}
+        onRetry={() => {
+          void load();
+        }}
       />
     );
   }

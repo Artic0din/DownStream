@@ -93,7 +93,8 @@ function qualitySummary(settings: SettingsValues): string {
 }
 
 function audioSummary(settings: SettingsValues): string {
-  return (settings.audio_accept ?? '')
+  const raw = typeof settings.audio_accept === 'string' ? settings.audio_accept : '';
+  return raw
     .split(/[,\s]+/)
     .filter(Boolean)
     .map(language)
@@ -1682,7 +1683,7 @@ export function SettingsScreen({ part }: SettingsScreenProps) {
   const prioAddId = useId();
   const backLink = part ? (
     <div className="navrow">
-      <Link className="back" to="/settings">
+      <Link className="back" to="/settings" viewTransition>
         <Icon name="back" />
         Settings
       </Link>

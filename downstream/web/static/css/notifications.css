@@ -1,4 +1,0 @@
-/* Notifications: each form's own Save, under its groups; Remove set apart in a destination's sheet */
-.formfoot { display: flex; justify-content: flex-end; margin-top: var(--s3); }
-@container main (width < 560px) { .formfoot .btn { width: 100%; min-height: 50px; } }
-.sheet .out { margin-top: var(--s5); }

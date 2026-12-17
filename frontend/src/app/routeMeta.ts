@@ -11,7 +11,7 @@ const ROUTE_RULES: ReadonlyArray<readonly [RegExp, RouteMeta]> = [
   [/^\/schedule$/, { label: 'Schedule', screen: 'schedule' }],
   [
     /^\/downloads(?:\/waiting|\/log\/[\w-]+)?$/,
-    { label: 'Downloads', screen: 'downloads', skipCheckSync: true },
+    { label: 'Downloads', screen: 'downloads' },
   ],
   [/^\/downloads\/catchup$/, { label: 'Catch-Up', screen: 'catchup' }],
   [/^\/downloads\/upgrades$/, { label: 'Upgrades', screen: 'upgrades' }],
@@ -41,13 +41,23 @@ const DEFAULT_META: RouteMeta = {
   screen: 'series',
 };
 
+const SETTINGS_PART_LABELS: Readonly<Record<string, string>> = {
+  '/settings/connections': 'Connections',
+  '/settings/downloads': 'Downloads',
+  '/settings/automation': 'Automation',
+  '/settings/availability': 'Availability',
+  '/settings/maintenance': 'Maintenance',
+  '/settings/account': 'Account & Security',
+};
+
 export function resolveRouteMeta(pathname: string): RouteMeta {
   const normalized = pathname.endsWith('/') && pathname.length > 1
     ? pathname.slice(0, -1)
     : pathname;
   for (const [pattern, meta] of ROUTE_RULES) {
     if (pattern.test(normalized)) {
-      return meta;
+      const partLabel = SETTINGS_PART_LABELS[normalized];
+      return partLabel ? { ...meta, label: partLabel } : meta;
     }
   }
   return DEFAULT_META;

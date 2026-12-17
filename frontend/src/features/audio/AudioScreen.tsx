@@ -166,6 +166,7 @@ function BrowseSheetContent({
         setParentPath(got.parent);
         setDirs(got.dirs);
         setLoading(false);
+        listRef.current?.closest('dialog')?.dispatchEvent(new Event('dragreset'));
         queueMicrotask(() => {
           listRef.current
             ?.querySelector<HTMLElement>('.group .cell.go, .pathbar .icon-btn')

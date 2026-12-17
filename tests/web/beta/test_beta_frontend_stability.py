@@ -627,9 +627,9 @@ def test_movies_loads_versioned_stylesheets_without_import_waterfall(downstream,
     )
     page.goto(f"{server.url}/#/movies")
     expect(page.get_by_role("heading", name="Movies", exact=True)).to_be_visible()
-    for name in ("series.css", "detail.css", "movies.css"):
-        expected = vite_asset(name)
-        assert expected in css_paths, f"Expected hashed asset {name} ({expected}) to load for Movies, saw {css_paths}"
+    expected = vite_asset("app.css")
+    assert expected in css_paths, f"Expected hashed stylesheet {expected} to load for Movies, saw {css_paths}"
+    expect(page.locator("#app")).to_have_attribute("data-screen", "series detail movies")
 
 
 def test_downloads_encodes_special_ids_in_action_urls(downstream, tmp_path, page: Page):

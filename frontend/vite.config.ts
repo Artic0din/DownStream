@@ -7,7 +7,6 @@ import { defineConfig } from 'vitest/config';
 
 const FRONTEND_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(FRONTEND_DIR, '..');
-const LEGACY_APP_JS = path.resolve(REPO_ROOT, 'downstream/web/static/js/app.js');
 const DIST_OUT_DIR = path.resolve(REPO_ROOT, 'downstream/web/dist');
 
 const LICENSE_FILENAMES = ['LICENSE', 'LICENSE.md', 'LICENSE.txt', 'LICENCE', 'LICENCE.md', 'LICENCE.txt'];
@@ -209,11 +208,6 @@ const devProxyTarget = process.env['DOWNSTREAM_DEV_PROXY'] ?? 'http://127.0.0.1:
 export default defineConfig({
   plugins: [react(), thirdPartyLicensesPlugin(), normalizeManifestPlugin()],
   publicDir: false,
-  resolve: {
-    alias: {
-      app: LEGACY_APP_JS,
-    },
-  },
   server: {
     fs: {
       allow: [REPO_ROOT],

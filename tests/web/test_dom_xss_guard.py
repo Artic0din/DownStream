@@ -48,17 +48,10 @@ def _parse_csp(header: str) -> dict[str, list[str]]:
 
 
 def test_no_eval_or_document_write_sinks():
-    assert JS_DIR.is_dir(), f"Missing JS directory: {JS_DIR}"
-    legacy_files = sorted(JS_DIR.glob("*.js"))
+    assert not JS_DIR.exists(), f"Legacy JS directory should be removed: {JS_DIR}"
     frontend_files = _frontend_script_files()
-    assert legacy_files, f"Expected legacy JS files under {JS_DIR}"
     assert frontend_files, f"Expected frontend TS/TSX files under {FRONTEND_SRC}"
     violations: list[str] = []
-    for path in legacy_files:
-        text = path.read_text(encoding="utf8")
-        for match in FORBIDDEN_SINKS.finditer(text):
-            lineno = text.count("\n", 0, match.start()) + 1
-            violations.append(f"{path.name}:{lineno} `{match.group(0).strip()}`")
     for path in frontend_files:
         text = path.read_text(encoding="utf8")
         rel = path.relative_to(ROOT).as_posix()
@@ -74,7 +67,7 @@ def test_no_eval_or_document_write_sinks():
 
 def test_no_inline_style_attributes_or_css_text_in_frontend():
     violations: list[str] = []
-    targets = [FRONTEND_INDEX, *sorted(JS_DIR.glob("*.js")), *_frontend_script_files()]
+    targets = [FRONTEND_INDEX, *_frontend_script_files()]
     for path in targets:
         text = path.read_text(encoding="utf8")
         rel = path.relative_to(ROOT).as_posix()
@@ -157,48 +150,41 @@ def test_index_response_enforces_strict_script_csp_without_inline_scripts():
 
 
 def test_known_dynamic_sinks_are_escaped_and_external_links_guard_scheme():
-    downloads = (JS_DIR / "downloads.js").read_text(encoding="utf8")
-    assert 'aria-labelledby="${key}"' not in downloads
-    assert 'data-key="${key}"' not in downloads
-    assert 'id="${key}"' not in downloads
-    assert "${who}" not in downloads
-    assert "<h2>${title}</h2>" not in downloads
-    assert 'aria-labelledby="q-${c.prompt.id}"' not in downloads
-
-    quality = (JS_DIR / "quality.js").read_text(encoding="utf8")
-    assert "${stepLabel(" not in quality, "Interpolated stepLabel() in HTML templates must be escaped with esc()"
-    assert 'value="${shown}"' not in quality, "Numeric input values in quality.js must be escaped with esc()"
-
-    detail = (JS_DIR / "detail.js").read_text(encoding="utf8")
-    sonarr_page_match = re.search(r"function sonarrPage\b.*?\n\}", detail, re.DOTALL)
-    assert sonarr_page_match is not None
-    sonarr_page_body = sonarr_page_match.group(0)
-    assert re.search(r"https\?:\\?/\\?/", sonarr_page_body), "sonarrPage must restrict URLs to http:// or https://"
-    assert "encodeURIComponent(s.titleSlug)" in sonarr_page_body, "sonarrPage must URL-encode titleSlug"
-
-    app_js = (JS_DIR / "app.js").read_text(encoding="utf8")
-    activation_match = re.search(r"export const activation\b.*?;", app_js, re.DOTALL)
+    format_ts = (FRONTEND_SRC / "ui" / "format.ts").read_text(encoding="utf8")
+    assert re.search(r"SAFE_EXTERNAL_URL_RE\s*=\s*/\^https\?:\\?/\\?/", format_ts), (
+        "safeExternalUrl must restrict URLs to http:// or https://"
+    )
+    activation_match = re.search(r"export function activation\b.*?\n\}", format_ts, re.DOTALL)
     assert activation_match is not None and re.search(r"https\?:\\?/\\?/", activation_match.group(0)), (
         "activation() must restrict extracted URLs to http:// or https://"
     )
 
-    for path in sorted(JS_DIR.glob("*.js")):
+    series_helpers = (FRONTEND_SRC / "features" / "series" / "seriesHelpers.ts").read_text(encoding="utf8")
+    sonarr_page_match = re.search(r"export function sonarrPageUrl\b.*?\n\}", series_helpers, re.DOTALL)
+    assert sonarr_page_match is not None
+    sonarr_page_body = sonarr_page_match.group(0)
+    assert "safeExternalUrl(" in sonarr_page_body, "sonarrPageUrl must validate scheme via safeExternalUrl()"
+    assert "encodeURIComponent(s.titleSlug)" in sonarr_page_body, "sonarrPageUrl must URL-encode titleSlug"
+
+    for path in _frontend_script_files():
         text = path.read_text(encoding="utf8")
-        assert "javascript:" not in text.lower(), f"Forbidden javascript: URI in {path.name}"
+        rel = path.relative_to(ROOT).as_posix()
+        assert "javascript:" not in text.lower(), f"Forbidden javascript: URI in {rel}"
         for match in EXTERNAL_LINK_RE.finditer(text):
             tag = match.group(0)
-            href_match = re.search(r'href="([^"]+)"', tag)
-            assert href_match is not None, f"External link without href in {path.name}: {tag}"
-            href = href_match.group(1)
-            if href.startswith(("https://", "http://")):
-                continue
-            if "esc(m.url)" in href:
-                lineno = text.count("\n", 0, match.start())
-                preceding = "\n".join(text.splitlines()[max(0, lineno - 6) : lineno + 1])
-                assert re.search(r"\bconst\s+m\s*=[^;\n]*activation\(", preceding), (
-                    f"External link {href} in {path.name} must come from activation()"
+            href_str = re.search(r'href="([^"]+)"', tag)
+            if href_str:
+                href = href_str.group(1)
+                assert href.startswith(("https://", "http://")), (
+                    f"External link href in {rel} must enforce http(s) scheme: {href}"
                 )
                 continue
-            if path.name == "detail.js" and sonarr_page_match.start() <= match.start() <= sonarr_page_match.end():
-                continue
-            raise AssertionError(f"External link href in {path.name} must enforce http(s) scheme: {href}")
+            href_expr = re.search(r"href=\{([^}]+)\}", tag)
+            assert href_expr is not None, f"External link without href in {rel}: {tag}"
+            var_name = href_expr.group(1).strip()
+            lineno = text.count("\n", 0, match.start())
+            preceding = "\n".join(text.splitlines()[max(0, lineno - 140) : lineno + 1])
+            assert re.search(
+                rf"\bconst\s+{re.escape(var_name)}\s*=\s*(?:safeExternalUrl|sonarrPageUrl)\(",
+                preceding,
+            ), f"External link href={{{var_name}}} in {rel} must come from safeExternalUrl() or sonarrPageUrl()"

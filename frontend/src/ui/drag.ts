@@ -99,6 +99,7 @@ export function attachSheetDrag(
   handle.addEventListener('pointerup', onPointerEnd);
   handle.addEventListener('pointercancel', onPointerEnd);
   handle.addEventListener('lostpointercapture', onPointerEnd);
+  sheet.addEventListener('dragreset', reset);
 
   return () => {
     reset();
@@ -107,5 +108,6 @@ export function attachSheetDrag(
     handle.removeEventListener('pointerup', onPointerEnd);
     handle.removeEventListener('pointercancel', onPointerEnd);
     handle.removeEventListener('lostpointercapture', onPointerEnd);
+    sheet.removeEventListener('dragreset', reset);
   };
 }

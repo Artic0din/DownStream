@@ -749,8 +749,8 @@ export function ServicesScreen({ signin, returnTo }: ServicesScreenProps) {
   }, [startSignIn]);
 
   useEffect(() => {
-    void load();
-  }, [load]);
+    void loadRef.current();
+  }, []);
 
   const handleCheckAll = async () => {
     if (!snapshot || snapshot.cookies.used.length === 0 || busyBtn !== null) {

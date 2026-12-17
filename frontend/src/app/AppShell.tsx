@@ -1,5 +1,14 @@
-import { Link, Outlet, useLocation } from '@tanstack/react-router';
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Outlet, useMatches, useRouter, useRouterState } from '@tanstack/react-router';
+import {
+  Fragment,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MouseEvent,
+} from 'react';
 import type { StatePayload } from '../query/index';
 import {
   Badge,
@@ -120,9 +129,16 @@ function collectUsedServices(state: StatePayload | undefined): Set<string> {
 }
 
 export function AppShell() {
-  const location = useLocation();
-  const pathname = location.pathname || '/series';
+  const router = useRouter();
+  const resolvedPathname = useRouterState({
+    select: (s) => (s.resolvedLocation ?? s.location).pathname,
+  });
+  const matches = useMatches();
+  const pathname = resolvedPathname || '/series';
+  const mainKey = matches[matches.length - 1]?.id ?? pathname;
   const routeMeta = useMemo(() => resolveRouteMeta(pathname), [pathname]);
+  const [mainRev, setMainRev] = useState(0);
+  const transitionSkippedRef = useRef(false);
 
   const runtime = useAppRuntime();
   const { state, hasRadarr } = useAppState();
@@ -135,10 +151,9 @@ export function AppShell() {
   const mainRef = useRef<HTMLElement | null>(null);
   const didMountRef = useRef(false);
 
-  const [isKeyboard, setIsKeyboard] = useState(false);
-  const [staleBanner, setStaleBanner] = useState<{ path: string; message: string } | null>(null);
+  const [staleMessage, setStaleMessage] = useState<string | null>(null);
   const [staleDismissedPath, setStaleDismissedPath] = useState<string | null>(null);
-  const visibleStaleMessage = staleBanner?.path === pathname ? staleBanner.message : null;
+  const visibleStaleMessage = staleMessage;
 
   const activeTab = useMemo(
     () => SIDEBAR_ENTRIES.find((entry) => matchesSection(pathname, entry.to)),
@@ -165,24 +180,8 @@ export function AppShell() {
     }
   }, []);
 
-  // Track keyboard vs pointer for per-navigation View Transitions.
-  useEffect(() => {
-    const onKeyDown = () => {
-      setIsKeyboard(true);
-    };
-    const onPointerDown = () => {
-      setIsKeyboard(false);
-    };
-    window.addEventListener('keydown', onKeyDown, true);
-    window.addEventListener('pointerdown', onPointerDown, true);
-    return () => {
-      window.removeEventListener('keydown', onKeyDown, true);
-      window.removeEventListener('pointerdown', onPointerDown, true);
-    };
-  }, []);
-
-  // Keep [data-screen] on #app and document.title synchronized with the current route.
-  useEffect(() => {
+  // Keep [data-screen] on #app and default document.title synchronized before child screen effects run.
+  useLayoutEffect(() => {
     const appEl = document.getElementById('app');
     if (appEl) {
       appEl.dataset['screen'] = routeMeta.screen;
@@ -195,11 +194,38 @@ export function AppShell() {
     };
   }, [routeMeta]);
 
-  // Route change effects: scroll reset, badge/sync refresh, focus h1, reveal sidebar item.
+  // Listen for explicit screen redraws and skipped view transitions followed by navigation back.
   useEffect(() => {
+    const onRedraw = () => {
+      setMainRev((n) => n + 1);
+    };
+    const onSkipped = () => {
+      transitionSkippedRef.current = true;
+    };
+    const unsubResolved = router.subscribe('onResolved', () => {
+      if (transitionSkippedRef.current) {
+        transitionSkippedRef.current = false;
+        setMainRev((n) => n + 1);
+      }
+    });
+    window.addEventListener('downstream:redraw', onRedraw);
+    window.addEventListener('downstream:transition-skipped', onSkipped);
+    return () => {
+      unsubResolved();
+      window.removeEventListener('downstream:redraw', onRedraw);
+      window.removeEventListener('downstream:transition-skipped', onSkipped);
+    };
+  }, [router]);
+
+  // Reset scroll position before child screen effects restore saved shelf scroll offsets.
+  useLayoutEffect(() => {
     if (scrollRef.current) {
       scrollRef.current.scrollTop = 0;
     }
+  }, [mainKey]);
+
+  // Route change effects: badge/sync refresh, focus h1, reveal sidebar item.
+  useEffect(() => {
     clearSyncError();
     void askCounts();
     if (!routeMeta.skipCheckSync) {
@@ -207,16 +233,62 @@ export function AppShell() {
     }
     revealCurrentPlace();
 
-    if (didMountRef.current) {
-      const heading = mainRef.current?.querySelector<HTMLElement>('h1');
-      if (heading) {
-        heading.tabIndex = -1;
-        heading.focus({ preventScroll: true });
-      }
-    } else {
+    if (!didMountRef.current) {
       didMountRef.current = true;
+      return;
     }
-  }, [pathname, routeMeta.skipCheckSync, askCounts, checkSync, clearSyncError, revealCurrentPlace]);
+
+    const main = mainRef.current;
+    if (!main) {
+      return;
+    }
+
+    let focusedHeading: HTMLElement | null = null;
+    const focusHeading = () => {
+      const heading = main.querySelector<HTMLElement>('h1:not([data-lazy-fallback])');
+      if (!heading) {
+        return;
+      }
+      if (focusedHeading && focusedHeading.isConnected) {
+        return;
+      }
+      const active = document.activeElement;
+      if (focusedHeading && active !== document.body && active !== null) {
+        return;
+      }
+      if (
+        !focusedHeading &&
+        active &&
+        active !== document.body &&
+        active !== heading &&
+        (active.closest('dialog[open]') ||
+          (main.contains(active) && !active.hasAttribute('data-lazy-fallback')))
+      ) {
+        focusedHeading = heading;
+        return;
+      }
+      heading.tabIndex = -1;
+      heading.focus({ preventScroll: true });
+      focusedHeading = heading;
+    };
+
+    focusHeading();
+    const observer = new MutationObserver(() => {
+      focusHeading();
+    });
+    observer.observe(main, { childList: true, subtree: true });
+    return () => {
+      observer.disconnect();
+    };
+  }, [
+    mainKey,
+    pathname,
+    routeMeta.skipCheckSync,
+    askCounts,
+    checkSync,
+    clearSyncError,
+    revealCurrentPlace,
+  ]);
 
   // Reveal current sidebar entry when Movies visibility toggles or viewport resizes.
   useEffect(() => {
@@ -237,7 +309,7 @@ export function AppShell() {
       if (staleDismissedPath === pathname) {
         return;
       }
-      setStaleBanner({ path: pathname, message: DEFAULT_STALE_MESSAGE });
+      setStaleMessage(DEFAULT_STALE_MESSAGE);
       say(`Update Available. ${DEFAULT_STALE_MESSAGE}`);
     };
     window.addEventListener('vite:preloadError', onPreloadError);
@@ -288,6 +360,24 @@ export function AppShell() {
     return { need, plain, ariaLabel };
   };
 
+  const navigateNav = useCallback(
+    (event: MouseEvent<HTMLAnchorElement>, to: string) => {
+      if (
+        event.defaultPrevented ||
+        event.button !== 0 ||
+        event.metaKey ||
+        event.ctrlKey ||
+        event.shiftKey ||
+        event.altKey
+      ) {
+        return;
+      }
+      event.preventDefault();
+      void router.navigate({ to, viewTransition: true });
+    },
+    [router],
+  );
+
   const renderNavLink = (entry: NavEntry, isSidebar: boolean) => {
     const { need, plain, ariaLabel } = computeLinkA11y(entry, isSidebar);
     const isCurrent = isSidebar
@@ -296,13 +386,15 @@ export function AppShell() {
     const isHidden = entry.to === '/movies' && !hasRadarr;
 
     return (
-      <Link
+      <a
         key={entry.to}
-        to={entry.to}
-        viewTransition={!isKeyboard}
+        href={`#${entry.to}`}
         hidden={isHidden}
         aria-current={isCurrent ? 'page' : undefined}
         aria-label={ariaLabel}
+        onClick={(event) => {
+          navigateNav(event, entry.to);
+        }}
       >
         <Icon name={entry.icon} />
         <span>{entry.label}</span>
@@ -311,7 +403,7 @@ export function AppShell() {
         ) : plain > 0 ? (
           <Badge count={plain} variant="plain" />
         ) : null}
-      </Link>
+      </a>
     );
   };
 
@@ -322,7 +414,7 @@ export function AppShell() {
     <ConfirmProvider routeKey={pathname}>
       <nav ref={sideRef} className="side material" aria-label="DownStream">
         <div className="brand" aria-hidden="true">
-          <Wordmark decorative />
+          <Wordmark />
         </div>
         {SIDEBAR_ENTRIES.map((entry) => (
           <Fragment key={entry.to}>
@@ -348,20 +440,22 @@ export function AppShell() {
       <div ref={scrollRef} className="scroll">
         <header className="mbar narrow-only">
           <span className="mbrand" aria-hidden="true">
-            <Wordmark decorative />
+            <Wordmark />
           </span>
           <span className="acts">
-            <Link
+            <a
               className="icon-btn"
-              to={INBOX_ENTRY.to}
-              viewTransition={!isKeyboard}
+              href={`#${INBOX_ENTRY.to}`}
               aria-current={inboxCurrent ? 'page' : undefined}
               aria-label={inboxA11y.ariaLabel}
+              onClick={(event) => {
+                navigateNav(event, INBOX_ENTRY.to);
+              }}
             >
               <Icon name={INBOX_ENTRY.icon} />
               <span className="sr">Inbox</span>
               {inboxA11y.need > 0 ? <Badge count={inboxA11y.need} variant="dot" /> : null}
-            </Link>
+            </a>
             <SyncButton
               size="sm"
               state={syncState}
@@ -387,7 +481,7 @@ export function AppShell() {
                     data-dismiss-stale=""
                     onClick={() => {
                       setStaleDismissedPath(pathname);
-                      setStaleBanner(null);
+                      setStaleMessage(null);
                     }}
                   >
                     Dismiss
@@ -408,7 +502,13 @@ export function AppShell() {
           </div>
         ) : null}
 
-        <main ref={mainRef} className="main" id="main" data-session-gen={runtime.session.getGeneration()}>
+        <main
+          key={`${mainKey}:${String(mainRev)}`}
+          ref={mainRef}
+          className="main"
+          id="main"
+          data-session-gen={runtime.session.getGeneration()}
+        >
           <Outlet />
         </main>
       </div>

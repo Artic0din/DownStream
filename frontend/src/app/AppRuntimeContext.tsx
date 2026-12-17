@@ -74,6 +74,7 @@ export interface AppRuntime {
   readonly sync: SyncController;
   getLiveRunsSnapshot(): LiveRunsState;
   getSyncSnapshot(): SyncState;
+  fetchState(signal?: AbortSignal): Promise<StatePayload>;
   updateSignIns(authentication: Record<string, Record<string, unknown>>): void;
   saveConfig<T extends ConfigSnapshot = ConfigSnapshot>(
     config: ConfigSnapshot,
@@ -237,7 +238,24 @@ export function createAppRuntime(options: CreateAppRuntimeOptions = {}): AppRunt
   });
   cachedSyncState = sync.getState();
 
+  let signInsEpoch = 0;
+  let latestSignIns: Record<string, Record<string, unknown>> | null = null;
+
+  async function fetchState(signal?: AbortSignal): Promise<StatePayload> {
+    const startedEpoch = signInsEpoch;
+    const data = await session.http.request<StatePayload>(
+      '/api/state',
+      signal === undefined ? undefined : { signal },
+    );
+    if (latestSignIns !== null && signInsEpoch > startedEpoch) {
+      return { ...data, authentication: latestSignIns };
+    }
+    return data;
+  }
+
   function updateSignIns(authentication: Record<string, Record<string, unknown>>): void {
+    signInsEpoch += 1;
+    latestSignIns = authentication;
     queryClient.setQueryData<StatePayload | undefined>(queryKeys.state, (prev) =>
       prev ? { ...prev, authentication } : prev,
     );
@@ -283,6 +301,8 @@ export function createAppRuntime(options: CreateAppRuntimeOptions = {}): AppRunt
     signInLock.reset();
     saveSeq = 0;
     appliedSaveSeq = 0;
+    signInsEpoch = 0;
+    latestSignIns = null;
     resetLiveTrackers();
     cachedSyncState = sync.getState();
     await queryClient.cancelQueries();
@@ -356,6 +376,7 @@ export function createAppRuntime(options: CreateAppRuntimeOptions = {}): AppRunt
     sync,
     getLiveRunsSnapshot: () => cachedLiveRuns,
     getSyncSnapshot: () => cachedSyncState,
+    fetchState,
     updateSignIns,
     saveConfig,
     registerResetHook,
@@ -564,6 +585,7 @@ export function useAppState() {
   const { runtime, sessionSnapshot } = useAppRuntimeContext();
   const query = useQuery({
     ...stateQueryOptions(runtime.http),
+    queryFn: ({ signal }) => runtime.fetchState(signal),
     staleTime: 0,
     refetchOnMount: 'always',
     enabled: sessionSnapshot.status === 'app',

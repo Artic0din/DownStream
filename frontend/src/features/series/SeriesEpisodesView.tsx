@@ -787,17 +787,7 @@ export function SeriesEpisodesView({ state, series, config: u }: SeriesEpisodesV
   };
 
   return (
-    <div
-      onPointerDown={(event) => {
-        shiftHeldRef.current = event.shiftKey;
-      }}
-      onMouseDown={(event) => {
-        const target = event.target instanceof Element ? event.target : null;
-        if (event.shiftKey && target?.closest('label.ep-row')) {
-          event.preventDefault();
-        }
-      }}
-    >
+    <>
       <div className="eptop">
         <div className="navrow">
           <a className="back" href={`#/series/${String(series.tvdbId)}`}>
@@ -988,7 +978,18 @@ export function SeriesEpisodesView({ state, series, config: u }: SeriesEpisodesV
             </div>
           </div>
 
-          <div className="eplist">
+          <div
+            className="eplist"
+            onPointerDown={(event) => {
+              shiftHeldRef.current = event.shiftKey;
+            }}
+            onMouseDown={(event) => {
+              const target = event.target instanceof Element ? event.target : null;
+              if (event.shiftKey && target?.closest('label.ep-row')) {
+                event.preventDefault();
+              }
+            }}
+          >
             {seasonViewData.map((sec) => {
               const sn = sec.season;
               const isCol = collapsed.has(sn);
@@ -1294,6 +1295,6 @@ export function SeriesEpisodesView({ state, series, config: u }: SeriesEpisodesV
         }}
       />
       {reviewSheet}
-    </div>
+    </>
   );
 }
