@@ -198,8 +198,8 @@ export function useLibraryController({
     }
     const root = getScrollContainer(item);
     const observer = new IntersectionObserver(
-      ([entry]) => {
-        if (entry?.isIntersecting) {
+      (entries) => {
+        if (entries.at(-1)?.isIntersecting) {
           observer.disconnect();
           setRenderLimit((limit) => limit + LIBRARY_BATCH_SIZE);
         }
