@@ -348,6 +348,7 @@ class _ConnectionPool:
         self._local = threading.local()
         self._lock = threading.Lock()
         self._connections: dict[int, tuple[weakref.ref[threading.Thread], sqlite3.Connection]] = {}
+        self._in_use: dict[int, int] = {}
         self._generation = 0
 
     def _prune_dead_locked(self) -> list[sqlite3.Connection]:
@@ -357,39 +358,79 @@ class _ConnectionPool:
             thread = thread_ref()
             if thread is None or not thread.is_alive():
                 del self._connections[tid]
+                self._in_use.pop(tid, None)
                 stale.append(conn)
         return stale
 
-    def get(self) -> sqlite3.Connection:
-        with self._lock:
-            generation = self._generation
-            stale = self._prune_dead_locked()
-        _close_connections(stale)
-
-        if getattr(self._local, "generation", None) == generation and hasattr(self._local, "conn"):
-            return self._local.conn
-
-        conn = _open_configured_connection(self._cfg)
-        current = threading.current_thread()
+    @contextmanager
+    def checkout(self) -> Iterator[sqlite3.Connection]:
+        """Borrow the calling thread's pooled connection without letting ``close_all()`` pull it mid-query."""
         tid = threading.get_ident()
-        replaced: sqlite3.Connection | None = None
-        aborted: sqlite3.Connection | None = None
-        with self._lock:
-            if self._generation != generation:
-                aborted = conn
-            else:
-                prev = self._connections.get(tid)
-                if prev is not None and prev[1] is not conn:
-                    replaced = prev[1]
-                self._connections[tid] = (weakref.ref(current), conn)
-        if aborted is not None:
-            _close_connections((aborted,))
-            raise StateDBError(f"State database {self._cfg.path} was closed while opening a connection")
-        if replaced is not None:
-            _close_connections((replaced,))
-        self._local.conn = conn
-        self._local.generation = generation
-        return conn
+        current = threading.current_thread()
+        conn: sqlite3.Connection | None = None
+        conn_generation = -1
+
+        for _ in range(5):
+            with self._lock:
+                generation = self._generation
+                stale = self._prune_dead_locked()
+                existing = self._connections.get(tid)
+                if (
+                    existing is not None
+                    and getattr(self._local, "generation", None) == generation
+                    and getattr(self._local, "conn", None) is existing[1]
+                ):
+                    conn = existing[1]
+                    conn_generation = generation
+                    self._in_use[tid] = self._in_use.get(tid, 0) + 1
+            _close_connections(stale)
+            if conn is not None:
+                break
+
+            opened = _open_configured_connection(self._cfg)
+            replaced: sqlite3.Connection | None = None
+            aborted: sqlite3.Connection | None = None
+            with self._lock:
+                if self._generation != generation:
+                    aborted = opened
+                else:
+                    prev = self._connections.get(tid)
+                    if prev is not None and prev[1] is not opened:
+                        replaced = prev[1]
+                    self._connections[tid] = (weakref.ref(current), opened)
+                    self._in_use[tid] = self._in_use.get(tid, 0) + 1
+                    conn = opened
+                    conn_generation = generation
+            if aborted is not None:
+                _close_connections((aborted,))
+                continue
+            if replaced is not None:
+                _close_connections((replaced,))
+            self._local.conn = conn
+            self._local.generation = conn_generation
+            break
+
+        if conn is None:
+            raise StateDBError(f"State database {self._cfg.path} was repeatedly closed while opening a connection")
+
+        try:
+            yield conn
+        finally:
+            to_close: sqlite3.Connection | None = None
+            with self._lock:
+                depth = self._in_use.get(tid, 0) - 1
+                if depth <= 0:
+                    self._in_use.pop(tid, None)
+                    still_pooled = self._connections.get(tid)
+                    if self._generation != conn_generation or still_pooled is None or still_pooled[1] is not conn:
+                        to_close = conn
+                else:
+                    self._in_use[tid] = depth
+            if to_close is not None:
+                if getattr(self._local, "conn", None) is to_close:
+                    self._local.conn = None
+                    self._local.generation = None
+                _close_connections((to_close,))
 
     def open_count(self) -> int:
         with self._lock:
@@ -401,7 +442,7 @@ class _ConnectionPool:
     def close_all(self) -> None:
         with self._lock:
             self._generation += 1
-            conns = [conn for _, conn in self._connections.values()]
+            conns = [conn for tid, (_, conn) in self._connections.items() if self._in_use.get(tid, 0) == 0]
             self._connections.clear()
         _close_connections(conns)
 
@@ -625,18 +666,18 @@ class StateDB:
         if self._initialized:
             return None, ()
         try:
-            conn = self._pool.get()
-            rows = conn.execute("PRAGMA quick_check(1)").fetchall()
-            if rows != [("ok",)]:
-                raise StateDBError(
-                    f"Integrity check failed for {self.path}: {rows!r}",
-                    sqlite_errorcode=getattr(sqlite3, "SQLITE_CORRUPT", 11),
-                )
-            self._negotiate_journal_mode_locked(conn)
-            self._init_schema_locked(conn)
-            _tighten_sidecars(self.path)
-            self._initialized = True
-            return None, ()
+            with self._pool.checkout() as conn:
+                rows = conn.execute("PRAGMA quick_check(1)").fetchall()
+                if rows != [("ok",)]:
+                    raise StateDBError(
+                        f"Integrity check failed for {self.path}: {rows!r}",
+                        sqlite_errorcode=getattr(sqlite3, "SQLITE_CORRUPT", 11),
+                    )
+                self._negotiate_journal_mode_locked(conn)
+                self._init_schema_locked(conn)
+                _tighten_sidecars(self.path)
+                self._initialized = True
+                return None, ()
         except (StateDBError, sqlite3.Error) as exc:
             cause = exc.__cause__ if isinstance(exc, StateDBError) and exc.__cause__ is not None else exc
             if not (_is_corruption_error(exc) or _is_corruption_error(cause)):
@@ -645,11 +686,11 @@ class StateDB:
                 raise _wrap_sqlite_error(exc, f"Cannot initialize state database {self.path}") from exc
             quarantined = self._quarantine_corrupt_locked()
             try:
-                conn = self._pool.get()
-                self._negotiate_journal_mode_locked(conn)
-                self._init_schema_locked(conn)
-                _tighten_sidecars(self.path)
-                self._initialized = True
+                with self._pool.checkout() as conn:
+                    self._negotiate_journal_mode_locked(conn)
+                    self._init_schema_locked(conn)
+                    _tighten_sidecars(self.path)
+                    self._initialized = True
             except sqlite3.Error as recreate_exc:
                 raise _wrap_sqlite_error(
                     recreate_exc, f"Cannot recreate state database {self.path} after quarantine"
@@ -694,9 +735,9 @@ class StateDB:
     def read(self) -> Iterator[sqlite3.Connection]:
         """Execute a consistent multi-statement read snapshot inside an explicit ``BEGIN`` transaction."""
         self.ensure_ready()
-        conn = self._pool.get()
-        with self._transaction(conn, "BEGIN", "read") as tx_conn:
-            yield tx_conn
+        with self._pool.checkout() as conn:
+            with self._transaction(conn, "BEGIN", "read") as tx_conn:
+                yield tx_conn
 
     @contextmanager
     def write(self, *, on_commit: Callable[[], None] | None = None) -> Iterator[sqlite3.Connection]:
@@ -709,9 +750,9 @@ class StateDB:
             with self._write_lock:
                 quarantined, handlers = self._ensure_ready_locked()
                 if quarantined is None:
-                    conn = self._pool.get()
-                    with self._transaction(conn, "BEGIN IMMEDIATE", "write") as tx_conn:
-                        yield tx_conn
+                    with self._pool.checkout() as conn:
+                        with self._transaction(conn, "BEGIN IMMEDIATE", "write") as tx_conn:
+                            yield tx_conn
                     if on_commit is not None:
                         on_commit()
                     return

@@ -1115,3 +1115,74 @@ def test_migrate_runs_dir_aborts_on_io_error_and_tolerates_post_commit_archive_e
         assert (runs_dir / ".migrated-json" / "r-io.json").is_file()
     finally:
         db.close()
+
+
+def test_pool_checkout_retries_on_concurrent_close_and_protects_active_reads(tmp_path: Path, monkeypatch):
+    db = StateDB(tmp_path / "state.db")
+    try:
+        db.upsert_run("r-1", {"id": "r-1", "outcome": "downloaded"})
+
+        # 1. close() running while a worker thread is mid-connect retries cleanly instead of failing.
+        orig_open = state_db._open_configured_connection
+        entered_open = threading.Event()
+        allow_finish_open = threading.Event()
+        triggered = False
+
+        def intercepted_open(cfg):
+            nonlocal triggered
+            if not triggered and threading.current_thread() is not threading.main_thread():
+                triggered = True
+                entered_open.set()
+                assert allow_finish_open.wait(timeout=5.0)
+            return orig_open(cfg)
+
+        monkeypatch.setattr(state_db, "_open_configured_connection", intercepted_open)
+        result: dict[str, object] = {}
+
+        def reader_worker():
+            try:
+                result["card"] = db.get_run("r-1")
+            except BaseException as exc:
+                result["error"] = exc
+
+        worker = threading.Thread(target=reader_worker)
+        worker.start()
+        assert entered_open.wait(timeout=5.0)
+        db.close()
+        allow_finish_open.set()
+        worker.join(timeout=5.0)
+        assert not worker.is_alive()
+        assert "error" not in result
+        assert result["card"] == {"id": "r-1", "outcome": "downloaded"}
+
+        # 2. close() running while another thread is actively inside read() never interrupts it,
+        #    and the detached connection closes once that read finishes.
+        monkeypatch.setattr(state_db, "_open_configured_connection", orig_open)
+        in_read = threading.Event()
+        allow_exit_read = threading.Event()
+        active_result: dict[str, object] = {}
+
+        def active_reader():
+            try:
+                with db.read() as conn:
+                    in_read.set()
+                    assert allow_exit_read.wait(timeout=5.0)
+                    row = conn.execute("SELECT id FROM runs WHERE id = ?", ("r-1",)).fetchone()
+                    active_result["id"] = row[0] if row else None
+                    active_result["conn"] = conn
+            except BaseException as exc:
+                active_result["error"] = exc
+
+        reader_thread = threading.Thread(target=active_reader)
+        reader_thread.start()
+        assert in_read.wait(timeout=5.0)
+        db.close()
+        allow_exit_read.set()
+        reader_thread.join(timeout=5.0)
+        assert not reader_thread.is_alive()
+        assert "error" not in active_result
+        assert active_result["id"] == "r-1"
+        with pytest.raises(sqlite3.ProgrammingError):
+            active_result["conn"].execute("SELECT 1")
+    finally:
+        db.close()
