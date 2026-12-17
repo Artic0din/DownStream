@@ -1631,10 +1631,14 @@ def test_an_import_that_ends_while_radarr_answers_leaves_api_movies_on_the_count
 
     async def steps(web, browser, script):
         await browser.post("/api/login", headers=PAGE, json={"password": "pw-for-tests"})
-        return await (await browser.get("/api/movies", headers=PAGE)).json()
+        first = await (await browser.get("/api/movies", headers=PAGE)).json()
+        assert web.movies.imports_ended == 1
+        warm = await (await browser.get("/api/movies", headers=PAGE)).json()
+        return first, warm
 
-    assert run(steps) == {"radarr": True, "movies": [], "ended": 0}
-    assert web.movies.imports_ended == 1  # the stream's 1 differs from 0: the screen loads again
+    expected = {"radarr": True, "movies": [], "ended": 0}
+    assert run(steps) == (expected, expected)
+    assert web.movies.imports_ended == 1
 
 
 @responses.activate

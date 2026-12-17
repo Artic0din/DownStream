@@ -143,3 +143,47 @@ async def test_download_limits_bytes_and_rejects_redirects_and_non_images(monkey
         assert await artwork.download(session, server.make_url("/png")) == png
         for name in ("redirect", "large", "html"):
             assert await artwork.download(session, server.make_url("/" + name)) is None
+
+
+async def test_repoint_warm_shelf_discards_previous_library(db, tmp_path):
+    source = "one"
+    shelf = catalogue.Shelf(
+        db, "tv", lambda: source, lambda: {"art": {}, "titles": [source]}, artwork.Artwork(tmp_path)
+    )
+    assert (await shelf.read())["titles"] == ["one"]
+    source = "two"
+    assert (await shelf.read())["titles"] == ["two"]
+
+
+async def test_failed_import_refresh_can_be_signalled_again(db, tmp_path):
+    marker = 0
+    calls = 0
+    failed = asyncio.Event()
+    recovered = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def fetch():
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            loop.call_soon_threadsafe(failed.set)
+            raise OSError
+        if calls == 3:
+            loop.call_soon_threadsafe(recovered.set)
+        return {"art": {}}
+
+    shelf = catalogue.Shelf(db, "movies", lambda: "one", fetch, artwork.Artwork(tmp_path), lambda: marker)
+    await shelf.read()
+    marker = 1
+    assert shelf.import_marker() == 0
+    task = asyncio.create_task(shelf.sync())
+    try:
+        await asyncio.wait_for(failed.wait(), 2)
+        async with shelf.lock:
+            assert shelf.import_marker() == 0
+        await asyncio.wait_for(recovered.wait(), 2)
+        async with shelf.lock:
+            assert shelf.import_marker() == 1
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)

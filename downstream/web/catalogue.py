@@ -102,6 +102,8 @@ class Shelf:
                 if self.name == "tv" and len(self.artwork.sources) == 2:
                     await self.artwork.prune()
             except Exception as exc:
+                # A live reader can retry the unpublished import on its next tick.
+                self.observed = self.published
                 LOG.warning(
                     "Could not sync %s catalogue (%s), keeping previous snapshot", self.name, type(exc).__name__
                 )
