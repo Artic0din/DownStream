@@ -112,6 +112,39 @@ def test_ci_writes_outputs_and_runs_only_the_browser_tests_a_change_reaches(monk
     assert late[-3:] == ("-k", "series/900001", BETA + "test_beta_late_answers.py")
 
 
+def test_uv_uses_ci_python_when_the_host_prefers_another_minor(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "pyproject.toml").write_text(
+        '[project]\nname = "probe"\nversion = "0"\nrequires-python = ">=3.11.5,<3.15"\n'
+    )
+    host = {
+        "PATH": os.environ["PATH"],
+        "HOME": os.environ["HOME"],
+        "UV_PYTHON": "3.14",
+        "UV_PYTHON_PREFERENCE": "only-system",
+        "UV_NO_MANAGED_PYTHON": "1",
+        "TEST_PRIVATE_VALUE": "canary",
+    }
+    env = check_local.command_env(host)
+    assert env["UV_PYTHON"] == check_local.CI_PYTHON
+    assert "UV_PYTHON_PREFERENCE" not in env
+    assert "UV_NO_MANAGED_PYTHON" not in env
+    assert env["TEST_PRIVATE_VALUE"] == "canary"
+    command = check_local.uv_command(
+        (
+            "uv",
+            "run",
+            "python",
+            "-c",
+            "import os, sys\nprint('%s.%s' % sys.version_info[:2])\nprint(os.environ['UV_PYTHON'])\n",
+        )
+    )
+    assert command[:4] == ("uv", "run", "--python", check_local.CI_PYTHON)
+    completed = subprocess.run(command, cwd=project, env=env, check=True, capture_output=True, text=True)
+    assert completed.stdout.splitlines() == [check_local.CI_PYTHON, check_local.CI_PYTHON]
+
+
 def test_a_push_only_lints_the_changed_files(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["check_local.py"])
     monkeypatch.setattr(

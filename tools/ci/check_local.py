@@ -6,7 +6,13 @@ import argparse
 import os
 import shlex
 import subprocess
+from collections.abc import Mapping
 from pathlib import Path
+
+try:
+    from tools.ci.constants import CI_PYTHON
+except ModuleNotFoundError:
+    from constants import CI_PYTHON  # type: ignore[import-not-found,no-redef]
 
 ROOT = Path(__file__).resolve().parents[2]
 BETA = "tests/web/beta/"
@@ -167,10 +173,28 @@ def select_tests(changes: set[str]) -> set[str]:
     return selected
 
 
+def command_env(base: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Environment for a check command, pinned to CircleCI's Python minor."""
+    env = dict(os.environ if base is None else base)
+    env["TZ"] = "Australia/Melbourne"
+    env["UV_PYTHON"] = CI_PYTHON
+    # A system-only host preference selects the OS interpreter or rejects this pin.
+    env.pop("UV_PYTHON_PREFERENCE", None)
+    env.pop("UV_NO_MANAGED_PYTHON", None)
+    return env
+
+
+def uv_command(command: tuple[str, ...]) -> tuple[str, ...]:
+    """Request the CI interpreter on uv runs. `--python` wins over a leaked UV_PYTHON."""
+    if command[:2] == ("uv", "run"):
+        return (*command[:2], "--python", CI_PYTHON, *command[2:])
+    return command
+
+
 def run(*command: str) -> None:
+    command = uv_command(command)
     print(shlex.join(command), flush=True)
-    env = {**os.environ, "TZ": "Australia/Melbourne"}
-    subprocess.run(command, cwd=ROOT, check=True, env=env)
+    subprocess.run(command, cwd=ROOT, check=True, env=command_env())
 
 
 def lint(changes: set[str]) -> None:
