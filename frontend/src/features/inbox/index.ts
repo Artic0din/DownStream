@@ -1,1 +1,1 @@
-export { InboxScreen } from './InboxStub';
+export { InboxScreen } from './InboxScreen';

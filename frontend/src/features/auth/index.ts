@@ -1,6 +1,2 @@
-export {
-  SetupWizardScreen,
-  SignInScreen,
-  type SetupWizardScreenProps,
-  type SignInScreenProps,
-} from './AuthStub';
+export { SignInScreen, type SignInScreenProps } from './SignInScreen';
+export { SetupWizardScreen, type SetupWizardScreenProps } from './SetupWizardScreen';

@@ -1,1 +1,1 @@
-export { MoviesScreen, type MoviesScreenProps } from './MoviesStub';
+export { MoviesScreen, type MoviesScreenProps } from './MoviesScreen';

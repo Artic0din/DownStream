@@ -1,1 +1,1 @@
-export { ScheduleScreen } from './ScheduleStub';
+export { ScheduleScreen } from './ScheduleScreen';

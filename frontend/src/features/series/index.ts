@@ -1,5 +1,2 @@
-export {
-  SeriesDetailScreen,
-  SeriesScreen,
-  type SeriesDetailScreenProps,
-} from './SeriesStub';
+export { SeriesScreen } from './SeriesScreen';
+export { SeriesDetailScreen, type SeriesDetailScreenProps } from './SeriesDetailScreen';
