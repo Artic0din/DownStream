@@ -1716,77 +1716,117 @@ def broadcast_next(config: dict, now: datetime, coordinator: JobCoordinator | No
     return out
 
 
-page_cache: tuple[tuple, dict[str, str], str, str] = ((), {}, "", "")
+class FrontendBuildMissingError(RuntimeError):
+    """Raised when the Vite frontend build output under downstream/web/dist is missing or incomplete."""
 
 
-def _csp_header(*extra_script_sources: str) -> str:
-    script_src = " ".join(["'self'", *extra_script_sources])
+_FRONTEND_BUILD_HINT = "Built frontend assets are missing at downstream/web/dist. Run: pnpm --dir frontend build"
+_ASSET_TYPES = {
+    ".js": "text/javascript",
+    ".mjs": "text/javascript",
+    ".css": "text/css",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".webp": "image/webp",
+    ".woff2": "font/woff2",
+    ".json": "application/json",
+    ".txt": "text/plain; charset=utf-8",
+}
+
+page_cache: tuple[tuple, dict[str, tuple[Path, str]], str] = ((), {}, "")
+
+
+def _csp_header() -> str:
     return (
-        f"default-src 'self'; "
-        f"script-src {script_src}; "
-        f"style-src 'self' 'unsafe-inline'; "
-        f"style-src-elem 'self'; "
-        f"style-src-attr 'unsafe-inline'; "
-        f"connect-src 'self'; "
-        f"img-src 'self' https: http:; "
-        f"frame-ancestors 'none'; "
-        f"object-src 'none'; "
-        f"base-uri 'self'; "
-        f"form-action 'self'"
+        "default-src 'self'; "
+        "script-src 'self'; "
+        "style-src 'self' 'unsafe-inline'; "
+        "style-src-elem 'self'; "
+        "style-src-attr 'unsafe-inline'; "
+        "connect-src 'self'; "
+        "img-src 'self' https: http:; "
+        "frame-ancestors 'none'; "
+        "object-src 'none'; "
+        "base-uri 'self'; "
+        "form-action 'self'"
     )
 
 
-def _build_page() -> tuple[dict[str, str], str, str]:
+def _load_dist_bundle() -> tuple[dict[str, tuple[Path, str]], str]:
     global page_cache
-    files = [
-        HERE / "static" / "index.html",
-        *(HERE / "static" / p.lstrip("/") for p in sorted(PAGE_FILES)),
-    ]
-    stamp = tuple(file_stamp(f) for f in files)
+    dist_dir = HERE / "dist"
+    index_path = dist_dir / "index.html"
+    manifest_path = dist_dir / "manifest.json"
+    if not index_path.is_file() or not manifest_path.is_file():
+        raise FrontendBuildMissingError(_FRONTEND_BUILD_HINT)
+    stamp = (file_stamp(index_path), file_stamp(manifest_path))
     cached = page_cache
     if stamp != cached[0]:
-        versions = {
-            path: hashlib.sha256((HERE / "static" / path.lstrip("/")).read_bytes()).hexdigest()[:10]
-            for path in PAGE_FILES
-        }
-        html = files[0].read_text(encoding="utf8")
-        for path, version in versions.items():
-            html = html.replace(f'"{path}"', f'"{path}?v={version}"')
-        addresses = {path: f"{path}?v={version}" for path, version in sorted(versions.items())}
-        imports = json.dumps({"imports": {"app": addresses["/js/app.js"], **addresses}}, separators=(",", ":"))
-        importmap_hash = base64.b64encode(hashlib.sha256(imports.encode("utf8")).digest()).decode("ascii")
-        html = re.sub(
-            r'<script type="importmap">.*?</script>',
-            lambda _: f'<script type="importmap">{imports}</script>',
-            html,
-            count=1,
-        )
-        cached = (stamp, versions, html, _csp_header(f"'sha256-{importmap_hash}'"))
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise FrontendBuildMissingError(
+                f"Built frontend manifest at {manifest_path} is unreadable ({exc}). Run: pnpm --dir frontend build"
+            ) from exc
+        if not isinstance(manifest, dict) or not manifest:
+            raise FrontendBuildMissingError(_FRONTEND_BUILD_HINT)
+        assets_root = (dist_dir / "assets").resolve()
+        emitted_rels: set[str] = set()
+        for entry in manifest.values():
+            if not isinstance(entry, dict):
+                continue
+            file_rel = entry.get("file")
+            if isinstance(file_rel, str):
+                emitted_rels.add(file_rel)
+            for key in ("css", "assets"):
+                values = entry.get(key)
+                if isinstance(values, list):
+                    for item in values:
+                        if isinstance(item, str):
+                            emitted_rels.add(item)
+        assets: dict[str, tuple[Path, str]] = {}
+        for rel in sorted(emitted_rels):
+            parts = Path(rel).parts
+            if len(parts) != 2 or parts[0] != "assets" or parts[1] in ("", ".", ".."):
+                continue
+            resolved = (dist_dir / rel).resolve()
+            if resolved.parent != assets_root or not resolved.is_file():
+                raise FrontendBuildMissingError(
+                    f"Built frontend asset {rel} is missing at downstream/web/dist. Run: pnpm --dir frontend build"
+                )
+            content_type = _ASSET_TYPES.get(resolved.suffix.lower())
+            if content_type:
+                assets[f"/{rel}"] = (resolved, content_type)
+        if not assets:
+            raise FrontendBuildMissingError(_FRONTEND_BUILD_HINT)
+        html = index_path.read_text(encoding="utf8")
+        cached = (stamp, assets, html)
         page_cache = cached
-    return cached[1], cached[2], cached[3]
+    return cached[1], cached[2]
 
 
-def page_build() -> tuple[dict[str, str], str]:
-    """Each page file's version (its content's hash), and index.html with each stylesheet and script at an address of
-    its version (app.css?v=…): an app on a phone that kept the old ones (iOS does, whatever no-cache says) gets the new
-    ones with the new page. The import map sends "app" and every page file, /js/<name>.js and /css/<name>.css, to its
-    version's address too: a screen loaded on demand is the current one, a screen that imports "./app.js" gets the
-    page's own shell, and the shell finds a screen's own stylesheet there (import.meta.resolve)."""
-    versions, html, _ = _build_page()
-    return versions, html
+def dist_assets() -> dict[str, tuple[Path, str]]:
+    """Map of manifest-emitted /assets/<file> URLs to (resolved_path, content_type)."""
+    return _load_dist_bundle()[0]
 
 
 def page_html() -> str:
-    return page_build()[1]
+    """Built Vite index.html for the web UI."""
+    return _load_dist_bundle()[1]
+
+
+def require_frontend_dist() -> None:
+    """Fail fast at startup if the Vite production build has not been generated."""
+    _load_dist_bundle()
 
 
 async def index(_):
-    # Always revalidated: a cached page from before a deploy misreads the new API.
-    _, html, csp = await asyncio.to_thread(_build_page)
+    # Always revalidated: a cached page from before a deploy misreads the new API or references retired chunks.
+    _, html = await asyncio.to_thread(_load_dist_bundle)
     return web.Response(
         text=html,
         content_type="text/html",
-        headers={"Cache-Control": "no-cache", "Content-Security-Policy": csp},
+        headers={"Cache-Control": "no-cache", "Content-Security-Policy": _csp_header()},
     )
 
 
@@ -1802,18 +1842,16 @@ async def static_file(request):
     )
 
 
-async def page_file(request):
-    # The page's own style and scripts: public as the page is. Asked for with their content's ?v=, they never change
-    # under that address: kept for good, no revalidation per load. Without it, revalidated like the page. A ?v= that
-    # is not the file's version now (a tab left open across an update) is not found: kept for a year under the old
-    # address, the new content would mix with the old page's.
-    version = request.query.get("v")
-    if version and version != (await asyncio.to_thread(page_build))[0][request.path]:
+async def dist_asset(request):
+    # Hashed Vite build outputs from manifest.json: public like index.html, cached immutably under content hashes.
+    # Any stale chunk, unknown path, or non-emitted file returns 404 so tabs from an older deploy never mix versions.
+    entry = (await asyncio.to_thread(dist_assets)).get(request.path)
+    if entry is None:
         raise web.HTTPNotFound(text="This file has changed since the page loaded. Reload the page.")
-    cache = "max-age=31536000, immutable" if version else "no-cache"
+    asset_path, content_type = entry
     return web.FileResponse(
-        HERE / "static" / request.path.lstrip("/"),
-        headers={"Cache-Control": cache, "Content-Type": PAGE_FILES[request.path]},
+        asset_path,
+        headers={"Cache-Control": "max-age=31536000, immutable", "Content-Type": content_type},
     )
 
 
@@ -16900,10 +16938,6 @@ STATIC = {
     "/manifest.webmanifest": "application/manifest+json",
     "/sw.js": "text/javascript",  # shows Web Push notifications; caches nothing
 }
-PAGE_FILES = {
-    **{f"/css/{f.name}": "text/css" for f in (HERE / "static" / "css").glob("*.css")},
-    **{f"/js/{f.name}": "text/javascript" for f in (HERE / "static" / "js").glob("*.js")},
-}
 OPEN_PATHS = {
     "/",
     "/health",
@@ -16911,8 +16945,13 @@ OPEN_PATHS = {
     "/api/login",
     "/api/logout",
     *STATIC,
-    *PAGE_FILES,
 }
+
+
+def _is_open_path(path: str) -> bool:
+    return path in OPEN_PATHS or path.startswith("/assets/")
+
+
 SETUP_PATHS = {
     "/api/setup",
     "/api/setup/found",
@@ -17515,7 +17554,7 @@ def _authorize_request(request, coord: JobCoordinator) -> str | None:
         auth = read_auth()
         if not auth.get("password") and coord.config_store.load_error:
             return "unavailable"
-        if request.path in OPEN_PATHS or (request.path in SETUP_PATHS and not auth.get("password")):
+        if _is_open_path(request.path) or (request.path in SETUP_PATHS and not auth.get("password")):
             return None
         if not auth.get("password"):
             return "forbidden"
@@ -17530,7 +17569,7 @@ async def password_required(request, handler):
     with sonarr_sync.on_coordinator(coord):
         if request.path == sonarr_events.PATH and getattr(request, "method", None) == "POST":
             return await sonarr_webhook(request)
-        if request.path in OPEN_PATHS and request.path != "/api/login":
+        if _is_open_path(request.path) and request.path != "/api/login":
             try:
                 return await handler(request)
             except ConfigCorruptError as e:
@@ -18484,7 +18523,7 @@ from downstream.server import create_app as _create_unified_app
 UI_ROUTES = [
     web.get("/", index),
     *[web.get(path, static_file) for path in STATIC],
-    *[web.get(path, page_file) for path in PAGE_FILES],
+    web.get(r"/assets/{asset:[^/]+}", dist_asset),
     web.get("/api/state", state),
     web.get("/api/services/{tag}", service_options),
     web.get(r"/api/suggest/{tmdb_id:\d+}", suggest),
@@ -18693,6 +18732,7 @@ UI_CLEANUP_CTX, _UI_ON_STARTUP = _build_app_lifecycle(COORDINATOR)
 
 def build_app(**options) -> web.Application:
     """Create a fresh unified thin-root aiohttp Application (used by main() and tests)."""
+    require_frontend_dist()
     explicit_coordinator: JobCoordinator | None = options.pop("coordinator", None)
     register_loops: bool = options.pop("register_loops", True)
     coordinator = explicit_coordinator or sonarr_sync.COORDINATOR
@@ -18800,8 +18840,12 @@ def main() -> None:
         print(f"Removed {partial} audio merge(s) cut short by the last stop", flush=True)
     announce_setup_code()
     print(f"DownStream keeps its settings in {sonarr_sync.DATA}", flush=True)
+    try:
+        application = build_app()
+    except FrontendBuildMissingError as exc:
+        sys.exit(str(exc))
     web.run_app(
-        build_app(),
+        application,
         host=os.environ.get("HOST", "0.0.0.0"),  # nosec B104 - container web server listener default
         port=int(os.environ.get("PORT", "8788")),
         print=None,

@@ -144,7 +144,11 @@ export function render(root) {
       `Replaces the file on disk of ${picked.map(i => `${i.series} ${i.sxxeyy}`).join(', ')}.`) || !alive)) return;
     let groups = [{ episodeIds, replace: true, episodeFileIds }];
     if (kind !== 'preferred' && library?.config.quality_ladders.some(l => l.profile)) {
-      try { groups = await (await import('./profile-preview.js')).reviewDownload(groups[0]); } catch (e) { return say(e.message); }
+      try {
+        const mod = await import('./profile-preview.js');
+        if (!mod?.reviewDownload) return;
+        groups = await mod.reviewDownload(groups[0]);
+      } catch (e) { return say(e.message); }
       if (!groups.length || !alive) return;
     }
     const call = kind === 'preferred' ? () => api('/api/languages/wait', { episodeIds }) : async () => {

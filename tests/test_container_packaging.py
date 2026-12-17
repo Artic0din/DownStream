@@ -17,6 +17,11 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def test_dockerfile_pins_sha256_media_tools_non_root_and_healthcheck() -> None:
     text = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    assert re.search(r"FROM node:26\.14\.0-trixie-slim@sha256:([0-9a-f]{64}) AS frontend-builder", text) is not None, (
+        "Missing pinned node:26.14.0-trixie-slim@sha256 digest for stage frontend-builder"
+    )
+    assert "COPY pyproject.toml uv.lock hatch_build.py" in text
+    assert "COPY --from=frontend-builder /src/downstream/web/dist ./downstream/web/dist" in text
     for stage in ("media-tools", "builder", "runtime"):
         match = re.search(rf"FROM python:3\.13-slim-trixie@sha256:([0-9a-f]{{64}}) AS {stage}", text)
         assert match is not None, f"Missing pinned python:3.13-slim-trixie@sha256 digest for stage {stage}"
@@ -46,13 +51,32 @@ def test_dockerignore_uses_allowlist_and_excludes_secrets_and_cdms() -> None:
         if line.strip() and not line.strip().startswith("#")
     ]
     assert lines[0] == "*", ".dockerignore must be allowlist-first starting with '*'"
-    for allowed in ("!pyproject.toml", "!uv.lock", "!downstream/", "!downstream/**", "!CHANGELOG.md"):
+    for allowed in (
+        "!pyproject.toml",
+        "!uv.lock",
+        "!hatch_build.py",
+        "!frontend/",
+        "!frontend/**",
+        "!downstream/",
+        "!downstream/**",
+        "!CHANGELOG.md",
+    ):
         assert allowed in lines, f"Missing allowlist entry {allowed}"
-    allow_all_idx = max(i for i, line in enumerate(lines) if line == "!downstream/**")
-    for denied in ("**/*.wvd", "**/*.prd", "**/*.env", "**/*.pem", "**/*.key", "**/Cookies/", "**/downstream.yaml"):
+    allow_all_idx = max(i for i, line in enumerate(lines) if line in ("!downstream/**", "!frontend/**"))
+    for denied in (
+        "frontend/node_modules/",
+        "downstream/web/dist/",
+        "**/*.wvd",
+        "**/*.prd",
+        "**/*.env",
+        "**/*.pem",
+        "**/*.key",
+        "**/Cookies/",
+        "**/downstream.yaml",
+    ):
         assert denied in lines, f"Missing secret/private exclusion {denied}"
         assert lines.index(denied) > allow_all_idx, (
-            f"Secret/private exclusion {denied!r} must appear AFTER '!downstream/**' in .dockerignore"
+            f"Secret/private exclusion {denied!r} must appear AFTER '!downstream/**' and '!frontend/**' in .dockerignore"
         )
 
 

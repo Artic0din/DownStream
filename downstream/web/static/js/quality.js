@@ -229,7 +229,7 @@ export function render(root, { ladder, profiles, preset }) {
       history.replaceState(history.state, '', listHash);
       return redraw();
     }
-    const openProfile = name => import('./profiles.js').then(m => !gone && m.editProfile(root, C, i, name,
+    const openProfile = name => import('./profiles.js').then(m => !gone && m?.editProfile?.(root, C, i, name,
       { CODECS, RANGES, saving, renamed, refuse, opts, head, up, listHash, templates, gone: () => gone })).catch(refuse);
     if (was.profile || chosen) return openProfile(chosen?.name);
     const steps = was.steps.map(norm), original = JSON.stringify(steps);

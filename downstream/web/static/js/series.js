@@ -262,7 +262,7 @@ export function render(root) {
       episodesOf(s).then(eps => {
         const sn = home(s).sonarr, active = new Set(cards.filter(c => (c.instance || '') === sn).map(c => c.episodeId));
         const ids = eps.filter(x => x.seasonNumber > 0 && x.monitored && !x.hasFile && aired(x) && !active.has(x.id)).map(x => x.id);
-        return ids.length ? import('./profile-preview.js').then(m => m.ask(ids, { sonarr: sn })).then(a => say(a.words)) : say('Nothing missing');
+        return ids.length ? import('./profile-preview.js').then(m => m?.ask?.(ids, { sonarr: sn })).then(a => a && say(a.words)) : say('Nothing missing');
       }, err => say(err.message)).finally(() => t.isConnected && t.removeAttribute('aria-disabled'));
       return;
     }

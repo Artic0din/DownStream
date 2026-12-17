@@ -29,7 +29,7 @@ BUILD = {
 }
 BACKEND_SHARED_UI = {
     "downstream/web/web.py",
-    "downstream/web/static/index.html",
+    "frontend/index.html",
     "downstream/web/static/js/app.js",
     "downstream/web/static/css/app.css",
     "hatch_build.py",
@@ -301,6 +301,20 @@ def select_tests(changes: set[str]) -> set[str]:
     }
 
 
+def needs_frontend_build(tests: set[str]) -> bool:
+    """Return True when any selected test imports or serves the built web UI."""
+    return any(test_path.startswith("tests/web/") or test_path in {AUTH, RUNTIME} for test_path in tests)
+
+
+def ensure_frontend_built() -> None:
+    frontend_dir = ROOT / "frontend"
+    if not (frontend_dir / "package.json").is_file():
+        return
+    if not (frontend_dir / "node_modules").is_dir():
+        run("pnpm", "--dir", "frontend", "install", "--frozen-lockfile")
+    run("pnpm", "--dir", "frontend", "run", "build")
+
+
 def run(*command: str) -> None:
     print(shlex.join(command), flush=True)
     env = {**os.environ, "TZ": "Australia/Melbourne"}
@@ -337,7 +351,9 @@ def main() -> None:
         if python:
             run("uv", "run", "ruff", "check", "--", *python)
             run("uv", "run", "ruff", "format", "--check", "--", *python)
-        source = [p for p in python if p.startswith(("downstream/", "tools/")) or p == "conftest.py"]
+        source = [
+            p for p in python if p.startswith(("downstream/", "tools/")) or p in {"conftest.py", "hatch_build.py"}
+        ]
         if source:
             run(
                 "uv",
@@ -354,10 +370,19 @@ def main() -> None:
             )
         if any(p.startswith("downstream/downloader/") for p in changes):
             run("uv", "run", "mypy", "downstream/downloader")
-        if any(p.startswith("frontend/") for p in changes) and (ROOT / "frontend" / "package.json").is_file():
+        ran_frontend_check = False
+        if (
+            any(p.startswith(("frontend/", "downstream/web/static/js/", "downstream/web/static/css/")) for p in changes)
+            and (ROOT / "frontend" / "package.json").is_file()
+        ):
+            if not (ROOT / "frontend" / "node_modules").is_dir():
+                run("pnpm", "--dir", "frontend", "install", "--frozen-lockfile")
             run("pnpm", "--dir", "frontend", "run", "check")
+            ran_frontend_check = True
         if tests:
             run("uv", "run", "python", "tools/ci/check_zero_residue.py")
+        if needs_frontend_build(tests) and not ran_frontend_check:
+            ensure_frontend_built()
 
     if any(p.startswith("tests/downloader/") for p in tests):
         for tool in ("ffmpeg", "ffprobe"):

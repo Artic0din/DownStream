@@ -1,6 +1,6 @@
 """A screen's own stylesheet (#488): the shell loads it with the screen's module, the screen first draws with it on,
-leaving switches it off, and one that can't load is the screen's Can't Load. No such screen is built yet, so the
-browser is handed a stand-in module and stylesheet for Catch-Up."""
+leaving switches it off, and a chunk/stylesheet load failure keeps the current screen and draft mounted behind a
+non-destructive reload banner."""
 
 import re
 from pathlib import Path
@@ -8,7 +8,7 @@ from pathlib import Path
 from playwright.sync_api import Page, Route, expect
 
 import downstream.web
-from beta_harness import configured
+from beta_harness import configured, vite_asset
 
 MARK = "rgb(1, 2, 3)"  # the stand-in stylesheet's colour
 MODULE = """export function render(root) {
@@ -18,9 +18,17 @@ MODULE = """export function render(root) {
 STYLE = ".probe { color: %s; }" % MARK
 
 
+def catchup_js_pattern() -> str:
+    return f"**{vite_asset('catchup.js')}"
+
+
+def catchup_css_pattern() -> str:
+    return f"**{vite_asset('catchup.css')}"
+
+
 def serve_module(page: Page) -> None:
     page.route(
-        "**/js/catchup.js*",
+        catchup_js_pattern(),
         lambda route: route.fulfill(body=MODULE, content_type="text/javascript"),
     )
 
@@ -38,7 +46,7 @@ def test_a_screen_first_draws_with_its_stylesheet_and_leaving_switches_it_off(do
     expect(screen.get_by_role("heading", name="Series", exact=True)).to_be_visible()
     serve_module(screen)
     held: list[Route] = []
-    screen.route("**/css/catchup.css*", lambda route: held.append(route))
+    screen.route(catchup_css_pattern(), lambda route: held.append(route))
 
     screen.evaluate("location.hash = '#/downloads/catchup'")
     for _ in range(100):
@@ -65,16 +73,21 @@ def test_a_screen_first_draws_with_its_stylesheet_and_leaving_switches_it_off(do
     assert len(held) == 1
 
 
-def test_a_stylesheet_that_cannot_load_is_the_screens_cant_load(downstream, tmp_path, screen):
+def test_a_stylesheet_that_cannot_load_keeps_current_screen_behind_reload_banner(downstream, tmp_path, screen):
     server = downstream(configured(tmp_path))
     server.log_in(screen)
     screen.goto(f"{server.url}/#/series")
     expect(screen.get_by_role("heading", name="Series", exact=True)).to_be_visible()
     serve_module(screen)
-    screen.route("**/css/catchup.css*", lambda route: route.fulfill(status=404, body="Not Found"))
+    screen.route(catchup_css_pattern(), lambda route: route.fulfill(status=404, body="Not Found"))
     screen.evaluate("location.hash = '#/downloads/catchup'")
-    expect(screen.get_by_role("heading", name="Can’t Load Catch-Up")).to_be_visible()
+    banner = screen.locator("[data-stale-banner]")
+    expect(banner).to_be_visible()
+    expect(banner).to_contain_text("Update Available")
+    expect(banner.get_by_role("button", name="Reload")).to_be_visible()
+    expect(screen.get_by_role("heading", name="Series", exact=True)).to_be_visible()
     expect(screen.locator(".probe")).to_have_count(0)
+    assert probe_colour(screen) != MARK
 
 
 def open_series(downstream, tmp_path, screen: Page) -> None:
@@ -87,9 +100,9 @@ def open_series(downstream, tmp_path, screen: Page) -> None:
 def test_a_stylesheet_in_before_its_module_stays_off_until_the_screen_draws(downstream, tmp_path, screen):
     open_series(downstream, tmp_path, screen)
     held: list[Route] = []
-    screen.route("**/js/catchup.js*", lambda route: held.append(route))
+    screen.route(catchup_js_pattern(), lambda route: held.append(route))
     screen.route(
-        "**/css/catchup.css*",
+        catchup_css_pattern(),
         lambda route: route.fulfill(body=STYLE, content_type="text/css"),
     )
     screen.evaluate("location.hash = '#/downloads/catchup'")
@@ -108,13 +121,16 @@ def test_a_stylesheet_in_before_its_module_stays_off_until_the_screen_draws(down
 
 def test_a_screen_whose_module_cannot_load_has_its_stylesheet_off(downstream, tmp_path, screen):
     open_series(downstream, tmp_path, screen)
-    screen.route("**/js/catchup.js*", lambda route: route.fulfill(status=404, body="Not Found"))
+    screen.route(catchup_js_pattern(), lambda route: route.fulfill(status=404, body="Not Found"))
     screen.route(
-        "**/css/catchup.css*",
+        catchup_css_pattern(),
         lambda route: route.fulfill(body=STYLE, content_type="text/css"),
     )
     screen.evaluate("location.hash = '#/downloads/catchup'")
-    expect(screen.get_by_role("heading", name="Can’t Load Catch-Up")).to_be_visible()
+    banner = screen.locator("[data-stale-banner]")
+    expect(banner).to_be_visible()
+    expect(banner).to_contain_text("Update Available")
+    expect(screen.get_by_role("heading", name="Series", exact=True)).to_be_visible()
     assert probe_colour(screen) != MARK
 
 
@@ -125,21 +141,41 @@ def test_a_stylesheet_that_failed_is_asked_for_again(downstream, tmp_path, scree
         {"status": 404, "body": "Not Found"},
         {"body": STYLE, "content_type": "text/css"},
     ]
-    screen.route("**/css/catchup.css*", lambda route: route.fulfill(**answers.pop(0)))
+    screen.route(catchup_css_pattern(), lambda route: route.fulfill(**answers.pop(0)))
     screen.evaluate("location.hash = '#/downloads/catchup'")
-    expect(screen.get_by_role("heading", name="Can’t Load Catch-Up")).to_be_visible()
-    screen.evaluate("location.hash = '#/series'")
+    expect(screen.locator("[data-stale-banner]")).to_be_visible()
     expect(screen.get_by_role("heading", name="Series", exact=True)).to_be_visible()
     screen.evaluate("location.hash = '#/downloads/catchup'")
     expect(screen.locator("main .probe")).to_be_visible()
+    expect(screen.locator("[data-stale-banner]")).to_have_count(0)
     assert screen.locator("main").get_attribute("data-first-draw") == MARK
+
+
+def test_stale_chunk_prompt_preserves_open_draft_without_reloading(downstream, tmp_path, page: Page):
+    server = downstream(configured(tmp_path))
+    server.log_in(page)
+    page.goto(f"{server.url}/#/settings/connections")
+    cache = page.get_by_role("region", name="Downloader").get_by_label("Cache Folder")
+    expect(cache).to_be_visible()
+    cache.fill("/srv/unsaved-draft")
+    page.evaluate("() => { window.__draftSentinel = 'alive'; }")
+    page.evaluate("() => window.dispatchEvent(new CustomEvent('vite:preloadError', { cancelable: true }))")
+    banner = page.locator("[data-stale-banner]")
+    expect(banner).to_be_visible()
+    expect(banner).to_contain_text("Update Available")
+    expect(banner.get_by_role("button", name="Reload")).to_be_visible()
+    expect(cache).to_have_value("/srv/unsaved-draft")
+    assert page.evaluate("() => window.__draftSentinel") == "alive"
+    banner.get_by_role("button", name="Dismiss").click()
+    expect(banner).to_have_count(0)
+    expect(cache).to_have_value("/srv/unsaved-draft")
 
 
 def test_signing_out_from_a_screen_switches_its_stylesheet_off(downstream, tmp_path, screen):
     open_series(downstream, tmp_path, screen)
     serve_module(screen)
     screen.route(
-        "**/css/catchup.css*",
+        catchup_css_pattern(),
         lambda route: route.fulfill(body=STYLE, content_type="text/css"),
     )
     screen.evaluate("location.hash = '#/downloads/catchup'")
@@ -161,3 +197,4 @@ def test_every_route_declares_an_existing_screen_stylesheet():
         label, module, style = match.group(2), match.group(4), match.group(6)
         assert style, f"{label} ({module}) must declare a screen stylesheet"
         assert (static / "css" / style).is_file(), f"missing stylesheet css/{style} for {label}"
+        assert vite_asset(style).startswith("/assets/"), f"missing Vite asset for css/{style}"

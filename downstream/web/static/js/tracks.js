@@ -597,7 +597,7 @@ export function openTrackPicker({ s, u, where, selectedEps, onConfirm }) {
   }, { once: true });
 
   paint();
-  import('./drag.js').then(m => m.drag(dialog));
+  import('./drag.js').then(m => m?.drag?.(dialog), () => {});
   dialog.showModal();
   dialog.querySelector('#trk-t')?.focus({ preventScroll: true });
   probeSeasons(seasons);

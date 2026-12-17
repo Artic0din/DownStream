@@ -140,9 +140,17 @@ def test_nightly_covers_both_unit_orders_process_security_and_chromium(github_jo
     assert any("check_baseline_parity.py compare" in c for c in commands)
     assert any('-m "process"' in c for c in commands)
     assert any("tests/test_container_packaging.py" in c for c in commands)
+    assert any("pnpm --dir frontend run build" in str(s.get("run") or "") for s in unit)
+    assert any(
+        "pnpm --dir frontend run build" in str(s.get("run") or "") for s in github_jobs["test-playwright"]["steps"]
+    )
     security = _job_uv_commands(github_jobs["lint-and-security"]["steps"])
     assert any("test_unified_route_auth_matrix.py" in c and "test_backup_secret_redaction.py" in c for c in security)
     assert any("tests/web/beta -q" in c for c in _job_uv_commands(github_jobs["test-playwright"]["steps"]))
+    assert check_local.needs_frontend_build({"tests/web/beta/test_beta_series.py"})
+    assert check_local.needs_frontend_build({"tests/web/test_web.py"})
+    assert check_local.needs_frontend_build({check_local.AUTH})
+    assert not check_local.needs_frontend_build({"tests/downloader/core/test_config_resolution.py"})
 
 
 @pytest.mark.parametrize(

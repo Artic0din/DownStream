@@ -62,17 +62,17 @@ def test_web_caches_detect_same_tick_same_size_atomic_rewrite(tmp_path, monkeypa
 
 def test_page_html_detects_same_tick_same_size_atomic_rewrite(tmp_path, monkeypatch):
     web = downstream.web.web
-    static = tmp_path / "static"
-    write_atomic(static / "index.html", '<script src="/js/app.js"></script>')
-    write_atomic(static / "js" / "app.js", "let v = 112;")
+    dist = tmp_path / "dist"
+    write_atomic(dist / "index.html", '<script type="module" src="/assets/index-112.js"></script>')
+    write_atomic(dist / "assets" / "index-112.js", "console.log(112);")
+    write_atomic(dist / "manifest.json", '{"index.html": {"file": "assets/index-112.js", "isEntry": true}}')
     monkeypatch.setattr(web, "HERE", tmp_path)
-    monkeypatch.setattr(web, "PAGE_FILES", {"/js/app.js": "text/javascript"})
-    monkeypatch.setattr(web, "page_cache", ((), ({}, "")))
+    monkeypatch.setattr(web, "page_cache", ((), {}, ""))
     first = web.page_html()
 
-    first_ns = (static / "js" / "app.js").stat().st_mtime_ns
-    write_atomic(static / "js" / "app.js", "let v = 113;")
-    os.utime(static / "js" / "app.js", ns=(first_ns, first_ns))
+    first_ns = (dist / "index.html").stat().st_mtime_ns
+    write_atomic(dist / "index.html", '<script type="module" src="/assets/index-113.js"></script>')
+    os.utime(dist / "index.html", ns=(first_ns, first_ns))
 
     assert web.page_html() != first
 

@@ -10,7 +10,7 @@ Checks:
    ffmpeg, ffprobe, mkvmerge, pymediainfo (libmediainfo0v5), and ZoneInfo('Australia/Melbourne').
 4. Live single-process runtime under --user 1026:100 --read-only --tmpfs /tmp:rw,noexec,nosuid:
    - Non-root writes succeed in /data while rootfs is read-only.
-   - /health returns 200 and web GUI / + /js/app.js load cleanly.
+   - /health returns 200 and web GUI / + Vite /assets/*.js and /assets/*.css load cleanly.
    - Exactly one aiohttp server process and zero `serve` daemon subprocesses.
    - External Downloader REST API enforces X-Secret-Key (401 without/wrong key, 200 with valid key)
      and lists the exact 14 built-in adapters loaded from site-packages/downstream/services/.
@@ -57,10 +57,16 @@ for rel in (
     "downstream/__init__.py",
     "downstream/downloader/downstream-example.yaml",
     "downstream/web/CHANGELOG.md",
-    "downstream/web/static/index.html",
-    "downstream/web/static/js/app.js",
+    "downstream/web/dist/index.html",
+    "downstream/web/dist/manifest.json",
+    "downstream/web/dist/THIRD_PARTY_LICENSES.txt",
+    "downstream/web/static/wordmark.svg",
+    "downstream/web/static/sw.js",
 ):
     assert (site_packages / rel).is_file(), f"Missing required asset: {site_packages / rel}"
+
+import shutil
+assert shutil.which("node") is None and shutil.which("pnpm") is None, "Node/pnpm must not exist in runtime image"
 
 # Verify exact 14 built-in services with __init__.py and config.yaml.
 svc_root = pkg_root / "services"
@@ -433,11 +439,20 @@ def verify_container(image: str, *, uid_gid: str = "1026:100") -> None:
             logs = _run_docker(["logs", cid], check=False)
             raise RuntimeError(f"Timed out waiting for /health (last={last_status}):\n{logs.stdout}\n{logs.stderr}")
 
-        # Verify Web GUI serves cleanly.
+        # Verify Web GUI serves cleanly through the Vite production build.
         code, body = _http_get(f"{base_url}/")
         assert code == 200 and b"DownStream" in body, f"Unexpected GET /: HTTP {code}"
-        code, js_body = _http_get(f"{base_url}/js/app.js")
-        assert code == 200 and len(js_body) > 500, f"Unexpected GET /js/app.js: HTTP {code}"
+        html_text = body.decode("utf-8")
+        script_match = re.search(r'<script\b[^>]*\bsrc="(/assets/[^"]+\.js)"', html_text)
+        assert script_match is not None, f"Missing Vite entry script in GET /: {html_text[:400]!r}"
+        style_match = re.search(r'<link\b[^>]*rel="stylesheet"[^>]*\bhref="(/assets/[^"]+\.css)"', html_text)
+        assert style_match is not None, f"Missing Vite entry stylesheet in GET /: {html_text[:400]!r}"
+        code, js_body = _http_get(f"{base_url}{script_match.group(1)}")
+        assert code == 200 and len(js_body) > 500, f"Unexpected GET {script_match.group(1)}: HTTP {code}"
+        code, css_body = _http_get(f"{base_url}{style_match.group(1)}")
+        assert code == 200 and len(css_body) > 100, f"Unexpected GET {style_match.group(1)}: HTTP {code}"
+        code, _ = _http_get(f"{base_url}/assets/stale-nonexistent.js")
+        assert code == 404, f"Expected 404 for stale asset, got HTTP {code}"
 
         # Verify external Downloader REST API auth enforcement (401 without/wrong key, 200 with valid key).
         code, _ = _http_get(f"{base_url}/api/health")

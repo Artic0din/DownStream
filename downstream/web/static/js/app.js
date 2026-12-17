@@ -1,3 +1,68 @@
+import actionsCss from '../css/actions.css?url';
+import audioCss from '../css/audio.css?url';
+import backupsCss from '../css/backups.css?url';
+import catchupCss from '../css/catchup.css?url';
+import detailCss from '../css/detail.css?url';
+import devicesCss from '../css/devices.css?url';
+import downloaderCss from '../css/downloader.css?url';
+import downloadsCss from '../css/downloads.css?url';
+import inboxCss from '../css/inbox.css?url';
+import languagesCss from '../css/languages.css?url';
+import moviesCss from '../css/movies.css?url';
+import notificationsCss from '../css/notifications.css?url';
+import optionsCss from '../css/options.css?url';
+import qualityCss from '../css/quality.css?url';
+import scheduleCss from '../css/schedule.css?url';
+import seriesCss from '../css/series.css?url';
+import servicesCss from '../css/services.css?url';
+import settingsCss from '../css/settings.css?url';
+import statsCss from '../css/stats.css?url';
+import upgradesCss from '../css/upgrades.css?url';
+
+const STYLE_URLS = {
+  'actions.css': actionsCss,
+  'audio.css': audioCss,
+  'backups.css': backupsCss,
+  'catchup.css': catchupCss,
+  'detail.css': detailCss,
+  'devices.css': devicesCss,
+  'downloader.css': downloaderCss,
+  'downloads.css': downloadsCss,
+  'inbox.css': inboxCss,
+  'languages.css': languagesCss,
+  'movies.css': moviesCss,
+  'notifications.css': notificationsCss,
+  'options.css': optionsCss,
+  'quality.css': qualityCss,
+  'schedule.css': scheduleCss,
+  'series.css': seriesCss,
+  'services.css': servicesCss,
+  'settings.css': settingsCss,
+  'stats.css': statsCss,
+  'upgrades.css': upgradesCss,
+};
+const SCREEN_LOADERS = {
+  'series.js': () => import('./series.js'),
+  'detail.js': () => import('./detail.js'),
+  'movies.js': () => import('./movies.js'),
+  'schedule.js': () => import('./schedule.js'),
+  'downloads.js': () => import('./downloads.js'),
+  'catchup.js': () => import('./catchup.js'),
+  'upgrades.js': () => import('./upgrades.js'),
+  'stats.js': () => import('./stats.js'),
+  'languages.js': () => import('./languages.js'),
+  'services.js': () => import('./services.js'),
+  'devices.js': () => import('./devices.js'),
+  'settings.js': () => import('./settings.js'),
+  'quality.js': () => import('./quality.js'),
+  'audio.js': () => import('./audio.js'),
+  'options.js': () => import('./options.js'),
+  'downloader.js': () => import('./downloader.js'),
+  'backups.js': () => import('./backups.js'),
+  'notifications.js': () => import('./notifications.js'),
+  'inbox.js': () => import('./inbox.js'),
+};
+
 const app = document.getElementById('app'), announcer = document.getElementById('live'), keyboard = () => !pointer;
 const NO_ANSWER = 'DownStream stopped answering. Check that it is running, then try again.';
 const NOT_LOADED = 'This screen didn’t load. Try again.';
@@ -210,7 +275,7 @@ export function sheet(title, body, { action = '', cancel = 'Cancel', submit, pro
     ? `<button class="btn sm" type="button" data-close>${esc(cancel)}</button>` : ''}</span><h2 tabindex="-1">${esc(title)}</h2>
     <span>${action ? `<button class="btn sm primary">${esc(action)}</button>` : ''}</span></div>${body}</form>`;
   seat();
-  import('./drag.js').then(m => m.drag(d));
+  import('./drag.js').then(m => m?.drag?.(d), () => showStaleBanner());
   const f = d.querySelector('form'), clear = () => f.querySelector('#sheet-err')?.remove();
   const dismiss = protect?.(d, f, send);
   f.onclick = e => {
@@ -455,9 +520,33 @@ const screens = new Map(), actions = ['actions.css'];
 const DEPS = { 'movies.css': ['series.css', 'detail.css'], 'detail.css': actions, 'downloads.css': actions,
   'catchup.css': actions, 'languages.css': actions, 'upgrades.css': actions }, stylesheets = new Map();
 const styleNames = n => n ? [...(DEPS[n] || []), n] : [];
+function dismissStaleBanner() {
+  app?.querySelector('[data-stale-banner]')?.remove();
+}
+function showStaleBanner(message = 'DownStream was updated. Save any changes, then reload to load the latest files.') {
+  dismissStaleBanner();
+  const host = [...(app?.querySelectorAll(':scope > dialog[open]') ?? [])].at(-1) || app?.querySelector('.scroll');
+  if (!host) return false;
+  const wrap = document.createElement('div');
+  wrap.className = 'stale-host';
+  wrap.dataset.staleBanner = '';
+  wrap.innerHTML = banner(
+    'bad',
+    'alert',
+    'Update Available',
+    esc(message),
+    '<span class="acts"><button class="btn sm" type="button" data-dismiss-stale>Dismiss</button><button class="btn sm primary" type="button" data-reload>Reload</button></span>',
+  );
+  if (host.matches('dialog')) host.prepend(wrap);
+  else host.insertBefore(wrap, host.querySelector('main'));
+  say(`Update Available. ${message}`);
+  return true;
+}
 function loadStyle(name) {
   if (!stylesheets.has(name)) {
-    const link = Object.assign(document.createElement('link'), { rel: 'stylesheet', media: 'not all', href: import.meta.resolve(`/css/${name}`) });
+    const href = STYLE_URLS[name];
+    if (!href) return Promise.reject(new Error(`Unknown stylesheet ${name}`));
+    const link = Object.assign(document.createElement('link'), { rel: 'stylesheet', media: 'not all', href });
     link.ready = new Promise((res, rej) => {
       link.onload = res;
       link.onerror = () => { stylesheets.delete(name); link.remove(); rej(new Error(`${name} did not load`)); };
@@ -482,16 +571,23 @@ async function route(kbd = keyboard()) {
   else badges();
   let screen = screens.get(file), worn = style;
   if (!screen) try {
-    [screen] = await Promise.all([import(`./${file}`), styles(style)]);
+    [screen] = await Promise.all([SCREEN_LOADERS[file](), styles(style)]);
+    if (!screen?.render) throw new Error(`${file} did not load`);
     screens.set(file, screen);
   } catch {
     const session = await api('/api/session').catch(e => ({ error: e.message }));
     if (mine !== turn || shown !== 'app') return;
     if (session.logged_in === false) return signIn();
+    const mounted = place && app.querySelector('main')?.childElementCount > 0;
+    if (mounted && showStaleBanner(session.error || `Can’t load ${label}. Save any changes, then reload the page.`)) {
+      if (location.hash !== place) history.replaceState(history.state, '', place);
+      return;
+    }
     worn = null;
     screen = { render: root => { root.innerHTML = failed(label, `Can’t Load ${label}`, session.error || NOT_LOADED); } };
   }
   if (mine !== turn || shown !== 'app') return;
+  dismissStaleBanner();
   leave?.();  // before show() closes dialogs
   leave = null;
   show(changed => {
@@ -543,22 +639,29 @@ async function signOut(button) {
   });
 }
 let pointer = false;
-addEventListener('keydown', () => { pointer = false; app.classList.add('kbd'); }, true);
-addEventListener('pointerdown', () => { pointer = true; app.classList.remove('kbd'); }, true);
-for (const type of ['pointerdown', 'pointerup', 'pointercancel']) app.addEventListener(type, e => {
-  if (e.pointerType === 'touch' && e.isPrimary) e.target.closest('.tile')?.classList.toggle('pressed', type === 'pointerdown');
-});
-app.addEventListener('click', e => {
-  if (!off(e.target.closest('button, a'))) return;
-  e.preventDefault();
-  e.stopImmediatePropagation();
-}, true);
-app.addEventListener('click', e => {
-  const button = e.target.closest('[data-reload], [data-signout], [data-sync]');
-  if (button?.hasAttribute('data-reload')) location.reload();
-  else if (button?.hasAttribute('data-sync')) { if (!off(button)) triggerSync(); }
-  else if (button && !off(button)) signOut(button);
-});
+if (app) {
+  addEventListener('keydown', () => { pointer = false; app.classList.add('kbd'); }, true);
+  addEventListener('pointerdown', () => { pointer = true; app.classList.remove('kbd'); }, true);
+  for (const type of ['pointerdown', 'pointerup', 'pointercancel']) app.addEventListener(type, e => {
+    if (e.pointerType === 'touch' && e.isPrimary) e.target.closest('.tile')?.classList.toggle('pressed', type === 'pointerdown');
+  });
+  app.addEventListener('click', e => {
+    if (!off(e.target.closest('button, a'))) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+  }, true);
+  app.addEventListener('click', e => {
+    const button = e.target.closest('[data-reload], [data-dismiss-stale], [data-signout], [data-sync]');
+    if (button?.hasAttribute('data-dismiss-stale')) dismissStaleBanner();
+    else if (button?.hasAttribute('data-reload')) location.reload();
+    else if (button?.hasAttribute('data-sync')) { if (!off(button)) triggerSync(); }
+    else if (button && !off(button)) signOut(button);
+  });
+  addEventListener('vite:preloadError', e => {
+    e.preventDefault();
+    showStaleBanner();
+  });
+}
 addEventListener('hashchange', async () => {
   if (shown !== 'app') return;
   const mine = ++turn, kbd = keyboard(), check = app.querySelector('dialog[open]')?.leave || guarded;
@@ -602,13 +705,14 @@ function signIn(err = '', password = '', note) {
   });
 }
 
-async function start() {
+export async function start() {
   try {
     const session = await api('/api/session');
     if (!session.configured) {
       shown = 'setup';
-      const { setUp } = await import('./setup.js');
-      setUp(session.setup, { auth, enter, primary, LOGO });
+      const mod = await import('./setup.js');
+      if (!mod?.setUp) throw new Error(NOT_LOADED);
+      mod.setUp(session.setup, { auth, enter, primary, LOGO });
     } else if (session.logged_in) enter();
     else signIn();
   } catch (e) {
@@ -616,4 +720,3 @@ async function start() {
       { submit: () => location.reload() });
   }
 }
-start();

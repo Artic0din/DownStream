@@ -16,6 +16,7 @@ from typing import Callable
 from urllib.parse import parse_qs, quote, urlsplit
 
 import requests
+import downstream.web
 from axe_playwright_python.sync_playwright import Axe
 from playwright.sync_api import (
     Locator,
@@ -52,6 +53,28 @@ from downstream.downloader.core.engine import (
 )
 
 SONARR_URL = "http://sonarr.test:8989"
+
+
+def vite_manifest() -> dict[str, dict]:
+    manifest_path = Path(downstream.web.__file__).parent / "dist" / "manifest.json"
+    return json.loads(manifest_path.read_text(encoding="utf-8"))
+
+
+def vite_asset(name: str) -> str:
+    """Resolve the built /assets/<hashed> URL for 'app.js', 'app.css', or any screen JS/CSS asset."""
+    manifest = vite_manifest()
+    if name in ("index.html", "app.js"):
+        return "/" + manifest["index.html"]["file"]
+    if name == "app.css":
+        return "/" + manifest["index.html"]["css"][0]
+    for key, entry in manifest.items():
+        if key == name or key.endswith(f"/{name}") or str(entry.get("src", "")).endswith(f"/{name}"):
+            return "/" + entry["file"]
+        if name.endswith(".js") and entry.get("name") == name.removesuffix(".js") and entry["file"].endswith(".js"):
+            return "/" + entry["file"]
+    raise KeyError(f"Asset {name!r} not found in downstream/web/dist/manifest.json")
+
+
 DOWNSTREAM_DL_URL = "http://downloader.test:8786"
 SONARR_KEY = "sonarr-key-for-the-beta-tests-0001"
 RADARR_URL = "http://radarr.test:7878"

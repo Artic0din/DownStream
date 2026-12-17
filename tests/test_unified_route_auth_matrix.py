@@ -210,11 +210,15 @@ async def test_thin_root_and_exhaustive_route_resolution_no_shadowing(tmp_path: 
     assert resolved_count == len(all_routes)
 
     # 4. Specifically verify former colliding paths & Widevine /{device}/* guards never shadow UI/API.
+    dist_assets = web_mod.dist_assets()
+    sample_js = next(p for p in sorted(dist_assets) if p.endswith(".js"))
+    sample_css = next(p for p in sorted(dist_assets) if p.endswith(".css"))
     for method, path, expected_family in (
         ("GET", "/", "ui"),
         ("GET", "/health", "ui"),
-        ("GET", "/js/app.js", "ui"),
-        ("GET", "/css/downloader.css", "ui"),
+        ("GET", sample_js, "ui"),
+        ("GET", sample_css, "ui"),
+        ("GET", "/assets/open", "ui"),
         ("GET", "/api/session", "ui"),
         ("GET", "/api/ui/health", "ui"),
         ("GET", "/api/ui/config", "ui"),
@@ -231,6 +235,12 @@ async def test_thin_root_and_exhaustive_route_resolution_no_shadowing(tmp_path: 
             assert app["_route_families"][match_info.route.resource] == expected_family, (
                 f"{method} {path} routed to wrong family"
             )
+
+    # Widevine /{device}/open must never capture /assets/open (even on POST where /assets/{asset} is GET-only).
+    post_assets_open = await app.router.resolve(make_mocked_request("POST", "/assets/open", app=app))
+    assert isinstance(post_assets_open, MatchInfoError), (
+        f"POST /assets/open must not match Widevine /{{device}}/open, got {post_assets_open}"
+    )
 
 
 async def test_cross_family_auth_cors_csrf_and_5xx_isolation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
