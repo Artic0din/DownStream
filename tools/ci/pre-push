@@ -43,7 +43,22 @@ def main():
 
     if tips:
         require_clean_head(tips)
-        allowed = ("PATH", "HOME", "USER", "LANG", "LC_ALL", "TMPDIR", "TMP", "TEMP", "XDG_CACHE_HOME")
+        allowed = (
+            "PATH",
+            "HOME",
+            "USER",
+            "LANG",
+            "LC_ALL",
+            "TMPDIR",
+            "TMP",
+            "TEMP",
+            "XDG_CACHE_HOME",
+            "XDG_DATA_HOME",
+            "PNPM_HOME",
+            "PNPM_STORE_DIR",
+            "COREPACK_HOME",
+            "NVM_DIR",
+        )
         env = {key: os.environ[key] for key in allowed if key in os.environ}
         args = [arg for base in sorted(bases) for arg in ("--base", base)]
         if new_branch:

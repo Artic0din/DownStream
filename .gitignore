@@ -13,6 +13,11 @@ dist/
 build/
 *.egg-info/
 
+# Frontend / Node
+node_modules/
+frontend/dist/
+downstream/web/dist/
+
 # Local test & editor artifacts
 baseline/
 .DS_Store

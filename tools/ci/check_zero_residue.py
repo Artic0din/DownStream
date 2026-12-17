@@ -10,7 +10,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 
-SCAN_EXTENSIONS = frozenset({".py", ".js", ".html", ".css", ".json", ".yaml", ".yml", ".toml"})
+SCAN_EXTENSIONS = frozenset(
+    {".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".html", ".css", ".json", ".yaml", ".yml", ".toml"}
+)
 
 # Match legacy project names anywhere (`unshackle`, `unshacklarr`) or `molt` as an identifier/word
 # (avoids false positives on English words like "molten").
