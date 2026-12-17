@@ -8,13 +8,17 @@ import {
   useSearch,
   type RouterHistory,
 } from '@tanstack/react-router';
-import { lazy, Suspense, type ComponentType, type ReactNode } from 'react';
+import { lazy, Suspense, useEffect, type ComponentType, type ReactNode } from 'react';
 import { AppShell } from '../app/AppShell';
+import { useNavigation } from '../app/NavigationContext';
 import type { DownloaderScreenProps } from '../features/downloader/index';
 import type { DownloadsScreenProps } from '../features/downloads/index';
-import type { MoviesScreenProps } from '../features/movies/index';
+import type { MovieDetailScreenProps, MoviesScreenProps } from '../features/movies/index';
 import type { ProfilesScreenProps, QualityScreenProps } from '../features/quality/index';
-import type { SeriesDetailScreenProps } from '../features/series/index';
+import type {
+  EpisodeDetailViewProps,
+  SeriesDetailScreenProps,
+} from '../features/series/index';
 import type { ServicesScreenProps } from '../features/services/index';
 import type { SettingsPart, SettingsScreenProps } from '../features/settings/index';
 import { ROUTER_PRELOAD_STALE_TIME_MS } from '../query/client';
@@ -94,20 +98,26 @@ function readStringRecord(value: unknown, key: string): string | undefined {
 }
 
 // Slice A feature barrels
+const HomeScreen = lazyScreen(() =>
+  import('../features/home/index').then((m) => m.HomeScreen),
+);
 const SeriesScreen = lazyScreen(() =>
   import('../features/series/index').then((m) => m.SeriesScreen),
 );
 const SeriesDetailScreen = lazyScreen<SeriesDetailScreenProps>(() =>
   import('../features/series/index').then((m) => m.SeriesDetailScreen),
 );
+const EpisodeDetailView = lazyScreen<EpisodeDetailViewProps>(() =>
+  import('../features/series/index').then((m) => m.EpisodeDetailView),
+);
 const MoviesScreen = lazyScreen<MoviesScreenProps>(() =>
   import('../features/movies/index').then((m) => m.MoviesScreen),
 );
+const MovieDetailScreen = lazyScreen<MovieDetailScreenProps>(() =>
+  import('../features/movies/index').then((m) => m.MovieDetailScreen),
+);
 const ScheduleScreen = lazyScreen(() =>
   import('../features/schedule/index').then((m) => m.ScheduleScreen),
-);
-const InboxScreen = lazyScreen(() =>
-  import('../features/inbox/index').then((m) => m.InboxScreen),
 );
 
 // Slice B feature barrels
@@ -199,6 +209,11 @@ export interface ServicesSearch {
   return?: string;
 }
 
+function redirectToHome(): never {
+  redirect({ to: '/', replace: true, throw: true });
+  throw new Error('Unreachable redirect');
+}
+
 function redirectToSeries(): never {
   redirect({ to: '/series', replace: true, throw: true });
   throw new Error('Unreachable redirect');
@@ -211,10 +226,8 @@ const rootRoute = createRootRoute({
 const indexRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/',
-  beforeLoad: () => {
-    redirectToSeries();
-  },
-  component: () => null,
+  loader: HomeScreen.load,
+  component: HomeScreen.Component,
 });
 
 // 1. Series & Series Detail
@@ -257,6 +270,23 @@ const seriesEpisodesRoute = createRoute({
   },
 });
 
+const episodeDetailRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/series/$tvdb/episodes/$episodeId',
+  beforeLoad: ({ params }) => {
+    if (!DIGITS_RE.test(params.tvdb) || !DIGITS_RE.test(params.episodeId)) {
+      redirectToSeries();
+    }
+  },
+  loader: EpisodeDetailView.load,
+  component: function EpisodeDetailRouteComponent() {
+    const params: unknown = useParams({ strict: false });
+    const tvdb = readStringRecord(params, 'tvdb') ?? '';
+    const episodeId = readStringRecord(params, 'episodeId') ?? '';
+    return <EpisodeDetailView.Component tvdb={tvdb} episodeId={episodeId} />;
+  },
+});
+
 const seriesSetupRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/series/$tvdb/setup',
@@ -291,11 +321,11 @@ const movieDetailRoute = createRoute({
       redirectToSeries();
     }
   },
-  loader: MoviesScreen.load,
+  loader: MovieDetailScreen.load,
   component: function MovieDetailRouteComponent() {
     const params: unknown = useParams({ strict: false });
-    const tmdb = readStringRecord(params, 'tmdb');
-    return <MoviesScreen.Component {...(tmdb === undefined ? {} : { tmdb })} />;
+    const tmdb = readStringRecord(params, 'tmdb') ?? '';
+    return <MovieDetailScreen.Component tmdb={tmdb} />;
   },
 });
 
@@ -434,6 +464,7 @@ const settingsAutomationRoute = createSettingsSectionRoute('automation');
 const settingsAvailabilityRoute = createSettingsSectionRoute('availability');
 const settingsMaintenanceRoute = createSettingsSectionRoute('maintenance');
 const settingsAccountRoute = createSettingsSectionRoute('account');
+const settingsDisplayRoute = createSettingsSectionRoute('display');
 
 // 7. Quality & Download Profiles
 const qualityRoute = createRoute({
@@ -553,20 +584,26 @@ const notificationsRoute = createRoute({
   component: NotificationsScreen.Component,
 });
 
-// 9. Inbox
+// 9. Legacy /inbox route opens the Notification Bell overlay over Home.
 const inboxRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/inbox',
-  loader: InboxScreen.load,
-  component: InboxScreen.Component,
+  loader: HomeScreen.load,
+  component: function InboxBellRouteComponent() {
+    const { openBell } = useNavigation();
+    useEffect(() => {
+      openBell();
+    }, [openBell]);
+    return <HomeScreen.Component />;
+  },
 });
 
-// Catch-all redirect to /series
+// Catch-all redirect to /
 const catchAllRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '$',
   beforeLoad: () => {
-    redirectToSeries();
+    redirectToHome();
   },
   component: () => null,
 });
@@ -576,6 +613,7 @@ export const routeTree = rootRoute.addChildren([
   seriesRoute,
   seriesDetailRoute,
   seriesEpisodesRoute,
+  episodeDetailRoute,
   seriesSetupRoute,
   moviesRoute,
   movieDetailRoute,
@@ -596,6 +634,7 @@ export const routeTree = rootRoute.addChildren([
   settingsAvailabilityRoute,
   settingsMaintenanceRoute,
   settingsAccountRoute,
+  settingsDisplayRoute,
   qualityRoute,
   qualityNewRoute,
   qualityLadderRoute,
@@ -719,6 +758,7 @@ export function createAppRouter(options: CreateAppRouterOptions = {}) {
     }
   });
 
+  let activeTransition: ViewTransition | null = null;
   const routerAny = router as unknown as {
     shouldViewTransition?: unknown;
     startViewTransition: (fn: () => unknown) => unknown;
@@ -726,7 +766,19 @@ export function createAppRouter(options: CreateAppRouterOptions = {}) {
   routerAny.startViewTransition = (fn: () => unknown) => {
     const requested = routerAny.shouldViewTransition ?? router.options.defaultViewTransition;
     routerAny.shouldViewTransition = undefined;
-    const should = Boolean(requested) && navAllowTransition;
+    const reducedMotion =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const should = Boolean(requested) && navAllowTransition && !reducedMotion;
+    if (activeTransition) {
+      try {
+        activeTransition.skipTransition();
+      } catch {
+        // Ignore already-settled transitions.
+      }
+      activeTransition = null;
+    }
     if (
       should &&
       typeof document !== 'undefined' &&
@@ -740,6 +792,14 @@ export function createAppRouter(options: CreateAppRouterOptions = {}) {
       const vt = (
         document.startViewTransition as (cb: () => unknown) => ViewTransition | undefined
       )(wrapped);
+      if (vt) {
+        activeTransition = vt;
+        void vt.finished.finally(() => {
+          if (activeTransition === vt) {
+            activeTransition = null;
+          }
+        });
+      }
       if (!vt && !state.ran && typeof window !== 'undefined') {
         window.dispatchEvent(new Event('downstream:transition-skipped'));
       }

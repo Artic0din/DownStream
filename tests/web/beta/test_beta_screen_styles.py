@@ -22,7 +22,7 @@ def open_series(downstream, tmp_path, screen: Page) -> None:
     server = downstream(configured(tmp_path))
     server.log_in(screen)
     screen.goto(f"{server.url}/#/series")
-    expect(screen.get_by_role("heading", name="Series", exact=True)).to_be_visible()
+    expect(screen.get_by_role("heading", name="Library", exact=True)).to_be_visible()
 
 
 def test_a_screen_activates_its_scoped_style_and_leaving_switches_it_off(downstream, tmp_path, screen):
@@ -45,7 +45,7 @@ def test_a_screen_activates_its_scoped_style_and_leaving_switches_it_off(downstr
     expect(screen.locator("#app")).to_have_attribute("data-screen", "catchup")
 
     screen.evaluate("location.hash = '#/series'")
-    expect(screen.get_by_role("heading", name="Series", exact=True)).to_be_visible()
+    expect(screen.get_by_role("heading", name="Library", exact=True)).to_be_visible()
     expect(screen.locator("#app")).to_have_attribute("data-screen", "series")
 
     # Returning reuses the already-loaded chunk without requesting it twice.
@@ -61,7 +61,8 @@ def test_a_lazy_chunk_that_cannot_load_keeps_current_screen_behind_reload_banner
     screen.evaluate("location.hash = '#/downloads/catchup'")
     banner = screen.locator("[data-stale-banner]")
     expect(banner).to_be_visible()
-    expect(banner).to_contain_text("Update Available")
+    expect(banner).to_contain_text("Update available")
+    expect(banner.get_by_role("button", name="Later")).to_be_visible()
     expect(banner.get_by_role("button", name="Reload")).to_be_visible()
 
 
@@ -76,21 +77,27 @@ def test_stale_chunk_prompt_preserves_open_draft_without_reloading(downstream, t
     page.evaluate("() => window.dispatchEvent(new CustomEvent('vite:preloadError', { cancelable: true }))")
     banner = page.locator("[data-stale-banner]")
     expect(banner).to_be_visible()
-    expect(banner).to_contain_text("Update Available")
+    expect(banner).to_contain_text("Update available")
     expect(banner.get_by_role("button", name="Reload")).to_be_visible()
     expect(cache).to_have_value("/srv/unsaved-draft")
     assert page.evaluate("() => window.__draftSentinel") == "alive"
-    banner.get_by_role("button", name="Dismiss").click()
-    expect(banner).to_have_count(0)
+    banner.get_by_role("button", name="Later").click()
+    expect(banner.get_by_role("button", name="Review")).to_be_visible()
+    expect(banner.get_by_role("button", name="Reload")).to_have_count(0)
+    page.get_by_role("dialog").get_by_role("button", name="Close").click()
+    expect(page.get_by_role("dialog")).to_be_hidden()
     expect(cache).to_have_value("/srv/unsaved-draft")
 
 
 def test_signing_out_from_a_screen_clears_its_screen_scope(downstream, tmp_path, screen):
     open_series(downstream, tmp_path, screen)
-    screen.evaluate("location.hash = '#/settings'")
-    expect(screen.get_by_role("heading", name="Settings", exact=True)).to_be_visible()
+    screen.evaluate("location.hash = '#/settings/account'")
+    expect(screen.get_by_role("heading", name="Account & Security", exact=True)).to_be_visible()
     expect(screen.locator("#app")).to_have_attribute("data-screen", "settings")
     screen.get_by_role("button", name="Sign Out", exact=True).click()
+    screen.get_by_role("alertdialog", name="Sign out of this browser?").get_by_role(
+        "button", name="Sign out", exact=True
+    ).click()
     expect(screen.get_by_label("Password")).to_be_visible()
     assert screen.locator("#app").get_attribute("data-screen") is None
 

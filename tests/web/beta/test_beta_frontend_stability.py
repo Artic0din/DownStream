@@ -200,10 +200,12 @@ def test_inbox_ignores_progress_only_sse_frames(downstream, tmp_path, page: Page
     server.log_in(page)
     inbox_hits: list[str] = []
     page.on("request", lambda r: inbox_hits.append(r.url) if r.url.endswith("/api/inbox") else None)
-    page.goto(f"{server.url}/#/inbox")
-    expect(page.get_by_role("heading", name="Inbox", level=1)).to_be_visible()
-    wait_until(lambda: len(inbox_hits) >= 1)
+    with page.expect_request(re.compile(r"/api/inbox$")):
+        page.goto(f"{server.url}/#/inbox")
+    expect(page.get_by_role("dialog", name="Notifications")).to_be_visible()
+    page.wait_for_timeout(150)
     baseline = len(inbox_hits)
+    assert baseline >= 1
 
     for pct in (15, 30, 45, 60, 75):
         page.evaluate("(c) => window.__es.at(-1).emit([c], '0')", {**running, "live": {"progress": pct}})
@@ -251,7 +253,7 @@ def test_movies_avoids_state_and_movies_refetch_on_progress_sse(downstream, tmp_
     server.sonarr.radarr = [FILM]
     server.log_in(page)
     page.goto(f"{server.url}/#/series")
-    expect(page.get_by_role("heading", name="Managed", exact=True)).to_be_visible()
+    expect(page.get_by_role("heading", name="Library", exact=True)).to_be_visible()
 
     state_hits: list[str] = []
     movies_hits: list[str] = []
@@ -311,13 +313,16 @@ def test_non_sxx_episode_keys_do_not_throw_in_detail_and_setup(downstream, tmp_p
         re.compile(r"/api/probe(?:/\d+)?$"),
         lambda route: route.fulfill(json=probe_payload),
     )
-    page.goto(f"{server.url}/#/series/900001")
-    expect(on_screen(page, "3 episodes")).to_be_visible()
+    with page.expect_response(re.compile(r"/api/probe/900001$")):
+        page.goto(f"{server.url}/#/series/900001")
+    expect(page.get_by_role("heading", name="Harbor Lights", exact=True)).to_be_visible()
     assert not errors, f"Uncaught pageerror on non-Sxx keys in detail: {errors}"
 
     page.goto(f"{server.url}/#/series/900001/setup")
-    page.get_by_role("button", name="Check Episodes").click()
-    expect(on_screen(page, "3 episodes")).to_be_visible()
+    panel = page.get_by_role("dialog", name="Episode matching")
+    expect(panel).to_be_visible()
+    panel.get_by_role("button", name="Check match", exact=True).click()
+    expect(panel.locator(".m31-good")).to_contain_text("3 episodes")
     assert not errors, f"Uncaught pageerror on non-Sxx keys in setup: {errors}"
 
 
@@ -386,9 +391,10 @@ def test_timezone_consistency_in_new_york_across_app_and_schedule(downstream, tm
         ),
     )
     page.goto(f"{server.url}/#/schedule")
-    expect(page.get_by_role("heading", name="Wednesday 10 June")).to_be_visible()
-    expect(page.locator("[data-span]")).to_have_text(re.compile(r"^8–14 Jun(e)?$"))
-    expect(page.get_by_role("region", name="Harbor Lights")).to_contain_text("Wednesday 10 June 20:00")
+    page.get_by_role("button", name="Week", exact=True).click()
+    expect(page.get_by_role("heading", name=re.compile(r"Wednesday,? 10 June"))).to_be_visible()
+    expect(page.locator("[data-span]")).to_have_text(re.compile(r"^8 Jun(e)? – 14 Jun(e)?$"))
+    expect(page.locator(".sched-item", has_text="Harbor Lights")).to_contain_text("8:00 pm")
 
 
 @pytest.mark.browser_context_args(timezone_id="America/New_York")
@@ -434,7 +440,9 @@ def test_zoneless_release_time_matches_between_series_and_schedule_outside_serve
         ),
     )
     page.goto(f"{server.url}/#/schedule")
-    expect(page.get_by_role("region", name="Harbor Lights")).to_contain_text("Sunday 5 April 05:30")
+    page.get_by_role("button", name="Week", exact=True).click()
+    expect(page.get_by_role("heading", name=re.compile(r"Sunday,? 5 Apr(il)?"))).to_be_visible()
+    expect(page.locator(".sched-item", has_text="Harbor Lights")).to_contain_text("5:30 am")
 
 
 def test_stale_async_modals_and_timers_do_not_leak_after_route_leave(downstream, tmp_path, page: Page):
@@ -564,7 +572,7 @@ def test_sse_survives_bad_json_backs_off_and_pauses_when_hidden(downstream, tmp_
     server = downstream(configured(tmp_path))
     server.log_in(page)
     page.goto(f"{server.url}/#/series")
-    expect(page.get_by_role("heading", name="Managed", exact=True)).to_be_visible()
+    expect(page.get_by_role("heading", name="Library", exact=True)).to_be_visible()
 
     # 1. Malformed JSON frame must not throw an uncaught error.
     page.evaluate("() => window.__es.at(-1).emit('{not-json', '1')")
@@ -626,7 +634,8 @@ def test_movies_loads_versioned_stylesheets_without_import_waterfall(downstream,
         ),
     )
     page.goto(f"{server.url}/#/movies")
-    expect(page.get_by_role("heading", name="Movies", exact=True)).to_be_visible()
+    expect(page.get_by_role("heading", name="Library", exact=True)).to_be_visible()
+    expect(page.get_by_role("button", name="Movies", exact=True)).to_have_attribute("aria-pressed", "true")
     expected = vite_asset("app.css")
     assert expected in css_paths, f"Expected hashed stylesheet {expected} to load for Movies, saw {css_paths}"
     expect(page.locator("#app")).to_have_attribute("data-screen", "series detail movies")

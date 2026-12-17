@@ -17,6 +17,7 @@ import {
   type ConfigSnapshot,
   type CountsPayload,
   type HttpClient,
+  type LiveConnectionState,
   type LiveController,
   type LiveRunCard,
   type SessionController,
@@ -83,7 +84,10 @@ export interface AppRuntime {
     extra?: Record<string, unknown>,
   ): Promise<T>;
   registerResetHook(hook: () => void): () => void;
-  resetSession(nextSession?: SessionPayload | null): Promise<void>;
+  resetSession(
+    nextSession?: SessionPayload | null,
+    options?: { preserveReturnTitle?: boolean },
+  ): Promise<void>;
   checkSessionOnResume(): Promise<boolean>;
   dispose(): void;
 }
@@ -290,7 +294,18 @@ export function createAppRuntime(options: CreateAppRuntimeOptions = {}): AppRunt
     };
   }
 
-  async function resetSession(nextSession: SessionPayload | null = null): Promise<void> {
+  async function resetSession(
+    nextSession: SessionPayload | null = null,
+    resetOptions: { preserveReturnTitle?: boolean } = {},
+  ): Promise<void> {
+    let preservedReturnTitle: string | null = null;
+    if (resetOptions.preserveReturnTitle && typeof sessionStorage !== 'undefined') {
+      try {
+        preservedReturnTitle = sessionStorage.getItem('ds:return:title');
+      } catch {
+        preservedReturnTitle = null;
+      }
+    }
     for (const hook of [...resetHooks]) {
       try {
         hook();
@@ -309,6 +324,13 @@ export function createAppRuntime(options: CreateAppRuntimeOptions = {}): AppRunt
     queryClient.clear();
     drafts.clearSetupDrafts();
     clearSessionStorageKeys();
+    if (preservedReturnTitle !== null && typeof sessionStorage !== 'undefined') {
+      try {
+        sessionStorage.setItem('ds:return:title', preservedReturnTitle);
+      } catch {
+        // Ignore storage write errors.
+      }
+    }
     if (nextSession !== null) {
       stampSessionStorageIdentity(nextSession);
     }
@@ -497,7 +519,9 @@ export function AppRuntimeProvider({
           .catch(() => {});
       }
     } else if (sessionSnapshot.status === 'signin' || sessionSnapshot.status === 'setup') {
-      void runtime.resetSession(null);
+      void runtime.resetSession(null, {
+        preserveReturnTitle: sessionSnapshot.status === 'signin' && sessionSnapshot.expired,
+      });
     }
   }, [runtime, sessionSnapshot]);
 
@@ -648,6 +672,16 @@ export function useLiveRuns(): LiveRunsState {
     [runtime],
   );
   const getSnapshot = useCallback(() => runtime.getLiveRunsSnapshot(), [runtime]);
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+}
+
+export function useLiveConnection(): LiveConnectionState {
+  const runtime = useAppRuntime();
+  const subscribe = useCallback(
+    (onStoreChange: () => void) => runtime.live.subscribeConnection(onStoreChange),
+    [runtime],
+  );
+  const getSnapshot = useCallback(() => runtime.live.getConnectionState(), [runtime]);
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }
 

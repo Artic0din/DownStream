@@ -45,17 +45,19 @@ def opened(
         before(server)
     with page.expect_response(re.compile(r"/api/upgrades\?tvdb=900001")):  # its upgrades read: what is drawn is final
         page.goto(f"{server.url}/#/series/900001{where}")
-    expect(page.get_by_role("heading", name=re.compile("^(Missing|Season 1)"))).to_be_visible()
+    if where == "/episodes":
+        expect(page.get_by_role("heading", name="Season 1", exact=True)).to_be_visible()
+    else:
+        expect(page.get_by_role("button", name="Season 1", exact=True)).to_be_visible()
     return server
 
 
 def test_a_series_checks_for_upgrades_and_opens_them(downstream, tmp_path, screen):
     server = opened(downstream, tmp_path, screen)
-    screen.locator('[data-season-toggle="1"]').click()
-    panel = screen.locator('[data-season-panel="1"]')
-    expect(panel.get_by_role("button", name=re.compile("^Redownload"))).to_have_count(2)
+    expect(screen.locator("[data-batch-upgrades]")).to_be_disabled()
     check = screen.get_by_role("button", name="Check for Upgrades")
     expect(check).to_be_visible()  # never checked
+    screen.wait_for_function(SETTLED)
     assert_accessible(screen)
     with screen.expect_request(re.compile(r"/api/upgrades/check$")) as asked:
         check.click()
@@ -63,20 +65,23 @@ def test_a_series_checks_for_upgrades_and_opens_them(downstream, tmp_path, scree
     found = screen.get_by_role("link", name="2 Upgrades")
     expect(found).to_be_visible(timeout=SLOW)
     expect(screen.locator("#live")).to_have_text("2 upgrades found")
-    expect(panel.get_by_role("button", name=re.compile("^Upgrade"))).to_have_count(2)
-    expect(panel.locator(".offer").filter(has_text=BETTER)).to_have_count(2)
-    expect(panel).not_to_contain_text("→")
-    expect(panel).not_to_contain_text("AVC")
+    expect(screen.locator("[data-batch-upgrades]")).to_have_text("Upgrades (2)")
     for episode_id in (1001, 1002):
-        expect(panel.locator(f'[data-redl="{episode_id}"]')).to_have_text("Upgrade")
+        row = screen.locator(f'[data-episode-row="{episode_id}"]')
+        expect(row).to_contain_text("Upgrade")
+        expect(row).to_contain_text(BETTER)
+        expect(row).not_to_contain_text("→")
+        expect(row).not_to_contain_text("AVC")
     assert_accessible(screen)
     found.click()
     expect(screen.get_by_role("heading", name="Episodes", exact=True)).to_be_visible()
     expect(on_screen(screen, BETTER)).to_have_count(2)  # an episode whose file can be bettered says so
     expect(screen.get_by_role("button", name="Select Upgrades, Season 1")).to_be_visible()
     expect(screen.get_by_role("button", name="Select Missing, Season 1")).to_be_visible()
+    screen.wait_for_function(SETTLED)
     assert_accessible(screen)
     screen.emulate_media(color_scheme="dark")
+    screen.wait_for_function(SETTLED)
     assert_accessible(screen)
     screen.goto(f"{server.url}/#/downloads/upgrades")
     upgrades = screen.locator(".scards .tick")
@@ -303,7 +308,6 @@ def test_season_upgrade_confirms_the_exact_file_and_service_then_shows_queued(do
         "**/api/ui/download", lambda route: (calls.append(route.request.post_data_json), route.fulfill(json={}))
     )
     opened(downstream, tmp_path, screen)
-    screen.locator('[data-season-toggle="1"]').click()
     for n, (tag, label, confirmation) in enumerate(
         (
             ("DSNP", "Upgrade to 2160p", "Upgrade to 2160p on Disney+"),
@@ -311,25 +315,28 @@ def test_season_upgrade_confirms_the_exact_file_and_service_then_shows_queued(do
         ),
         1,
     ):
-        row = screen.locator(".s-panel .ep").filter(has_text=f"Episode {n}")
+        ep_id = 1000 + n
+        row = screen.locator(f'[data-episode-row="{ep_id}"]')
         expect(row).to_contain_text(label)
-        expect(row.locator(f'.qavail img[src="/services/{tag}.png"]')).to_have_count(1)
-        button = row.get_by_role("button", name=f"Upgrade Harbor Lights S01E0{n}")
-        button.click()
-        dialog = screen.get_by_role("alertdialog", name=f"Upgrade S01E0{n}?")
+        pick = row.locator(f'[data-ep-pick="{ep_id}"]')
+        pick.click()
+        dialog = screen.locator("dialog.detail-dialog[open]")
+        expect(dialog.locator(f'img[src="/services/{tag}.png"]')).to_have_count(1)
+        dialog.locator(f'[data-offer-action="{tag}"]').click()
         expect(dialog).to_contain_text(confirmation)
-        dialog.get_by_role("button", name="Cancel").click()
+        dialog.get_by_role("button", name="Close").click()
         expect(dialog).to_have_count(0)
         assert len(calls) == n - 1
-        button.click()
-        dialog.get_by_role("button", name="Upgrade").click()
+        pick.click()
+        dialog.locator(f'[data-offer-action="{tag}"]').click()
+        dialog.locator("[data-quick-confirm]").click()
         expect(row).to_contain_text("Queued")
         expect(row).not_to_contain_text(label)
-        expect(button).to_have_count(0)
+        expect(pick).to_have_count(0)
         assert len(calls) == n
         assert calls[-1] == {
-            "episodeIds": [1000 + n],
-            "episodeFileIds": {str(1000 + n): 1500 + n},
+            "episodeIds": [ep_id],
+            "episodeFileIds": {str(ep_id): 1500 + n},
             "replace": True,
             "service": tag,
         }
@@ -347,16 +354,13 @@ def test_same_resolution_upgrade_names_the_improvement(downstream, tmp_path, pag
     }
     page.route("**/api/upgrades?tvdb=900001", lambda route: route.fulfill(json={"items": [item], "scanned": True}))
     opened(downstream, tmp_path, page)
-    page.locator('[data-season-toggle="1"]').click()
-    offer = (
-        page.locator(".s-panel .ep")
-        .filter(has_text="Episode 1")
-        .locator(".offer")
-        .filter(has=page.get_by_role("img", name="Disney+"))
-    )
-    expect(offer).to_have_text("720p · Upgrade to Dolby Vision")
-    page.get_by_role("button", name="Upgrade Harbor Lights S01E01").click()
-    expect(page.get_by_role("alertdialog")).to_contain_text("Upgrade to Dolby Vision on Disney+")
+    row = page.locator('[data-episode-row="1001"]')
+    expect(row).to_contain_text("Upgrade to Dolby Vision")
+    row.locator('[data-ep-pick="1001"]').click()
+    dialog = page.locator("dialog.detail-dialog[open]")
+    expect(dialog.get_by_role("img", name="Disney+")).to_be_visible()
+    dialog.locator('[data-offer-action="DSNP"]').click()
+    expect(dialog).to_contain_text("Upgrade to Dolby Vision on Disney+")
 
 
 def test_season_does_not_offer_a_running_or_replaced_upgrade(downstream, tmp_path, page):
@@ -366,10 +370,12 @@ def test_season_does_not_offer_a_running_or_replaced_upgrade(downstream, tmp_pat
     ]
     page.route("**/api/upgrades?tvdb=900001", lambda route: route.fulfill(json={"items": items, "scanned": True}))
     opened(downstream, tmp_path, page)
-    page.locator('[data-season-toggle="1"]').click()
-    expect(page.locator(".s-panel").get_by_role("button", name=re.compile("^Upgrade"))).to_have_count(0)
-    expect(page.locator('[data-sep="1001"]')).to_have_text("Downloading")
-    expect(page.get_by_role("button", name="Redownload Harbor Lights S01E02")).to_be_visible()
+    expect(page.locator("[data-batch-upgrades]")).to_be_disabled()
+    expect(page.locator('[data-episode-row="1001"]')).to_contain_text("Downloading")
+    expect(page.locator('[data-ep-pick="1001"]')).to_have_count(0)
+    page.locator('[data-ep-pick="1002"]').click()
+    expect(page.locator("dialog.detail-dialog[open] [data-offer-action]")).to_have_text("Replace")
+    page.locator("dialog.detail-dialog[open]").get_by_role("button", name="Close").click()
     expect(page.get_by_role("main").get_by_role("link", name=re.compile("Upgrade"))).to_have_count(0)
 
 
@@ -409,13 +415,20 @@ def test_offer_changed_while_confirming_queues_nothing(downstream, tmp_path, pag
     if bulk:
         page.get_by_role("button", name="Select Upgrades, Season 1").click()
         page.get_by_role("button", name="Upgrade 2 Episodes").click()
+        dialog = page.get_by_role("alertdialog")
+        expect(dialog).to_contain_text("Upgrade to 1080p on Apple TV+")
+        items[0]["service"] = "DSNP"
+        expect(page.locator('.qavail img[src="/services/DSNP.png"]').first).to_be_attached()
+        dialog.get_by_role("button", name="Upgrade").click()
     else:
-        page.locator('[data-season-toggle="1"]').click()
-        page.get_by_role("button", name="Upgrade Harbor Lights S01E01").click()
-    dialog = page.get_by_role("alertdialog")
-    expect(dialog).to_contain_text("Upgrade to 1080p on Apple TV+")
-    items[0]["service"] = "DSNP"
-    expect(page.locator('.qavail img[src="/services/DSNP.png"]').first).to_be_attached()
-    dialog.get_by_role("button", name="Upgrade").click()
+        page.locator('[data-ep-pick="1001"]').click()
+        dialog = page.locator("dialog.detail-dialog[open]")
+        dialog.locator('[data-offer-action="ATVP"]').click()
+        expect(dialog).to_contain_text("Upgrade to 1080p on Apple TV+")
+        items[0]["service"] = "DSNP"
+        with page.expect_response(re.compile(r"/api/upgrades\?tvdb=900001")):
+            pass
+        page.wait_for_timeout(100)
+        dialog.locator("[data-quick-confirm]").click()
     expect(page.locator("#live")).to_contain_text("Review")
     assert calls == []

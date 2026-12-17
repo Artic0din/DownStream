@@ -10,7 +10,15 @@ import {
   type SyntheticEvent,
 } from 'react';
 import { HttpError, type SessionPayload } from '../../api/index';
-import { useAppRuntime, useSession } from '../../app/index';
+import {
+  getThemePreference,
+  setThemePreference,
+  useAppRuntime,
+  useAppState,
+  useCounts,
+  useSession,
+  type ThemePreference,
+} from '../../app/index';
 import {
   FailedScreen,
   Field,
@@ -330,9 +338,12 @@ function isWarmCacheUsable(
 
 export function SettingsScreen({ part }: SettingsScreenProps) {
   const runtime = useAppRuntime();
+  const { state: appState } = useAppState();
+  const { counts } = useCounts();
   const { signOut } = useSession();
   const confirm = useConfirm();
   const store: SettingsStore = useMemo(() => getSettingsStore(runtime), [runtime]);
+  const [themePref, setThemePref] = useState<ThemePreference>(() => getThemePreference());
 
   const partName = useMemo(
     () => PARTS.find(([key]) => key === part)?.[1] ?? 'Settings',
@@ -1312,6 +1323,16 @@ export function SettingsScreen({ part }: SettingsScreenProps) {
     if (signingOut) {
       return;
     }
+    const ok = await confirm({
+      title: 'Sign out of this browser?',
+      text: 'Downloads will keep running.',
+      action: 'Sign out',
+      cancelLabel: 'Cancel',
+      danger: true,
+    });
+    if (!ok) {
+      return;
+    }
     setSigningOut(true);
     discardedRef.current = true;
     store.setDraft(null);
@@ -1752,6 +1773,48 @@ export function SettingsScreen({ part }: SettingsScreenProps) {
     />
   );
 
+  if (part === 'display') {
+    const themeOptions: ReadonlyArray<{ readonly value: ThemePreference; readonly label: string }> = [
+      { value: 'light', label: 'Light' },
+      { value: 'dark', label: 'Dark' },
+      { value: 'system', label: 'System' },
+    ];
+    return (
+      <>
+        {header}
+        <div className="settings">
+          <section aria-labelledby="set-appearance">
+            <div className="sec">
+              <h2 id="set-appearance">Appearance</h2>
+            </div>
+            <div className="group">
+              <div className="fcell">
+                <span className="theme-label">Theme</span>
+                <div className="theme-seg" role="group" aria-label="Appearance">
+                  {themeOptions.map((opt) => (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      className="theme-opt"
+                      aria-pressed={themePref === opt.value}
+                      onClick={() => {
+                        setThemePref(setThemePreference(opt.value));
+                        say(`Appearance set to ${opt.label}`);
+                      }}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+          </section>
+        </div>
+        {leaveSheet}
+      </>
+    );
+  }
+
   if (loading || !config) {
     return (
       <>
@@ -1794,25 +1857,137 @@ export function SettingsScreen({ part }: SettingsScreenProps) {
     const isDown = health.sonarr?.ok === false || health.downloader?.ok === false;
     const profilesCount = (config.quality_ladders ?? []).filter((l) => Boolean(l.profile)).length;
     const audioText = audioSummary(C);
-    const summaries: Record<string, string> = {
-      connections: `Sonarr ${linkState('sonarr')} · Downloader ${linkState('downloader')}`,
-      downloads: `Quality ${qualitySummary(C)}${audioText ? ` · ${audioText}` : ''}`,
-      profiles: `${String(profilesCount)} Saved`,
-      availability: LIBRARIES.map((lib) => {
-        const d = C[lib.days];
-        return `${lib.label} ${d ? `every ${String(d)}d` : 'Off'}`;
-      }).join(' · '),
-      automation: syncHours
-        ? `Sync Every ${String(syncHours)} ${syncHours === 1 ? 'Hour' : 'Hours'}`
-        : '',
-      maintenance: `Automatic Backups ${backupsSummary(C)}`,
-      account: [
-        sessionData?.password_changed ? `Password Changed ${day(sessionData.password_changed)}` : '',
-        apiKey.set && apiKey.created ? `API Key Created ${day(apiKey.created)}` : 'No API Key',
-      ]
-        .filter(Boolean)
-        .join(' · '),
-    };
+    const themeLabel =
+      themePref === 'light' ? 'Light' : themePref === 'dark' ? 'Dark' : 'System';
+    const servicesAlertCount = Object.values(appState?.authentication ?? {}).filter((info) =>
+      Boolean(info['needs_user_action']),
+    ).length;
+    const languagesPending = counts?.audio_questions ?? 0;
+
+    interface SettingsHubItem {
+      readonly key: string;
+      readonly to: string;
+      readonly label: string;
+      readonly summary?: string;
+      readonly summaryBad?: boolean;
+      readonly draftPart?: string;
+      readonly badgeCount?: number;
+    }
+
+    const hubItems: readonly SettingsHubItem[] = [
+      {
+        key: 'account',
+        to: '/settings/account',
+        label: 'Account',
+        draftPart: 'account',
+        summary: [
+          sessionData?.password_changed ? `Password Changed ${day(sessionData.password_changed)}` : '',
+          apiKey.set && apiKey.created ? `API Key Created ${day(apiKey.created)}` : 'No API Key',
+        ]
+          .filter(Boolean)
+          .join(' · '),
+      },
+      {
+        key: 'audio',
+        to: '/settings/audio',
+        label: 'Audio preferences',
+        summary: audioText || 'Default',
+      },
+      {
+        key: 'automation',
+        to: '/settings/automation',
+        label: 'Automation',
+        draftPart: 'automation',
+        summary: syncHours
+          ? `Sync Every ${String(syncHours)} ${syncHours === 1 ? 'Hour' : 'Hours'}`
+          : '',
+      },
+      {
+        key: 'availability',
+        to: '/settings/availability',
+        label: 'Availability',
+        draftPart: 'availability',
+        summary: LIBRARIES.map((lib) => {
+          const d = C[lib.days];
+          return `${lib.label} ${d ? `every ${String(d)}d` : 'Off'}`;
+        }).join(' · '),
+      },
+      {
+        key: 'backups',
+        to: '/settings/backups',
+        label: 'Backups',
+        summary: `Automatic Backups ${backupsSummary(C)}`,
+      },
+      {
+        key: 'connections',
+        to: '/settings/connections',
+        label: 'Connections',
+        draftPart: 'connections',
+        summary: `Sonarr ${linkState('sonarr')} · Downloader ${linkState('downloader')}`,
+        summaryBad: isDown,
+      },
+      {
+        key: 'devices',
+        to: '/services/devices',
+        label: 'Devices',
+      },
+      {
+        key: 'display',
+        to: '/settings/display',
+        label: 'Display',
+        summary: `Appearance ${themeLabel}`,
+      },
+      {
+        key: 'profiles',
+        to: '/settings/profiles',
+        label: 'Download Profiles',
+        summary: `${String(profilesCount)} Saved · Quality ${qualitySummary(C)}`,
+      },
+      {
+        key: 'downloader',
+        to: '/settings/downloader',
+        label: 'Downloader',
+        summary: linkState('downloader'),
+        summaryBad: health.downloader?.ok === false,
+      },
+      {
+        key: 'languages',
+        to: '/downloads/languages',
+        label: 'Languages',
+        summary:
+          languagesPending > 0
+            ? `${String(languagesPending)} waiting for choice`
+            : 'All resolved',
+        badgeCount: languagesPending,
+      },
+      {
+        key: 'maintenance',
+        to: '/settings/maintenance',
+        label: 'Maintenance',
+        draftPart: 'maintenance',
+        summary: `Automatic Backups ${backupsSummary(C)}`,
+      },
+      {
+        key: 'notifications',
+        to: '/settings/notifications',
+        label: 'Notification delivery',
+      },
+      {
+        key: 'services',
+        to: '/services',
+        label: 'Services',
+        ...(servicesAlertCount > 0
+          ? { summary: `${String(servicesAlertCount)} need sign-in` }
+          : {}),
+        summaryBad: servicesAlertCount > 0,
+        badgeCount: servicesAlertCount,
+      },
+      {
+        key: 'stats',
+        to: '/downloads/stats',
+        label: 'Statistics',
+      },
+    ];
 
     return (
       <>
@@ -1827,37 +2002,30 @@ export function SettingsScreen({ part }: SettingsScreenProps) {
         </p>
         <div className="settings">
           <div className="group">
-            {PARTS.map(([key, label]) => {
-              const hasUnsaved = partHasDraftEdits(hubDraft, key);
+            {hubItems.map((item) => {
+              const hasUnsaved = item.draftPart
+                ? partHasDraftEdits(hubDraft, item.draftPart)
+                : false;
               return (
-                <Link className="cell go" key={key} to={`/settings/${key}`}>
+                <Link className="cell go" key={item.key} to={item.to}>
                   <div>
-                    <div className="t">{label}</div>
-                    <div className={`s ell${key === 'connections' && isDown ? ' bad' : ''}`}>
-                      {summaries[key] ?? ''}
-                    </div>
+                    <div className="t">{item.label}</div>
+                    {item.summary ? (
+                      <div className={`s ell${item.summaryBad ? ' bad' : ''}`}>
+                        {item.summary}
+                      </div>
+                    ) : null}
                   </div>
                   <span className="trail">
                     {hasUnsaved ? <span className="status warn">Unsaved</span> : null}
+                    {item.badgeCount && item.badgeCount > 0 ? (
+                      <span className="dot num">{item.badgeCount}</span>
+                    ) : null}
                     <Icon name="chev" className="chev" />
                   </span>
                 </Link>
               );
             })}
-          </div>
-          <div className="group out">
-            <button
-              type="button"
-              className="cell destructive"
-              data-signout=""
-              aria-busy={signingOut ? 'true' : undefined}
-              aria-label={signingOut ? 'Signing out' : undefined}
-              onClick={() => {
-                void handleSignOut();
-              }}
-            >
-              {signingOut ? <span className="spin" /> : 'Sign Out'}
-            </button>
           </div>
         </div>
         {leaveSheet}
@@ -2633,6 +2801,18 @@ export function SettingsScreen({ part }: SettingsScreenProps) {
             }}
           >
             {signingOutOthers ? <span className="spin" /> : 'Sign Out Other Devices'}
+          </button>
+          <button
+            className="cell destructive"
+            type="button"
+            data-signout=""
+            aria-busy={signingOut ? 'true' : undefined}
+            aria-label={signingOut ? 'Signing out' : undefined}
+            onClick={() => {
+              void handleSignOut();
+            }}
+          >
+            {signingOut ? <span className="spin" /> : 'Sign Out'}
           </button>
         </div>
       </section>
