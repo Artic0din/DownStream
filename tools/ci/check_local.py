@@ -149,8 +149,10 @@ def select_tests(changes: set[str]) -> set[str]:
             continue
         if path.startswith(BETA):
             # A changed browser test runs itself; a harness or fixture change runs the shared screens.
-            selected |= {path} if file.match("test_*.py") and (ROOT / file).is_file() else group(SHARED)
-        elif is_shared_ui(path) or path in {"conftest.py", "tests/conftest.py"}:
+            selected |= {path} if file.match("test_*.py") and (ROOT / file).is_file() else group(SHARED + " harness")
+        elif path in {"conftest.py", "tests/conftest.py"}:
+            selected |= group(SHARED + " harness")
+        elif is_shared_ui(path):
             selected |= group(SHARED)
         elif path.startswith("frontend/"):
             stem = frontend_feature_stem(path)

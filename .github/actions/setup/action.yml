@@ -23,7 +23,7 @@ runs:
     - name: Sync workspace and install frontend packages
       shell: bash
       env:
-        GROUPS: ${{ inputs.groups }}
+        UV_GROUPS: ${{ inputs.groups }}
       run: |
-        uv sync --locked --python 3.13 $GROUPS
+        uv sync --locked --python 3.13 $UV_GROUPS
         pnpm --dir frontend install --frozen-lockfile

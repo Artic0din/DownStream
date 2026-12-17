@@ -9,7 +9,19 @@ from tools.ci import check_local
 
 ROOT = Path(__file__).resolve().parents[2]
 BETA = "tests/web/beta/"
-SHARED = {BETA + f"test_beta_{name}.py" for name in check_local.SHARED.split()}
+SHARED = {
+    BETA + f"test_beta_{name}.py"
+    for name in (
+        "shared",
+        "navigation",
+        "core_paths",
+        "screen_styles",
+        "parity_and_layout",
+        "sidebar",
+        "display_preferences",
+        "keyboard_motion",
+    )
+}
 GUARDS = {BETA + "test_beta_config_and_budget.py", BETA + "test_beta_csp_and_xss.py"}
 
 
@@ -27,7 +39,8 @@ GUARDS = {BETA + "test_beta_config_and_budget.py", BETA + "test_beta_csp_and_xss
         ("frontend/src/App.tsx", SHARED | GUARDS),
         ("downstream/web/web.py", SHARED),
         (BETA + "test_beta_movies.py", {BETA + "test_beta_movies.py"}),
-        (BETA + "beta_harness.py", SHARED),
+        (BETA + "beta_harness.py", SHARED | {BETA + "test_beta_harness.py"}),
+        ("conftest.py", SHARED | {BETA + "test_beta_harness.py"}),
     ],
 )
 def test_browser_test_selection(changed, expected):
@@ -94,7 +107,7 @@ def test_ci_writes_outputs_and_runs_only_the_browser_tests_a_change_reaches(monk
     install, browser, late = calls
     assert "playwright" in install and "chromium" in install
     assert "no:asyncio" in browser and BETA + "test_beta_series.py" in browser
-    assert BETA + "test_beta_late_answers.py" in late and "series/900001" in late
+    assert late[-3:] == ("-k", "series/900001", BETA + "test_beta_late_answers.py")
 
 
 def test_a_push_only_lints_the_changed_files(monkeypatch):
@@ -105,8 +118,8 @@ def test_a_push_only_lints_the_changed_files(monkeypatch):
     calls = []
     monkeypatch.setattr(check_local, "run", lambda *args: calls.append(args))
     check_local.main()
-    assert [call[:4] for call in calls[:2]] == [
-        ("uv", "run", "ruff", "check"),
-        ("uv", "run", "ruff", "format"),
+    assert calls[:2] == [
+        ("uv", "run", "ruff", "check", "--", "downstream/web/web.py"),
+        ("uv", "run", "ruff", "format", "--check", "--", "downstream/web/web.py"),
     ]
     assert not any("pytest" in call or "playwright" in call for call in calls)
