@@ -1,6 +1,5 @@
 """Settings › Availability on the real page with simulated libraries and services."""
 
-import json
 import re
 import threading
 
@@ -50,14 +49,14 @@ def test_library_schedule_drafts_and_forced_checks(downstream, tmp_path, screen)
     assert saved["movies_recheck_scope"] == "missing" and saved["tv_recheck_scope"] == "monitored"
     full.click()
     expect(movies.get_by_role("status")).to_contain_text("1 checked")
-    report = json.loads((server.data / "movies.json").read_text())
+    report = server.web.movies.read_state(server.web.sonarr_sync.COORDINATOR)
     assert list(report) == ["700001"]
     assert report["700001"]["search"]["searched"] == ["DSNP"]
     assert report["700001"]["search"]["matches"][0]["service"] == "DSNP"
     partial.click()
     expect(movies.get_by_role("status")).to_contain_text("1 skipped")
     assert not server.downloader.jobs
-    assert json.loads((server.data / "movies.json").read_text()) == report
+    assert server.web.movies.read_state(server.web.sonarr_sync.COORDINATOR) == report
     assert_accessible(screen)
 
 

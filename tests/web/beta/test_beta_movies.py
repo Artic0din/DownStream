@@ -5,7 +5,6 @@ Against the real server and its fakes: Radarr lists The Long Harbor, Night Ferry
 Downloader has The Long Harbor on Apple TV+ (2160p DV) and on Disney+ (1080p SDR), and Quiet Coast nowhere.
 """
 
-import json
 import re
 
 import pytest
@@ -477,7 +476,7 @@ def test_a_failed_import_whose_file_waits_offers_a_retry(downstream, tmp_path, p
         "ladder_name": "",
         "searched_at": 1,
     }
-    (server.data / "movies.json").write_text(json.dumps({str(FILM["tmdbId"]): {"failed": failed, "search": cached}}))
+    server.web.movies.change_state(server.web.sonarr_sync.COORDINATOR, FILM["tmdbId"], failed=failed, search=cached)
     server.log_in(page)
     page.goto(f"{server.url}/#/movies/{FILM['tmdbId']}")
     expect(page.get_by_role("alert")).to_contain_text("Permission denied")

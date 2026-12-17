@@ -3,7 +3,7 @@
 A movie belongs to no service: a search asks every service set up (configured_services) at once, matches the film by its
 TMDB or IMDb id when the service lists one, else by its title and Radarr's very year, so a remake or another film of the
 same name is never taken for it, and reads its tracks there. The matches are ranked by the quality ladder's steps, then
-by their picture, and kept in movies.json for the page. In config.yaml, languages apply to all movies:
+by their picture, and kept in SQLite (state.db ``movies_state``) for the page. In config.yaml, languages apply to all movies:
 
     settings:
       movie_audio: "en, fr"          # Downloader's --a-lang, in order
@@ -44,11 +44,11 @@ import requests
 
 from downstream.downloader.core.engine import EngineError, SyncEngine
 from downstream.downloader.core.remote_protocol import APIErrorCode
-from downstream.web import eligibility, jobs, options, profiles, quality, radarr, recheck, sources
+from downstream.web import eligibility, jobs, options, profiles, quality, radarr, recheck, sources, state_db
 from downstream.web import sync as sonarr_sync
-from downstream.web.files import file_stamp, no_credentials, read_json, write_atomic
+from downstream.web.files import file_stamp, no_credentials
 
-STATE_FILE = "movies.json"  # per TMDB id: its last search, a scan left unchecked, an import done or gone wrong
+STATE_FILE = "movies.json"  # legacy path (migrated to state.db movies_state)
 YEAR_SLACK = (
     1  # a picked page listed a year off Radarr's is still it (released one year, out the next); two is another film
 )
@@ -151,35 +151,62 @@ def state_path(coord) -> Path:
     return coord.data_path(STATE_FILE)
 
 
-def read_state(coord, strict: bool = False) -> dict:
-    """Non-strict readers share a read-only snapshot. Writers always parse their own copy."""
-    path = state_path(coord)
-    if strict:
-        state = read_json(path, {}, True, invalid_raises=True)
-        return state if isinstance(state, dict) else {}
+def _ensure_movies_migrated(db: state_db.StateDB) -> None:
+    db.ensure_store_migrated(
+        state_db.MOVIES_STORE,
+        lambda target: target.migrate_movies_file(target.path.parent / STATE_FILE),
+    )
+
+
+def read_movie_state(coord, tmdb: int | str, *, strict: bool = False) -> dict:
+    """Single-row lookup for one movie's state in SQLite."""
+    db = coord.state_db()
     try:
-        stamp = file_stamp(path)
+        _ensure_movies_migrated(db)
+        entry = db.get_movie(str(tmdb), strict=strict)
+    except OSError:
+        if strict:
+            raise
+        return {}
+    return entry if isinstance(entry, dict) else {}
+
+
+def read_state(coord, strict: bool = False) -> dict:
+    """Non-strict readers share a read-only snapshot validated by SQLite revision. Writers read inside db.write()."""
+    db = coord.state_db()
+    if strict:
+        _ensure_movies_migrated(db)
+        return db.get_all_movies(strict=True)
+    try:
+        _ensure_movies_migrated(db)
+        cached = coord._movies_cache
+        valid_cached = (
+            cached
+            if isinstance(cached, tuple) and len(cached) == 2 and isinstance(cached[0], state_db.CacheToken)
+            else None
+        )
+        token, state = db.read_movies_cached(valid_cached)
+        coord._movies_cache = (token, state)
+        return state
     except OSError:
         coord._movies_cache = None
         return {}
-    cached = coord._movies_cache
-    if cached is not None and cached[0] == path and cached[1] == stamp:
-        return cached[2]
-    state = read_json(path, None)
-    if not isinstance(state, dict):
-        return {}
-    coord._movies_cache = (path, stamp, state)
-    return state
 
 
 def change_state(coord, tmdb: int, **fields) -> None:
-    """Set (or, given None, drop) fields of a movie's state; a file that can't be read now is never written over."""
-    with coord.jobs_lock:
-        state = read_state(coord, strict=True)
-        own = {**(state.get(str(tmdb)) or {}), **fields}
-        state[str(tmdb)] = {k: v for k, v in own.items() if v is not None}
-        write_atomic(state_path(coord), json.dumps(state))
+    """Set (or, given None, drop) fields of a movie's state inside a single SQLite write transaction."""
+    db = coord.state_db()
+    _ensure_movies_migrated(db)
+    key = str(tmdb)
+
+    def _clear_cache() -> None:
         coord._movies_cache = None
+
+    with db.write(on_commit=_clear_cache) as conn:
+        current = db.get_movie_in(conn, key, strict=True) or {}
+        own = {**current, **fields}
+        cleaned = {k: v for k, v in own.items() if v is not None}
+        db.upsert_movies_in(conn, {key: cleaned})
 
 
 def _latest_search(report: dict) -> float:
@@ -192,18 +219,28 @@ def save_search_report(coord, tmdb: int, report: dict) -> None:
 
 def save_search_reports(coord, reports: dict[str, dict], *, snapshot_at: float) -> None:
     """Merge a batch into the latest state, preserving any newer interactive searches."""
-    with coord.jobs_lock:
-        state = read_state(coord, strict=True)
-        changed = False
+    if not reports:
+        return
+    db = coord.state_db()
+    _ensure_movies_migrated(db)
+    wrote = False
+
+    def _clear_cache() -> None:
+        if wrote:
+            coord._movies_cache = None
+
+    with db.write(on_commit=_clear_cache) as conn:
+        existing = db.get_movies_in(conn, list(reports), strict=True)
+        updates: dict[str, dict[str, object]] = {}
         for key, report in reports.items():
-            own = state.get(key) or {}
+            str_key = str(key)
+            own = existing.get(str_key) or {}
             if _latest_search(own.get("search") or {}) > snapshot_at:
                 continue
-            state[key] = {**own, "search": report}
-            changed = True
-        if changed:
-            write_atomic(state_path(coord), json.dumps(state))
-            coord._movies_cache = None
+            updates[str_key] = {**own, "search": report}
+        if updates:
+            db.upsert_movies_in(conn, updates)
+            wrote = True
 
 
 # ---- The services searched ----
@@ -1153,7 +1190,7 @@ def import_movie(movie: dict, downloads: Path, url: str, key: str, coord) -> int
     waits and no scan is left unchecked."""
     tmdb, url = int(movie["tmdbId"]), url.rstrip("/")
     root = movie_root(tmdb, downloads)
-    own = read_state(coord).get(str(tmdb)) or {}
+    own = read_movie_state(coord, tmdb)
     if pending := own.get("pending"):
         if pending.get("url") != url:  # handed to a Radarr since replaced: this one never had the scan to check
             change_state(coord, tmdb, pending=None)
@@ -1241,7 +1278,7 @@ def after_download(thread: threading.Thread, movie: dict, downloads: Path, coord
         tmdb = int(movie["tmdbId"])
         if tmdb in active_movies(coord):
             return  # paused or waiting again: the next sync imports it once it is done
-        own = read_state(coord).get(str(tmdb)) or {}
+        own = read_movie_state(coord, tmdb)
         files = waiting(tmdb, downloads)
         if not files and not own.get("pending"):
             _retire_replace_if_empty(coord, tmdb, downloads, own)
@@ -1280,7 +1317,7 @@ def tell_import(movie: dict, downloads: Path, url: str, key: str, coord) -> bool
         return False
     except (requests.RequestException, ValueError, OSError, RuntimeError) as e:
         why = radarr.radarr_failure(e) if isinstance(e, (requests.RequestException, ValueError)) else no_credentials(e)
-        own = read_state(coord).get(str(tmdb)) or {}
+        own = read_movie_state(coord, tmdb)
         if (own.get("failed") or {}).get("why") != why:  # the same cause at the next sync: told already
             sonarr_sync.notify(notifications, "error", f"{describe(movie)} not imported", why)
         change_state(coord, tmdb, failed={"why": why, "at": time.time()})
@@ -1369,7 +1406,7 @@ def finish_imports(missing: list[dict], url: str, key: str, coord, *, snapshot: 
         if tmdb in active_movies(coord):
             continue
         # read now: a download's follower writes it mid-sweep
-        if waiting(tmdb, downloads) or (read_state(coord).get(str(tmdb)) or {}).get("pending"):
+        if waiting(tmdb, downloads) or read_movie_state(coord, tmdb).get("pending"):
             failed |= import_and_tell(movie, downloads, url, key, coord)
     return failed
 
@@ -1676,7 +1713,7 @@ def download_now(
         url, key = connected_radarr(coord)
         norm_url = url.rstrip("/")
         movie, downloads = radarrs_movie(url, key, tmdb), coord.downloads_dir()
-        own = read_state(coord).get(str(tmdb)) or {}
+        own = read_movie_state(coord, tmdb)
         has_waiting = bool(waiting(tmdb, downloads))
         had_file = bool(movie.get("hasFile"))
         old_file = (movie.get("movieFile") or {}).get("id") if had_file else None
@@ -1698,7 +1735,7 @@ def download_now(
                     raise NotNow(f"{describe(movie)} is already being imported by Radarr")
             change_state(coord, tmdb, **forgotten)  # the import tells its own outcome
             if import_and_tell(movie, downloads, url, key, coord):
-                why = ((read_state(coord).get(str(tmdb)) or {}).get("failed") or {}).get("why")
+                why = (read_movie_state(coord, tmdb).get("failed") or {}).get("why")
                 raise NotNow(why or f"Radarr did not import {describe(movie)}")
             return
         if retry:
@@ -1738,7 +1775,7 @@ def download_now(
         with starting_lock:
             if tmdb in active_movies(coord):
                 raise NotNow(f"{describe(movie)} is downloading already")
-            latest = read_state(coord).get(str(tmdb)) or {}
+            latest = read_movie_state(coord, tmdb)
             if waiting(tmdb, downloads) or _active_pending(latest, latest_movie, norm_url) is not None:
                 raise NotNow(f"{describe(movie)} is already waiting to import into Radarr")
             prior_replace = latest.get("replace")

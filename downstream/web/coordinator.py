@@ -89,6 +89,17 @@ def _register_default_migrators(db: state_db.StateDB, *, runs_dir: Path | None =
         _make_checked_cache_migrator(state_db.TMDB_SUGGEST_STORE, "tmdb_cache.json"),
     )
 
+    def _migrate_movies(target: state_db.StateDB) -> None:
+        try:
+            target.migrate_movies_file(target.path.parent / "movies.json")
+        except state_db.LegacyStoreFormatError as exc:
+            log.error(
+                "Legacy movies.json is malformed (%s); leaving it intact and failing movie writes closed until repaired",
+                exc,
+            )
+
+    db.register_migrator(state_db.MOVIES_STORE, _migrate_movies)
+
 
 RETRY_FIRST = 10**9  # Retries take negative order numbers so they run before queued manual picks.
 DEFAULT_ASKED_AT_ONCE = 20
@@ -372,7 +383,7 @@ class JobCoordinator:
         self.auth_cleanup_state: dict[str, Any] = {"retry_at": 0.0, "retry_index": 0, "retry_owners": ()}
         self.busy_episodes: set[str] = set()
         self.busy_lock = threading.Condition()
-        self._movies_cache: tuple[Path, tuple, dict] | None = None
+        self._movies_cache: tuple[state_db.CacheToken, dict[str, dict[str, Any]]] | None = None
         self._public_config_cache: tuple[tuple, Mapping, dict] | None = None
         self._backups_cache: tuple[tuple, dict] | None = None
         self._run_summary_cache: RunSummary | None = None
