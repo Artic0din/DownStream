@@ -1480,13 +1480,13 @@ def test_movie_listing_skips_absent_folders_and_reuses_unchanged_state(tmp_path,
     (folder / "film.mkv").touch()
     path = movies.state_path(coord)
     path.write_text('{"1":{"failed":{"why":"before"}}}')
+    db = coord.state_db()
     reads, stats, requests = [], [], []
-    original_read, original_stat = movies.read_json, type(path).stat
+    original_read, original_stat = db.get_all_movies_in, type(path).stat
 
-    def count_read(file, *args, **kwargs):
-        if file == path:
-            reads.append(file)
-        return original_read(file, *args, **kwargs)
+    def count_read(conn, *, strict=False):
+        reads.append(1)
+        return original_read(conn, strict=strict)
 
     def count_stat(file, *args, **kwargs):
         if file.parent == downloads and file.name.startswith("radarr-") and file != folder:
@@ -1498,13 +1498,13 @@ def test_movie_listing_skips_absent_folders_and_reuses_unchanged_state(tmp_path,
         return [{"tmdbId": i, "title": f"Movie {i}"} for i in range(1, 31)]
 
     monkeypatch.setattr(movies.radarr, "radarr_movies", library)
-    monkeypatch.setattr(movies, "read_json", count_read)
+    monkeypatch.setattr(db, "get_all_movies_in", count_read)
     monkeypatch.setattr(type(path), "stat", count_stat)
     for _ in range(2):
         rows = {row["tmdbId"]: row for row in movies.listing("url", "key", coord)}
         assert rows[1]["why"] == "before"
         assert rows[2]["waiting"] and rows[2]["status"] == "downloading"
-    path.write_text('{"1":{"failed":{"why":"after"}}}')
+    movies.change_state(coord, 1, failed={"why": "after"})
     assert movies.listing("url", "key", coord)[0]["why"] == "after"
     assert len(requests) == 3
     assert len(reads) == 2

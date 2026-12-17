@@ -1236,3 +1236,104 @@ def test_migrate_store_tolerates_post_commit_archive_error_and_retries_next_call
         assert (tmp_path / "service_lists.json.migrated").is_file()
     finally:
         db.close()
+
+
+def test_schema_v3_upgrades_to_v4_with_movies_state_and_cache_token(tmp_path: Path):
+    db_path = tmp_path / "state.db"
+    conn = sqlite3.connect(db_path)
+    conn.executescript(
+        """
+        CREATE TABLE schema_migrations (
+            store TEXT PRIMARY KEY NOT NULL,
+            source_path TEXT NOT NULL,
+            migrated_at TEXT NOT NULL,
+            row_count INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE store_revisions (
+            store TEXT PRIMARY KEY NOT NULL,
+            rev INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE cache_entries (
+            store TEXT NOT NULL,
+            key TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (store, key)
+        );
+        CREATE TABLE runs (
+            id TEXT PRIMARY KEY NOT NULL,
+            rev INTEGER NOT NULL DEFAULT 1,
+            started TEXT NOT NULL DEFAULT '',
+            ended TEXT,
+            outcome TEXT,
+            series TEXT NOT NULL DEFAULT '',
+            tvdb_id INTEGER,
+            sxxeyy TEXT NOT NULL DEFAULT '',
+            episode_id INTEGER,
+            instance TEXT NOT NULL DEFAULT '',
+            service TEXT NOT NULL DEFAULT '',
+            backend TEXT NOT NULL DEFAULT '',
+            kind TEXT NOT NULL DEFAULT '',
+            batch TEXT NOT NULL DEFAULT '',
+            child_id TEXT NOT NULL DEFAULT '',
+            job_id TEXT NOT NULL DEFAULT '',
+            has_unconfirmed_job INTEGER NOT NULL DEFAULT 0,
+            payload_json TEXT NOT NULL
+        );
+        PRAGMA user_version = 3;
+        """
+    )
+    conn.close()
+
+    db = StateDB(db_path)
+    try:
+        db.ensure_ready()
+        with db.read() as read_conn:
+            assert read_conn.execute("PRAGMA user_version").fetchone()[0] == state_db.SCHEMA_VERSION
+            tables = {row[0] for row in read_conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            assert "movies_state" in tables
+
+        tok0, data0 = db.read_movies_cached(None)
+        assert data0 == {}
+        with db.write() as wconn:
+            db.upsert_movies_in(wconn, {"603": {"imported": {"file": 1, "at": 2}}})
+        tok1, data1 = db.read_movies_cached((tok0, data0))
+        assert tok1 != tok0 and data1 == {"603": {"imported": {"file": 1, "at": 2}}}
+        tok2, data2 = db.read_movies_cached((tok1, data1))
+        assert tok2 == tok1 and data2 is data1
+
+        # Generation bump on close() + reopen invalidates CacheToken even when revision is unchanged.
+        db.close()
+        tok3, data3 = db.read_movies_cached((tok2, data2))
+        assert tok3.generation != tok2.generation and data3 == data1 and data3 is not data2
+
+        # Non-strict read skips corrupt/non-object rows; strict read raises StateDBError.
+        with db.write() as wconn:
+            wconn.execute(
+                "INSERT INTO movies_state(tmdb_id, payload_json, updated_at) VALUES (?, ?, ?)",
+                ("999", "{corrupt", "2026-11-10T00:00:00+00:00"),
+            )
+            wconn.execute(
+                "INSERT INTO movies_state(tmdb_id, payload_json, updated_at) VALUES (?, ?, ?)",
+                ("998", "[1,2]", "2026-11-10T00:00:00+00:00"),
+            )
+        assert db.get_all_movies(strict=False) == {"603": {"imported": {"file": 1, "at": 2}}}
+        with pytest.raises(StateDBError):
+            db.get_all_movies(strict=True)
+    finally:
+        db.close()
+
+    # migrate_movies_file fails closed on non-UTF-8 bytes, top-level non-object JSON, and non-object values.
+    for idx, raw_bytes in enumerate((b"\xff\xfe", b"[]", b'{"603": "not-an-object"}')):
+        case_dir = tmp_path / f"bad-case-{idx}"
+        case_dir.mkdir()
+        bad_src = case_dir / "movies.json"
+        bad_src.write_bytes(raw_bytes)
+        bad_db = StateDB(case_dir / "state.db")
+        try:
+            with pytest.raises(state_db.LegacyStoreFormatError):
+                bad_db.migrate_movies_file(bad_src)
+            assert bad_src.is_file()
+            assert not bad_db.is_migrated(state_db.MOVIES_STORE)
+        finally:
+            bad_db.close()

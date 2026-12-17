@@ -615,7 +615,7 @@ def test_the_last_search_is_kept_for_the_page_until_the_movies_ladder_changes(en
     assert listed["why"] == "Licence refused"  # what the state held already is kept
     assert listed["search"]["searched_at"] >= before
     assert [(m["service"], m["title"]) for m in listed["search"]["matches"]] == [("AA", "AA-603")]
-    assert "hunter2" not in movies.state_path(coord).read_text()
+    assert "hunter2" not in json.dumps(movies.read_state(coord))
     set_config(sync, movies={603: {"ladder": "4K first"}})  # what fitted then says nothing of this ladder
     assert movies.listing(URL, KEY, coord)[0]["search"] is None
 
@@ -1116,7 +1116,7 @@ def test_without_radarr_nothing_is_asked_and_the_movies_survive_a_save_of_the_pa
     sync, movies, _, fake, _ = env
     monkeypatch.setitem(sync.SETTINGS, "radarr_url", "")
     assert movies.sync_movies() == 0
-    assert len(responses.calls) == 0 and not (tmp_path / movies.STATE_FILE).exists()
+    assert len(responses.calls) == 0 and movies.read_state(sync.COORDINATOR) == {}
     assert fake.recorded("catalogue.search") == [] and sync.job_store().load() == ()
     set_config(sync, movies={603: {"service": "RTLP", "title": "https://rtl/matrix"}})
     config = sync.CONFIG_STORE.read_normalized()
@@ -1402,19 +1402,32 @@ def test_a_retry_that_cant_start_keeps_the_last_failure(env, monkeypatch):
 def test_a_state_file_that_cant_be_read_now_is_never_written_over(env, monkeypatch):
     sync, movies, _, _, _ = env
     coord = sync.COORDINATOR
-    movies.change_state(coord, 603, failed={"why": "Radarr's import failed", "at": 1})
-    path, real = movies.state_path(coord), Path.read_text
-    before = path.read_bytes()
+    # 1. Unreadable legacy movies.json aborts migration and leaves the file intact.
+    legacy = movies.state_path(coord).resolve(strict=False)
+    legacy.write_text(json.dumps({"603": {"failed": {"why": "Radarr's import failed", "at": 1}}}), encoding="utf-8")
+    before_bytes = legacy.read_bytes()
+    real_read_text = Path.read_text
 
     def unreadable(self, *args, **kwargs):
-        if self == path:
+        if self.resolve(strict=False) == legacy:
             raise PermissionError(13, "The share is gone for a moment")
-        return real(self, *args, **kwargs)
+        return real_read_text(self, *args, **kwargs)
 
     monkeypatch.setattr(Path, "read_text", unreadable)
-    with pytest.raises(PermissionError):
+    with pytest.raises(movies.state_db.StateDBError):
         movies.change_state(coord, 604, failed={"why": "Not found", "at": 1})
-    assert path.read_bytes() == before
+    assert legacy.read_bytes() == before_bytes
+    assert not coord.state_db().is_migrated(movies.state_db.MOVIES_STORE)
+
+    # 2. Once migrated, a corrupt SQLite row raises StateDBError on write without overwriting existing state.
+    monkeypatch.setattr(Path, "read_text", real_read_text)
+    movies.change_state(coord, 604, failed={"why": "Not found", "at": 2})
+    db = coord.state_db()
+    with db.write() as conn:
+        conn.execute("UPDATE movies_state SET payload_json = ? WHERE tmdb_id = ?", ("{corrupt", "603"))
+    with pytest.raises(movies.state_db.StateDBError):
+        movies.change_state(coord, 603, pending={"old": None, "at": 3})
+    assert movies.read_movie_state(coord, 604)["failed"]["why"] == "Not found"
 
 
 def join_downloads(sync) -> None:
@@ -2729,3 +2742,129 @@ def test_recheck_reprobes_when_worker_url_changes(env, monkeypatch):
     )
     assert ok and calls == ["AA", "AA"]
     assert second["service_signatures"]["AA"] != first["service_signatures"]["AA"]
+
+
+def test_movies_sqlite_migration_decoupled_from_jobs_lock_cache_token_and_freshness(env, tmp_path):
+    sync, movies, _, _, _ = env
+    coord = sync.COORDINATOR
+
+    # 1. Legacy movies.json migrates on first access and archives to movies.json.migrated.
+    legacy = movies.state_path(coord)
+    legacy.write_text(
+        json.dumps(
+            {
+                "603": {"failed": {"why": "old", "at": 1}, "search": {"searched_at": 100.0, "matches": []}},
+                "604": {"imported": {"file": 9, "at": 50}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert movies.read_movie_state(coord, 603)["failed"]["why"] == "old"
+    assert not legacy.exists()
+    assert (tmp_path / "movies.json.migrated").is_file()
+
+    # 2. coord._movies_cache reuses same snapshot when unchanged and invalidates on write.
+    snap1 = movies.read_state(coord)
+    snap2 = movies.read_state(coord)
+    assert snap1 is snap2
+    movies.change_state(coord, 604, imported={"file": 10, "at": 55})
+    snap3 = movies.read_state(coord)
+    assert snap3 is not snap1 and snap3["604"]["imported"]["file"] == 10
+
+    # 3. change_state and save_search_reports do NOT acquire coord.jobs_lock.
+    lock_held = threading.Event()
+    release_lock = threading.Event()
+
+    def hold_jobs_lock():
+        with coord.jobs_lock:
+            lock_held.set()
+            release_lock.wait(timeout=5.0)
+
+    holder = threading.Thread(target=hold_jobs_lock)
+    holder.start()
+    try:
+        assert lock_held.wait(timeout=5.0)
+        movies.change_state(coord, 603, pending={"old": 1, "at": 200})
+        movies.save_search_reports(
+            coord,
+            {"603": {"searched_at": 150.0, "matches": [{"service": "AA"}]}},
+            snapshot_at=150.0,
+        )
+    finally:
+        release_lock.set()
+        holder.join(timeout=5.0)
+    row603 = movies.read_movie_state(coord, 603)
+    assert row603["pending"] == {"old": 1, "at": 200}
+    assert row603["search"]["searched_at"] == 150.0
+
+    # 4. Concurrent change_state vs save_search_reports: stale search cannot overwrite newer interactive search,
+    #    and concurrent field changes on the same movie are preserved.
+    movies.save_search_report(coord, 603, {"searched_at": 300.0, "matches": [{"service": "BB"}]})
+    movies.save_search_reports(
+        coord,
+        {
+            "603": {"searched_at": 200.0, "matches": [{"service": "STALE"}]},
+            "605": {"searched_at": 200.0, "matches": [{"service": "CC"}]},
+        },
+        snapshot_at=200.0,
+    )
+    assert movies.read_movie_state(coord, 603)["search"]["matches"] == [{"service": "BB"}]
+    assert movies.read_movie_state(coord, 605)["search"]["matches"] == [{"service": "CC"}]
+
+    # Concurrent multi-threaded change_state + save_search_reports preserve all disjoint fields and movies.
+    errors: list[BaseException] = []
+
+    def do_change(idx: int) -> None:
+        try:
+            movies.change_state(coord, 700 + idx, failed={"why": f"err-{idx}", "at": idx})
+        except BaseException as exc:
+            errors.append(exc)
+
+    def do_search(idx: int) -> None:
+        try:
+            movies.save_search_reports(
+                coord,
+                {str(700 + idx): {"searched_at": 500.0 + idx, "matches": []}},
+                snapshot_at=500.0 + idx,
+            )
+        except BaseException as exc:
+            errors.append(exc)
+
+    workers = [threading.Thread(target=do_change, args=(i,)) for i in range(6)] + [
+        threading.Thread(target=do_search, args=(i,)) for i in range(6)
+    ]
+    for t in workers:
+        t.start()
+    for t in workers:
+        t.join(timeout=5.0)
+    assert not errors
+    for i in range(6):
+        entry = movies.read_movie_state(coord, 700 + i)
+        assert entry["failed"]["why"] == f"err-{i}"
+        assert entry["search"]["searched_at"] == 500.0 + i
+
+    # 5. Malformed legacy movies.json does not crash-loop startup migrate_all(), keeps non-strict reads empty,
+    #    and fails closed on strict reads and writes until repaired.
+    from downstream.web.coordinator import JobCoordinator
+
+    bad_dir = tmp_path / "bad-movies"
+    bad_dir.mkdir()
+    bad_file = bad_dir / "movies.json"
+    bad_file.write_text("{corrupt", encoding="utf-8")
+    bad_coord = JobCoordinator(data_dir=bad_dir)
+    try:
+        bad_coord.state_db().migrate_all()
+        assert movies.read_state(bad_coord) == {}
+        assert movies.read_movie_state(bad_coord, 603) == {}
+        with pytest.raises(movies.state_db.LegacyStoreFormatError):
+            movies.read_state(bad_coord, strict=True)
+        with pytest.raises(movies.state_db.LegacyStoreFormatError):
+            movies.change_state(bad_coord, 603, failed={"why": "x", "at": 1})
+        assert bad_file.is_file()
+        assert not bad_coord.state_db().is_migrated(movies.state_db.MOVIES_STORE)
+        # Repair and confirm clean migration.
+        bad_file.write_text(json.dumps({"603": {"imported": {"file": 1, "at": 2}}}), encoding="utf-8")
+        bad_coord.state_db().migrate_all()
+        assert movies.read_movie_state(bad_coord, 603)["imported"]["file"] == 1
+    finally:
+        bad_coord.state_db().close()

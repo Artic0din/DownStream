@@ -41,7 +41,7 @@ from downstream.web.files import FSYNC_UNSUPPORTED_ERRNOS, PRIVATE, fsync_direct
 
 log = logging.getLogger("downstream.web.state_db")
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 DEFAULT_BUSY_TIMEOUT_MS = 10_000
 WAL_AUTOCHECKPOINT_PAGES = 1000
 AVAILABILITY_STORE = "availability_cache"
@@ -50,6 +50,7 @@ SERVICE_LISTS_STORE = "service_lists"
 TMDB_NETWORKS_STORE = "tmdb_networks"
 TMDB_PROVIDERS_STORE = "tmdb_providers"
 TMDB_SUGGEST_STORE = "tmdb_suggest"
+MOVIES_STORE = "movies"
 _CACHE_KEY_CHUNK = 500
 _MAX_SQLITE_INT = (1 << 63) - 1
 _MIN_SQLITE_INT = -(1 << 63)
@@ -657,6 +658,16 @@ class StateDB:
                 )
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_runs_open ON runs(ended) WHERE ended IS NULL")
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_runs_job_id ON runs(job_id) WHERE job_id != ''")
+            if current_ver < 4:
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS movies_state (
+                        tmdb_id TEXT PRIMARY KEY NOT NULL,
+                        payload_json TEXT NOT NULL,
+                        updated_at TEXT NOT NULL
+                    )
+                    """
+                )
             if current_ver < SCHEMA_VERSION:
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.execute("COMMIT")
@@ -970,6 +981,152 @@ class StateDB:
             return int(cur.rowcount)
 
         return self.migrate_store(store, source_path, _load_rows, _insert_rows)
+
+    @staticmethod
+    def _decode_movie_payload(tmdb_id: str, raw: str, *, strict: bool = False) -> dict[str, Any] | None:
+        try:
+            parsed = json.loads(raw)
+        except (ValueError, RecursionError) as exc:
+            if strict:
+                raise StateDBError(f"Corrupt JSON payload in movies_state({tmdb_id!r}): {exc}") from exc
+            log.warning("Ignoring corrupt JSON payload in movies_state(%r)", tmdb_id)
+            return None
+        if not isinstance(parsed, dict):
+            if strict:
+                raise StateDBError(f"Expected JSON object in movies_state({tmdb_id!r}), got {type(parsed).__name__}")
+            log.warning("Ignoring non-object payload in movies_state(%r)", tmdb_id)
+            return None
+        return parsed
+
+    def get_movie_in(
+        self,
+        conn: sqlite3.Connection,
+        tmdb_id: int | str,
+        *,
+        strict: bool = False,
+    ) -> dict[str, Any] | None:
+        key = str(tmdb_id)
+        row = conn.execute("SELECT payload_json FROM movies_state WHERE tmdb_id = ?", (key,)).fetchone()
+        if row is None:
+            return None
+        return self._decode_movie_payload(key, row[0], strict=strict)
+
+    def get_movie(self, tmdb_id: int | str, *, strict: bool = False) -> dict[str, Any] | None:
+        with self.read() as conn:
+            return self.get_movie_in(conn, tmdb_id, strict=strict)
+
+    def get_movies_in(
+        self,
+        conn: sqlite3.Connection,
+        tmdb_ids: Sequence[int | str],
+        *,
+        strict: bool = False,
+    ) -> dict[str, dict[str, Any]]:
+        unique_keys = list(dict.fromkeys(str(k) for k in tmdb_ids))
+        out: dict[str, dict[str, Any]] = {}
+        for start in range(0, len(unique_keys), _CACHE_KEY_CHUNK):
+            chunk = unique_keys[start : start + _CACHE_KEY_CHUNK]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"SELECT tmdb_id, payload_json FROM movies_state WHERE tmdb_id IN ({placeholders})",
+                chunk,
+            ).fetchall()
+            for key, raw in rows:
+                decoded = self._decode_movie_payload(str(key), raw, strict=strict)
+                if decoded is not None:
+                    out[str(key)] = decoded
+        return out
+
+    def get_all_movies_in(self, conn: sqlite3.Connection, *, strict: bool = False) -> dict[str, dict[str, Any]]:
+        rows = conn.execute("SELECT tmdb_id, payload_json FROM movies_state").fetchall()
+        out: dict[str, dict[str, Any]] = {}
+        for key, raw in rows:
+            decoded = self._decode_movie_payload(str(key), raw, strict=strict)
+            if decoded is not None:
+                out[str(key)] = decoded
+        return out
+
+    def get_all_movies(self, *, strict: bool = False) -> dict[str, dict[str, Any]]:
+        with self.read() as conn:
+            return self.get_all_movies_in(conn, strict=strict)
+
+    def read_movies_cached(
+        self,
+        cached: tuple[CacheToken, dict[str, dict[str, Any]]] | None,
+    ) -> tuple[CacheToken, dict[str, dict[str, Any]]]:
+        """Validate ``cached`` against ``store_revisions['movies']`` and read all rows in one snapshot."""
+        with self.read() as conn:
+            token = self.cache_token(conn, MOVIES_STORE)
+            if cached is not None and cached[0] == token:
+                return cached
+            return token, self.get_all_movies_in(conn)
+
+    def upsert_movies_in(
+        self,
+        conn: sqlite3.Connection,
+        items: Mapping[str, Mapping[str, Any]],
+        *,
+        updated_at: str | None = None,
+    ) -> int:
+        if not items:
+            return 0
+        ts = updated_at or datetime.now(timezone.utc).isoformat()
+        rows = [(str(key), json.dumps(dict(value), separators=(",", ":")), ts) for key, value in items.items()]
+        conn.executemany(
+            """
+            INSERT INTO movies_state(tmdb_id, payload_json, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(tmdb_id) DO UPDATE SET
+                payload_json = excluded.payload_json,
+                updated_at = excluded.updated_at
+            """,
+            rows,
+        )
+        self.bump_revision(conn, MOVIES_STORE)
+        return len(rows)
+
+    def migrate_movies_file(self, source_path: Path) -> bool:
+        """One-time idempotent migration from ``movies.json`` into ``movies_state``.
+
+        Fails closed with ``LegacyStoreFormatError`` on corrupt/non-UTF-8/invalid-shape JSON so
+        durable movie replacement/pending-import records are never silently dropped.
+        """
+
+        def _load_rows(src: Path) -> list[tuple[str, str, str]]:
+            try:
+                raw_text = src.read_text(encoding="utf-8")
+            except FileNotFoundError:
+                raise
+            except UnicodeDecodeError as exc:
+                raise LegacyStoreFormatError(f"Non-UTF-8 bytes in {src}: {exc}") from exc
+            except OSError as exc:
+                raise StateDBError(f"Cannot read legacy {src}: {exc}") from exc
+            try:
+                parsed = json.loads(raw_text)
+            except (ValueError, RecursionError) as exc:
+                raise LegacyStoreFormatError(f"Invalid JSON in {src}: {exc}") from exc
+            if not isinstance(parsed, dict):
+                raise LegacyStoreFormatError(f"Expected JSON object in {src}, got {type(parsed).__name__}")
+            now_iso = datetime.now(timezone.utc).isoformat()
+            rows: list[tuple[str, str, str]] = []
+            for key, value in parsed.items():
+                if not isinstance(value, dict):
+                    raise LegacyStoreFormatError(
+                        f"Expected JSON object for movie {key!r} in {src}, got {type(value).__name__}"
+                    )
+                rows.append((str(key), json.dumps(value, separators=(",", ":")), now_iso))
+            return rows
+
+        def _insert_rows(conn: sqlite3.Connection, rows: Sequence[tuple[str, str, str]]) -> int:
+            if not rows:
+                return 0
+            cur = conn.executemany(
+                "INSERT INTO movies_state(tmdb_id, payload_json, updated_at) VALUES (?, ?, ?)",
+                rows,
+            )
+            return int(cur.rowcount)
+
+        return self.migrate_store(MOVIES_STORE, source_path, _load_rows, _insert_rows)
 
     def record_availability_membership_locked(
         self,
