@@ -43,17 +43,20 @@ class Shelf:
         self.lock = asyncio.Lock()
         self.current = None
 
-    def _publish(self, snapshot):
-        self.current = snapshot
-        self.artwork.publish(self.name, snapshot["data"]["art"] if snapshot else {})
+    async def _publish(self, snapshot):
+        async with self.artwork.publication_lock:
+            if snapshot and snapshot["source"] != self.source():
+                raise web.HTTPServiceUnavailable(text="Library connection changed. Reload the page.")
+            self.current = snapshot
+            self.artwork.publish(self.name, snapshot["data"]["art"] if snapshot else {})
 
     async def read(self, *, refresh=False):
         source = self.source()
         if not source:
-            self._publish(None)
+            await self._publish(None)
             return None
         if self.current and self.current["source"] != source:
-            self._publish(None)
+            await self._publish(None)
         if self.current and not refresh:
             return self.current["data"]
         async with self.lock:
@@ -62,27 +65,36 @@ class Shelf:
             if not self.current:
                 saved = await asyncio.to_thread(self.db.get_cache_entry, "catalogue.v1", self.name)
                 if saved and saved["source"] == source and self.source() == source:
-                    self._publish(saved)
+                    await self._publish(saved)
             if self.current and not refresh:
                 return self.current["data"]
             marker = self.marker() if self.marker else 0
             data = await asyncio.to_thread(self.fetch)
             if self.source() != source:
                 raise web.HTTPServiceUnavailable(text="Library connection changed. Reload the page.")
+            if data.pop("schedule_failed", False) and self.current:
+                overrides = self.current["data"].get("schedule", {})
+                data["schedule"] = overrides
+                for row in data["series"]:
+                    if str(row["tvdbId"]) in overrides:
+                        row["nextAiring"] = overrides[str(row["tvdbId"])]
             record = {"source": source, "data": data}
             if record != self.current:
                 await asyncio.to_thread(self.db.set_cache_entry, "catalogue.v1", self.name, record)
             if self.source() != source:
                 raise web.HTTPServiceUnavailable(text="Library connection changed. Reload the page.")
-            self._publish(record)
+            initial = self.current is None
+            await self._publish(record)
             self.published = marker
+            if initial and self.marker and self.marker() != marker:
+                self.wake.set()
             return data
 
     def import_marker(self):
         if not self.marker:
             return 0
         latest = self.marker()
-        if not self.current:
+        if not self.current and not self.lock.locked() and not self.source():
             return latest
         if latest != self.observed:
             self.wake.set()

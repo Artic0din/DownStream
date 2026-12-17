@@ -1870,8 +1870,10 @@ def _tv_catalogue(coord):
         config = _read_config_readonly(coord)
         try:
             scheduled = broadcast_next(config, datetime.now(timezone.utc), coord)
+            schedule = {"schedule": {str(k): v for k, v in scheduled.items()}}
         except sonarr.SONARR_ERRORS:
             scheduled = {}
+            schedule = {"schedule_failed": True}
         series = [{**s, "nextAiring": scheduled[s["tvdbId"]]} if s["tvdbId"] in scheduled else s for s in series]
         others, only_there = sonarrs_of_series({s["tvdbId"] for s in series})
         if only_there:
@@ -1881,7 +1883,7 @@ def _tv_catalogue(coord):
             {**row, **{field: artwork.local_url(row.get(field), art) for field in ("poster", "fanart", "clearlogo")}}
             for row in series
         ]
-        return {"series": rows, "others": others, "instances": instances_of_series(), "art": art}
+        return {"series": rows, "others": others, "instances": instances_of_series(), "art": art, **schedule}
 
 
 def _movie_catalogue(coord):
@@ -3558,7 +3560,10 @@ async def movie_list(request):
         shelves = getattr(request, "app", {}).get(catalogue.SHELVES)
         snapshot = await shelves["movies"].read() if shelves else None
         if shelves:
-            ended = shelves["movies"].published
+            shelf = shelves["movies"]
+            if not snapshot or shelf.current["source"] != catalogue.fingerprint((url, key)):
+                raise web.HTTPServiceUnavailable(text="Library connection changed. Reload the page.")
+            ended = shelf.published
         found = await asyncio.to_thread(
             movies.listing, url, key, coord, library=snapshot["movies"] if snapshot else None
         )

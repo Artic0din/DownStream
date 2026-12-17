@@ -61,6 +61,7 @@ async def download(session, url):
 class Artwork:
     def __init__(self, root: Path):
         self.root = root
+        self.publication_lock = asyncio.Lock()
         self.pending = OrderedDict()
         self.ready = asyncio.Event()
         self.waiters = {}
@@ -111,9 +112,10 @@ class Artwork:
 
     async def prune(self):
         for key in list(self.files):
-            if not any(key in entries for entries in self.sources.values()):
-                await asyncio.to_thread((self.root / key).unlink, missing_ok=True)
-                self.size -= self.files.pop(key, 0)
+            async with self.publication_lock:
+                if not any(key in entries for entries in self.sources.values()):
+                    await asyncio.to_thread((self.root / key).unlink, missing_ok=True)
+                    self.size -= self.files.pop(key, 0)
 
     async def serve(self, key):
         if not re.fullmatch("[0-9a-f]{64}", key) or not any(key in entries for entries in self.sources.values()):
