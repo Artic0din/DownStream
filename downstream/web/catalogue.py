@@ -1,0 +1,99 @@
+"""Connection-scoped snapshots for browsing. Mutations still use the live clients."""
+
+import asyncio
+import hashlib
+import json
+import logging
+from collections.abc import Callable
+
+from aiohttp import web
+
+from .artwork import Artwork
+from .state_db import StateDB
+
+LOG = logging.getLogger(__name__)
+STARTUP_DELAY = 5
+SYNC_SECONDS = 60
+
+
+def fingerprint(connections) -> str:
+    return hashlib.sha256(json.dumps(connections, sort_keys=True).encode()).hexdigest()
+
+
+class Shelf:
+    def __init__(
+        self,
+        db: StateDB,
+        name: str,
+        source: Callable[[], str],
+        fetch: Callable[[], dict],
+        artwork: Artwork,
+        marker: Callable[[], int] | None = None,
+    ):
+        self.db = db
+        self.name = name
+        self.source = source
+        self.fetch = fetch
+        self.artwork = artwork
+        self.marker = marker
+        self.published = marker() if marker else 0
+        self.loop = asyncio.get_running_loop()
+        self.lock = asyncio.Lock()
+        self.current = None
+
+    def _publish(self, snapshot):
+        self.current = snapshot
+        self.artwork.publish(self.name, snapshot["data"]["art"] if snapshot else {})
+
+    async def read(self, *, refresh=False):
+        source = self.source()
+        if not source:
+            self._publish(None)
+            return None
+        if self.current and self.current["source"] != source:
+            self._publish(None)
+        if self.current and not refresh:
+            return self.current["data"]
+        async with self.lock:
+            if self.source() != source:
+                raise web.HTTPServiceUnavailable(text="Library connection changed. Reload the page.")
+            if not self.current:
+                saved = await asyncio.to_thread(self.db.get_cache_entry, "catalogue.v1", self.name)
+                if saved and saved["source"] == source and self.source() == source:
+                    self._publish(saved)
+            if self.current and not refresh:
+                return self.current["data"]
+            marker = self.marker() if self.marker else 0
+            data = await asyncio.to_thread(self.fetch)
+            if self.source() != source:
+                raise web.HTTPServiceUnavailable(text="Library connection changed. Reload the page.")
+            record = {"source": source, "data": data}
+            if record != self.current:
+                await asyncio.to_thread(self.db.set_cache_entry, "catalogue.v1", self.name, record)
+            if self.source() != source:
+                raise web.HTTPServiceUnavailable(text="Library connection changed. Reload the page.")
+            self._publish(record)
+            self.published = marker
+            return data
+
+    async def sync(self):
+        deadline = self.loop.time() + STARTUP_DELAY
+        observed = self.published
+        while True:
+            remaining = deadline - self.loop.time()
+            if remaining > 0 and (not self.marker or self.marker() == observed):
+                await asyncio.sleep(min(0.25, remaining) if self.marker else remaining)
+                continue
+            observed = self.marker() if self.marker else 0
+            try:
+                await self.read(refresh=True)
+                if self.name == "tv" and len(self.artwork.sources) == 2:
+                    await self.artwork.prune()
+            except Exception as exc:
+                LOG.warning(
+                    "Could not sync %s catalogue (%s), keeping previous snapshot", self.name, type(exc).__name__
+                )
+            deadline = self.loop.time() + SYNC_SECONDS
+
+
+SHELVES = web.AppKey("catalogue", dict)
