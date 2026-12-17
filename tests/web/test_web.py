@@ -12614,6 +12614,46 @@ def test_a_scheduled_upgrades_check_and_a_clicked_one_together_start_one_scan(tm
     assert scans == [("", set())]  # the click's; the scheduled check found it running
 
 
+def test_upgrades_never_says_a_check_ended_without_what_it_found(tmp_path, monkeypatch):
+    # Upgrades stops reading once a check is said to be over: one that ends while the list is read must not come back
+    # as over with the list from before it, or the page stays on Not Checked Yet
+    monkeypatch.setenv("DOWNSTREAM_DATA", str(tmp_path))
+    import downstream.web.sync
+    import downstream.web.web
+
+    importlib.reload(downstream.web.sync)
+    web = importlib.reload(downstream.web.web)
+    done = "2026-12-17T00:00:00+00:00"
+    web.upgrade_scan.update(running=True, stop=False)
+    web.upgrade_errors[""] = 0
+    read = web.read_json
+    listed = lambda: json.loads(asyncio.run(web.upgrades(SimpleNamespace(query={}))).text)
+
+    def check_ends_as_its_file_is_read(path, *args, **kwargs):
+        before = read(path, *args, **kwargs)
+        if path == web.upgrades_file("") and web.upgrade_scan["running"]:  # as scan_upgrades_in: written, then over
+            web.write_atomic(path, json.dumps({"checked": done, "items": []}))
+            web.upgrade_errors[""] = 1
+            web.upgrade_scan.update(running=False)
+        return before
+
+    monkeypatch.setattr(web, "read_json", check_ends_as_its_file_is_read)
+    answer = listed()
+    assert answer["scan"]["running"] or (answer["checked"], answer["errors"]) == (done, 1)
+    again = listed()  # read again: over, with what it found
+    assert (again["scan"]["running"], again["checked"], again["errors"]) == (False, done, 1)
+
+    find = {"tvdbId": 1, "sxxeyy": "S01E01", "episodeId": 1, "episodeFileId": 7}
+    web.write_atomic(web.upgrades_file(""), json.dumps({"checked": done, "items": [find]}))
+
+    def check_starts_meanwhile(finds, **_):  # Sonarr asked for the files: the last wait before the reply
+        web.upgrade_scan.update(running=True)
+        return {f["episodeId"]: f["episodeFileId"] for f in finds}
+
+    monkeypatch.setattr(web, "files_now", check_starts_meanwhile)
+    assert listed()["scan"]["running"]  # one started while the list was read: the page keeps reading
+
+
 def test_an_upgrade_find_is_left_out_once_sonarr_has_another_file_for_its_episode(tmp_path, monkeypatch):
     # #524: a find was for the file it was checked against. A file Sonarr imported by itself since makes it moot, and
     # Replace would download over that new file

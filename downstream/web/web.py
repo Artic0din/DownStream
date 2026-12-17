@@ -16003,6 +16003,8 @@ async def upgrades(request):
     """Activity, Upgrades: the last check's finds, and the check going on; another Sonarr's with ?sonarr=."""
     inst = sonarr_named(request.query.get("sonarr", ""))
     name = (inst or {}).get("name", "")
+    # the check as it stands before its file is read: a check said over has written what it found (scan_upgrades_in)
+    scan, errors = dict(upgrade_scan), upgrade_errors.get(name, 0)
     last = await asyncio.to_thread(read_json, upgrades_file(name), {})
     cards = await asyncio.to_thread(run_cards)
     # replaced since the check that found it (its own date when a service failed, else its series' on its own, else the
@@ -16055,16 +16057,18 @@ async def upgrades(request):
                 "scanned": tvdb in (last.get("scanned") or []) or str(tvdb) in (last.get("series_checked") or {}),
             }
         )
+    if upgrade_scan["running"]:  # and one started since is said, else the page would stop reading
+        scan = dict(upgrade_scan)
     return web.json_response(
         {
             "scan": {
-                **{k: v for k, v in upgrade_scan.items() if k != "stop"},
-                "stopping": upgrade_scan["running"] and upgrade_scan["stop"],
+                **{k: v for k, v in scan.items() if k != "stop"},
+                "stopping": scan["running"] and scan["stop"],
             },
             "checked": last.get("checked"),
             "items": items,
             "stopped": bool(last.get("stopped")),
-            "errors": upgrade_errors.get(name, 0),
+            "errors": errors,
             "seriesChecked": last.get("series_checked") or {},
         }
     )
