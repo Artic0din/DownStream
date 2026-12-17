@@ -138,12 +138,16 @@ def test_saving_a_unit_keeps_every_other_key_and_sends_no_secret(downstream, tmp
 
     # 2. Save a Series unit.
     screen.goto(f"{server.url}/#/series/900001/setup")
-    title_field = screen.get_by_label("Series", exact=True)
+    panel = screen.get_by_role("dialog", name="Episode matching")
+    expect(panel).to_be_visible()
+    panel.get_by_role("button", name="Match manually", exact=True).click()
+    title_field = panel.get_by_label("Title or URL", exact=True)
     expect(title_field).to_be_visible()
     title_field.fill(PASTED_TITLE)
-    screen.get_by_role("button", name="Check").click()
-    expect(screen.locator("main").get_by_text(re.compile(r"\d+ episodes"))).to_be_visible()
-    screen.get_by_role("button", name="Save").click()
+    panel.get_by_role("button", name="Check match", exact=True).click()
+    expect(panel.get_by_text(re.compile(r"\d+ episodes found"))).to_be_visible()
+    panel.get_by_role("button", name="Review changes", exact=True).click()
+    panel.get_by_role("button", name="Save match", exact=True).click()
     wait_until(lambda: server.config()["series"][900001]["title"] == PASTED_TITLE)
 
     kept[("settings", "sonarr_downloads")], kept[("series", 900001, "title")] = (
@@ -215,7 +219,7 @@ def test_one_live_stream_feeds_every_listener_and_the_badge_until_sign_out(downs
     assert screen.evaluate("streams[0].closed") is None
     assert screen.request.post(f"{server.url}/api/logout", headers=HEADERS).ok
     screen.evaluate("location.hash = '#/series'")
-    expect(screen.get_by_role("heading", name="DownStream")).to_be_visible()  # sign-in
+    expect(screen.get_by_role("heading", name=re.compile(r"^(Sign in|Session expired)$"))).to_be_visible()
     assert screen.evaluate("streams.length === 1 && streams[0].closed") is True
 
 
@@ -232,7 +236,7 @@ def test_a_stream_refused_once_the_session_ended_goes_to_sign_in(downstream, tmp
     assert screen.request.post(f"{server.url}/api/logout", headers=HEADERS).ok
     wait_until(lambda: screen.evaluate("streams[0]?.readyState === EventSource.CLOSED"))
     screen.clock.fast_forward(5_000)  # the wait before the stream is tried again
-    expect(screen.get_by_role("heading", name="DownStream")).to_be_visible()  # sign-in, with nothing pressed
+    expect(screen.get_by_role("heading", name=re.compile(r"^(Sign in|Session expired)$"))).to_be_visible()
 
 
 def test_session_boundary_clears_held_refresh_downloads_and_setup_drafts(downstream, tmp_path, page: Page):
@@ -307,11 +311,14 @@ def test_session_boundary_clears_held_refresh_downloads_and_setup_drafts(downstr
 
     # 1. Same-session reload on Series restores filter and view state.
     page.goto(f"{server.url}/#/series")
-    page.get_by_label("Show").select_option("miss")
-    page.get_by_role("button", name="List").click()
+    page.get_by_role("button", name="Sort & filter").click()
+    sf = page.get_by_role("dialog", name="Sort and filter")
+    sf.get_by_role("combobox", name=re.compile(r"^Status\b")).select_option("miss")
+    sf.get_by_role("button", name=re.compile(r"^Show \d+")).click()
+    page.get_by_role("button", name="List view").click()
     page.reload()
-    expect(page.get_by_label("Show")).to_have_value("miss")
-    expect(page.get_by_role("button", name="List")).to_have_attribute("aria-pressed", "true")
+    expect(page.get_by_role("button", name="Sort & filter (1)")).to_be_visible()
+    expect(page.get_by_role("button", name="List view")).to_have_attribute("aria-pressed", "true")
 
     # 2. Series Setup stores sign-in return draft in memory (never sessionStorage).
     # Hold /api/downloader/authentication/* so Services does not auto-complete sign-in and redirect back before we inspect the draft.
@@ -319,19 +326,21 @@ def test_session_boundary_clears_held_refresh_downloads_and_setup_drafts(downstr
     page.route(re.compile(r"/api/downloader/authentication/"), lambda route: held_auth_start.append(route))
     phase["stage"] = "needs_signin"
     page.goto(f"{server.url}/#/series/900002")
-    page.get_by_role("button", name="Choose Service").click()
-    page.get_by_role("dialog").get_by_role("button", name="Apple TV+").click()
-    sign_in_link = page.get_by_role("link", name="Sign In to Apple TV+")
-    expect(sign_in_link).to_be_visible()
-    sign_in_link.click()
+    page.get_by_role("button", name="Set up service", exact=True).click()
+    panel = page.get_by_role("dialog", name="Episode matching")
+    panel.get_by_label("Service", exact=True).select_option("ATVP")
+    sign_in_btn = panel.get_by_role("button", name="Sign in", exact=True)
+    expect(sign_in_btn).to_be_visible()
+    sign_in_btn.click()
     expect(page.get_by_role("heading", name="Services", exact=True)).to_be_visible()
     setup_storage_keys = page.evaluate("() => Object.keys(sessionStorage).filter(k => k.startsWith('ds:setup:'))")
     assert setup_storage_keys == []
     # Same-session return to Setup restores the in-memory draft (Apple TV+ stays selected),
     # then navigate to Services again so an active draft remains in memory across sign-out.
     page.goto(f"{server.url}/#/series/900002/setup")
-    expect(page.get_by_role("button", name="Service Apple TV+")).to_be_visible()
-    page.get_by_role("link", name="Sign In to Apple TV+").click()
+    panel = page.get_by_role("dialog", name="Episode matching")
+    expect(panel.get_by_label("Service", exact=True)).to_have_value("ATVP")
+    panel.get_by_role("button", name="Sign in", exact=True).click()
     expect(page.get_by_role("heading", name="Services", exact=True)).to_be_visible()
     while held_auth_start:
         try:
@@ -345,15 +354,18 @@ def test_session_boundary_clears_held_refresh_downloads_and_setup_drafts(downstr
     expect(on_screen(page, "OLD-1234")).to_be_visible()
     expect(on_screen(page, "Harbor Lights").first).to_be_visible()
 
-    # 4. Mount Series (so its unmount writes ds:series:state), hold its refresh, and sign out via Settings.
+    # 4. Mount Series (so its unmount writes ds:series:state), hold its refresh, and sign out via Settings -> Account.
     phase["stage"] = "hold_state"
     page.goto(f"{server.url}/#/series")
-    expect(page.get_by_label("Show")).to_have_value("miss")
+    expect(page.get_by_role("button", name="Sort & filter (1)")).to_be_visible()
     _until_route(page, lambda: len(held_state) >= 1)
     stale_answer = held_state[0].fetch().json()
-    page.goto(f"{server.url}/#/settings")
+    page.goto(f"{server.url}/#/settings/account")
     expect(page.get_by_role("button", name="Sign Out", exact=True)).to_be_visible()
     page.get_by_role("button", name="Sign Out", exact=True).click()
+    page.get_by_role("alertdialog", name="Sign out of this browser?").get_by_role(
+        "button", name="Sign out", exact=True
+    ).click()
     expect(page.get_by_label("Password")).to_be_visible()
 
     # Critical ordering: ds:* sessionStorage keys must be empty AFTER sign-out.
@@ -370,12 +382,12 @@ def test_session_boundary_clears_held_refresh_downloads_and_setup_drafts(downstr
     # 5. Sign in to Session 2 with Downloads reads delayed: zero previous-session rows, approvals, or drafts.
     phase["stage"] = "session2_delayed"
     page.get_by_label("Password").fill(PASSWORD)
-    page.get_by_role("button", name="Sign In").click()
+    page.get_by_role("button", name="Sign in", exact=True).click()
     expect(page.get_by_role("navigation").first).to_be_visible()
     page.evaluate("location.hash = '#/series'")
-    expect(page.get_by_role("heading", name="Series", exact=True)).to_be_visible()
-    expect(page.get_by_label("Show")).to_have_value("")
-    expect(page.get_by_role("button", name="List")).to_have_attribute("aria-pressed", "false")
+    expect(page.get_by_role("heading", name="Library", exact=True)).to_be_visible()
+    expect(page.get_by_role("button", name="Sort & filter", exact=True)).to_be_visible()
+    expect(page.get_by_role("button", name="List view")).to_have_attribute("aria-pressed", "false")
 
     page.evaluate("location.hash = '#/downloads'")
     expect(page.get_by_role("heading", name="Downloads", exact=True)).to_be_visible()
@@ -384,9 +396,11 @@ def test_session_boundary_clears_held_refresh_downloads_and_setup_drafts(downstr
     expect(page.locator("main .hrow")).to_have_count(0)
     expect(page.locator("main .ask")).to_have_count(0)
 
-    page.evaluate("location.hash = '#/series/900002'")
-    expect(page.get_by_role("button", name="Choose Service")).to_be_visible()
-    expect(page.get_by_role("link", name="Sign In to Apple TV+")).to_have_count(0)
+    page.evaluate("location.hash = '#/series/900002/setup'")
+    panel = page.get_by_role("dialog", name="Episode matching")
+    expect(panel).to_be_visible()
+    expect(panel.get_by_label("Service", exact=True)).to_have_value("")
+    expect(panel.get_by_role("button", name="Sign in", exact=True)).to_have_count(0)
 
     for route in held_session2:
         try:
@@ -467,8 +481,11 @@ def test_proxy_user_change_on_visibility_resume_resets_session_state(downstream,
     expect(on_screen(page, "ALICE-99")).to_be_visible()
 
     page.goto(f"{server.url}/#/series")
-    page.get_by_label("Show").select_option("miss")
-    expect(page.get_by_label("Show")).to_have_value("miss")
+    page.get_by_role("button", name="Sort & filter").click()
+    sf = page.get_by_role("dialog", name="Sort and filter")
+    sf.get_by_role("combobox", name=re.compile(r"^Status\b")).select_option("miss")
+    sf.get_by_role("button", name=re.compile(r"^Show \d+")).click()
+    expect(page.get_by_role("button", name="Sort & filter (1)")).to_be_visible()
 
     # Switch proxy_user to bob and resume the hidden tab.
     state["user"] = "bob"
@@ -482,7 +499,7 @@ def test_proxy_user_change_on_visibility_resume_resets_session_state(downstream,
     }"""
     )
 
-    expect(page.get_by_label("Show")).to_have_value("")
+    expect(page.get_by_role("button", name="Sort & filter", exact=True)).to_be_visible()
     wait_until(lambda: "bob" in (page.evaluate("() => sessionStorage.getItem('ds:session:id') || ''")))
 
     # Re-entering Downloads with Bob's reads delayed must show zero Alice history or approvals.

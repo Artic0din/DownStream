@@ -495,9 +495,11 @@ export function NavigationProvider({ scrollRef, children }: NavigationProviderPr
   }, []);
 
   // Listen for vite:preloadError and surface inside the Bell Activity view without losing form drafts.
+  // Do NOT call event.preventDefault(): Vite 8's __vitePreload swallows the rejection and resolves
+  // import() to undefined when defaultPrevented is true, which bypasses lazyScreen's catch handler
+  // and crashes React.lazy with error #306.
   useEffect(() => {
-    const onPreloadError = (event: Event) => {
-      event.preventDefault();
+    const onPreloadError = () => {
       setPreloadUpdateMessage(DEFAULT_STALE_UPDATE_MESSAGE);
       setUpdateBannerCollapsed(false);
       say(`Update available. ${DEFAULT_STALE_UPDATE_MESSAGE}`);

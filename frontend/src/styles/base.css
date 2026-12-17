@@ -7,8 +7,8 @@
   --surface-2: light-dark(oklch(0.955 0.003 270), oklch(0.26 0.005 270));
   --elevated: light-dark(oklch(0.99 0.001 270), oklch(0.235 0.005 270));
   --label: light-dark(oklch(0.2 0.006 270), oklch(0.97 0.002 270));
-  --label-2: light-dark(oklch(0.45 0.008 270), oklch(0.74 0.006 270));
-  --label-3: light-dark(oklch(0.62 0.006 270), oklch(0.54 0.006 270));
+  --label-2: light-dark(oklch(0.37 0.008 270), oklch(0.74 0.006 270));
+  --label-3: light-dark(oklch(0.54 0.006 270), oklch(0.65 0.006 270));
   --sep: light-dark(oklch(0 0 0 / 0.1), oklch(1 0 0 / 0.11));
   --field-edge: light-dark(oklch(0.6 0.006 270), oklch(0.57 0.006 270));
 
@@ -22,7 +22,7 @@
   --scrim: oklch(0 0 0 / 0.4);
 
   --ok: light-dark(oklch(0.5 0.13 150), oklch(0.78 0.15 152));
-  --warn: light-dark(oklch(0.53 0.12 62), oklch(0.83 0.13 78));
+  --warn: light-dark(oklch(0.48 0.12 62), oklch(0.83 0.13 78));
   --bad: light-dark(oklch(0.52 0.19 27), oklch(0.765 0.15 25));
   --ok-fill: oklch(0.64 0.15 150);
   --warn-fill: oklch(0.84 0.15 80);
@@ -85,6 +85,10 @@ body { background: var(--bg); }
   gap: 2px; padding: 4px 6px calc(4px + env(safe-area-inset-bottom, 0px)); background: var(--elevated); border-top: 1px solid var(--sep); }
 .tabbar a { position: relative; min-height: 54px; padding: 6px 4px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px;
   border-radius: 12px; color: var(--label-2); font: 500 11px/1.1 var(--font); text-align: center; }
+@container app (width < 360px) {
+  .tabbar { gap: 0; padding-inline: 2px; }
+  .tabbar a { padding-inline: 2px; font-size: 10px; }
+}
 .tabbar .ic { width: 22px; height: 22px; }
 .tabbar a[aria-current="page"] { color: var(--label); background: var(--control-2); font-weight: 600; }
 .tabbar .dot { position: absolute; top: 4px; right: calc(50% - 20px); }
@@ -318,9 +322,15 @@ dialog[open]::backdrop { background: var(--scrim); }
 }
 @container app (min-width: 1500px) { .app > * { --pad: 64px; } }
 
-.side, .tabbar, .top-utils, .floating-progress { view-transition-name: nav; }
-::view-transition-group(nav), ::view-transition-new(nav) { animation: none; }
-::view-transition-old(nav) { display: none; }
+.side, .tabbar { view-transition-name: nav; }
+.top-utils { view-transition-name: top-utils; }
+.floating-progress { view-transition-name: floating-progress; }
+::view-transition-group(nav), ::view-transition-new(nav),
+::view-transition-group(top-utils), ::view-transition-new(top-utils),
+::view-transition-group(floating-progress), ::view-transition-new(floating-progress) { animation: none; }
+::view-transition-old(nav),
+::view-transition-old(top-utils),
+::view-transition-old(floating-progress) { display: none; }
 ::view-transition-old(root) { animation: var(--fade) fade-out; }
 ::view-transition-new(root) { animation: var(--fade) fade-in; }
 @keyframes fade-out { from { opacity: 1; } to { opacity: 0.45; } }
@@ -487,7 +497,7 @@ dialog.bell-panel { width: min(432px, 96vw); max-width: none; max-height: min(68
 .bell-copy { min-width: 0; display: grid; gap: 2px; }
 .bell-copy .t { font: 600 var(--t-sub)/1.3 var(--font); }
 .bell-copy .s { font-size: var(--t-foot); color: var(--label-2); }
-.bell-time { font-size: var(--t-cap); color: var(--label-3); margin-top: 2px; }
+.bell-time { font-size: var(--t-cap); color: var(--label-2); margin-top: 2px; }
 .bell-empty { display: grid; justify-items: center; gap: var(--s3); padding: 48px 20px; text-align: center; }
 .bell-sync-footer { display: flex; align-items: center; gap: 10px; width: 100%; padding: 12px 16px; border-top: 0.5px solid var(--sep);
   background: var(--surface); color: var(--label); font: 500 var(--t-foot)/1.2 var(--font); text-align: start; }
@@ -543,7 +553,7 @@ dialog.cmd-palette { width: min(440px, 94vw); max-width: none; max-height: min(4
 .cmd-item .ic { width: 18px; height: 18px; color: var(--label-2); }
 .cmd-item.active { background: var(--control-2); }
 .cmd-label { flex: 1; min-width: 0; }
-.cmd-hint { font-size: var(--t-cap); color: var(--label-3); }
+.cmd-hint { font-size: var(--t-cap); color: var(--label-2); }
 .cmd-empty { padding: 24px 16px; text-align: center; }
 
 /* Floating Download Progress & Connection Banner */

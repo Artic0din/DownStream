@@ -38,16 +38,19 @@ def assert_no_key_lost(server, kept: dict) -> None:
 def test_saving_a_series_loses_no_key(downstream, tmp_path, page: Page):
     server, kept = rich_install(downstream, tmp_path, page)
     changed = ("series", 900001, "title")
-    expect(page.get_by_role("heading", name="Managed", exact=True)).to_be_visible()  # the new UI's Series screen first
+    expect(page.get_by_role("heading", name="Home", exact=True)).to_be_visible()
+    page.get_by_role("navigation", name="DownStream").get_by_role("link", name=re.compile(r"^Library\b")).click()
+    expect(page.get_by_role("heading", name="Library", exact=True)).to_be_visible()
     page.get_by_role("link", name=re.compile("Harbor Lights")).click()
-    page.get_by_role(
-        "link", name=re.compile(r"^Service\b")
-    ).click()  # set up again; the poster just clicked names its service too
-    expect(page.get_by_label("Series", exact=True)).to_have_value(kept.pop(changed))
-    page.get_by_label("Series", exact=True).fill(PASTED_TITLE)
-    page.get_by_role("button", name="Check").click()
-    expect(page.locator("main").get_by_text(re.compile(r"\d+ episodes"))).to_be_visible()  # what the probe found
-    page.get_by_role("button", name="Save").click()
+    page.get_by_role("button", name="Series setup", exact=True).click()
+    panel = page.get_by_role("dialog", name="Episode matching")
+    panel.get_by_role("button", name="Match manually", exact=True).click()
+    expect(panel.get_by_label("Title or URL", exact=True)).to_have_value(kept.pop(changed))
+    panel.get_by_label("Title or URL", exact=True).fill(PASTED_TITLE)
+    panel.get_by_role("button", name="Check match", exact=True).click()
+    expect(panel.get_by_text(re.compile(r"\d+ episodes found"))).to_be_visible()
+    panel.get_by_role("button", name="Review changes", exact=True).click()
+    panel.get_by_role("button", name="Save match", exact=True).click()
     wait_until(lambda: leaves(server.config())[changed] == PASTED_TITLE)
     assert_no_key_lost(server, kept)
 
@@ -78,20 +81,17 @@ def test_signed_in_first_load_loads_required_and_defers_lazy_assets(downstream, 
             else None
         ),
     )
-    # desktop sidebar renders .brand .wordmark via CSS mask; wait for it and the first screen so the file set never races
-    with page.expect_response("**/wordmark.svg"):
-        page.goto(server.url, wait_until="load")
+    page.goto(server.url, wait_until="load")
     expect(page.get_by_role("navigation").get_by_role("link", name=re.compile(r"^Downloads\b"))).to_be_visible()
-    expect(page.get_by_role("heading", name="Managed", exact=True)).to_be_visible()
+    expect(page.get_by_role("heading", name="Home", exact=True)).to_be_visible()
     failed = {path: r.status for path, r in list(sizes.items()) if not r.ok}
     assert not failed, f"not loaded: {failed}"
     decoded = {path: len(r.body()) for path, r in list(sizes.items())}
     compressed = {path: len(gzip.compress(r.body())) for path, r in list(sizes.items())}
-    assert "/wordmark.svg" in decoded, f"wordmark missing from first load: {decoded}"
     assert vite_asset("app.js") in decoded, f"entry script missing from first load: {decoded}"
     assert vite_asset("app.css") in decoded, f"entry stylesheet missing from first load: {decoded}"
-    assert vite_asset("series.js") in decoded, f"first screen chunk missing from first load: {decoded}"
-    for deferred in ("downloads.js", "services.js", "settings.js", "quality.js", "downloader.js"):
+    assert vite_asset("home.js") in decoded, f"first screen chunk missing from first load: {decoded}"
+    for deferred in ("series.js", "downloads.js", "services.js", "settings.js", "quality.js", "downloader.js"):
         asset = vite_asset(deferred)
         assert asset not in decoded, f"deferred asset {deferred} ({asset}) loaded on initial signed-in visit"
     print(f"First-load assets (informational): {sum(decoded.values())} B decoded, {sum(compressed.values())} B gzip")

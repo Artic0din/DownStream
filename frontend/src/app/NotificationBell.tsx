@@ -397,7 +397,7 @@ export function NotificationBell() {
     const key = item.id || `${item.at}-${String(idx)}`;
 
     return (
-      <div className={`bell-row${unread ? ' unread' : ''}`} key={key}>
+      <div className={`bell-row${unread ? ' unread' : ''}`} role="listitem" key={key}>
         <span className="bell-dot" aria-hidden="true" data-unread={unread ? 'true' : 'false'} />
         <div className="bell-ico">
           {item.service ? (

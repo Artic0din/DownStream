@@ -99,15 +99,16 @@ def test_strict_csp_allows_ui_sse_terminal_ws_pwa_and_blocks_injections(downstre
     server.log_in(page)
 
     with page.expect_response(re.compile(r"/api/runs/live$")):
-        page.goto(f"{server.url}/#/series")
-    expect(page.get_by_role("heading", name="Series", exact=True)).to_be_visible()
-    expect(page.locator(".feature progress.bar")).to_be_visible()
-    expect(page.locator(".poster progress.line")).to_be_visible()
+        page.goto(f"{server.url}/#/")
+    expect(page.get_by_role("heading", name="Home", exact=True)).to_be_visible()
+    expect(page.get_by_text("Downloading · 42%")).to_be_visible()
+    page.goto(f"{server.url}/#/series")
+    expect(page.get_by_role("heading", name="Library", exact=True)).to_be_visible()
     page.wait_for_function("() => navigator.serviceWorker.getRegistrations().then(r => r.length > 0)")
 
     page.goto(f"{server.url}/#/series/900001")
     expect(page.get_by_role("heading", name="Harbor Lights", exact=True)).to_be_visible()
-    expect(page.locator('[data-ep="1003"] svg.ring')).to_be_visible()
+    expect(page.get_by_role("img", name="Downloading 42%")).to_be_visible()
 
     page.goto(f"{server.url}/#/downloads")
     expect(page.get_by_role("progressbar", name="Harbor Lights S01E03")).to_be_visible()
@@ -120,11 +121,17 @@ def test_strict_csp_allows_ui_sse_terminal_ws_pwa_and_blocks_injections(downstre
         ("downloads/stats", "Stats"),
         ("settings/quality", "Quality"),
         ("services", "Services"),
-        ("inbox", "Inbox"),
         ("settings", "Settings"),
     ):
         page.goto(f"{server.url}/#/{route}")
         expect(page.get_by_role("heading", name=heading, exact=True)).to_be_visible()
+
+    # Legacy #/inbox opens the Notification Bell overlay over Home.
+    page.goto(f"{server.url}/#/inbox")
+    bell = page.get_by_role("dialog", name="Notifications")
+    expect(bell).to_be_visible()
+    bell.get_by_role("button", name="Close").click()
+    expect(bell).to_be_hidden()
 
     # Exercise PushManager registration flow under strict CSP.
     page.goto(f"{server.url}/#/settings/notifications")
@@ -338,7 +345,7 @@ def test_detail_sonarr_link_rejects_non_http_schemes_and_encodes_slug(downstream
     server.web.write_config(cfg)
 
     page.goto(f"{server.url}/#/series")
-    expect(page.get_by_role("heading", name="Series", exact=True)).to_be_visible()
+    expect(page.get_by_role("heading", name="Library", exact=True)).to_be_visible()
     page.goto(f"{server.url}/#/series/900001")
     expect(on_screen(page, "Not Monitored in Sonarr")).to_be_visible()
     link = page.get_by_role("link", name="Open in Sonarr")
@@ -359,7 +366,7 @@ def test_cached_detail_refreshes_the_sonarr_link_after_an_external_edit(downstre
     server.sonarr.changed[1] = {"monitored": False, "titleSlug": "harbor-lights"}
     server.log_in(page)
     page.goto(f"{server.url}/#/series")
-    expect(page.get_by_role("heading", name="Managed", exact=True)).to_be_visible()
+    expect(page.get_by_role("heading", name="Library", exact=True)).to_be_visible()
 
     config = server.config()
     config["settings"]["sonarr_public_url"] = "https://new.example.com"
