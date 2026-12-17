@@ -200,6 +200,7 @@ export function HomeScreen() {
     },
     enabled: Boolean(state && nextFeatureSeries && nextFeatureTvdb !== null),
     staleTime: 60_000,
+    refetchOnMount: false,
     retry: false,
   });
 
@@ -416,7 +417,6 @@ export function HomeScreen() {
         className="home-hero"
         data-home-hero=""
         href={targetHash}
-        aria-labelledby="home-hero-h"
         onClick={(event) => {
           if (targetPath) {
             event.preventDefault();

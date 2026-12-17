@@ -30,6 +30,7 @@ import {
   say,
   seat,
   unseatFrom,
+  upgradeDescription,
   type EpisodeOffer,
   type UpgradeCandidate,
 } from '../../ui/index';
@@ -45,12 +46,14 @@ import {
   home,
   later,
   listed,
+  noLadder,
   numbering,
   orderName,
   release,
   sameUpgrade,
   sonarrPageUrl,
   unmonitored,
+  upcoming,
   upgradeLabel,
   uses,
 } from './seriesHelpers';
@@ -181,6 +184,10 @@ export function SeriesOverviewView({
   const [quickPicker, setQuickPicker] = useState<QuickPickerState | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [inlineError, setInlineError] = useState('');
+  const [probeListingText, setProbeListingText] = useState('');
+  const [upgradesAll, setUpgradesAll] = useState<UpgradesAllResponse | null>(null);
+  const [upgradesSeries, setUpgradesSeries] = useState<UpgradesSeriesResponse | null>(null);
+  const [oursCheckingUpgrades, setOursCheckingUpgrades] = useState(false);
 
   const mountedRef = useRef(true);
   const rootRef = useRef<HTMLDivElement | null>(null);
@@ -195,6 +202,8 @@ export function SeriesOverviewView({
   const upgradesSeqRef = useRef(0);
   const upgradesTimerRef = useRef(0);
   const prevCardIdsRef = useRef<MergedRunCard[]>([]);
+  const oursRef = useRef(false);
+  const prevScanRef = useRef<UpgradesAllResponse['scan'] | undefined>(undefined);
 
   useEffect(() => {
     setActiveTitleLabel(series.title);
@@ -312,7 +321,26 @@ export function SeriesOverviewView({
             if (!mountedRef.current || mine !== upgradesSeqRef.current) {
               return;
             }
+            const ended = oursRef.current && !whole.scan.running;
+            const wasStopping = prevScanRef.current?.stopping;
+            prevScanRef.current = whole.scan;
+            setUpgradesSeries(answer);
+            setUpgradesAll(whole);
             qtRef.current.setUpgrades(answer.items);
+            if (ended) {
+              oursRef.current = false;
+              setOursCheckingUpgrades(false);
+              say(
+                wasStopping
+                  ? 'Check stopped'
+                  : answer.items.length
+                    ? `${plural(answer.items.length, 'upgrade', 'upgrades')} found`
+                    : whole.errors
+                      ? 'Check incomplete'
+                      : 'No upgrades found',
+                rootRef.current,
+              );
+            }
             if (whole.scan.running) {
               upgradesTimerRef.current = window.setTimeout(() => {
                 void run();
@@ -320,7 +348,13 @@ export function SeriesOverviewView({
             }
           }),
         )
-        .catch(() => {});
+        .catch(() => {
+          if (mountedRef.current && mine === upgradesSeqRef.current && prevScanRef.current?.running) {
+            upgradesTimerRef.current = window.setTimeout(() => {
+              void run();
+            }, 1500);
+          }
+        });
     };
     return run();
   }, [managed, runtime, series.tvdbId, where.sonarr]);
@@ -342,31 +376,54 @@ export function SeriesOverviewView({
     }
   }, [seriesCards, fetchEpisodes, loadHealth, loadUpgrades]);
 
-  const executeProbeCheck = useCallback(() => {
-    if (!u) {
-      return;
-    }
-    const myProbe = ++probeSeqRef.current;
-    const payload = {
-      show: u,
-      seriesId: where.id,
-      title: series.title,
-      tvdbId: series.tvdbId,
-      ...(where.sonarr ? { sonarr: where.sonarr } : {}),
-    };
-    void runtime.http
-      .request<ProbeResult>('/api/probe', { method: 'POST', body: payload })
-      .then(
-        (p) => {
-          if (!mountedRef.current || myProbe !== probeSeqRef.current) {
-            return;
-          }
-          qtRef.current.onProbeChecked(p);
-          say(listed(p.titles), rootRef.current);
-        },
-        () => {},
-      );
-  }, [runtime, series.title, series.tvdbId, u, where.id, where.sonarr]);
+  const executeProbeCheck = useCallback(
+    (manual = false) => {
+      if (!u) {
+        return;
+      }
+      const myProbe = ++probeSeqRef.current;
+      if (manual) {
+        setBusyAction('check');
+        setInlineError('');
+      }
+      const payload = {
+        show: u,
+        seriesId: where.id,
+        title: series.title,
+        tvdbId: series.tvdbId,
+        ...(where.sonarr ? { sonarr: where.sonarr } : {}),
+      };
+      void runtime.http
+        .request<ProbeResult>('/api/probe', { method: 'POST', body: payload })
+        .then(
+          (p) => {
+            if (!mountedRef.current || myProbe !== probeSeqRef.current) {
+              return;
+            }
+            if (manual) {
+              setBusyAction((cur) => (cur === 'check' ? null : cur));
+            }
+            const text = listed(p.titles);
+            setProbeListingText(text || 'No episodes found');
+            qtRef.current.onProbeChecked(p);
+            say(text || 'No episodes found', rootRef.current);
+          },
+          (caught: unknown) => {
+            if (!mountedRef.current || myProbe !== probeSeqRef.current) {
+              return;
+            }
+            if (manual) {
+              setBusyAction((cur) => (cur === 'check' ? null : cur));
+              const msg = caught instanceof Error ? caught.message : String(caught);
+              const text = `Check Failed: ${msg}`;
+              setInlineError(text);
+              say(text, rootRef.current);
+            }
+          },
+        );
+    },
+    [runtime, series.title, series.tvdbId, u, where.id, where.sonarr],
+  );
 
   useEffect(() => {
     if (!managed) {
@@ -375,7 +432,7 @@ export function SeriesOverviewView({
     if (autoCheck && didAutoCheckRef.current !== series.tvdbId) {
       didAutoCheckRef.current = series.tvdbId;
       onConsumeAutoCheck();
-      executeProbeCheck();
+      executeProbeCheck(false);
       return;
     }
     if (didAutoCheckRef.current === series.tvdbId) {
@@ -388,6 +445,9 @@ export function SeriesOverviewView({
         (p) => {
           if (!mountedRef.current || myProbe !== probeSeqRef.current) {
             return;
+          }
+          if (p) {
+            setProbeListingText(listed(p.titles));
           }
           qtRef.current.onProbeLoaded(p);
         },
@@ -469,20 +529,22 @@ export function SeriesOverviewView({
       const baseTrail = getEpisodeTrailNode(e, cardMap, sentIds);
       const trail =
         baseTrail ?? (upgrade?.running ? <span className="status">Downloading</span> : null);
+      const epRel = e.airDateUtc ? release(state, series.tvdbId, e.airDateUtc) : null;
+      const isUpcoming = !aired(e) || upcoming(epRel);
       const kind: EpRowKind = trail
         ? 'busy'
         : upgrade
           ? 'up'
           : e.hasFile
             ? 'disk'
-            : !aired(e)
+            : isUpcoming
               ? 'unaired'
               : 'miss';
       const selectable = managed && (kind === 'miss' || kind === 'up' || kind === 'disk');
       map.set(e.id, { kind, selectable, upgrade, offers, trail });
     }
     return map;
-  }, [episodes, qt.listing, cardMap, sentIds, managed]);
+  }, [episodes, qt.listing, cardMap, sentIds, managed, state, series.tvdbId]);
 
   const epMap = useMemo(
     () => new Map<number, SeriesEpisode>((episodes ?? []).map((e) => [e.id, e])),
@@ -511,7 +573,7 @@ export function SeriesOverviewView({
       const st = epStatusMap.get(ep.id);
       if (ep.hasFile) {
         onDisk += 1;
-      } else if (st?.kind === 'miss') {
+      } else if (ep.monitored && st?.kind === 'miss') {
         missing += 1;
       }
       if (st?.kind === 'up') {
@@ -526,8 +588,19 @@ export function SeriesOverviewView({
     [activeSeason, bySeason],
   );
 
+  const allIdleMissingIds = useMemo(
+    () =>
+      (episodes ?? [])
+        .filter((e) => e.seasonNumber > 0 && e.monitored && epStatusMap.get(e.id)?.kind === 'miss')
+        .map((e) => e.id),
+    [episodes, epStatusMap],
+  );
+
   const seasonMissingIds = useMemo(
-    () => activeEpisodes.filter((e) => epStatusMap.get(e.id)?.kind === 'miss').map((e) => e.id),
+    () =>
+      activeEpisodes
+        .filter((e) => e.monitored && epStatusMap.get(e.id)?.kind === 'miss')
+        .map((e) => e.id),
     [activeEpisodes, epStatusMap],
   );
 
@@ -847,12 +920,69 @@ export function SeriesOverviewView({
     return items;
   };
 
+  const handleUpgradeAction = (kind: 'check' | 'stop') => {
+    const busyKey = kind === 'check' ? 'upcheck' : 'upstop';
+    if (busyAction === busyKey) {
+      return;
+    }
+    setBusyAction(busyKey);
+    setInlineError('');
+    const body =
+      kind === 'stop'
+        ? {}
+        : {
+            series: [series.tvdbId],
+            ...(where.sonarr ? { sonarr: where.sonarr } : {}),
+          };
+    void runtime.http
+      .request(`/api/upgrades/${kind}`, { method: 'POST', body })
+      .then(
+        () => {
+          if (!mountedRef.current) {
+            return;
+          }
+          if (kind === 'check') {
+            oursRef.current = true;
+            setOursCheckingUpgrades(true);
+          }
+          return loadUpgrades();
+        },
+        (caught: unknown) => {
+          if (!mountedRef.current) {
+            return;
+          }
+          const msg = caught instanceof Error ? caught.message : String(caught);
+          setInlineError(msg);
+          say(msg, rootRef.current);
+        },
+      )
+      .finally(() => {
+        if (mountedRef.current) {
+          setBusyAction((cur) => (cur === busyKey ? null : cur));
+        }
+      });
+  };
+
   const handleConfirmQuickPicker = async () => {
     if (!quickPicker?.preview) {
       return;
     }
     const { episode, preview } = quickPicker;
     const isReplace = episode.hasFile;
+    if (preview.upgrade) {
+      const latestEp = epMap.get(episode.id);
+      const latestUp = qtRef.current.listing.episodes.get(episode.id)?.upgrade ?? null;
+      if (
+        !sameUpgrade(preview.upgrade, latestUp) ||
+        Boolean(getEpisodeTrailNode(episode, cardMap, sentIds)) ||
+        !latestEp?.hasFile ||
+        latestEp.episodeFileId !== episode.episodeFileId
+      ) {
+        closeQuickPicker();
+        say(`${code(episode)} changed. Review it again before replacing it.`, rootRef.current);
+        return;
+      }
+    }
     const fid = preview.upgrade?.episodeFileId || episode.episodeFileId;
     const opts: AskDownloadOptions = {
       sonarr: where.sonarr,
@@ -887,7 +1017,6 @@ export function SeriesOverviewView({
 
   const isHeld = held(state, series, u);
   const isUnmonitored = unmonitored(series);
-  const sonarrUrl = sonarrPageUrl(state, series);
 
   const serviceSummary = (() => {
     if (!managed || !u) {
@@ -917,6 +1046,77 @@ export function SeriesOverviewView({
 
   const configuredNumbering = u ? numbering(u, svc) : '';
 
+  const scan = upgradesAll?.scan;
+  const upgradeControl = (() => {
+    if (!managed || !u) {
+      return null;
+    }
+    if (
+      scan?.running &&
+      (scan.sonarr ?? '') === where.sonarr &&
+      (scan.series === series.title || (oursCheckingUpgrades && !scan.series))
+    ) {
+      return (
+        <>
+          <span className="status">
+            <span className="spin" aria-hidden="true" />
+            {scan.stopping ? 'Stopping' : 'Checking for Upgrades'}
+          </span>
+          <button
+            className="btn sm"
+            type="button"
+            data-upstop=""
+            disabled={Boolean(scan.stopping)}
+            aria-busy={busyAction === 'upstop' ? 'true' : undefined}
+            aria-label={busyAction === 'upstop' ? 'Stopping' : undefined}
+            onClick={() => {
+              handleUpgradeAction('stop');
+            }}
+          >
+            {busyAction === 'upstop' ? <span className="spin" /> : 'Stop'}
+          </button>
+        </>
+      );
+    }
+    const count = (upgradesSeries?.items ?? []).filter(
+      (i) =>
+        i.episodeId != null &&
+        Boolean(qt.listing.episodes.get(i.episodeId)?.upgrade) &&
+        !i.running &&
+        !sentIds.has(i.episodeId) &&
+        !cardMap.has(i.episodeId),
+    ).length;
+    if (count > 0) {
+      return (
+        <a className="detail-pill good" href={`#/series/${String(series.tvdbId)}/episodes`}>
+          {plural(count, 'Upgrade', 'Upgrades')}
+        </a>
+      );
+    }
+    const neverChecked =
+      Boolean(upgradesSeries) &&
+      !upgradesSeries?.scanned &&
+      (!upgradesAll?.checked || (u.since ?? '') > upgradesAll.checked);
+    if (neverChecked && !noLadder(state, series, u)) {
+      return (
+        <button
+          className="btn sm"
+          type="button"
+          data-upcheck=""
+          aria-busy={busyAction === 'upcheck' ? 'true' : undefined}
+          aria-label={busyAction === 'upcheck' ? 'Checking' : undefined}
+          onClick={() => {
+            handleUpgradeAction('check');
+          }}
+        >
+          {busyAction === 'upcheck' ? <span className="spin" /> : 'Check for Upgrades'}
+        </button>
+      );
+    }
+    return null;
+  })();
+
+  const sonarrUrl = sonarrPageUrl(state, series);
   const quickPickerDisk = quickPicker ? formatDiskPills(quickPicker.episode.file) : null;
   const quickPickerOffers = quickPicker ? buildEpisodeOffers(quickPicker.episode) : [];
 
@@ -957,13 +1157,29 @@ export function SeriesOverviewView({
                     {`${String(summaryCounts.missing)} missing`}
                   </span>
                 ) : null}
-                {summaryCounts.upgrades > 0 ? (
-                  <span className="detail-pill good">
-                    {`${String(summaryCounts.upgrades)} ${summaryCounts.upgrades === 1 ? 'upgrade' : 'upgrades'}`}
-                  </span>
-                ) : null}
               </>
             ) : null}
+            {probeListingText ? (
+              <span className="detail-pill" data-listing="">
+                {probeListingText}
+              </span>
+            ) : null}
+            {managed && u ? (
+              <button
+                className="btn sm"
+                type="button"
+                data-check=""
+                disabled={busyAction === 'check'}
+                aria-busy={busyAction === 'check' ? 'true' : undefined}
+                aria-label={busyAction === 'check' ? 'Checking' : undefined}
+                onClick={() => {
+                  executeProbeCheck(true);
+                }}
+              >
+                {busyAction === 'check' ? <span className="spin" /> : 'Check Episodes'}
+              </button>
+            ) : null}
+            {upgradeControl}
             {managed && u ? (
               <button
                 className="btn sm"
@@ -988,7 +1204,26 @@ export function SeriesOverviewView({
               <div className="t">{`Last ${String(health.failing)} Downloads Failed`}</div>
               <div className="s">{health.cause ?? ''}</div>
             </div>
-            <span />
+            {managed && allIdleMissingIds.length > 0 ? (
+              <button
+                className="btn sm primary"
+                type="button"
+                data-retry-all=""
+                disabled={busyAction === 'retry'}
+                aria-busy={busyAction === 'retry' ? 'true' : undefined}
+                aria-label={busyAction === 'retry' ? 'Retrying' : undefined}
+                onClick={() => {
+                  void executeDownloadBatches(
+                    [[allIdleMissingIds, { sonarr: where.sonarr, retry: true }]],
+                    'retry',
+                  );
+                }}
+              >
+                {busyAction === 'retry' ? <span className="spin" /> : 'Retry'}
+              </button>
+            ) : (
+              <span />
+            )}
           </div>
         </div>
       ) : null}
@@ -1203,7 +1438,13 @@ export function SeriesOverviewView({
                       ) : st?.kind === 'up' && st.upgrade ? (
                         <>
                           <span className="good">Upgrade</span>
-                          <small>{qualityName(st.upgrade.better) || (u ? upgradeLabel(st.upgrade, u, ep, svc) : '')}</small>
+                          <small>
+                            {st.offers.find(
+                              (o) => o.service === (st.upgrade?.service || u?.service),
+                            )?.change ||
+                              qualityName(st.upgrade.better) ||
+                              (u ? upgradeLabel(st.upgrade, u, ep, svc) : '')}
+                          </small>
                         </>
                       ) : ep.hasFile ? (
                         <>
@@ -1463,9 +1704,11 @@ export function SeriesOverviewView({
                 <strong>{series.title}</strong>
                 <span>{`${code(quickPicker.episode)} · ${quickPicker.episode.title}`}</span>
                 <p>
-                  {quickPicker.episode.hasFile
-                    ? `Replace ${quickPickerDisk?.summary || 'file on disk'} with ${quickPicker.preview.targetQuality}`
-                    : `Download ${quickPicker.preview.targetQuality}`}
+                  {quickPicker.preview.upgrade
+                    ? upgradeDescription(quickPicker.preview.upgrade, svc, u?.service ?? '')
+                    : quickPicker.episode.hasFile
+                      ? `Replace ${quickPickerDisk?.summary || 'file on disk'} with ${quickPicker.preview.targetQuality}`
+                      : `Download ${quickPicker.preview.targetQuality}`}
                 </p>
               </div>
               <div className="detail-dialog-footer">
@@ -1532,6 +1775,9 @@ export function SeriesOverviewView({
         }}
         onSavedForRecheck={onSavedForRecheck}
         onConfigUpdated={onConfigUpdated}
+        onStoppedManaging={() => {
+          void navigate({ to: '/series' });
+        }}
       />
 
       {u ? (

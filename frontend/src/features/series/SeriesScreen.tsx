@@ -117,6 +117,9 @@ function seriesStatusSummary(
     return { label: 'Finishing', tone: 'ok', rank: 4, sub: 'Finishing' };
   }
   if (mine.length > 0) {
+    if (mine.some((c) => c.paused)) {
+      return { label: 'Paused', tone: 'warn', rank: 5, sub: 'Paused' };
+    }
     return { label: 'Queued', tone: 'default', rank: 5, sub: 'Queued' };
   }
   if (!managed) {
@@ -162,7 +165,7 @@ export function SeriesScreen() {
   });
   const { state: rawState, svc, hasRadarr, isError: rawIsError, error, refetch } = useAppState();
   const isError = rawIsError && !isLeaving;
-  const state = asAppState(rawState);
+  const state = useMemo(() => asAppState(rawState), [rawState]);
   const cards = useLiveMergedRuns();
   const { ask, reviewSheet } = useDownloadAsk();
 
@@ -336,11 +339,12 @@ export function SeriesScreen() {
   const trimmedQuery = controller.query.trim();
   const noneTitle = trimmedQuery ? `No Results for “${trimmedQuery}”` : 'No Matching TV Shows';
 
+  const hasSeries = Boolean(state && state.series.length > 0);
   useEffect(() => {
-    if (state && state.series.length > 0 && visibleRecords.length === 0) {
-      say(noneTitle);
+    if (hasSeries && visibleRecords.length === 0) {
+      say(noneTitle, rootRef.current);
     }
-  }, [state, visibleRecords.length, noneTitle]);
+  }, [hasSeries, visibleRecords.length, noneTitle]);
 
   const handleDownloadSeriesMissing = useCallback(
     async (s: SeriesItem) => {
@@ -578,6 +582,16 @@ export function SeriesScreen() {
                     className="lib-open"
                     href={href}
                     onClick={(event) => {
+                      if (
+                        event.defaultPrevented ||
+                        event.button !== 0 ||
+                        event.metaKey ||
+                        event.ctrlKey ||
+                        event.shiftKey ||
+                        event.altKey
+                      ) {
+                        return;
+                      }
                       event.preventDefault();
                       controller.handleOpenTitleAnchor(rec.key);
                       void router.navigate({ to, viewTransition: true });
@@ -632,7 +646,7 @@ export function SeriesScreen() {
                     <button
                       type="button"
                       className="lib-choose-btn"
-                      aria-label={`Download options for ${rec.title}`}
+                      aria-label={`Choose download options for ${rec.title}`}
                       onClick={() => {
                         setPickerTvdb(rec.series.tvdbId);
                       }}
@@ -672,6 +686,16 @@ export function SeriesScreen() {
                     className="lib-open lib-row-info"
                     href={href}
                     onClick={(event) => {
+                      if (
+                        event.defaultPrevented ||
+                        event.button !== 0 ||
+                        event.metaKey ||
+                        event.ctrlKey ||
+                        event.shiftKey ||
+                        event.altKey
+                      ) {
+                        return;
+                      }
                       event.preventDefault();
                       controller.handleOpenTitleAnchor(rec.key);
                       void router.navigate({ to, viewTransition: true });

@@ -555,6 +555,16 @@ function MoviesShelfView() {
                     className="lib-open"
                     href={href}
                     onClick={(event) => {
+                      if (
+                        event.defaultPrevented ||
+                        event.button !== 0 ||
+                        event.metaKey ||
+                        event.ctrlKey ||
+                        event.shiftKey ||
+                        event.altKey
+                      ) {
+                        return;
+                      }
                       event.preventDefault();
                       controller.handleOpenTitleAnchor(rec.key);
                       void router.navigate({ to, viewTransition: true });
@@ -611,7 +621,7 @@ function MoviesShelfView() {
                     <button
                       type="button"
                       className="lib-choose-btn"
-                      aria-label={`Download options for ${rec.title}`}
+                      aria-label={`Choose download options for ${rec.title}`}
                       onClick={() => {
                         setPickerTmdb(rec.movie.tmdbId);
                       }}
@@ -651,6 +661,16 @@ function MoviesShelfView() {
                     className="lib-open lib-row-info"
                     href={href}
                     onClick={(event) => {
+                      if (
+                        event.defaultPrevented ||
+                        event.button !== 0 ||
+                        event.metaKey ||
+                        event.ctrlKey ||
+                        event.shiftKey ||
+                        event.altKey
+                      ) {
+                        return;
+                      }
                       event.preventDefault();
                       controller.handleOpenTitleAnchor(rec.key);
                       void router.navigate({ to, viewTransition: true });

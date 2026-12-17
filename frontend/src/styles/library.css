@@ -671,6 +671,11 @@
   width: 100%;
   text-align: start;
   min-width: 0;
+  border-radius: 12px;
+}
+
+.lib-open:focus-visible {
+  outline-offset: 4px;
 }
 
 .lib-poster {
@@ -681,6 +686,29 @@
   overflow: hidden;
   background: var(--surface-2);
   box-shadow: 0 0 0 0.5px var(--image-edge);
+  transition: scale var(--d1) var(--ease), box-shadow var(--d2) var(--ease);
+}
+
+@media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
+  .lib-open:hover .lib-poster {
+    scale: 1.03;
+    box-shadow: 0 12px 28px oklch(0 0 0 / 0.22);
+  }
+}
+
+.lib-open:is(:active, .pressed) .lib-poster {
+  scale: 0.96;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lib-poster {
+    transition: none;
+  }
+
+  .lib-open:is(:active, .pressed) .lib-poster {
+    scale: none;
+    opacity: 0.8;
+  }
 }
 
 .lib-poster img {
@@ -750,12 +778,14 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  max-width: 100%;
   padding: 4px 7px;
   border-radius: 7px;
   background: var(--control-2);
   color: var(--label);
   font: 600 0.72rem/1.15 var(--font);
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .lib-status-pill .ic {
@@ -765,18 +795,18 @@
 }
 
 .lib-status-pill.ok {
-  color: var(--ok);
-  background: color-mix(in oklch, var(--ok) 14%, transparent);
+  color: light-dark(oklch(0.4 0.13 150), var(--ok));
+  background: color-mix(in oklch, var(--ok) 12%, transparent);
 }
 
 .lib-status-pill.warn {
-  color: var(--warn);
-  background: color-mix(in oklch, var(--warn) 14%, transparent);
+  color: light-dark(oklch(0.42 0.12 62), var(--warn));
+  background: color-mix(in oklch, var(--warn) 12%, transparent);
 }
 
 .lib-status-pill.bad {
-  color: var(--bad);
-  background: color-mix(in oklch, var(--bad) 14%, transparent);
+  color: light-dark(oklch(0.44 0.18 27), var(--bad));
+  background: color-mix(in oklch, var(--bad) 12%, transparent);
 }
 
 .lib-tile-foot {

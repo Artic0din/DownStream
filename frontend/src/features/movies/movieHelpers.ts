@@ -33,6 +33,7 @@ export interface MovieSearchInfo {
   searched_at: number;
   matches: MovieSearchMatch[];
   failures: MovieSearchFailure[];
+  ladder_name?: string;
 }
 
 export interface MovieSetup {

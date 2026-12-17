@@ -68,6 +68,17 @@ function titleInitials(title: string): string {
     .join('');
 }
 
+function formatCalendarDate(raw: string): string {
+  const dateOnly = /^(\d{4})-(\d{2})-(\d{2})/.exec(raw);
+  const parsed = dateOnly
+    ? new Date(Number(dateOnly[1]), Number(dateOnly[2]) - 1, Number(dateOnly[3]))
+    : new Date(raw);
+  if (!Number.isFinite(parsed.getTime())) {
+    return raw;
+  }
+  return day(parsed, { day: 'numeric', month: 'short', year: 'numeric' });
+}
+
 function preferredReleaseDate(movie: MovieItem): string | null {
   return movie.digitalRelease || movie.physicalRelease || movie.inCinemas || null;
 }
@@ -492,8 +503,12 @@ export function MovieDetailScreen({ tmdb }: MovieDetailScreenProps) {
         resolveServiceName={svc}
       />
     ) : h.step_label ? (
-      <span className="qpill">
+      <span className="detail-pill">
         {`Step ${String(h.ladder_step ?? '')}: ${qualityName(h.step_label)}`}
+      </span>
+    ) : !h.ladder_fit && search?.ladder_name ? (
+      <span className="detail-pill">
+        {`Outside quality ladder ${search.ladder_name}`}
       </span>
     ) : null;
 
@@ -533,7 +548,7 @@ export function MovieDetailScreen({ tmdb }: MovieDetailScreenProps) {
 
   const bestDate = preferredReleaseDate(movie);
   const subtitle = bestDate
-    ? `Release Date · ${day(bestDate, { timeZone: 'UTC', dateStyle: 'medium' })}`
+    ? `Release Date · ${formatCalendarDate(bestDate)}`
     : movie.year
       ? String(movie.year)
       : '';
@@ -692,6 +707,7 @@ export function MovieDetailScreen({ tmdb }: MovieDetailScreenProps) {
                 className="btn primary"
                 type="button"
                 aria-busy={busyAction === 'search' ? 'true' : undefined}
+                aria-label={busyAction === 'search' ? 'Checking' : undefined}
                 onClick={handleSearch}
               >
                 {busyAction === 'search' ? <span className="spin" /> : 'Search Services'}
@@ -736,9 +752,9 @@ export function MovieDetailScreen({ tmdb }: MovieDetailScreenProps) {
             ] as const
           ).map(([label, dateStr]) => (
             <div className="cell" key={label}>
-              <span>{label}</span>
+              <span>{label}</span>{' '}
               <span className="trail num">
-                {dateStr ? day(dateStr, { timeZone: 'UTC', dateStyle: 'medium' }) : 'Unknown'}
+                {dateStr ? formatCalendarDate(dateStr) : 'Unknown'}
               </span>
             </div>
           ))}

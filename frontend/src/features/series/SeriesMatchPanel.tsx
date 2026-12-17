@@ -23,7 +23,7 @@ import {
   type ServiceNameResolver,
 } from '../../ui/index';
 import { RemoteAskBanner } from './RemoteAskBanner';
-import { held, home, orderName } from './seriesHelpers';
+import { held, home, listed, orderName } from './seriesHelpers';
 import type {
   AppConfigSnapshot,
   AppStateData,
@@ -34,7 +34,12 @@ import type {
   SeriesItem,
 } from './types';
 
-export type PanelMode = 'edit' | 'confirm-save' | 'confirm-keep' | 'confirm-discard';
+export type PanelMode =
+  | 'edit'
+  | 'confirm-save'
+  | 'confirm-keep'
+  | 'confirm-discard'
+  | 'confirm-stop';
 
 export interface SeasonRowInfo {
   readonly season: number;
@@ -59,6 +64,7 @@ export interface SeriesMatchPanelProps {
   readonly onClose: () => void;
   readonly onSavedForRecheck: (tvdbId: number) => void;
   readonly onConfigUpdated: () => void;
+  readonly onStoppedManaging?: (() => void) | undefined;
 }
 
 function capitalize(text: string): string {
@@ -233,7 +239,24 @@ export function buildMatchSaveEdits(
   config: SeriesConfigEntry | undefined,
   seasons: readonly SeasonRowInfo[],
 ): Record<string, unknown> {
+  const changedPage =
+    draft.service !== config?.service || draft.title.trim() !== (config.title ?? '').trim();
+  const hasHiddenNumbering = Boolean(
+    config?.season_offset ||
+      config?.episode_offset ||
+      Object.keys(config?.episode_map ?? {}).length > 0,
+  );
+  const unseenNumbering = !changedPage && hasHiddenNumbering;
   const mapped: Record<string, number> = {};
+  if (!changedPage && config.season_map) {
+    const shown = new Set(seasons.map(({ season }) => String(season)));
+    for (const [k, v] of Object.entries(config.season_map)) {
+      const num = Number(v);
+      if (!shown.has(k) && Number.isInteger(num) && num > 0 && String(num) !== k) {
+        mapped[k] = num;
+      }
+    }
+  }
   for (const { season } of seasons) {
     const raw = draft.seasonMap[String(season)];
     const num = Number(raw);
@@ -256,7 +279,10 @@ export function buildMatchSaveEdits(
     service: draft.service,
     title: draft.title.trim(),
     season_map: mapped,
-    sonarr_order: series.order || 'official',
+    ...(unseenNumbering ? {} : { sonarr_order: series.order || 'official' }),
+    ...(changedPage && hasHiddenNumbering
+      ? { episode_map: {}, season_offset: 0, episode_offset: 0 }
+      : {}),
     ...(changedService ? { release_time: '', release_day: 0, release_zone: '' } : {}),
     ...fallbackEdit,
   };
@@ -312,6 +338,7 @@ function SeriesMatchPanelContent({
   onClose,
   onSavedForRecheck,
   onConfigUpdated,
+  onStoppedManaging,
 }: Omit<SeriesMatchPanelProps, 'open'>) {
   const runtime = useAppRuntime();
   const { svc } = useAppState();
@@ -422,7 +449,11 @@ function SeriesMatchPanelContent({
     if (savingRef.current) {
       return;
     }
-    if (modeRef.current === 'confirm-save' || modeRef.current === 'confirm-keep') {
+    if (
+      modeRef.current === 'confirm-save' ||
+      modeRef.current === 'confirm-keep' ||
+      modeRef.current === 'confirm-stop'
+    ) {
       setMode('edit');
       setSaveError('');
       return;
@@ -509,14 +540,19 @@ function SeriesMatchPanelContent({
     [serviceSeasonCount],
   );
 
-  const handleServiceChange = (nextService: string) => {
+  const dropPendingOps = useCallback(() => {
     opSeqRef.current += 1;
     setSearching(false);
     setChecking(false);
-    setSearchResults(null);
     setSearchError('');
     setCheckError('');
+    setSaveError('');
     setValidationError('');
+  }, []);
+
+  const handleServiceChange = (nextService: string) => {
+    dropPendingOps();
+    setSearchResults(null);
     setProbe(null);
     const clearedMap: Record<string, string> = {};
     for (const { season } of seasons) {
@@ -611,11 +647,7 @@ function SeriesMatchPanelContent({
           }
           setChecking(false);
           setProbe(p);
-          say(
-            p.titles.length
-              ? `${plural(p.titles.length, 'episode', 'episodes')} found`
-              : 'No episodes found',
-          );
+          say(p.titles.length ? listed(p.titles) : 'No episodes found');
         },
         (caught: unknown) => {
           if (!mountedRef.current || myOp !== opSeqRef.current) {
@@ -631,11 +663,19 @@ function SeriesMatchPanelContent({
 
   const handleUseSuggested = () => {
     setValidationError('');
+    const changedPage =
+      draft.service !== config?.service || draft.title.trim() !== (config.title ?? '').trim();
     const nextMap: Record<string, string> = {};
     for (const { season } of seasons) {
       const k = String(season);
       const suggested = probe?.season_map?.[k];
-      nextMap[k] = suggested != null && String(suggested).trim() !== '' ? String(suggested) : k;
+      const kept = !changedPage ? config.season_map?.[k] : undefined;
+      nextMap[k] =
+        suggested != null && String(suggested).trim() !== ''
+          ? String(suggested)
+          : kept != null && String(kept).trim() !== ''
+            ? String(kept)
+            : k;
     }
     setDraft((prev) => ({ ...prev, seasonMap: nextMap }));
   };
@@ -707,6 +747,41 @@ function SeriesMatchPanelContent({
           say('Numbering kept');
           onConfigUpdated();
           finishClose();
+        },
+        (caught: unknown) => {
+          if (!mountedRef.current) {
+            return;
+          }
+          setSaving(false);
+          const msg = caught instanceof Error ? caught.message : String(caught);
+          setSaveError(msg);
+          say(msg);
+        },
+      );
+  };
+
+  const handleStopManaging = () => {
+    if (saving) {
+      return;
+    }
+    setSaving(true);
+    setSaveError('');
+    void runtime
+      .saveConfig<AppConfigSnapshot>(baseConfigRef.current, `series:${String(series.tvdbId)}`, null)
+      .then(
+        () => {
+          if (!mountedRef.current) {
+            return;
+          }
+          setSaving(false);
+          say(`Stopped managing ${series.title}`);
+          onConfigUpdated();
+          onClose();
+          if (onStoppedManaging) {
+            onStoppedManaging();
+          } else if (typeof window !== 'undefined') {
+            window.location.hash = '#/series';
+          }
         },
         (caught: unknown) => {
           if (!mountedRef.current) {
@@ -853,6 +928,12 @@ function SeriesMatchPanelContent({
                     </select>
                   </label>
 
+                  {sortedServices.length === 0 && state.downloader_error ? (
+                    <div role="alert" ref={alertRef}>
+                      {state.downloader_error}
+                    </div>
+                  ) : null}
+
                   {needsSignIn ? (
                     <div className="m31-line m31-mt-12">
                       <small className="m31-line-grow">
@@ -877,17 +958,20 @@ function SeriesMatchPanelContent({
                       value={draft.title}
                       onChange={(event) => {
                         const nextTitle = event.target.value;
+                        dropPendingOps();
                         setDraft((prev) => ({ ...prev, title: nextTitle }));
                         setProbe(null);
-                        setValidationError('');
                       }}
                     />
                     <button
                       className="btn sm"
                       type="button"
                       data-match-search=""
-                      disabled={!draft.service || !draft.title.trim() || needsSignIn || searching}
+                      disabled={
+                        !draft.service || !draft.title.trim() || needsSignIn || searching || checking
+                      }
                       aria-busy={searching ? 'true' : undefined}
+                      aria-label={searching ? 'Searching' : undefined}
                       onClick={handleSearch}
                     >
                       {searching ? <span className="spin" /> : 'Search'}
@@ -913,9 +997,9 @@ function SeriesMatchPanelContent({
                               type="button"
                               aria-pressed={selected}
                               onClick={() => {
+                                dropPendingOps();
                                 setDraft((prev) => ({ ...prev, title: targetVal }));
                                 setProbe(null);
-                                setValidationError('');
                               }}
                             >
                               <div>{item.title}</div>
@@ -945,17 +1029,18 @@ function SeriesMatchPanelContent({
                   className="btn sm"
                   type="button"
                   data-match-check=""
-                  disabled={!draft.service || !draft.title.trim() || needsSignIn || checking}
+                  disabled={
+                    !draft.service || !draft.title.trim() || needsSignIn || checking || searching
+                  }
                   aria-busy={checking ? 'true' : undefined}
+                  aria-label={checking ? 'Checking match' : undefined}
                   onClick={handleCheckMatch}
                 >
                   {checking ? <span className="spin" /> : 'Check match'}
                 </button>
                 {probe ? (
                   <small className="m31-good">
-                    {probe.titles.length
-                      ? `${plural(probe.titles.length, 'episode', 'episodes')} found`
-                      : 'No episodes found'}
+                    {probe.titles.length ? listed(probe.titles) : 'No episodes found'}
                   </small>
                 ) : null}
               </div>
@@ -1071,6 +1156,19 @@ function SeriesMatchPanelContent({
             ) : null}
 
             <footer className="m31-footer">
+              {config ? (
+                <button
+                  className="btn sm danger"
+                  type="button"
+                  data-match-stop=""
+                  onClick={() => {
+                    setSaveError('');
+                    setMode('confirm-stop');
+                  }}
+                >
+                  Stop Managing
+                </button>
+              ) : null}
               <button
                 className="btn sm primary"
                 type="button"
@@ -1111,6 +1209,7 @@ function SeriesMatchPanelContent({
                 data-match-confirm-save=""
                 disabled={saving}
                 aria-busy={saving ? 'true' : undefined}
+                aria-label={saving ? 'Saving match' : undefined}
                 onClick={handleSaveMatch}
               >
                 {saving ? <span className="spin" /> : 'Save match'}
@@ -1149,9 +1248,48 @@ function SeriesMatchPanelContent({
                 data-match-confirm-keep=""
                 disabled={saving}
                 aria-busy={saving ? 'true' : undefined}
+                aria-label={saving ? 'Keeping numbering' : undefined}
                 onClick={handleKeepNumbering}
               >
                 {saving ? <span className="spin" /> : 'Keep and resume'}
+              </button>
+            </footer>
+          </>
+        ) : mode === 'confirm-stop' ? (
+          <>
+            <div className="m31-card">
+              <h3>{`Stop Managing ${series.title}?`}</h3>
+              <small className="m31-mt-6">
+                {`DownStream forgets its ${(config?.sources?.length ?? 0) > 1 ? 'service links' : `${config?.service ? svc(config.service) : 'service'} link`} and stops downloading new episodes. Episodes already in Sonarr stay.`}
+              </small>
+              {saveError ? (
+                <div role="alert" ref={alertRef}>
+                  {saveError}
+                </div>
+              ) : null}
+            </div>
+            <footer className="m31-footer">
+              <button
+                className="btn sm"
+                type="button"
+                disabled={saving}
+                onClick={() => {
+                  setSaveError('');
+                  setMode('edit');
+                }}
+              >
+                Cancel
+              </button>
+              <button
+                className="btn sm danger"
+                type="button"
+                data-match-confirm-stop=""
+                disabled={saving}
+                aria-busy={saving ? 'true' : undefined}
+                aria-label={saving ? 'Stopping' : undefined}
+                onClick={handleStopManaging}
+              >
+                {saving ? <span className="spin" /> : 'Stop Managing'}
               </button>
             </footer>
           </>

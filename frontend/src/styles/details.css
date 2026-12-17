@@ -129,18 +129,18 @@
 }
 
 .detail-pill.good {
-  background: color-mix(in oklch, var(--ok) 13%, transparent);
-  color: var(--ok);
+  background: color-mix(in oklch, var(--ok) 12%, transparent);
+  color: light-dark(oklch(0.4 0.13 150), var(--ok));
 }
 
 .detail-pill.warn {
-  background: color-mix(in oklch, var(--warn) 14%, transparent);
-  color: var(--warn);
+  background: color-mix(in oklch, var(--warn) 12%, transparent);
+  color: light-dark(oklch(0.42 0.12 62), var(--warn));
 }
 
 .detail-pill.bad {
-  background: color-mix(in oklch, var(--bad) 14%, transparent);
-  color: var(--bad);
+  background: color-mix(in oklch, var(--bad) 12%, transparent);
+  color: light-dark(oklch(0.44 0.18 27), var(--bad));
 }
 
 .detail-head-actions {
@@ -159,8 +159,8 @@
 }
 
 .btn.warn-pill {
-  background: color-mix(in oklch, var(--warn) 16%, var(--surface));
-  color: var(--warn);
+  background: color-mix(in oklch, var(--warn) 14%, var(--surface));
+  color: light-dark(oklch(0.42 0.12 62), var(--warn));
 }
 
 @media (hover: hover) {
@@ -284,7 +284,7 @@
 }
 
 .match-banner.warn .match-banner-copy b {
-  color: var(--warn);
+  color: light-dark(oklch(0.42 0.12 62), var(--warn));
 }
 
 .match-banner-copy small {
@@ -392,8 +392,8 @@
   background: color-mix(in oklch, var(--ok) 8%, var(--surface));
 }
 
-.ep-row.unaired {
-  opacity: 0.72;
+.ep-row.unaired .ep-name-title {
+  color: var(--label-2);
 }
 
 .ep-mark {
@@ -448,12 +448,12 @@
 }
 
 .ep-state .good {
-  color: var(--ok);
+  color: light-dark(oklch(0.4 0.13 150), var(--ok));
   font-weight: 600;
 }
 
 .ep-state .warn {
-  color: var(--warn);
+  color: light-dark(oklch(0.42 0.12 62), var(--warn));
   font-weight: 600;
 }
 
@@ -704,7 +704,7 @@ dialog.match-panel::backdrop {
 
 .m31-warn b,
 .m31 [role="alert"] {
-  color: var(--warn);
+  color: light-dark(oklch(0.42 0.12 62), var(--warn));
 }
 
 .m31 [role="alert"] {
@@ -721,7 +721,7 @@ dialog.match-panel::backdrop {
 }
 
 .m31-good {
-  color: var(--ok);
+  color: light-dark(oklch(0.4 0.13 150), var(--ok));
   font-weight: 600;
 }
 

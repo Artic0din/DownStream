@@ -92,6 +92,58 @@ function isEditableElement(target: EventTarget | null): boolean {
   return Boolean(target.closest('input, textarea, select, [contenteditable]'));
 }
 
+function findFirstInViewportLink(
+  sc: HTMLElement,
+  list: HTMLElement,
+): HTMLElement | null {
+  const [top, bottom] = getViewportBounds(sc, list);
+  const style = getComputedStyle(sc);
+  const padTop = parseFloat(style.scrollPaddingTop) || 0;
+  const padBottom = parseFloat(style.scrollPaddingBottom) || 0;
+  const items = Array.from(list.querySelectorAll<HTMLElement>('[data-item-key]'));
+  const paddedCard = items.find((item) => {
+    const r = item.getBoundingClientRect();
+    return r.top >= top + padTop - 1 && r.bottom <= bottom - padBottom + 1;
+  });
+  if (paddedCard) {
+    const link = paddedCard.querySelector<HTMLElement>('.lib-open');
+    if (link) {
+      return link;
+    }
+  }
+  const links = Array.from(list.querySelectorAll<HTMLElement>('[data-item-key] .lib-open'));
+  const paddedVisible = links.find((link) => {
+    const r = link.getBoundingClientRect();
+    return r.top >= top + padTop - 1 && r.bottom <= bottom - padBottom + 1;
+  });
+  if (paddedVisible) {
+    return paddedVisible;
+  }
+  const fullyVisible = links.find((link) => {
+    const r = link.getBoundingClientRect();
+    return r.top >= top - 1 && r.bottom <= bottom + 1;
+  });
+  return (
+    fullyVisible ??
+    links.find((link) => {
+      const r = link.getBoundingClientRect();
+      return r.bottom > top + 1 && r.top < bottom - 1;
+    }) ??
+    links[0] ??
+    null
+  );
+}
+
+function isElementInScrollViewport(
+  el: HTMLElement,
+  sc: HTMLElement,
+  list: HTMLElement,
+): boolean {
+  const [top, bottom] = getViewportBounds(sc, list);
+  const r = el.getBoundingClientRect();
+  return r.top >= top - 1 && r.bottom <= bottom + 1;
+}
+
 export function useLibraryController({
   kind,
   routePath,
@@ -135,6 +187,7 @@ export function useLibraryController({
   const selectedIds = useMemo(() => new Set(selectedList), [selectedList]);
 
   const lastKeyRef = useRef<string | null>(null);
+  const wasItemFocusedRef = useRef(false);
   const lastScrollTopRef = useRef<number>(initial.scroll);
   const scrollRestoredRef = useRef(false);
   const pendingReturnAnchorRef = useRef<ReturnAnchor | null>(null);
@@ -253,11 +306,34 @@ export function useLibraryController({
         }
         if (anchor.focusSelector) {
           const target = rootRef.current?.querySelector<HTMLElement>(anchor.focusSelector);
-          target?.focus({ preventScroll: true });
+          if (target) {
+            target.focus({ preventScroll: true });
+            wasItemFocusedRef.current = true;
+            if (sc && list && !isElementInScrollViewport(target, sc, list)) {
+              target.scrollIntoView({ block: 'nearest' });
+              lastScrollTopRef.current = sc.scrollTop;
+            }
+          } else if (sc && list) {
+            const fallbackLink = findFirstInViewportLink(sc, list);
+            if (fallbackLink) {
+              fallbackLink.focus({ preventScroll: true });
+              wasItemFocusedRef.current = true;
+            } else {
+              searchInputRef.current?.focus({ preventScroll: true });
+              wasItemFocusedRef.current = false;
+            }
+          }
         }
       } else if (sc && initial.scroll > 0) {
         sc.scrollTop = initial.scroll;
         lastScrollTopRef.current = sc.scrollTop;
+        if (list) {
+          const visibleLink = findFirstInViewportLink(sc, list);
+          if (visibleLink) {
+            visibleLink.focus({ preventScroll: true });
+            wasItemFocusedRef.current = true;
+          }
+        }
       }
       if (sc && list) {
         setShowBackToTop(sc.scrollTop >= 60);
@@ -269,7 +345,7 @@ export function useLibraryController({
       cancelled = true;
       cancelAnimationFrame(raf);
     };
-  }, [ready, routePath, initial.scroll, consumeReturnAnchor, rememberResizeAnchor, listRef, rootRef]);
+  }, [ready, routePath, initial.scroll, consumeReturnAnchor, rememberResizeAnchor, listRef, rootRef, searchInputRef]);
 
   useEffect(() => {
     if (!ready) {
@@ -312,14 +388,17 @@ export function useLibraryController({
       const key = item?.dataset['itemKey'];
       if (key && listRef.current?.contains(item)) {
         lastKeyRef.current = key;
+        wasItemFocusedRef.current = true;
         rememberResizeAnchor();
+      } else {
+        wasItemFocusedRef.current = false;
       }
     };
     const onResize = () => {
       resizingRef.current = true;
       const anchor = resizeAnchorRef.current;
       const list = listRef.current;
-      if (anchor && sc && list && sc.clientHeight > 0) {
+      if (anchor && sc && list && sc.clientHeight > 0 && sc.scrollTop > 0) {
         const el = Array.from(list.querySelectorAll<HTMLElement>('[data-item-key]')).find(
           (node) => node.dataset['itemKey'] === anchor.key,
         );
@@ -341,22 +420,72 @@ export function useLibraryController({
     const onPageHide = () => {
       persistRef.current();
     };
+    const root = rootRef.current;
+    const onTouchTile = (event: PointerEvent) => {
+      if (event.pointerType !== 'touch' || !event.isPrimary) {
+        return;
+      }
+      const target = event.target instanceof Element ? event.target : null;
+      if (event.type === 'pointerdown') {
+        target?.closest('.lib-open')?.classList.add('pressed');
+      } else {
+        target?.closest('.lib-open')?.classList.remove('pressed');
+        root?.querySelectorAll('.lib-open.pressed').forEach((el) => {
+          el.classList.remove('pressed');
+        });
+      }
+    };
 
     sc?.addEventListener('scroll', onScroll, { passive: true });
     document.addEventListener('focusin', onFocusIn);
     window.addEventListener('resize', onResize);
     window.addEventListener('pagehide', onPageHide);
+    root?.addEventListener('pointerdown', onTouchTile);
+    root?.addEventListener('pointerup', onTouchTile);
+    root?.addEventListener('pointercancel', onTouchTile);
     return () => {
+      if (sc && scrollRestoredRef.current) {
+        lastScrollTopRef.current = sc.scrollTop;
+      }
       sc?.removeEventListener('scroll', onScroll);
       document.removeEventListener('focusin', onFocusIn);
       window.removeEventListener('resize', onResize);
       window.removeEventListener('pagehide', onPageHide);
+      root?.removeEventListener('pointerdown', onTouchTile);
+      root?.removeEventListener('pointerup', onTouchTile);
+      root?.removeEventListener('pointercancel', onTouchTile);
       if (resizeTimerRef.current !== null) {
         window.clearTimeout(resizeTimerRef.current);
       }
       persistRef.current();
     };
   }, [updateScrollPosition, rememberResizeAnchor, listRef, rootRef]);
+
+  // Recover focus when a live refresh removes the currently focused library item.
+  useLayoutEffect(() => {
+    if (!ready || !scrollRestoredRef.current || !wasItemFocusedRef.current) {
+      return;
+    }
+    const list = listRef.current;
+    const sc = getScrollContainer(rootRef.current);
+    if (!list || !sc) {
+      return;
+    }
+    const active = document.activeElement;
+    if (active && active !== document.body && list.contains(active)) {
+      return;
+    }
+    const prevTop = sc.scrollTop;
+    const fallbackLink = findFirstInViewportLink(sc, list);
+    if (fallbackLink) {
+      fallbackLink.focus({ preventScroll: true });
+      sc.scrollTop = prevTop;
+      wasItemFocusedRef.current = true;
+    } else {
+      searchInputRef.current?.focus({ preventScroll: true });
+      wasItemFocusedRef.current = false;
+    }
+  });
 
   const switchView = useCallback(
     (next: LibraryViewMode) => {

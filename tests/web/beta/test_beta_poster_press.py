@@ -19,7 +19,7 @@ def tile(request, downstream, tmp_path, page: Page):
 
 
 def test_press_overrides_hover_until_release(page, tile):
-    poster = tile.locator(".poster")
+    poster = tile.locator(".lib-poster")
     tile.evaluate("a => a.addEventListener('click', e => e.preventDefault(), {once: true})")  # stay on the shelf
     poster.hover()
     expect(poster).to_have_css("scale", "1.03")
@@ -36,7 +36,7 @@ def test_press_overrides_hover_until_release(page, tile):
 
 @pytest.mark.browser_context_args(reduced_motion="reduce")
 def test_reduced_motion_dims_the_pressed_poster_without_moving_it(page, tile):
-    poster = tile.locator(".poster")
+    poster = tile.locator(".lib-poster")
     poster.hover()
     expect(poster).to_have_css("scale", "none")
     expect(poster).to_have_css("opacity", "1")
@@ -51,7 +51,7 @@ def test_reduced_motion_dims_the_pressed_poster_without_moving_it(page, tile):
 @pytest.mark.only_browser("chromium")
 @pytest.mark.browser_context_args(has_touch=True, viewport={"width": 390, "height": 844})
 def test_touch_press_cancels_without_hover_and_a_tap_opens_the_title(page, tile):
-    poster = tile.locator(".poster")
+    poster = tile.locator(".lib-poster")
     poster.hover()
     poster.evaluate("p => Promise.all(p.getAnimations().map(a => a.finished))")
     expect(poster).to_have_css("scale", "none")
