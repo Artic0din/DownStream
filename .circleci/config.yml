@@ -161,11 +161,9 @@ jobs:
   test-unit:
     executor: ubuntu
     steps:
-      - attach_workspace:
-          at: /tmp/ci
       - ci-mode
       - halt-unless:
-          condition: '[ "$CI_MODE" = nightly ] || [ "$CI_MODE" = tag ] || { [ "$CI_MODE" = pr ] && grep -qx "tests=true" /tmp/ci/outputs; }'
+          condition: '[ "$CI_MODE" != main ]'
       - checkout
       - setup
       - run:
@@ -312,7 +310,6 @@ workflows:
             tags:
               only: /^v.*/
       - test-unit:
-          requires: [lint-and-security]
           filters: *all
       - test-playwright:
           requires: [lint-and-security]

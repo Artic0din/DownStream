@@ -240,7 +240,6 @@ def main() -> None:
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
         print(f"image={str(image).lower()}", file=output)
         print(f"wheel={str(image or bool(changes & WHEEL_CHECKS)).lower()}", file=output)
-        print(f"tests={str(any(not p.endswith('.md') for p in changes)).lower()}", file=output)
     run_browser_tests(tests, changes)
 
 
