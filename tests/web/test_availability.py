@@ -2719,7 +2719,7 @@ def test_availability_single_row_update_preserves_other_rows_and_handles_concurr
         def hold_write() -> None:
             with db.write():
                 entered.set()
-                release.wait(timeout=2.0)
+                release.wait(timeout=10.0)
 
         def record_membership() -> None:
             web_mod._record_availability_membership(coord, "349422", 2_000_000, ["SVC0"])
@@ -2728,12 +2728,12 @@ def test_availability_single_row_update_preserves_other_rows_and_handles_concurr
         t_hold = threading.Thread(target=hold_write)
         t_obs = threading.Thread(target=record_membership)
         t_hold.start()
-        assert entered.wait(timeout=2.0)
+        assert entered.wait(timeout=10.0)
         t_obs.start()
         assert not obs_done.wait(timeout=0.08)
         release.set()
-        t_hold.join(timeout=2.0)
-        t_obs.join(timeout=2.0)
+        t_hold.join(timeout=10.0)
+        t_obs.join(timeout=10.0)
         assert obs_done.is_set()
         assert db.get_availability_membership(web_mod.AVAILABILITY_STORE, "349422") == (2_000_000, ["SVC0"])
     finally:

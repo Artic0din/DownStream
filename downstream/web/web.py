@@ -3882,7 +3882,8 @@ def _availability_target(
     target: JobCoordinator | state_db.StateDB | Path,
 ) -> tuple[state_db.StateDB, str, Path]:
     if isinstance(target, JobCoordinator):
-        return target.state_db(), AVAILABILITY_STORE, target.data_path("availability_cache.json")
+        db = target.state_db()
+        return db, AVAILABILITY_STORE, db.path.parent / "availability_cache.json"
     if isinstance(target, state_db.StateDB):
         return target, AVAILABILITY_STORE, target.path.parent / "availability_cache.json"
     resolved = Path(target).resolve(strict=False)
