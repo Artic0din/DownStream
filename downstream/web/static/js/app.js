@@ -18,6 +18,12 @@ import servicesCss from '../css/services.css?url';
 import settingsCss from '../css/settings.css?url';
 import statsCss from '../css/stats.css?url';
 import upgradesCss from '../css/upgrades.css?url';
+import {
+  createLiveController,
+  createSessionController,
+  createSyncController,
+  parseSessionPayload,
+} from '../../../../frontend/src/api/index.ts';
 
 const STYLE_URLS = {
   'actions.css': actionsCss,
@@ -64,7 +70,6 @@ const SCREEN_LOADERS = {
 };
 
 const app = document.getElementById('app'), announcer = document.getElementById('live'), keyboard = () => !pointer;
-const NO_ANSWER = 'DownStream stopped answering. Check that it is running, then try again.';
 const NOT_LOADED = 'This screen didn’t load. Try again.';
 export const LATE = Symbol('late');
 const SECTIONS = [['#/series', 'Series', 'series'], ['#/movies', 'Movies', 'play'], ['#/schedule', 'Schedule', 'cal'], ['#/downloads', 'Downloads', 'down',
@@ -153,28 +158,10 @@ export async function busy(button, label, work) {
     }
   }
 }
-let shown = '';
-const failure = (message, status) => Object.assign(new Error(message), { status });
-export async function api(path, body, method = body === undefined ? 'GET' : 'POST') {
-  const headers = { 'X-DownStream': '1', ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) };
-  let r, text;
-  try {
-    r = await fetch(path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
-    text = await r.text();
-  } catch {
-    throw failure(NO_ANSWER, 0);
-  }
-  if (r.status === 401 && path !== '/api/login') {
-    if (shown !== 'signin') signIn();
-    return new Promise(() => {});
-  }
-  const own = r.headers.get('Content-Type')?.startsWith('text/plain') && text.trim();
-  if (!r.ok) throw failure(own || `${r.status} ${r.statusText}`.trim(), r.status);
-  try {
-    return text ? JSON.parse(text) : null;
-  } catch {
-    throw failure('DownStream’s answer couldn’t be read. Reload the page, then try again.', r.status);
-  }
+export const session = createSessionController();
+const isApp = () => session.getSnapshot().status === 'app';
+export function api(path, body, method = body === undefined ? 'GET' : 'POST') {
+  return session.http.legacyApi(path, body, method);
 }
 
 export let S = null, cache = {};
@@ -193,20 +180,13 @@ export function state() {
 export function signIns(authentication) { if (S) S.authentication = authentication, signed = asked, nav(); }
 export const svc = tag => S?.service_names[tag] || tag;
 export function save(config, unit, edits, extra = {}) {
-  const session = cache, units = typeof unit === 'string' ? { [unit]: edits } : unit, body = { changed: Object.keys(units), base: config.versions, ...extra };
-  for (const [name, changes] of Object.entries(units)) {
-    const [section, tvdb] = name.split(':');
-    const replace = !tvdb && section === 'defaults';
-    const value = Array.isArray(changes) || replace ? changes : changes && { ...(tvdb ? config.series[tvdb] : config[section]), ...changes };
-    if (tvdb) (body.series ??= {})[tvdb] = value;
-    else body[section] = value;
-  }
-  return api('/api/ui/config', body, 'PUT').then(config => {
-    session.savedAt = asked;
-    session.config = config;
-    const last = session.settings;
-    if (last) session.settings = { ...last, saved: { ...last.saved, config } };
-    return config;
+  const currentCache = cache;
+  return session.http.legacySaveConfig(config, unit, edits, extra).then(saved => {
+    currentCache.savedAt = asked;
+    currentCache.config = saved;
+    const last = currentCache.settings;
+    if (last) currentCache.settings = { ...last, saved: { ...last.saved, config: saved } };
+    return saved;
   });
 }
 
@@ -322,56 +302,21 @@ export function confirmed(title, action, text = '', danger = true) {
 export const banner = (cls, icon, title, text = '', action = '') => `<div class="group callout" role="${cls === 'bad' ? 'alert' : 'status'}" tabindex="-1">
   <div class="banner">${glyph(`${cls} lg`, icon)}<div><div class="t">${title}</div>${text ? `<div class="s">${text}</div>` : ''}</div>${action || '<span></span>'}</div></div>`;
 export const size = bytes => bytes < 1e6 ? `${Math.ceil(bytes / 1e3)} KB` : `${(bytes / 1e6).toFixed(1)} MB`;
-let stream = null, runs = null, queue = '', retries = 0, retryT = 0;
-const watchers = new Set();
-export function live(fn) {
-  watchers.add(fn);
-  if (runs) fn(runs, queue);
-  return () => watchers.delete(fn);
-}
-
-function stopStream() { clearTimeout(retryT); retryT = 0; stream?.close(); stream = null; }
-function watch() {
-  if (shown !== 'app' || document.hidden) return;
-  stopStream();
-  const mine = stream = new EventSource('/api/runs/live');
-  mine.onmessage = e => {
-    if (mine !== stream) return;
-    let p;
-    try { p = JSON.parse(e.data); } catch { return; }
-    if (!Array.isArray(p)) return;
-    retries = 0;
-    const before = runs?.map(c => c.id).join(), was = queue;
-    runs = p, queue = e.lastEventId;
-    if (runs.map(c => c.id).join() !== before || queue !== was || Date.now() - askedAt > 5000) ask();
-    nav();
-    watchers.forEach(fn => fn(runs, queue));
-  };
-  const again = () => mine === stream && shown === 'app' && !document.hidden && watch();
-  mine.onerror = () => {
-    if (mine !== stream) return;
-    mine.close();
-    clearTimeout(retryT);
-    if (document.hidden) return void (stream = null);
-    retryT = setTimeout(() => { retryT = 0; if (mine === stream && shown === 'app' && !document.hidden) api('/api/busy').then(again, again); },
-      Math.min(30000, 1000 * 2 ** retries++));
-  };
-}
-document.addEventListener('visibilitychange', () => {
-  if (shown !== 'app') return;
-  if (document.hidden) return stopStream();
-  retries = 0; if (!stream) watch(); ask();
+const liveController = createLiveController({
+  session,
+  onRuns: () => nav(),
+  onCounts: () => nav(),
 });
-let busyNow = null, asking = null, again = false, askedAt = 0;
+export function live(fn) {
+  return liveController.subscribe(fn);
+}
 export function ask() {
-  askedAt = Date.now();
-  if (asking) return void (again = true);
-  const mine = asking = api('/api/counts').then(answer => { if (asking === mine) busyNow = answer, nav(); }, () => {})
-    .finally(() => { if (asking !== mine) return; asking = null; if (again) again = false, ask(); });
+  return liveController.askCounts();
 }
 export function nav(next = movies, { saved } = {}) {
   if (saved) savedAt = asked;
-  const b = busyNow, waits = runs?.filter(c => c.prompt || b?.approvals.some(a => a.run === c.id)).length ?? 0;
+  const b = liveController.getCounts(), runs = liveController.getRuns();
+  const waits = runs?.filter(c => c.prompt || b?.approvals.some(a => a.run === c.id)).length ?? 0;
   const used = new Set(Object.values(S?.config?.series || {}).flatMap(c => [c.service, c.fallback?.title && c.fallback.service,
     ...(c.sources || []).map(x => x.service), ...Object.values(c.season_pages || {}).map(p => p.service)]));
   const need = { '#/downloads': waits + (b?.audio_questions ?? 0),
@@ -390,71 +335,35 @@ export function nav(next = movies, { saved } = {}) {
   if (next !== movies) revealCurrentPlace();
   movies = next;
 }
-let checking, syncing = false, synced = false, syncPosting = false, syncTimer = 0, syncSeq = 0, syncPollTimer = 0;
 export let syncErr = '';
-export const isSyncing = () => syncing;
-const syncListeners = new Set();
-export function onSync(fn) { syncListeners.add(fn); return () => syncListeners.delete(fn); }
+const syncController = createSyncController({
+  session,
+  getTurn: () => turn,
+  onAnnounce: text => say(text),
+  onChange: state => {
+    syncErr = state.err;
+    paintSync(state);
+  },
+});
+export const isSyncing = () => syncController.isSyncing();
+export function onSync(fn) { return syncController.onSync(fn); }
 const syncMarkup = (sm = '') => {
+  const { syncing, synced } = syncController.getState();
   const st = syncing ? 'busy' : synced ? 'done' : 'idle', on = s => s === st ? 'on' : '';
   return `<button class="btn ${sm} sync" type="button" data-sync ${syncing ? 'aria-disabled="true"' : ''}><span class="swap" aria-hidden="true">${ic('sync', on('idle'))
   }<span data-st="busy" class="${on('busy')}"><span class="spin"></span></span>${ic('check', on('done'))}</span><span class="swap lbl"><span data-st="idle" class="${
     on('idle')}">Sync Now</span><span data-st="busy" class="${on('busy')}">Syncing</span><span data-st="done" class="${on('done')}">Synced</span></span></button>`;
 };
-function paintSync() {
-  const st = syncing ? 'busy' : synced ? 'done' : 'idle';
-  for (const b of app.querySelectorAll('[data-sync]')) {
-    syncing ? b.setAttribute('aria-disabled', 'true') : b.removeAttribute('aria-disabled');
+function paintSync(state = syncController.getState()) {
+  const st = state.syncing ? 'busy' : state.synced ? 'done' : 'idle';
+  for (const b of app?.querySelectorAll('[data-sync]') ?? []) {
+    state.syncing ? b.setAttribute('aria-disabled', 'true') : b.removeAttribute('aria-disabled');
     const icons = b.querySelector('.swap:not(.lbl)')?.children;
     if (icons?.length === 3) ['idle', 'busy', 'done'].forEach((s, i) => icons[i].classList.toggle('on', s === st));
     for (const el of b.querySelectorAll('.lbl [data-st]')) el.classList.toggle('on', el.dataset.st === st);
   }
-  syncListeners.forEach(fn => fn({ syncing, synced, err: syncErr }));
 }
-
-function applySyncLog(log, seq) {
-  if (seq < syncSeq || syncPosting || syncing === !!log.running) return;
-  if (syncing) {
-    synced = true;
-    say('Synced');
-    clearTimeout(syncTimer);
-    syncTimer = setTimeout(() => { synced = false; paintSync(); }, 2000);
-  }
-  syncing = !!log.running;
-  if (syncing) syncErr = '';
-  paintSync();
-}
-export function checkSync() {
-  if (checking) return checking;
-  const mine = ++syncSeq;
-  return checking = api('/api/log').then(log => { if (shown === 'app') applySyncLog(log, mine); }, () => {})
-    .finally(() => { if (mine === syncSeq) checking = null; });
-}
-async function triggerSync() {
-  if (syncPosting || syncing) return;
-  const visit = turn;
-  syncErr = '', syncPosting = syncing = true, synced = false;
-  clearTimeout(syncTimer);
-  paintSync();
-  const error = await api('/api/sync', {}).then(() => null, e => e.status === 409 ? null : e);
-  if (shown !== 'app') {
-    syncPosting = false, syncing = false;
-    return;
-  }
-  syncPosting = false;
-  syncing = !error;
-  const mine = ++syncSeq;
-  checking = null;
-  const log = await api('/api/log').catch(() => null);
-  if (shown !== 'app') return;
-  if (log) applySyncLog(log, mine);
-  if (!syncing && error && visit === turn) syncErr = error.message;
-  paintSync();
-  if (visit === turn) {
-    if (syncing) say('Syncing');
-    else if (error) say(error.message);
-  }
-}
+export function checkSync() { return syncController.checkSync(); }
 
 export let turn = 0;
 let nextTurn = 0, mountedTurn = 0, navSeq = 0;
@@ -472,7 +381,7 @@ if (!window.navigation) {
   addEventListener('hashchange', mark);
 }
 export const guard = (fn, reset = null) => { guarded = fn; onReset = reset; };
-export const redraw = () => shown === 'app' && route();
+export const redraw = () => isApp() && route();
 const navLinks = ':is(.side, .tabbar, .mbar) a';
 function shell(hash) {
   const old = app.querySelector('main.main');
@@ -569,6 +478,7 @@ async function route(kbd = keyboard()) {
     return route(kbd);
   }
   const [pattern, label, file, style] = found, hash = location.hash, match = hash.match(pattern), myNav = ++navSeq, mine = bumpTurn();
+  syncController.clearError();
   syncErr = '';
   const badges = () => { if (myNav === navSeq) { ask(); if (file !== 'downloads.js') checkSync(); } };
   if (screens.has(file)) afterPaint().then(badges);
@@ -579,22 +489,22 @@ async function route(kbd = keyboard()) {
     if (!screen?.render) throw new Error(`${file} did not load`);
     screens.set(file, screen);
   } catch {
-    const session = await api('/api/session').catch(e => ({ error: e.message }));
-    if (myNav !== navSeq || shown !== 'app') return;
-    if (session.logged_in === false) return signIn();
+    const check = await api('/api/session').then(parseSessionPayload).catch(e => ({ error: e.message }));
+    if (myNav !== navSeq || !isApp()) return;
+    if (check.logged_in === false) return session.enterSignIn({ expired: true });
     const mounted = place && app.querySelector('main')?.childElementCount > 0;
     if (mounted) {
       turn = mountedTurn;
       if (staleDismissedNav !== myNav) {
-        showStaleBanner(session.error || `Can’t load ${label}. Save any changes, then reload the page.`);
+        showStaleBanner(check.error || `Can’t load ${label}. Save any changes, then reload the page.`);
       }
       if (location.hash !== place) history.replaceState(history.state, '', place);
       return;
     }
     worn = null;
-    screen = { render: root => { root.innerHTML = failed(label, `Can’t Load ${label}`, session.error || NOT_LOADED); } };
+    screen = { render: root => { root.innerHTML = failed(label, `Can’t Load ${label}`, check.error || NOT_LOADED); } };
   }
-  if (myNav !== navSeq || shown !== 'app') return;
+  if (myNav !== navSeq || !isApp()) return;
   dismissStaleBanner();
   leave?.();  // before show() closes dialogs
   leave = null;
@@ -617,34 +527,23 @@ async function route(kbd = keyboard()) {
   }, kbd);
 }
 
-function enter() {
-  shown = 'app';
+function enterAppUi() {
   navigator.serviceWorker?.register('/sw.js', { updateViaCache: 'none' }).catch(() => {});
-  if (!stream && !document.hidden) watch();
-  clearInterval(syncPollTimer);
-  syncPollTimer = setInterval(() => shown === 'app' && syncing && checkSync(), 3000);
   route();
 }
 async function signOut(button) {
   const mine = turn;
   await busy(button, 'Signing out', async () => {
-    const sub = await navigator.serviceWorker?.getRegistration()?.then(r => r?.pushManager?.getSubscription()).catch(() => null);
-    let note;
-    try {
-      await api('/api/logout', sub ? { endpoint: sub.endpoint } : {});
-    } catch (e) {
-      if (e.status !== 503) {
-        if (mine !== turn) return LATE;
-        leave?.();
-        leave = () => {};
-        const main = app.querySelector('main');
-        main.innerHTML = failed('Settings', 'Can’t Sign Out', e.message);
-        return focusOn(main.querySelector('h1'));
-      }
-      note = e.message;
+    const result = await session.signOut();
+    if (result.stale) return LATE;
+    if (!result.ok) {
+      if (mine !== turn) return LATE;
+      leave?.();
+      leave = () => {};
+      const main = app.querySelector('main');
+      main.innerHTML = failed('Settings', 'Can’t Sign Out', result.error.message);
+      return focusOn(main.querySelector('h1'));
     }
-    await sub?.unsubscribe().catch(() => {});
-    signIn('', '', note);
   });
 }
 let pointer = false;
@@ -663,7 +562,7 @@ if (app) {
     const button = e.target.closest('[data-reload], [data-dismiss-stale], [data-signout], [data-sync]');
     if (button?.hasAttribute('data-dismiss-stale')) dismissStaleBanner(true);
     else if (button?.hasAttribute('data-reload')) location.reload();
-    else if (button?.hasAttribute('data-sync')) { if (!off(button)) triggerSync(); }
+    else if (button?.hasAttribute('data-sync')) { if (!off(button)) void syncController.triggerSync(); }
     else if (button && !off(button)) signOut(button);
   });
   addEventListener('vite:preloadError', e => {
@@ -672,59 +571,63 @@ if (app) {
   });
 }
 addEventListener('hashchange', async () => {
-  if (shown !== 'app') return;
+  if (!isApp()) return;
   const myNav = ++navSeq, kbd = keyboard(), check = app.querySelector('dialog[open]')?.leave || guarded;
   if (check) {
     const ok = await check(location.hash);
-    if (myNav !== navSeq || shown !== 'app') return;
+    if (myNav !== navSeq || !isApp()) return;
     if (ok === false) history.replaceState(history.state, '', place);
     if (ok === LATE || location.hash === place && leave) return;
   }
   route(kbd);
 });
-function signIn(err = '', password = '', note) {
-  shown = 'signin';
+function resetAppUi() {
   place = '';
   navSeq++;
   mountedTurn = bumpTurn();
   onReset?.();
-  syncing = synced = syncPosting = false, syncErr = '';
-  clearTimeout(syncTimer);
+  syncErr = '';
   leave?.();
   leave = () => {};
-  stopStream();
-  retries = 0;
-  S = runs = busyNow = asking = checking = null;
+  S = null;
   cache = {};
-  syncSeq++;
   got = ++asked;
   movies = false;
-  clearInterval(syncPollTimer);
-  watchers.clear();
+}
+function renderSignIn(err = '', password = '', note = undefined) {
   auth('Sign In', `<h1 id="view-h">${LOGO}</h1>${field('password', 'Password',
     { type: 'password', value: password, err, note, attrs: 'autocomplete="current-password"' })}${primary('Sign In')}`, {
     submit: (form, button) => busy(button, 'Signing in', async () => {
       const typed = values(form).password;
       try {
-        await api('/api/login', { password: typed });
+        await session.login(typed);
       } catch (e) {
-        return signIn(e.message, typed);
+        return renderSignIn(e.message, typed);
       }
-      enter();
     }),
   });
 }
+let handledSessionGen = session.getGeneration();
+session.subscribe(snap => {
+  if (snap.generation === handledSessionGen) return;
+  handledSessionGen = snap.generation;
+  if (snap.status === 'app') {
+    enterAppUi();
+  } else if (snap.status === 'signin') {
+    resetAppUi();
+    renderSignIn('', '', snap.signInNote ?? undefined);
+  }
+});
 
 export async function start() {
   try {
-    const session = await api('/api/session');
-    if (!session.configured) {
-      shown = 'setup';
+    const info = await session.loadSession();
+    if (!info) return;
+    if (!info.configured) {
       const mod = await import('./setup.js');
       if (!mod?.setUp) throw new Error(NOT_LOADED);
-      mod.setUp(session.setup, { auth, enter, primary, LOGO });
-    } else if (session.logged_in) enter();
-    else signIn();
+      mod.setUp(info.setup, { auth, enter: () => session.enterApp(), primary, LOGO });
+    }
   } catch (e) {
     auth('DownStream', `${LOGO}<h1 id="view-h">Can’t Reach DownStream</h1><p>${esc(e.message)}</p>${primary('Try Again')}`,
       { submit: () => location.reload() });
