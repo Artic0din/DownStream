@@ -2547,3 +2547,26 @@ def test_lock_ordering_in_grouped_downloads_and_stage_activity_retry(
     # Duplicate activity retry at capacity still returns AlreadyQueued.
     dup_retry = web.stage_activity_retry(store, res["job_id"], retry_req, coordinator=coord)
     assert dup_retry == jobs.AlreadyQueued(res["job_id"])
+
+
+def test_migration_marker_takes_precedence_over_leftover_legacy_jobs_file(tmp_path: Path) -> None:
+    jobs_path = tmp_path / "jobs.json"
+    store = jobs.JobStore(jobs_path)
+    store.admit(REQUEST, job_id=BATCH, now=CREATED)
+    stale_export = tmp_path / "stale.json"
+    store.export_jobs_json(stale_export)
+
+    # Simulate an already-migrated installation where state.db was lost/recreated while a leftover
+    # jobs.json and .jobs-migrated marker remain on disk.
+    state_db.StateDB.for_path(tmp_path / "state.db").close()
+    for suffix in ("", "-wal", "-shm"):
+        p = Path(f"{tmp_path / 'state.db'}{suffix}")
+        if p.exists():
+            p.unlink()
+    jobs_path.write_bytes(stale_export.read_bytes())
+    (tmp_path / jobs.JOBS_MIGRATED_MARKER).write_text("1\n", encoding="utf-8")
+
+    reopened = jobs.JobStore(jobs_path)
+    assert reopened.load() == ()
+    assert reopened.pause_state() == (True, ())
+    assert reopened._load_document().legacy_migrated is True

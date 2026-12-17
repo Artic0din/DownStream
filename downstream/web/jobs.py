@@ -1231,6 +1231,20 @@ def migrate_jobs_file(db: state_db.StateDB, target: Path) -> bool:
                     )
             return False
 
+        if has_marker or db.recovered_from_corruption:
+            reason = (
+                f"state.db was quarantined to {db.quarantined_path.name}"
+                if db.recovered_from_corruption and db.quarantined_path is not None
+                else f"state.db was missing or reinitialized while migration marker existed in {data_dir}"
+            )
+            if has_legacy:
+                log.warning(
+                    "Ignoring leftover legacy job file %s because %s",
+                    resolved,
+                    reason,
+                )
+            return _seed_anti_resurrection_guard(db, data_dir, reason=reason)
+
         if has_legacy:
             raw = _read_bytes(resolved)
             if raw is None:
@@ -1297,14 +1311,6 @@ def migrate_jobs_file(db: state_db.StateDB, target: Path) -> bool:
                 if document.legacy_migrated and legacy_queue.exists():
                     _archive_legacy_file(legacy_queue)
             return committed
-
-        if has_marker or db.recovered_from_corruption:
-            reason = (
-                f"state.db was quarantined to {db.quarantined_path.name}"
-                if db.recovered_from_corruption and db.quarantined_path is not None
-                else f"state.db was missing or reinitialized while migration marker existed in {data_dir}"
-            )
-            return _seed_anti_resurrection_guard(db, data_dir, reason=reason)
 
         return False
     except JobStoreError:
