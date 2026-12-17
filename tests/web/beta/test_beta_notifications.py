@@ -32,8 +32,8 @@ FAKE_PUSH = (
 )
 
 
-def inbox_link(page: Page):
-    return page.get_by_role("link", name=re.compile(r"^Inbox\b"))  # the sidebar's, or on a phone the header's
+def bell_button(page: Page):
+    return page.get_by_role("button", name=re.compile(r"^Notifications\b"))
 
 
 def test_the_app_installs_and_its_worker_replaces_the_retired_one_caching_nothing(downstream, tmp_path, screen):
@@ -46,7 +46,7 @@ def test_the_app_installs_and_its_worker_replaces_the_retired_one_caching_nothin
     )
     screen.goto(server.url)
     expect(screen.locator('link[rel="manifest"]')).to_have_attribute("href", "/manifest.webmanifest")
-    expect(screen.get_by_role("heading", name="Managed", exact=True)).to_be_visible()
+    expect(screen.get_by_role("heading", name="Home", exact=True)).to_be_visible()
     wait_until(lambda: bool(retired))
     # the retired worker installs, then takes itself away: nothing controls the page
     screen.wait_for_function("() => navigator.serviceWorker.getRegistrations().then(r => r.length === 0)")
@@ -58,7 +58,7 @@ def test_the_app_installs_and_its_worker_replaces_the_retired_one_caching_nothin
         "() => navigator.serviceWorker.controller?.scriptURL.endsWith('/sw.js')"
     )  # the new one claims
     screen.reload()  # now under the worker: every request still goes to the server
-    expect(screen.get_by_role("heading", name="Managed", exact=True)).to_be_visible()
+    expect(screen.get_by_role("heading", name="Home", exact=True)).to_be_visible()
     assert screen.evaluate("navigator.serviceWorker.controller.scriptURL").endswith("/sw.js")
     assert screen.evaluate("caches.keys()") == []
     assert api and not [r.url for r in api if r.from_service_worker]
@@ -85,45 +85,54 @@ def test_the_inbox_shows_what_waits_first_and_marks_read_and_clears(downstream, 
     sync.inbox_add("warning", "Relay needs sign in", "Sign in", action={"kind": "input", "id": "r2"})
     server.log_in(screen)
     screen.goto(server.url)
-    expect(inbox_link(screen)).to_have_accessible_name("Inbox, 4 unread")
-    inbox_link(screen).click()
-    expect(screen.get_by_role("heading", name="Inbox", level=1)).to_be_visible()
-    waiting = screen.get_by_role("region", name="Waiting for You")
-    expect(waiting.get_by_role("link", name=re.compile("ATVP asks you something"))).to_have_attribute(
-        "href", "#/downloads"
-    )
-    expect(waiting.get_by_role("link", name=re.compile("Choose an audio language"))).to_have_attribute(
-        "href", "#/downloads/languages"
-    )
-    expect(waiting.get_by_role("link", name=re.compile("Relay needs sign in"))).to_have_attribute("href", "#/services")
-    notes = screen.get_by_role("region", name="Notifications")
-    expect(on_screen(notes, "Downloaded: Harbor Lights S01E01")).to_be_visible()
-    expect(notes.get_by_role("link", name=re.compile("ATVP already answered"))).to_have_attribute(
-        "href", "#/downloads/log/20260410-120000-111-S01E01"
-    )
+    expect(bell_button(screen)).to_have_accessible_name("Notifications, 4 unread")
+    bell_button(screen).click()
+    bell = screen.get_by_role("dialog", name="Notifications")
+    expect(bell).to_be_visible()
+    bell.evaluate("d => Promise.all(d.getAnimations({ subtree: true }).map(a => a.finished))")
+    requests_tab = bell.get_by_role("button", name=re.compile(r"^Requests\b"))
+    updates_tab = bell.get_by_role("button", name=re.compile(r"^Updates\b"))
+    expect(requests_tab).to_have_attribute("aria-pressed", "true")
+    expect(
+        bell.locator(".bell-row", has_text="ATVP asks you something").get_by_role("link", name="Review")
+    ).to_have_attribute("href", "#/downloads")
+    expect(
+        bell.locator(".bell-row", has_text="Choose an audio language").get_by_role("link", name="Choose")
+    ).to_have_attribute("href", "#/downloads/languages")
+    expect(
+        bell.locator(".bell-row", has_text="Relay needs sign in").get_by_role("link", name="Sign in")
+    ).to_have_attribute("href", "#/services")
     assert_accessible(screen)
 
-    screen.get_by_role("button", name="Mark All Read").click()
-    expect(inbox_link(screen)).to_have_accessible_name("Inbox")
-    expect(screen.get_by_role("button", name="Mark All Read")).to_have_attribute("aria-disabled", "true")
+    updates_tab.click()
+    expect(updates_tab).to_have_attribute("aria-pressed", "true")
+    expect(bell.get_by_text("Downloaded: Harbor Lights S01E01")).to_be_visible()
+    expect(
+        bell.locator(".bell-row", has_text="ATVP already answered").get_by_role("link", name="View")
+    ).to_have_attribute("href", "#/downloads/log/20260410-120000-111-S01E01")
+    assert_accessible(screen)
+
+    bell.get_by_role("button", name="Mark all read").click()
+    expect(bell.locator("[data-read]")).to_have_count(0)
     assert sync.read_inbox()["read_at"] > past
 
-    screen.get_by_role("button", name="Clear").click()
-    screen.get_by_role("alertdialog", name="Clear Notifications?").get_by_role("button", name="Clear").click()
-    expect(screen.locator("#live")).to_have_text("Notifications cleared")
-    expect(on_screen(screen, "Downloaded: Harbor Lights S01E01")).to_have_count(0)
-    expect(on_screen(screen, "ATVP already answered")).to_have_count(0)
-    expect(on_screen(screen, "ATVP asks you something")).to_be_visible()  # a question still waiting stays
-    expect(screen.get_by_role("button", name="Mark All Read")).to_be_visible()
-    expect(screen.get_by_role("button", name="Clear")).to_have_count(0)
+    bell.get_by_role("button", name="Clear completed").click()
+    expect(screen.locator("#live")).to_have_text("Completed updates cleared")
+    expect(bell.get_by_text("Downloaded: Harbor Lights S01E01")).to_have_count(0)
+    expect(bell.get_by_text("ATVP already answered")).to_have_count(0)
+    expect(bell.get_by_role("button", name="Clear completed")).to_have_count(0)
     assert [i["title"] for i in sync.read_inbox()["items"]] == [
         "Relay needs sign in",
         "Choose an audio language",
         "ATVP asks you something",
     ]
-    expect(screen.get_by_role("alertdialog")).to_be_hidden()
     assert_accessible(screen)
-    waiting.get_by_role("link", name=re.compile("ATVP asks you something")).click()
+
+    requests_tab.click()
+    expect(bell.get_by_text("ATVP asks you something")).to_be_visible()  # a question still waiting stays
+    bell.locator(".bell-row", has_text="ATVP asks you something").get_by_role("link", name="Review").click()
+    expect(bell).to_be_hidden()
+    expect(bell_button(screen)).to_have_accessible_name("Notifications, 1 unread")  # pending audio question remains
     expect(screen).to_have_url(re.compile(r"#/downloads$"))
 
 
@@ -283,25 +292,23 @@ def test_unchanged_inbox_refresh_keeps_focus_and_inflight_save_keeps_newer_edits
     )
     server.log_in(page)
     page.goto(f"{server.url}/#/inbox")
-    first_link = page.get_by_role("region", name="Waiting for You").get_by_role(
-        "link", name=re.compile("ATVP asks you something")
-    )
+    bell = page.get_by_role("dialog", name="Notifications")
+    first_link = bell.locator(".bell-row", has_text="ATVP asks you something").get_by_role("link", name="Review")
     expect(first_link).to_be_visible()
     first_link.focus()
     assert page.evaluate("(window.__focused = document.activeElement) !== null")
 
-    inbox_responses = []
-    page.on("response", lambda r: inbox_responses.append(r.status) if r.url.endswith("/api/inbox") else None)
-    before = len(inbox_responses)
-    page.evaluate("window.__inboxTicks.at(-1)()")
-    wait_until(lambda: len(inbox_responses) > before)
+    with page.expect_response(re.compile(r"/api/inbox$")):
+        page.evaluate("window.__inboxTicks.at(-1)()")
     assert page.evaluate("document.activeElement === window.__focused")
 
     sync.inbox_add("success", "Downloaded: Another Episode", "Just finished")
-    before = len(inbox_responses)
-    page.evaluate("window.__inboxTicks.at(-1)()")
-    wait_until(lambda: len(inbox_responses) > before)
-    expect(on_screen(page, "Downloaded: Another Episode")).to_be_visible()
+    with page.expect_response(re.compile(r"/api/inbox$")):
+        page.evaluate("window.__inboxTicks.at(-1)()")
+    bell.get_by_role("button", name=re.compile(r"^Updates\b")).click()
+    expect(bell.get_by_text("Downloaded: Another Episode")).to_be_visible()
+    bell.get_by_role("button", name="Close").click()
+    expect(bell).to_be_hidden()
 
     page.goto(f"{server.url}/#/settings/notifications")
     messages = page.locator("form[data-messages]")

@@ -1,29 +1,44 @@
-import { useRouterState } from '@tanstack/react-router';
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useRouter, useRouterState } from '@tanstack/react-router';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { HttpError } from '../../api/index';
 import { useAppRuntime, useAppState } from '../../app/index';
 import {
   EmptyState,
   FailedScreen,
-  Glyph,
   Icon,
   SafeImage,
-  epLine,
+  ServiceLogos,
+  Skeleton,
   plural,
   posterHue,
   say,
-  type GlyphTone,
-  type IconName,
 } from '../../ui/index';
+import {
+  BatchReviewDialog,
+  LibraryContextMenu,
+  LibraryHeader,
+  LibraryToolbar,
+  QuickPickerDialog,
+  SERIES_STATUS_OPTIONS,
+  SERIES_STORAGE_KEY,
+  SortFilterDialog,
+  buildActiveFilterChips,
+  filterAndSortLibrary,
+  parseReleaseTimestamp,
+  parseReleaseYear,
+  sortServiceTagsAlphabetically,
+  useLibraryController,
+  type BatchReviewItem,
+  type LibrarySortableItem,
+  type QuickPickerTarget,
+  type SeriesStatusFilter,
+} from '../library/index';
 import {
   aired,
   asAppState,
-  code,
   episodesPath,
   held,
   home,
-  nextEp,
-  orderName,
   pct,
   progress,
   queued,
@@ -34,47 +49,17 @@ import {
   upcoming,
   uses,
 } from './seriesHelpers';
-import type { AppStateData, MergedRunCard, SeriesConfigEntry, SeriesEpisode, SeriesItem } from './types';
+import type {
+  AppStateData,
+  MergedRunCard,
+  SeriesConfigEntry,
+  SeriesEpisode,
+  SeriesItem,
+} from './types';
 import { useDownloadAsk } from './useDownloadAsk';
 import { useLiveMergedRuns } from './useLiveMergedRuns';
 
-const STORAGE_KEY = 'ds:series:state';
-
-interface StoredSeriesState {
-  q?: string;
-  filter?: string;
-  service?: string;
-  view?: 'grid' | 'list';
-  scroll?: number;
-}
-
-function readStoredState(): StoredSeriesState {
-  try {
-    const raw: unknown = JSON.parse(sessionStorage.getItem(STORAGE_KEY) || '{}');
-    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-      return raw;
-    }
-  } catch {
-    // Ignore storage parse failures.
-  }
-  return {};
-}
-
-function writeStoredState(data: Required<StoredSeriesState>): void {
-  try {
-    sessionStorage.setItem(STORAGE_KEY, JSON.stringify(data));
-  } catch {
-    // Ignore storage write failures.
-  }
-}
-
-type FilterKey = '' | 'on' | 'off' | 'miss' | 'need';
-
-interface TileState {
-  flag?: [string, IconName, string];
-  line?: number;
-  sub?: string;
-}
+const VALID_SERIES_STATUSES: readonly string[] = SERIES_STATUS_OPTIONS.map((o) => o.value);
 
 function signInForSeries(state: AppStateData, s: SeriesItem): string {
   const mine = uses(state.config.series?.[String(s.tvdbId)]);
@@ -87,309 +72,108 @@ function signInForSeries(state: AppStateData, s: SeriesItem): string {
   );
 }
 
-function tileState(state: AppStateData, s: SeriesItem, mine: readonly MergedRunCard[]): TileState {
+interface SeriesStatusBadge {
+  readonly label: string;
+  readonly tone: 'default' | 'ok' | 'warn' | 'bad';
+  readonly rank: number;
+  readonly sub: string;
+}
+
+function seriesStatusSummary(
+  state: AppStateData,
+  s: SeriesItem,
+  config: SeriesConfigEntry | undefined,
+  mine: readonly MergedRunCard[],
+  svc: (tag: string) => string,
+): SeriesStatusBadge {
+  const managed = Boolean(config);
   const run = mine.find(running);
+  const rel = release(state, s.tvdbId, s.nextAiring);
+  const nextLabel = rel && upcoming(rel) ? soon(rel) : '';
+  const missingCount = managed && !unmonitored(s) ? (s.missing ?? 0) : 0;
+
   if (mine.some((c) => Boolean(c.prompt))) {
-    return { flag: ['warn', 'ask', 'Question'] };
+    return { label: 'Question', tone: 'warn', rank: 0, sub: 'Needs your answer' };
   }
   if (signInForSeries(state, s)) {
-    return { flag: ['signin', 'key', 'Needs Sign-In'] };
+    return { label: 'Needs sign-in', tone: 'bad', rank: 1, sub: 'Sign-in required' };
   }
   if (state.health[String(s.tvdbId)]) {
-    return { flag: ['bad', 'bang', 'Failing'] };
+    return {
+      label: 'Failing',
+      tone: 'bad',
+      rank: 2,
+      sub: state.health[String(s.tvdbId)]?.cause || 'Failing downloads',
+    };
   }
   if (held(state, s)) {
-    return { flag: ['warn', 'pause', 'Held'] };
-  }
-  if (unmonitored(s)) {
-    return { flag: ['neutral', 'pause', 'Unmonitored'] };
+    return { label: 'Held', tone: 'warn', rank: 3, sub: 'New episodes held' };
   }
   if (run) {
-    const p = progress(run);
-    return { line: p, sub: `Downloading · ${pct(p)}` };
+    const p = pct(progress(run));
+    return { label: `Downloading · ${p}`, tone: 'ok', rank: 4, sub: `Downloading · ${p}` };
   }
   if (mine.some((c) => !queued(c))) {
-    return { line: 100, sub: 'Finishing' };
+    return { label: 'Finishing', tone: 'ok', rank: 4, sub: 'Finishing' };
   }
-  if (mine.some((c) => Boolean(c.paused))) {
-    return { flag: ['neutral', 'pause', 'Paused'] };
-  }
-  return mine.length ? { sub: 'Queued' } : {};
-}
-
-type FeaturePick =
-  | { kind: 'ask' | 'run'; s: SeriesItem; c: MergedRunCard }
-  | { kind: 'sign' | 'fail' | 'held' | 'next'; s: SeriesItem; c?: undefined };
-
-function pickFeature(
-  state: AppStateData,
-  cards: readonly MergedRunCard[],
-  byTvdb: ReadonlyMap<number, SeriesItem>,
-): FeaturePick | null {
-  const ofCard = (c: MergedRunCard): SeriesItem | undefined =>
-    c.tvdbId != null && state.config.series?.[String(c.tvdbId)] ? byTvdb.get(c.tvdbId) : undefined;
-  const asking = cards.find((c) => Boolean(c.prompt) && Boolean(ofCard(c)));
-  const sign = state.series.find((s) => Boolean(signInForSeries(state, s)));
-  const hold = state.series.find((s) => held(state, s));
-  const fail = state.series.find(
-    (s) => Boolean(state.config.series?.[String(s.tvdbId)]) && Boolean(state.health[String(s.tvdbId)]),
-  );
-  if (!asking && (sign || fail || hold)) {
-    const chosen = sign ?? fail ?? hold;
-    if (chosen) {
-      return {
-        kind: sign ? 'sign' : fail ? 'fail' : 'held',
-        s: chosen,
-      };
+  if (mine.length > 0) {
+    if (mine.some((c) => c.paused)) {
+      return { label: 'Paused', tone: 'warn', rank: 5, sub: 'Paused' };
     }
+    return { label: 'Queued', tone: 'default', rank: 5, sub: 'Queued' };
   }
-  const active = asking ?? cards.find((c) => running(c) && Boolean(ofCard(c)));
-  if (active) {
-    const s = ofCard(active);
-    if (s) {
-      return { kind: active.prompt ? 'ask' : 'run', s, c: active };
-    }
+  if (!managed) {
+    return {
+      label: 'Available',
+      tone: 'default',
+      rank: 8,
+      sub: s.network || 'Available to manage',
+    };
   }
-  const nextSeries = state.series
-    .filter(
-      (s) =>
-        Boolean(state.config.series?.[String(s.tvdbId)]) &&
-        upcoming(release(state, s.tvdbId, s.nextAiring)),
-    )
-    .sort((a, b) => (a.nextAiring ?? '').localeCompare(b.nextAiring ?? ''))[0];
-  return nextSeries ? { kind: 'next', s: nextSeries } : null;
+  if (unmonitored(s)) {
+    return { label: 'Unmonitored', tone: 'default', rank: 7, sub: 'Unmonitored' };
+  }
+  if (missingCount > 0) {
+    return {
+      label: `${String(missingCount)} missing`,
+      tone: 'warn',
+      rank: 3,
+      sub: nextLabel || (config?.service ? svc(config.service) : s.network || ''),
+    };
+  }
+  return {
+    label: 'Managed',
+    tone: 'ok',
+    rank: 6,
+    sub: nextLabel || (config?.service ? svc(config.service) : s.network || ''),
+  };
 }
 
-function SeriesLogoHeading({
-  series,
-  as,
-  showArt = true,
-}: {
-  series: SeriesItem;
-  as: 'h1' | 'h2';
-  showArt?: boolean;
-}) {
-  const id = as === 'h1' ? 'view-h' : 'ft-h';
-  const isLong = Array.from(series.title).length > 24;
-  const content =
-    showArt && series.clearlogo ? (
-      <SafeImage src={series.clearlogo} alt={series.title} />
-    ) : (
-      <span className={isLong ? 'tt long' : 'tt'}>{series.title}</span>
-    );
-  if (as === 'h1') {
-    return (
-      <h1 className="logo" id={id} tabIndex={-1}>
-        {content}
-      </h1>
-    );
-  }
-  return (
-    <h2 className="logo" id={id}>
-      {content}
-    </h2>
-  );
-}
-
-function MiniThumb({ series }: { series: SeriesItem }) {
-  return (
-    <span
-      className={series.poster ? 'thumb mini' : 'thumb mini none'}
-      aria-hidden={series.poster ? undefined : 'true'}
-    >
-      {series.poster ? <SafeImage src={series.poster} alt="" /> : <Icon name="series" />}
-    </span>
-  );
-}
-
-const FILTER_OPTIONS: readonly [FilterKey, string][] = [
-  ['', 'All'],
-  ['on', 'Managed'],
-  ['off', 'Available to Manage'],
-  ['miss', 'Missing Episodes'],
-  ['need', 'Needs Attention'],
-];
-
-let nextOfCache: { tvdb: number; at: string; episode?: SeriesEpisode | undefined } | null = null;
-
-function matchesFilter(
-  filter: FilterKey,
-  state: AppStateData,
-  u: SeriesConfigEntry | undefined,
-  s: SeriesItem,
-  prompted: ReadonlySet<number>,
-): boolean {
-  if (filter === '') {
-    return true;
-  }
-  if (filter === 'on') {
-    return Boolean(u);
-  }
-  if (filter === 'off') {
-    return !u;
-  }
-  if (filter === 'miss') {
-    return Boolean(u) && !unmonitored(s) && Boolean(s.missing);
-  }
-  return (
-    Boolean(u) &&
-    (Boolean(signInForSeries(state, s)) ||
-      Boolean(state.health[String(s.tvdbId)]) ||
-      held(state, s) ||
-      prompted.has(s.tvdbId))
-  );
+interface SeriesLibraryRecord extends LibrarySortableItem {
+  readonly series: SeriesItem;
+  readonly config: SeriesConfigEntry | undefined;
+  readonly badge: SeriesStatusBadge;
+  readonly dateLabel: string;
 }
 
 export function SeriesScreen() {
+  const router = useRouter();
   const runtime = useAppRuntime();
   const isLeaving = useRouterState({
     select: (s) =>
       s.status === 'pending' && (s.resolvedLocation?.pathname ?? '') !== s.location.pathname,
   });
-  const { state: rawState, svc, isError: rawIsError, error, refetch } = useAppState();
+  const { state: rawState, svc, hasRadarr, isError: rawIsError, error, refetch } = useAppState();
   const isError = rawIsError && !isLeaving;
-  const state = asAppState(rawState);
+  const state = useMemo(() => asAppState(rawState), [rawState]);
   const cards = useLiveMergedRuns();
   const { ask, reviewSheet } = useDownloadAsk();
 
-  const initialStored = useMemo(() => readStoredState(), []);
-  const [queryInput, setQueryInput] = useState(initialStored.q ?? '');
-  const [filter, setFilter] = useState<FilterKey>(() => {
-    const f = initialStored.filter ?? '';
-    return FILTER_OPTIONS.some(([k]) => k === f) ? (f as FilterKey) : '';
-  });
-  const [service, setService] = useState(initialStored.service ?? '');
-  const [view, setView] = useState<'grid' | 'list'>(
-    initialStored.view === 'list' ? 'list' : 'grid',
-  );
-  const [mobileSearchOpen, setMobileSearchOpen] = useState(Boolean(initialStored.q?.trim()));
+  const [pickerTvdb, setPickerTvdb] = useState<number | null>(null);
   const [dlBusyTvdb, setDlBusyTvdb] = useState<number | null>(null);
-  const [nextEpisodeCache, setNextEpisodeCache] = useState<{
-    tvdb: number;
-    at: string;
-    episode: SeriesEpisode | undefined;
-  } | null>(() =>
-    nextOfCache
-      ? { tvdb: nextOfCache.tvdb, at: nextOfCache.at, episode: nextOfCache.episode }
-      : null,
-  );
-
-  useEffect(() => {
-    return runtime.registerResetHook(() => {
-      nextOfCache = null;
-    });
-  }, [runtime]);
-
   const rootRef = useRef<HTMLDivElement | null>(null);
-  const desktopSearchRef = useRef<HTMLInputElement | null>(null);
-  const mobileSearchRef = useRef<HTMLInputElement | null>(null);
-  const filterSelectRef = useRef<HTMLSelectElement | null>(null);
-  const notManagedRef = useRef<HTMLHeadingElement | null>(null);
-  const scrollRestoredRef = useRef(false);
-  const lastScrollTopRef = useRef<number>(initialStored.scroll ?? 0);
-
-  const q = queryInput.trim();
-
-  const availableTags = useMemo(() => {
-    if (!state) {
-      return [];
-    }
-    return [
-      ...new Set(
-        Object.values(state.config.series ?? {})
-          .flatMap((entry) => uses(entry))
-          .filter(Boolean),
-      ),
-    ];
-  }, [state]);
-
-  const effectiveService = service && availableTags.includes(service) ? service : '';
-  const effectiveFilter = FILTER_OPTIONS.some(([k]) => k === filter) ? filter : '';
-
-  const persistRef = useRef<() => void>(() => {});
-  useEffect(() => {
-    persistRef.current = () => {
-      const scroll = scrollRestoredRef.current
-        ? lastScrollTopRef.current
-        : initialStored.scroll ?? 0;
-      writeStoredState({
-        q,
-        filter: effectiveFilter,
-        service: effectiveService,
-        view,
-        scroll,
-      });
-    };
-    persistRef.current();
-  }, [q, effectiveFilter, effectiveService, view, initialStored.scroll]);
-
-  // Track live scrollTop while on #/series and capture before navigation/AppShell resets scrollTop to 0.
-  useLayoutEffect(() => {
-    const sc =
-      rootRef.current?.closest<HTMLElement>('.scroll') ??
-      document.querySelector<HTMLElement>('.scroll');
-    const isSeriesHash = () => {
-      const h = window.location.hash;
-      return h === '' || h === '#/' || h === '#/series';
-    };
-    const onScroll = () => {
-      if (scrollRestoredRef.current && sc && isSeriesHash()) {
-        lastScrollTopRef.current = sc.scrollTop;
-      }
-    };
-    const onBeforeLeave = () => {
-      if (scrollRestoredRef.current && sc && sc.scrollTop > 0) {
-        lastScrollTopRef.current = sc.scrollTop;
-      }
-    };
-    const onPageHide = () => {
-      onScroll();
-      persistRef.current();
-    };
-    sc?.addEventListener('scroll', onScroll, { passive: true });
-    window.addEventListener('popstate', onBeforeLeave, true);
-    window.addEventListener('hashchange', onBeforeLeave, true);
-    document.addEventListener('click', onScroll, true);
-    window.addEventListener('pagehide', onPageHide);
-    return () => {
-      sc?.removeEventListener('scroll', onScroll);
-      window.removeEventListener('popstate', onBeforeLeave, true);
-      window.removeEventListener('hashchange', onBeforeLeave, true);
-      document.removeEventListener('click', onScroll, true);
-      window.removeEventListener('pagehide', onPageHide);
-      persistRef.current();
-    };
-  }, []);
-
-  // Restore saved scroll position once state is available (after AppShell's passive route effect).
-  const hasState = Boolean(state);
-  useEffect(() => {
-    if (!hasState || scrollRestoredRef.current) {
-      return;
-    }
-    let cancelled = false;
-    queueMicrotask(() => {
-      if (cancelled || scrollRestoredRef.current) {
-        return;
-      }
-      scrollRestoredRef.current = true;
-      const sc =
-        rootRef.current?.closest<HTMLElement>('.scroll') ??
-        document.querySelector<HTMLElement>('.scroll');
-      if (sc && initialStored.scroll) {
-        sc.scrollTop = initialStored.scroll;
-        lastScrollTopRef.current = sc.scrollTop;
-      }
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [hasState, initialStored.scroll]);
-
-  const byTvdb = useMemo(
-    () => new Map<number, SeriesItem>((state?.series ?? []).map((s) => [s.tvdbId, s])),
-    [state],
-  );
+  const listRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   const cardsByTvdb = useMemo(() => {
     const map = new Map<number, MergedRunCard[]>();
@@ -407,126 +191,169 @@ export function SeriesScreen() {
     return map;
   }, [cards]);
 
-  const feature = useMemo(() => {
-    if (!state || q || effectiveFilter || effectiveService) {
-      return null;
-    }
-    return pickFeature(state, cards, byTvdb);
-  }, [state, q, effectiveFilter, effectiveService, cards, byTvdb]);
+  const promptedSet = useMemo(
+    () =>
+      new Set<number>(
+        cards
+          .filter((c) => Boolean(c.prompt) && c.tvdbId != null)
+          .map((c) => c.tvdbId as number),
+      ),
+    [cards],
+  );
 
-  // Fetch next episode details for 'next' feature card (at most once per tvdb + nextAiring).
-  const featureNextTvdb = feature?.kind === 'next' ? feature.s.tvdbId : null;
-  const featureNextAt = feature?.kind === 'next' ? feature.s.nextAiring ?? '' : '';
-  const featureNextSeries = feature?.kind === 'next' ? feature.s : null;
-  useEffect(() => {
-    if (!state || !featureNextSeries || featureNextTvdb === null) {
-      return;
-    }
-    if (
-      nextOfCache &&
-      nextOfCache.tvdb === featureNextTvdb &&
-      nextOfCache.at === featureNextAt
-    ) {
-      return;
-    }
-    const targetTvdb = featureNextTvdb;
-    const targetAt = featureNextAt;
-    nextOfCache = { tvdb: targetTvdb, at: targetAt };
-    void runtime.http.request<SeriesEpisode[]>(episodesPath(state, featureNextSeries)).then(
-      (eps) => {
-        if (nextOfCache?.tvdb !== targetTvdb || nextOfCache.at !== targetAt) {
-          return;
-        }
-        const ep = nextEp(state, eps, targetTvdb);
-        nextOfCache = { tvdb: targetTvdb, at: targetAt, episode: ep };
-        setNextEpisodeCache({
-          tvdb: targetTvdb,
-          at: targetAt,
-          episode: ep,
-        });
-      },
-      () => {
-        if (nextOfCache?.tvdb === targetTvdb && nextOfCache.at === targetAt && !nextOfCache.episode) {
-          nextOfCache = null;
-        }
-      },
-    );
-  }, [state, featureNextSeries, featureNextTvdb, featureNextAt, runtime]);
-
-  const { managedList, unmanagedList, filteredCount } = useMemo(() => {
+  const records = useMemo<SeriesLibraryRecord[]>(() => {
     if (!state) {
-      return { managedList: [], unmanagedList: [], filteredCount: 0 };
+      return [];
     }
-    const lowered = q.toLocaleLowerCase();
-    const prompted = new Set<number>(
-      cards
-        .filter((c) => Boolean(c.prompt) && c.tvdbId != null)
-        .map((c) => c.tvdbId as number),
-    );
-    const list = state.series.filter((s) => {
-      const titles = [s.title, ...(s.altTitles ?? [])];
-      if (lowered && !titles.some((t) => t.toLocaleLowerCase().includes(lowered))) {
-        return false;
-      }
-      const u = state.config.series?.[String(s.tvdbId)];
-      if (effectiveService && !uses(u).includes(effectiveService)) {
-        return false;
-      }
-      return matchesFilter(effectiveFilter, state, u, s, prompted);
+    return state.series.map((s, idx) => {
+      const cfg = state.config.series?.[String(s.tvdbId)];
+      const mine = cardsByTvdb.get(s.tvdbId) ?? [];
+      const serviceTags = sortServiceTagsAlphabetically(uses(cfg), svc);
+      const badge = seriesStatusSummary(state, s, cfg, mine, svc);
+      const releaseYear = parseReleaseYear(s.year);
+      const releaseTimestamp = parseReleaseTimestamp([s.year, s.nextAiring]);
+      const dateLabel = s.year ? String(s.year) : '—';
+      const searchText = [s.title, ...(s.altTitles ?? []), s.network ?? '']
+        .join(' ')
+        .toLocaleLowerCase();
+
+      return {
+        key: String(s.tvdbId),
+        title: s.title,
+        searchText,
+        services: serviceTags,
+        releaseYear,
+        releaseTimestamp,
+        addedOrder: idx,
+        statusRank: badge.rank,
+        matchesStatus: (statusKey: string) => {
+          const st = statusKey as SeriesStatusFilter;
+          if (!st) {
+            return true;
+          }
+          if (st === 'on') {
+            return Boolean(cfg);
+          }
+          if (st === 'off') {
+            return !cfg;
+          }
+          if (st === 'miss') {
+            return Boolean(cfg) && !unmonitored(s) && Boolean(s.missing);
+          }
+          return (
+            Boolean(cfg) &&
+            (Boolean(signInForSeries(state, s)) ||
+              Boolean(state.health[String(s.tvdbId)]) ||
+              held(state, s) ||
+              promptedSet.has(s.tvdbId))
+          );
+        },
+        series: s,
+        config: cfg,
+        badge,
+        dateLabel,
+      };
     });
-    const on = list.filter((s) => Boolean(state.config.series?.[String(s.tvdbId)]));
-    const off = list.filter((s) => !state.config.series?.[String(s.tvdbId)]);
-    return { managedList: on, unmanagedList: off, filteredCount: list.length };
-  }, [state, q, cards, effectiveService, effectiveFilter]);
+  }, [state, cardsByTvdb, promptedSet, svc]);
 
-  const noneTitle = q ? `No Results for “${q}”` : 'No Matching Series';
+  const recordByKey = useMemo(
+    () => new Map<string, SeriesLibraryRecord>(records.map((r) => [r.key, r])),
+    [records],
+  );
 
+  const serviceOptions = useMemo(() => {
+    const tags = records.flatMap((r) => r.services);
+    return sortServiceTagsAlphabetically(tags, svc).map((tag) => ({
+      value: tag,
+      label: svc(tag),
+    }));
+  }, [records, svc]);
+
+  const getTitleByKey = useCallback(
+    (key: string) => recordByKey.get(key)?.title,
+    [recordByKey],
+  );
+
+  const openDetailsByKey = useCallback(
+    (key: string) => {
+      void router.navigate({ to: `/series/${key}`, viewTransition: true });
+    },
+    [router],
+  );
+
+  const openPickerByKey = useCallback((key: string) => {
+    const id = Number(key);
+    if (Number.isFinite(id)) {
+      setPickerTvdb(id);
+    }
+  }, []);
+
+  const controller = useLibraryController({
+    kind: 'series',
+    routePath: '/series',
+    storageKey: SERIES_STORAGE_KEY,
+    validStatuses: VALID_SERIES_STATUSES,
+    ready: Boolean(state),
+    itemCount: records.length,
+    rootRef,
+    listRef,
+    searchInputRef,
+    getTitleByKey,
+    onOpenDetails: openDetailsByKey,
+    onOpenQuickPicker: openPickerByKey,
+  });
+
+  const effectiveService = useMemo(
+    () =>
+      controller.service && serviceOptions.some((o) => o.value === controller.service)
+        ? controller.service
+        : '',
+    [controller.service, serviceOptions],
+  );
+
+  const criteria = useMemo(
+    () => ({
+      q: controller.query,
+      service: effectiveService,
+      status: controller.status,
+      dateBucket: controller.dateBucket,
+      sort: controller.sort,
+    }),
+    [controller.query, effectiveService, controller.status, controller.dateBucket, controller.sort],
+  );
+
+  const visibleRecords = useMemo(
+    () => filterAndSortLibrary(records, criteria),
+    [records, criteria],
+  );
+
+  const activeChips = useMemo(
+    () =>
+      buildActiveFilterChips(criteria, {
+        statusOptions: SERIES_STATUS_OPTIONS,
+        resolveServiceName: svc,
+      }),
+    [criteria, svc],
+  );
+
+  const trimmedQuery = controller.query.trim();
+  const noneTitle = trimmedQuery ? `No Results for “${trimmedQuery}”` : 'No Matching TV Shows';
+
+  const hasSeries = Boolean(state && state.series.length > 0);
   useEffect(() => {
-    if (state && state.series.length > 0 && filteredCount === 0) {
-      say(noneTitle);
+    if (hasSeries && visibleRecords.length === 0) {
+      say(noneTitle, rootRef.current);
     }
-  }, [state, filteredCount, noneTitle]);
+  }, [hasSeries, visibleRecords.length, noneTitle]);
 
-  const handleSearchChange = (value: string) => {
-    setQueryInput(value);
-    if (value.trim() && !mobileSearchOpen) {
-      setMobileSearchOpen(true);
-    }
-  };
-
-  const handleToggleMobileSearch = () => {
-    if (mobileSearchOpen) {
-      setMobileSearchOpen(false);
-      setQueryInput('');
-    } else {
-      setMobileSearchOpen(true);
-      window.setTimeout(() => {
-        mobileSearchRef.current?.focus();
-      }, 0);
-    }
-  };
-
-  const handleClearFilters = () => {
-    setFilter('');
-    setService('');
-    setQueryInput('');
-    window.setTimeout(() => {
-      const inputs = [desktopSearchRef.current, mobileSearchRef.current];
-      const visibleInput = inputs.find(
-        (el) => el && typeof el.checkVisibility === 'function' && el.checkVisibility(),
-      );
-      (visibleInput ?? filterSelectRef.current)?.focus();
-    }, 0);
-  };
-
-  const handleDownloadSeriesMissing = (s: SeriesItem) => {
-    if (!state || dlBusyTvdb !== null) {
-      return;
-    }
-    setDlBusyTvdb(s.tvdbId);
-    void runtime.http
-      .request<SeriesEpisode[]>(episodesPath(state, s))
-      .then(async (eps) => {
+  const handleDownloadSeriesMissing = useCallback(
+    async (s: SeriesItem) => {
+      if (!state || dlBusyTvdb !== null) {
+        return;
+      }
+      setDlBusyTvdb(s.tvdbId);
+      try {
+        const eps = await runtime.http.request<SeriesEpisode[]>(episodesPath(state, s));
         const sn = home(state, s).sonarr;
         const active = new Set(
           cards
@@ -551,22 +378,113 @@ export function SeriesScreen() {
         if (answer.words) {
           say(answer.words);
         }
-      })
-      .catch((caught: unknown) => {
+      } catch (caught: unknown) {
         say(caught instanceof Error ? caught.message : String(caught));
-      })
-      .finally(() => {
+      } finally {
         setDlBusyTvdb(null);
+      }
+    },
+    [state, dlBusyTvdb, runtime, cards, ask],
+  );
+
+  const batchItems = useMemo<BatchReviewItem[]>(() => {
+    const out: BatchReviewItem[] = [];
+    for (const key of controller.selectedIds) {
+      const rec = recordByKey.get(key);
+      if (!rec) {
+        continue;
+      }
+      const missingCount =
+        rec.config && !unmonitored(rec.series) ? (rec.series.missing ?? 0) : 0;
+      const serviceNames = rec.services.map((t) => svc(t)).join(' · ');
+      const actionable = Boolean(rec.config) && missingCount > 0;
+      out.push({
+        key: rec.key,
+        title: rec.title,
+        currentStatus: rec.badge.label,
+        targetSummary: actionable
+          ? `Download ${plural(missingCount, 'missing episode', 'missing episodes')}${serviceNames ? ` · ${serviceNames}` : ''}`
+          : rec.config
+            ? 'No missing episodes to queue'
+            : 'Set up a service first',
+        actionable,
       });
-  };
+    }
+    return out;
+  }, [controller.selectedIds, recordByKey, svc]);
+
+  const handleQueueBatch = useCallback(
+    async (items: readonly BatchReviewItem[]) => {
+      if (!state) {
+        return;
+      }
+      let queuedCount = 0;
+      for (const item of items) {
+        const rec = recordByKey.get(item.key);
+        if (!rec || !rec.config) {
+          continue;
+        }
+        const eps = await runtime.http.request<SeriesEpisode[]>(episodesPath(state, rec.series));
+        const sn = home(state, rec.series).sonarr;
+        const active = new Set(
+          cards
+            .filter((c) => (c.instance ?? '') === sn && c.episodeId != null)
+            .map((c) => c.episodeId as number),
+        );
+        const ids = eps
+          .filter(
+            (x) =>
+              x.seasonNumber > 0 &&
+              x.monitored &&
+              !x.hasFile &&
+              aired(x) &&
+              !active.has(x.id),
+          )
+          .map((x) => x.id);
+        if (ids.length > 0) {
+          const res = await ask(ids, { sonarr: sn });
+          if (res.queued.length > 0) {
+            queuedCount += res.queued.length;
+          }
+        }
+      }
+      controller.clearSelection();
+      say(
+        queuedCount > 0
+          ? `Queued ${plural(queuedCount, 'episode', 'episodes')}`
+          : 'No missing episodes queued',
+      );
+    },
+    [state, recordByKey, runtime, cards, ask, controller],
+  );
+
+  const pickerTarget = useMemo<QuickPickerTarget | null>(() => {
+    if (pickerTvdb === null) {
+      return null;
+    }
+    const rec = recordByKey.get(String(pickerTvdb));
+    if (!rec) {
+      return null;
+    }
+    return {
+      kind: 'series',
+      series: rec.series,
+      config: rec.config,
+      statusSummary: [rec.badge.label, rec.badge.sub !== rec.badge.label ? rec.badge.sub : '']
+        .filter(Boolean)
+        .join(' · '),
+    };
+  }, [pickerTvdb, recordByKey]);
+
+  const showSelectionControls = controller.selecting || controller.selectedIds.size > 0;
 
   if (!state && isError) {
     const status = error instanceof HttpError ? error.status : 0;
     const message = error instanceof Error ? error.message : String(error);
     return (
       <FailedScreen
-        label="Series"
-        title={status === 502 ? 'Can’t Reach Sonarr' : 'Can’t Load Series'}
+        label="Library"
+        title={status === 502 ? 'Can’t Reach Sonarr' : 'Can’t Load TV Shows'}
         message={message}
         onRetry={() => {
           void refetch();
@@ -575,437 +493,333 @@ export function SeriesScreen() {
     );
   }
 
-  const renderTile = (s: SeriesItem) => {
-    if (!state) {
-      return null;
-    }
-    const u = state.config.series?.[String(s.tvdbId)];
-    const mine = cardsByTvdb.get(s.tvdbId) ?? [];
-    const st: TileState = u ? tileState(state, s, mine) : {};
-    const rel = release(state, s.tvdbId, s.nextAiring);
-    const missingCount = u && !unmonitored(s) ? s.missing ?? 0 : 0;
-    const sub =
-      st.sub ||
-      (rel && upcoming(rel) ? soon(rel) : u?.service ? svc(u.service) : s.network || '');
-    const srName = [
-      s.title,
-      missingCount ? plural(missingCount, 'missing episode', 'missing episodes') : '',
-      st.flag?.[2],
-      sub,
-    ]
-      .filter(Boolean)
-      .join(', ');
-
-    if (view === 'list') {
-      return (
-        <div key={s.tvdbId} data-tvdb={s.tvdbId}>
-          <a className="tile row" href={`#/series/${String(s.tvdbId)}`}>
-            <MiniThumb series={s} />
-            <span className="t">
-              <b className="ell">{s.title}</b>
-              <span className="sub ell">{st.flag?.[2] || sub}</span>
-            </span>
-            {missingCount > 0 ? (
-              <span className="count">{`${String(missingCount)} missing`}</span>
-            ) : null}
-          </a>
-        </div>
-      );
-    }
-
-    const clampedLine =
-      st.line == null ? null : Math.max(0, Math.min(100, st.line || 0));
-
-    return (
-      <div key={s.tvdbId} data-tvdb={s.tvdbId}>
-        <a className="tile" href={`#/series/${String(s.tvdbId)}`}>
-          {s.poster ? (
-            <div className="poster" aria-hidden="true">
-              <SafeImage src={s.poster} alt="" />
-              {missingCount > 0 ? (
-                <span className="count">{`${String(missingCount)} missing`}</span>
-              ) : null}
-              {st.flag ? (
-                <span className={`flag ${st.flag[0]}`}>
-                  <Icon name={st.flag[1]} />
-                  {st.flag[2]}
-                </span>
-              ) : null}
-              {clampedLine !== null ? (
-                <progress className="line" value={clampedLine} max={100} aria-hidden="true" />
-              ) : null}
-            </div>
-          ) : (
-            <div className="poster type" data-hue={posterHue(s.tvdbId)} aria-hidden="true">
-              <span className="k">{s.year ?? ''}</span>
-              <span className="pt">{s.title}</span>
-              {missingCount > 0 ? (
-                <span className="count">{`${String(missingCount)} missing`}</span>
-              ) : null}
-              {st.flag ? (
-                <span className={`flag ${st.flag[0]}`}>
-                  <Icon name={st.flag[1]} />
-                  {st.flag[2]}
-                </span>
-              ) : null}
-              {clampedLine !== null ? (
-                <progress className="line" value={clampedLine} max={100} aria-hidden="true" />
-              ) : null}
-            </div>
-          )}
-          {s.poster ? (
-            <div className="name ell" aria-hidden="true">
-              {s.title}
-            </div>
-          ) : null}
-          <span className="sr">{srName}</span>
-          <div className="sub ell" aria-hidden="true">
-            {sub}
-          </div>
-        </a>
-      </div>
-    );
-  };
-
-  const renderFeature = () => {
-    if (!state || !feature) {
-      return null;
-    }
-    const { kind, s, c } = feature;
-    const signTag = kind === 'sign' ? signInForSeries(state, s) : '';
-    const rel = kind === 'next' ? release(state, s.tvdbId, s.nextAiring) : null;
-    const nextMatch =
-      nextEpisodeCache && nextEpisodeCache.tvdb === s.tvdbId
-        ? nextEpisodeCache.episode
-        : undefined;
-    const seriesCfg = state.config.series?.[String(s.tvdbId)];
-
-    let statusTone: GlyphTone;
-    let statusClass: string;
-    let statusIcon: IconName;
-    let statusBody: React.ReactNode;
-
-    if (kind === 'ask') {
-      statusTone = 'warn';
-      statusClass = 'status warn';
-      statusIcon = 'ask';
-      statusBody = 'Needs Your Answer';
-    } else if (kind === 'sign') {
-      statusTone = 'bad';
-      statusClass = 'status bad';
-      statusIcon = 'key';
-      statusBody = 'Needs Sign-In';
-    } else if (kind === 'fail') {
-      statusTone = 'bad';
-      statusClass = 'status bad';
-      statusIcon = 'bang';
-      statusBody = 'Failing';
-    } else if (kind === 'held') {
-      statusTone = 'warn';
-      statusClass = 'status warn';
-      statusIcon = 'pause';
-      statusBody = 'New Episodes Held';
-    } else if (kind === 'run') {
-      statusTone = 'neutral';
-      statusClass = 'status';
-      statusIcon = 'down';
-      statusBody = (
-        <>
-          {'Downloading · '}
-          <span className="num">{pct(progress(c))}</span>
-        </>
-      );
-    } else {
-      statusTone = 'neutral';
-      statusClass = 'status';
-      statusIcon = 'clock';
-      statusBody = `New Episode ${rel ? soon(rel) : ''}`;
-    }
-
-    let meta = '';
-    if (kind === 'sign') {
-      meta = svc(signTag.split('@')[0] ?? '');
-    } else if (kind === 'fail') {
-      meta = state.health[String(s.tvdbId)]?.cause ?? '';
-    } else if (kind === 'held') {
-      meta = `Sonarr now numbers it in ${orderName(s, s.order)}`;
-    } else if (c) {
-      meta = `${epLine(c.sxxeyy, c.title)} · ${svc(c.service ?? '')}`;
-    } else if (nextMatch && seriesCfg?.service) {
-      meta = `${epLine(code(nextMatch), nextMatch.title)} · ${svc(seriesCfg.service)}`;
-    }
-
-    const ambientSrc = s.fanart || s.poster;
-    const isAskOrSign = kind === 'ask' || kind === 'sign';
-    const currentHash = typeof window !== 'undefined' ? window.location.hash || '#/series' : '#/series';
-
-    return (
-      <section className="stage card feature" aria-labelledby="ft-h">
-        <div className="in">
-          {ambientSrc ? (
-            <div className="amb" aria-hidden="true">
-              <SafeImage src={ambientSrc} alt="" />
-            </div>
-          ) : null}
-          {s.fanart ? (
-            <div className="band">
-              <SafeImage src={s.fanart} alt="" />
-            </div>
-          ) : null}
-          <div className="copy">
-            <span className={statusClass}>
-              <Glyph tone={statusTone} icon={statusIcon} />
-              {statusBody}
-            </span>
-            <SeriesLogoHeading series={s} as="h2" showArt={Boolean(s.fanart)} />
-            {meta ? <div className="meta">{meta}</div> : null}
-            {kind === 'run' ? (
-              <progress
-                className="bar"
-                value={Math.max(0, Math.min(100, progress(c)))}
-                max={100}
-                aria-hidden="true"
-              />
-            ) : null}
-            <div className="acts">
-              {kind === 'ask' ? (
-                <a className="btn primary" href="#/downloads">
-                  Answer
-                </a>
-              ) : null}
-              {kind === 'sign' ? (
-                <a
-                  className="btn primary"
-                  href={`#/services?signin=${encodeURIComponent(signTag)}&return=${encodeURIComponent(currentHash)}`}
-                >
-                  Sign In
-                </a>
-              ) : null}
-              {kind === 'next' && s.missing && !unmonitored(s) ? (
-                <button
-                  className="btn"
-                  type="button"
-                  data-dl-series={s.tvdbId}
-                  aria-disabled={dlBusyTvdb === s.tvdbId ? 'true' : undefined}
-                  onClick={() => {
-                    handleDownloadSeriesMissing(s);
-                  }}
-                >
-                  <Icon name="down" />
-                  Download Missing
-                </button>
-              ) : null}
-              <a
-                className={isAskOrSign ? 'btn' : 'btn primary'}
-                href={`#/series/${String(s.tvdbId)}`}
-              >
-                {kind === 'held' ? 'Check Numbering' : 'Open Series'}
-              </a>
-            </div>
-          </div>
-        </div>
-      </section>
-    );
-  };
-
   return (
-    <div ref={rootRef}>
-      <div className="titlebar">
-        <h1 className="large" id="view-h" tabIndex={-1}>
-          Series
-        </h1>
-        <div className="tb-acts">
-          <a
-            className="jump"
-            href="#not-managed"
-            data-jump=""
-            hidden={!unmanagedList.length || !managedList.length}
-            onClick={(event) => {
-              event.preventDefault();
-              notManagedRef.current?.scrollIntoView({ block: 'start' });
-              notManagedRef.current?.focus({ preventScroll: true });
-            }}
-          >
-            {'Available to Manage '}
-            <span className="num">{unmanagedList.length}</span>
-            <Icon name="chev" />
-          </a>
-          <form
-            className="search wide-only"
-            role="search"
-            onSubmit={(event) => {
-              event.preventDefault();
-            }}
-          >
-            <Icon name="search" />
-            <input
-              ref={desktopSearchRef}
-              type="search"
-              aria-label="Search Series"
-              placeholder="Search"
-              autoComplete="off"
-              spellCheck={false}
-              value={queryInput}
-              onChange={(event) => {
-                handleSearchChange(event.target.value);
-              }}
-            />
-          </form>
-          <button
-            className="icon-btn narrow-only"
-            type="button"
-            data-open=""
-            aria-label="Search"
-            aria-expanded={mobileSearchOpen}
-            aria-controls="series-box"
-            onClick={handleToggleMobileSearch}
-          >
-            <Icon name="search" />
-          </button>
-        </div>
-      </div>
+    <div className="lib-root" ref={rootRef}>
+      <LibraryHeader activeTab="series" hasRadarr={hasRadarr} />
 
-      <div id="series-box" className="narrow-only" hidden={!mobileSearchOpen}>
-        <form
-          className="search"
-          role="search"
-          onSubmit={(event) => {
-            event.preventDefault();
-          }}
-        >
-          <Icon name="search" />
-          <input
-            ref={mobileSearchRef}
-            type="search"
-            aria-label="Search Series"
-            placeholder="Search"
-            autoComplete="off"
-            spellCheck={false}
-            value={queryInput}
-            onChange={(event) => {
-              handleSearchChange(event.target.value);
-            }}
-          />
-        </form>
-      </div>
+      <LibraryToolbar
+        filterPlaceholder="Filter TV Shows"
+        filterAriaLabel="Filter TV Shows"
+        query={controller.query}
+        onQueryChange={controller.setQuery}
+        searchInputRef={searchInputRef}
+        activeFilterCount={activeChips.length}
+        onOpenSortFilter={() => {
+          controller.setSortFilterOpen(true);
+        }}
+        view={controller.view}
+        onViewChange={controller.switchView}
+        selecting={controller.selecting}
+        selectedCount={controller.selectedIds.size}
+        onToggleSelecting={controller.toggleSelecting}
+        onClearSelection={controller.clearSelection}
+        onOpenBatchReview={() => {
+          controller.setBatchReviewOpen(true);
+        }}
+        chips={activeChips}
+        onRemoveChip={(field) => {
+          if (field === 'service') {
+            controller.setService('');
+          } else if (field === 'status') {
+            controller.setStatus('');
+          } else if (field === 'dateBucket') {
+            controller.setDateBucket('');
+          } else {
+            controller.setSort('title-asc');
+          }
+        }}
+        onResetFilters={controller.resetFilters}
+        totalCount={visibleRecords.length}
+        topVisibleIndex={controller.topVisibleIndex}
+        showBackToTop={controller.showBackToTop}
+        onBackToTop={controller.scrollToTop}
+      />
 
-      <div className="fbar" data-bar="">
-        {state ? (
-          <>
-            <select
-              ref={filterSelectRef}
-              className="btn sm"
-              data-f=""
-              aria-label="Show"
-              value={effectiveFilter}
-              onChange={(event) => {
-                setFilter(event.target.value as FilterKey);
-              }}
-            >
-              {FILTER_OPTIONS.map(([key, label]) => (
-                <option key={key} value={key}>
-                  {label}
-                </option>
-              ))}
-            </select>
-            <select
-              className="btn sm"
-              data-s=""
-              aria-label="Service"
-              value={effectiveService}
-              onChange={(event) => {
-                setService(event.target.value);
-              }}
-            >
-              <option value="">All Services</option>
-              {availableTags.map((tag) => (
-                <option key={tag} value={tag}>
-                  {svc(tag)}
-                </option>
-              ))}
-            </select>
-            <button
-              className="btn sm"
-              type="button"
-              data-view=""
-              aria-pressed={view === 'list'}
-              onClick={() => {
-                setView((prev) => (prev === 'list' ? 'grid' : 'list'));
-              }}
-            >
-              List
-            </button>
-          </>
-        ) : null}
-      </div>
-
-      <div data-body="">
+      <div ref={listRef} data-body="">
         {!state ? (
-          <>
-            <div className="sk feature-sk" aria-hidden="true" />
-            <div className="sec" aria-hidden="true">
-              <i className="sk" />
-            </div>
-            <div className="grid" aria-hidden="true">
-              {Array.from({ length: 9 }, (_, i) => (
-                <div key={i}>
-                  <div className="poster sk" />
-                  <i className="sk" />
-                </div>
-              ))}
-            </div>
-            <span className="sr" role="status">
-              Loading series
-            </span>
-          </>
+          <Skeleton rows={4} />
         ) : state.series.length === 0 ? (
           <EmptyState
             icon="series"
             title="No Series in Sonarr"
-            text="Add a series in Sonarr and it appears here."
+            text="Add a show in Sonarr and it appears here."
           />
-        ) : filteredCount === 0 ? (
+        ) : visibleRecords.length === 0 ? (
           <EmptyState
             icon="search"
             title={noneTitle}
             action={
-              <button className="btn" type="button" data-clear="" onClick={handleClearFilters}>
-                {`Clear ${q ? 'Search' : 'Filters'}`}
+              <button
+                className="btn"
+                type="button"
+                data-clear=""
+                onClick={controller.clearAllFiltersAndQuery}
+              >
+                Clear filters
               </button>
             }
           />
+        ) : controller.view === 'grid' ? (
+          <div className="lib-grid">
+            {visibleRecords.map((rec) => {
+              const selected = controller.selectedIds.has(rec.key);
+              const href = `#/series/${rec.key}`;
+              const to = `/series/${rec.key}`;
+              const subLine = [rec.dateLabel !== '—' ? rec.dateLabel : '', rec.badge.sub]
+                .filter(Boolean)
+                .join(' · ');
+
+              return (
+                <article
+                  key={rec.key}
+                  data-item-key={rec.key}
+                  className={selected ? 'lib-tile selected' : 'lib-tile'}
+                  onContextMenu={(event) => {
+                    controller.handleItemContextMenu(event, rec.key, rec.title);
+                  }}
+                >
+                  <a
+                    className="lib-open"
+                    href={href}
+                    onClick={(event) => {
+                      if (
+                        event.defaultPrevented ||
+                        event.button !== 0 ||
+                        event.metaKey ||
+                        event.ctrlKey ||
+                        event.shiftKey ||
+                        event.altKey
+                      ) {
+                        return;
+                      }
+                      event.preventDefault();
+                      controller.handleOpenTitleAnchor(rec.key);
+                      void router.navigate({ to, viewTransition: true });
+                    }}
+                  >
+                    <span
+                      className={rec.series.poster ? 'lib-poster' : 'lib-poster faux'}
+                      data-hue={rec.series.poster ? undefined : posterHue(rec.series.tvdbId)}
+                      aria-hidden="true"
+                    >
+                      {rec.series.poster ? (
+                        <SafeImage src={rec.series.poster} alt="" />
+                      ) : (
+                        <span className="lib-poster-initials">
+                          {rec.title
+                            .split(/\s+/)
+                            .slice(0, 2)
+                            .map((w) => w[0] ?? '')
+                            .join('')
+                            .toUpperCase()}
+                        </span>
+                      )}
+                    </span>
+                    <b className="lib-tile-title">{rec.title}</b>
+                    {subLine ? <small className="lib-tile-sub">{subLine}</small> : null}
+                  </a>
+
+                  <div className="lib-meta">
+                    <span className={`lib-status-pill ${rec.badge.tone}`}>
+                      {rec.badge.tone === 'ok' ? <Icon name="check" /> : null}
+                      <span>{rec.badge.label}</span>
+                    </span>
+                    {rec.services.length > 0 ? (
+                      <ServiceLogos tags={rec.services} resolveServiceName={svc} />
+                    ) : null}
+                  </div>
+
+                  <footer className="lib-tile-foot">
+                    {showSelectionControls ? (
+                      <button
+                        type="button"
+                        className={selected ? 'lib-pick active' : 'lib-pick'}
+                        aria-pressed={selected}
+                        aria-label={`${selected ? 'Deselect' : 'Select'} ${rec.title}`}
+                        onClick={() => {
+                          controller.toggleSelected(rec.key);
+                        }}
+                      >
+                        {selected ? <Icon name="check" /> : <span className="lib-pick-ring" />}
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      className="lib-choose-btn"
+                      aria-label={`Choose download options for ${rec.title}`}
+                      onClick={() => {
+                        setPickerTvdb(rec.series.tvdbId);
+                      }}
+                    >
+                      <Icon name="down" />
+                      <span>Choose</span>
+                    </button>
+                  </footer>
+                </article>
+              );
+            })}
+          </div>
         ) : (
-          <>
-            <div data-k="ft">{renderFeature()}</div>
-            {managedList.length > 0 ? (
-              <section aria-labelledby="managed">
-                <div className="sec">
-                  <h2 id="managed" tabIndex={-1}>
-                    {'Managed '}
-                    <span className="n num" aria-hidden="true">
-                      {managedList.length}
+          <div className="lib-list">
+            <div className="lib-row head" aria-hidden="true">
+              <span>Title</span>
+              <span>Release Date</span>
+              <span>On disk</span>
+              <span>Services</span>
+              <span>Actions</span>
+            </div>
+            {visibleRecords.map((rec) => {
+              const selected = controller.selectedIds.has(rec.key);
+              const href = `#/series/${rec.key}`;
+              const to = `/series/${rec.key}`;
+
+              return (
+                <div
+                  key={rec.key}
+                  data-item-key={rec.key}
+                  className={selected ? 'lib-row selected' : 'lib-row'}
+                  onContextMenu={(event) => {
+                    controller.handleItemContextMenu(event, rec.key, rec.title);
+                  }}
+                >
+                  <a
+                    className="lib-open lib-row-info"
+                    href={href}
+                    onClick={(event) => {
+                      if (
+                        event.defaultPrevented ||
+                        event.button !== 0 ||
+                        event.metaKey ||
+                        event.ctrlKey ||
+                        event.shiftKey ||
+                        event.altKey
+                      ) {
+                        return;
+                      }
+                      event.preventDefault();
+                      controller.handleOpenTitleAnchor(rec.key);
+                      void router.navigate({ to, viewTransition: true });
+                    }}
+                  >
+                    <span
+                      className={rec.series.poster ? 'lib-row-poster' : 'lib-row-poster faux'}
+                      data-hue={rec.series.poster ? undefined : posterHue(rec.series.tvdbId)}
+                      aria-hidden="true"
+                    >
+                      {rec.series.poster ? (
+                        <SafeImage src={rec.series.poster} alt="" />
+                      ) : (
+                        <span>{rec.title.slice(0, 2).toUpperCase()}</span>
+                      )}
                     </span>
-                  </h2>
-                </div>
-                <div className={`grid ${view}`}>{managedList.map(renderTile)}</div>
-              </section>
-            ) : null}
-            {unmanagedList.length > 0 ? (
-              <section aria-labelledby="not-managed">
-                <div className="sec">
-                  <h2 ref={notManagedRef} id="not-managed" tabIndex={-1}>
-                    {'Available to Manage '}
-                    <span className="n num" aria-hidden="true">
-                      {unmanagedList.length}
+                    <span className="lib-row-copy">
+                      <span className="lib-row-title">{rec.title}</span>
+                      {rec.badge.sub ? <small className="lib-row-sub">{rec.badge.sub}</small> : null}
                     </span>
-                  </h2>
+                  </a>
+
+                  <span className="lib-row-date num">{rec.dateLabel}</span>
+
+                  <span className="lib-row-qual">
+                    <span className={`lib-status-pill ${rec.badge.tone}`}>{rec.badge.label}</span>
+                  </span>
+
+                  <span className="lib-row-logos">
+                    {rec.services.length > 0 ? (
+                      <ServiceLogos tags={rec.services} resolveServiceName={svc} />
+                    ) : (
+                      <small className="lib-muted">—</small>
+                    )}
+                  </span>
+
+                  <div className="lib-row-actions">
+                    {showSelectionControls ? (
+                      <button
+                        type="button"
+                        className={selected ? 'lib-pick active' : 'lib-pick'}
+                        aria-pressed={selected}
+                        aria-label={`${selected ? 'Deselect' : 'Select'} ${rec.title}`}
+                        onClick={() => {
+                          controller.toggleSelected(rec.key);
+                        }}
+                      >
+                        {selected ? <Icon name="check" /> : <span className="lib-pick-ring" />}
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      className="lib-row-dl"
+                      aria-label={`Download options for ${rec.title}`}
+                      title={`Download options for ${rec.title}`}
+                      onClick={() => {
+                        setPickerTvdb(rec.series.tvdbId);
+                      }}
+                    >
+                      <Icon name="down" />
+                    </button>
+                  </div>
                 </div>
-                <div className={`grid ${view}`}>{unmanagedList.map(renderTile)}</div>
-              </section>
-            ) : null}
-          </>
+              );
+            })}
+          </div>
         )}
       </div>
+
+      <SortFilterDialog
+        open={controller.sortFilterOpen}
+        onClose={() => {
+          controller.setSortFilterOpen(false);
+        }}
+        service={effectiveService}
+        onServiceChange={controller.setService}
+        serviceOptions={serviceOptions}
+        status={controller.status}
+        onStatusChange={controller.setStatus}
+        statusOptions={SERIES_STATUS_OPTIONS}
+        statusLabel="Status"
+        dateBucket={controller.dateBucket}
+        onDateBucketChange={controller.setDateBucket}
+        sort={controller.sort}
+        onSortChange={controller.setSort}
+        filteredCount={visibleRecords.length}
+        onReset={controller.resetFilters}
+      />
+
+      <QuickPickerDialog
+        target={pickerTarget}
+        onClose={() => {
+          setPickerTvdb(null);
+        }}
+        onDownloadSeriesMissing={handleDownloadSeriesMissing}
+        seriesDownloadBusy={dlBusyTvdb !== null}
+        onNavigateDetail={(to, key) => {
+          controller.handleOpenTitleAnchor(key);
+          void router.navigate({ to, viewTransition: true });
+        }}
+      />
+
+      <BatchReviewDialog
+        open={controller.batchReviewOpen}
+        items={batchItems}
+        onRemove={controller.removeSelected}
+        onClearAll={controller.clearSelection}
+        onClose={() => {
+          controller.setBatchReviewOpen(false);
+        }}
+        onQueueDownloads={handleQueueBatch}
+      />
+
+      <LibraryContextMenu
+        menu={controller.contextMenu}
+        onClose={controller.closeContextMenu}
+        onOpenDetails={(key) => {
+          controller.handleOpenTitleAnchor(key);
+          openDetailsByKey(key);
+        }}
+        onDownloadOptions={openPickerByKey}
+        onToggleSelect={controller.toggleSelected}
+      />
+
       {reviewSheet}
     </div>
   );

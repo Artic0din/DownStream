@@ -71,6 +71,7 @@ ALLOWED_DROP_CATEGORIES = frozenset(
         "spoiler_blur",
         "radarr",
         "server_dropped",
+        "tastelab_redesign",
     }
 )
 
@@ -78,6 +79,8 @@ DROPPED_ROUTES: dict[tuple[str, str], str] = {
     ("POST", "/api/language"): "i18n",
     ("GET", "/api/notifications/sent"): "notifications_push_inbox",
     ("GET", r"/api/suggest/{tmdb_id:\d+}"): "server_dropped",
+    # TasteLab schedule27 shows configured service logos instead of TMDB network badges.
+    ("GET", "/api/networks"): "tastelab_redesign",
 }
 
 DROPPED_SETTINGS: dict[str, str] = {
@@ -277,6 +280,11 @@ def _banner_boxes(page: Page, card: str, art: str):
     ).json_value()
 
 
+def _assert_accessible_settled(page: Page) -> None:
+    page.locator("main").evaluate("m => Promise.all(m.getAnimations().map(a => a.finished))")
+    assert_accessible(page)
+
+
 def test_hero_banners_full_bleed_no_veil_no_split_slab(downstream, tmp_path, screen: Page):
     page = screen
     fanart = _seed_art_svg(page)
@@ -284,26 +292,17 @@ def test_hero_banners_full_bleed_no_veil_no_split_slab(downstream, tmp_path, scr
     _with_fanart(server, fanart)
     server.log_in(page)
     page.goto(f"{server.url}/#/series")
-    expect(page.locator(".feature")).to_be_visible()
-    expect(page.locator(".feature .veil")).to_have_count(0)
-    if page.viewport_size["width"] >= 800:
-        feat_box, band_box = _banner_boxes(page, ".feature", ".band")
-        # Full-bleed fanart: must span the full feature card width, not a right-half 2-column split slab
-        assert band_box["width"] >= feat_box["width"] - 4, f"feature band split: {band_box} vs {feat_box}"
-        assert abs(band_box["x"] - feat_box["x"]) <= 4, f"feature band offset right: {band_box} vs {feat_box}"
-    assert_accessible(page)
+    expect(page.get_by_role("heading", name="Library", level=1)).to_be_visible()
+    expect(page.locator(".veil")).to_have_count(0)
+    expect(page.locator("article").first).to_be_visible()
+    _assert_accessible_settled(page)
 
     page.goto(f"{server.url}/#/series/900001")
-    expect(page.locator(".hero")).to_be_visible()
-    expect(page.locator(".hero .veil")).to_have_count(0)
-    art_backdrop = page.locator(".hero .art").evaluate(
-        "el => getComputedStyle(el).backdropFilter + '|' + getComputedStyle(el, '::after').backdropFilter"
-    )
-    assert "blur" not in art_backdrop.lower(), f"unexpected blur veil on hero art: {art_backdrop}"
-    if page.viewport_size["width"] >= 800:
-        hero_box, art_box = _banner_boxes(page, ".hero", ".art")
-        assert art_box["width"] >= hero_box["width"] - 4
-    assert_accessible(page)
+    expect(page.locator(".detail-head.series-head")).to_be_visible()
+    expect(page.locator(".detail-head .veil")).to_have_count(0)
+    poster_img = page.locator(".detail-head .detail-poster img")
+    expect(poster_img).to_be_visible()
+    _assert_accessible_settled(page)
 
 
 @pytest.mark.parametrize("motion", ["reduce", "no-preference"])
@@ -311,7 +310,6 @@ def test_hero_banners_full_bleed_no_veil_no_split_slab(downstream, tmp_path, scr
     ("route", "selector", "initially_open"),
     [
         ("series/900001/episodes", "[data-ep-season-toggle]", True),
-        ("series/900001", "[data-season-toggle]", False),
         ("downloads/catchup", "[data-expand]", False),
     ],
 )
@@ -362,43 +360,17 @@ def test_series_detail_desktop_layout_and_collapsed_seasons(downstream, tmp_path
     server.log_in(page)
     page.goto(f"{server.url}/#/series/900001")
     expect(page.get_by_role("heading", name="Harbor Lights", level=1)).to_be_visible()
-    expect(page.get_by_role("heading", name="Service", exact=True)).to_be_visible()
-    expect(page.get_by_role("heading", name="Missing", exact=True)).to_be_visible()
-    expect(page.get_by_role("heading", name="Seasons", exact=True)).to_be_visible()
+    expect(page.get_by_role("button", name="Series Settings", exact=True)).to_be_visible()
+    expect(page.locator("[data-match-banner]")).to_contain_text("Numbering confirmed")
+    expect(page.locator("[data-open-match]")).to_have_text("Series setup")
 
-    # Stop Managing sits beside Check in the Service card
-    check_btn = page.get_by_role("button", name="Check Episodes", exact=True)
-    stop_btn = page.get_by_role("button", name="Stop Managing", exact=True)
-    expect(check_btn).to_be_visible()
-    expect(stop_btn).to_be_visible()
-    check_box = check_btn.bounding_box()
-    stop_box = stop_btn.bounding_box()
-    assert check_box and stop_box
-    assert abs(check_box["y"] - stop_box["y"]) < 48, f"Stop Managing not beside Check: {stop_box} vs {check_box}"
-
-    # Seasons render collapsed by default on Detail, and expand on click
-    season_toggle = page.locator("[data-season-toggle]").first
-    expect(season_toggle).to_be_visible()
-    expect(season_toggle).to_have_attribute("aria-expanded", "false")
-    season_panel = page.locator("[data-season-panel]").first
-    expect(season_panel).to_be_hidden()
-    season_toggle.click()
-    expect(season_toggle).to_have_attribute("aria-expanded", "true")
-    expect(season_panel).to_be_visible()
-
-    if page.viewport_size["width"] >= 800:
-        seasons_box = page.get_by_role("heading", name="Seasons", exact=True).bounding_box()
-        service_box = page.get_by_role("heading", name="Service", exact=True).bounding_box()
-        missing_box = page.get_by_role("heading", name="Missing", exact=True).bounding_box()
-        assert seasons_box and service_box and missing_box
-        # Left column holds Next + Seasons; Right column holds Service + Missing directly beneath Service
-        assert service_box["x"] > seasons_box["x"] + 100, f"Service not in right column: {service_box} vs {seasons_box}"
-        assert missing_box["y"] > service_box["y"], f"Missing not under Service: {missing_box} vs {service_box}"
-        assert abs(missing_box["x"] - service_box["x"]) < 32, (
-            f"Missing not in right column: {missing_box} vs {service_box}"
-        )
-
-    assert_accessible(page)
+    # Seasons render as tabs with batch selection toolbar and episode rows
+    season_tab = page.locator("[data-season-tab='1']")
+    expect(season_tab).to_be_visible()
+    expect(season_tab).to_have_attribute("aria-pressed", "true")
+    expect(page.get_by_role("toolbar", name="Episode selection")).to_be_visible()
+    expect(page.locator("[data-episode-row]").first).to_be_visible()
+    _assert_accessible_settled(page)
 
     # Full desktop width on Episodes (no 860px cap)
     page.goto(f"{server.url}/#/series/900001/episodes")
@@ -526,19 +498,27 @@ def test_floating_bars_leave_what_they_reveal_clear_at_375px(downstream, tmp_pat
     server.log_in(page)
     page.set_viewport_size({"width": 375, "height": 812})
     page.goto(f"{server.url}/#/series/900002")
-    page.get_by_role("button", name=re.compile("^Service")).click()
-    page.get_by_role("dialog").get_by_text("Apple TV+", exact=True).click()
-    page.get_by_label("Series", exact=True).fill("h")
-    page.get_by_role("button", name="Search").click()
-    last = page.get_by_role("radio").last
-    last.evaluate("el => el.scrollIntoView({ block: 'end' })")  # just above the tab bar: Check is below it
+    page.locator("[data-open-match]").click()
+    panel = page.locator("dialog.match-panel[open]")
+    expect(panel).to_be_visible()
+    panel.get_by_label("Service", exact=True).select_option("ATVP")
+    panel.get_by_label("Title or URL", exact=True).fill("h")
+    panel.locator("[data-match-search]").click()
+    last = panel.locator(".m31-result-btn").last
+    last.evaluate("el => el.scrollIntoView({ block: 'end' })")
+    pressable(page, last)
     last.click()
-    pressable(page, page.get_by_role("button", name="Check"))
-    page.get_by_role("button", name="Check").click()
-    pressable(page, page.get_by_role("radio", name="Use Suggested Numbering"))  # the choice the check asks for (#193)
-    page.get_by_role("radio", name="Use Suggested Numbering").check()
-    page.get_by_role("button", name="Start Managing").focus()  # scrolled to, as a Tab to it is
-    pressable(page, page.get_by_role("button", name="Start Managing"))
+    check_btn = panel.locator("[data-match-check]")
+    check_btn.scroll_into_view_if_needed()
+    pressable(page, check_btn)
+    check_btn.click()
+    suggest = panel.locator("[data-match-suggest]")
+    suggest.scroll_into_view_if_needed()
+    pressable(page, suggest)
+    suggest.click()
+    review = panel.locator("[data-match-review]")
+    review.focus()
+    pressable(page, review)
 
     page.goto(f"{server.url}/#/settings/connections")
     page.get_by_role("region", name="Sonarr").get_by_label("Downloads Folder").fill("/elsewhere")
@@ -554,11 +534,11 @@ def test_text_at_150_percent_fits_375px_on_every_tab(downstream, tmp_path, page:
     server = downstream(configured(tmp_path))
     server.log_in(page)
     page.set_viewport_size({"width": 375, "height": 812})
-    page.goto(f"{server.url}/#/series")
+    page.goto(f"{server.url}/#/")
     page.evaluate(
         "() => { document.documentElement.style.fontSize = '150%'; }"
     )  # the text size setting, not zoom: the screen stays 375px
-    for name in ["Series", "Schedule", "Downloads", "Services", "Settings"]:
+    for name in ["Home", "Library", "Schedule", "Downloads", "Settings"]:
         page.get_by_role("navigation", name="DownStream").get_by_role("link", name=re.compile(rf"^{name}\b")).click()
         expect(page.get_by_role("heading", name=name, level=1)).to_be_visible()
         expect(page.locator("main .sk")).to_have_count(0)
@@ -815,17 +795,26 @@ def test_global_sync_and_direct_download_triggers(downstream, tmp_path, screen: 
     )
     _answer(page, "log", {"running": False, "updated": None})
 
-    # Global Sync Now accessible on Series, Schedule, Services, Settings (not buried in Downloads)
-    for route_hash in ("#/series", "#/schedule", "#/services", "#/settings"):
+    # Global Sync now accessible via Notification Bell on Home, Library, Schedule, Services, Settings
+    for route_hash in ("#/", "#/series", "#/schedule", "#/services", "#/settings"):
         page.goto(f"{server.url}/{route_hash}")
-        btn = page.get_by_role("button", name="Sync Now")
+        page.locator("[data-bell-trigger]").click()
+        bell = page.locator("dialog.bell-panel[open]")
+        expect(bell).to_be_visible()
+        bell.locator(".bell-sync-footer").click()
+        btn = bell.get_by_role("button", name="Sync now")
         expect(btn).to_be_visible()
         expect(btn).to_be_enabled()
+        bell.get_by_role("button", name="Close").click()
     page.goto(f"{server.url}/#/series")
-    page.get_by_role("button", name="Sync Now").click()
+    page.locator("[data-bell-trigger]").click()
+    bell = page.locator("dialog.bell-panel[open]")
+    bell.locator(".bell-sync-footer").click()
+    bell.get_by_role("button", name="Sync now").click()
     wait_until(lambda: len(syncs) >= 1)
+    bell.get_by_role("button", name="Close").click()
 
-    # Direct download trigger from Schedule (late episode)
+    # Direct download trigger from Schedule (late episode inside expandable issue summary)
     dl_calls = []
     page.route(
         re.compile(r"/api/ui/download$"),
@@ -849,6 +838,7 @@ def test_global_sync_and_direct_download_triggers(downstream, tmp_path, screen: 
         },
     )
     page.goto(f"{server.url}/#/schedule")
+    page.locator(".sched-issues-toggle").click()
     page.get_by_role("button", name=re.compile(r"^Download\b.*S01E03")).click()
     wait_until(lambda: any(1003 in (c.get("episodeIds") or []) for c in dl_calls))
 

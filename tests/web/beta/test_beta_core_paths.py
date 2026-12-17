@@ -67,33 +67,39 @@ def test_1_setup_from_a_new_install(downstream, screen):
     # TZ=UTC: a server that knows no better zone takes the browser's, and that zone's country
     server = downstream(env={"SONARR_URL": SONARR_URL, "DOWNSTREAM_DL_URL": DOWNSTREAM_DL_URL, "TZ": "UTC"})
     screen.goto(server.url)
-    expect(heading(screen, "Set Up DownStream")).to_be_visible()
-    screen.get_by_label("Setup Code").fill(SETUP_CODE)
+    expect(heading(screen, "Set up DownStream")).to_be_visible()
+    screen.get_by_label("Setup code").fill(SETUP_CODE)
     screen.get_by_role("button", name="Continue").click()
-    expect(heading(screen, "Password")).to_be_visible()
+    expect(heading(screen, "Create a password")).to_be_visible()
     screen.get_by_label("Password", exact=True).fill(PASSWORD)
-    screen.get_by_label("Confirm").fill(PASSWORD)
+    screen.get_by_label("Confirm password").fill(PASSWORD)
     screen.get_by_role("button", name="Continue").click()
     expect(heading(screen, "Sonarr")).to_be_visible()
-    expect(screen.get_by_label("URL")).to_have_value(SONARR_URL)  # prefilled from the environment (setup/found)
-    screen.get_by_label("API Key").fill(SONARR_KEY)
-    screen.get_by_label("Downloads Folder").fill("/downloads")  # required (web.py setup)
-    screen.get_by_role("button", name="Test").click()
+    expect(screen.get_by_label("Sonarr URL")).to_have_value(SONARR_URL)  # prefilled from the environment (setup/found)
+    screen.get_by_label("API key").fill(SONARR_KEY)
+    screen.get_by_label("Downloads folder").fill("/downloads")  # required (web.py setup)
+    screen.get_by_role("button", name="Test Sonarr").click()
     expect(on_screen(screen, "Connected")).to_be_visible()
     screen.get_by_role("button", name="Continue").click()
     expect(heading(screen, "Downloader")).to_be_visible()
-    expect(screen.get_by_role("radio", name="Local")).to_be_checked()
-    finish = screen.get_by_role("button", name="Finish Setup")
+    expect(screen.get_by_label("Run downloader")).to_have_value("local")
+    screen.get_by_role("button", name="Test Downloader").click()
+    expect(on_screen(screen, "Connected")).to_be_visible()
+    screen.get_by_role("button", name="Continue").click()
+    expect(heading(screen, "Time zone")).to_be_visible()
+    expect(screen.get_by_label("Time zone")).to_have_value("Australia/Melbourne")
+    finish = screen.get_by_role("button", name="Finish setup")
     error = "The downloads folder is unavailable"
     screen.route(
         "**/api/setup", lambda route: route.fulfill(status=400, content_type="text/plain", body=error), times=1
     )
     finish.click()
-    expect(on_screen(screen, error)).to_be_visible()
+    expect(screen.get_by_role("alert")).to_contain_text(error)
     expect(finish).to_be_focused()
-    expect(finish).to_have_accessible_description(error)
     finish.click()
-    expect(heading(screen, "Series")).to_be_visible()
+    expect(heading(screen, "Setup complete")).to_be_visible()
+    screen.get_by_role("button", name="Open Home").click()
+    expect(heading(screen, "Home")).to_be_visible()
     assert server.config()["auth"]["password"]
     assert connections(server) == CONNECTIONS
     settings = server.config()["settings"]
@@ -104,19 +110,19 @@ def test_1_setup_from_a_new_install(downstream, screen):
 def test_1_an_edit_while_a_test_runs_is_tested_again(downstream, screen):
     server = downstream(env={"SONARR_URL": SONARR_URL, "SONARR_API_KEY": SONARR_KEY})  # the empty key field passes too
     screen.goto(server.url)
-    screen.get_by_label("Setup Code").fill(SETUP_CODE)
+    screen.get_by_label("Setup code").fill(SETUP_CODE)
     screen.get_by_role("button", name="Continue").click()
     screen.get_by_label("Password", exact=True).fill(PASSWORD)
-    screen.get_by_label("Confirm").fill(PASSWORD)
+    screen.get_by_label("Confirm password").fill(PASSWORD)
     screen.get_by_role("button", name="Continue").click()
-    screen.get_by_label("Downloads Folder").fill("/downloads")
+    screen.get_by_label("Downloads folder").fill("/downloads")
     held = []
     screen.route("**/api/sonarr/test", lambda route: held.append(route))  # its answer waits until the key is edited
-    test = screen.get_by_role("button", name="Test")
+    test = screen.get_by_role("button", name="Test Sonarr")
     test.click()
     while not held:
         screen.wait_for_timeout(20)
-    screen.get_by_label("API Key").fill(SONARR_KEY)
+    screen.get_by_label("API key").fill(SONARR_KEY)
     with screen.expect_response("**/api/sonarr/test"):
         held[0].fallback()
     expect(test).not_to_have_attribute("aria-disabled", "true")  # the answer came, about the key as it was
@@ -130,16 +136,16 @@ def test_1_an_edit_while_a_test_runs_is_tested_again(downstream, screen):
 def test_1_setup_restores_a_backup(downstream, tmp_path, screen):
     server = downstream(backup=configured(tmp_path))
     screen.goto(server.url)
-    expect(heading(screen, "Set Up DownStream")).to_be_visible()
-    screen.get_by_label("Setup Code").fill(SETUP_CODE)
-    screen.get_by_role("button", name="Restore From Backup").click()
-    expect(heading(screen, "Restore")).to_be_visible()
+    expect(heading(screen, "Set up DownStream")).to_be_visible()
+    screen.get_by_label("Setup code").fill(SETUP_CODE)
+    screen.get_by_role("button", name="Restore from backup").click()
+    expect(heading(screen, "Restore backup")).to_be_visible()
     screen.get_by_role("radio").first.check()
     screen.get_by_label("Password").fill(PASSWORD)
     screen.get_by_role("button", name="Restore").click()
-    expect(heading(screen, "Restored")).to_be_visible()
-    screen.get_by_role("button", name="Continue").click()
-    expect(heading(screen, "Series")).to_be_visible()
+    expect(heading(screen, "Backup restored")).to_be_visible()
+    screen.get_by_role("button", name="Open Home").click()
+    expect(heading(screen, "Home")).to_be_visible()
     assert 900001 in server.config()["series"]
     restored = connections(server)
     assert restored["sonarr_url"] == CONNECTIONS["sonarr_url"]
@@ -153,9 +159,10 @@ def test_2_login_logout_and_an_expired_session(downstream, tmp_path, screen):
     with screen.expect_response("**/wordmark.svg") as asked:  # the sign-in screen asks for its logo, and gets it
         screen.goto(server.url)
     assert asked.value.ok
-    sign_in = screen.get_by_role("button", name="Sign In", exact=True)  # not the old UI's "Sign in"
+    sign_in = screen.get_by_role("button", name="Sign in", exact=True)
     expect(sign_in).to_be_visible()
-    logo = heading(screen, "DownStream").get_by_role("img", name="DownStream")
+    expect(heading(screen, "Sign in")).to_be_visible()
+    logo = screen.get_by_role("banner").get_by_role("img", name="DownStream")
     expect(logo).to_be_visible()  # the logo heads the screen,
     wait_until(lambda: drawn(screen, logo))  # as letters
     assert_accessible(screen)
@@ -164,13 +171,14 @@ def test_2_login_logout_and_an_expired_session(downstream, tmp_path, screen):
     expect(on_screen(screen, "Wrong password")).to_be_visible()
     screen.get_by_label("Password").fill(PASSWORD)
     sign_in.click()
-    sidebar = screen.get_by_role("navigation", include_hidden=True).first  # there at both widths, shown at 1280px
-    expect(sidebar.get_by_role("img", name="DownStream", include_hidden=True)).to_have_count(1)  # the logo sits in it,
-    expect(screen.get_by_role("navigation").get_by_role("img", name="DownStream")).to_have_count(
-        0
-    )  # unread: the sidebar's name says it
+    expect(heading(screen, "Home")).to_be_visible()
+    expect(screen.get_by_role("navigation", name="DownStream").get_by_role("link")).to_have_count(5)
     nav(screen, "Settings").click()
+    screen.get_by_role("main").get_by_role("link", name=re.compile(r"^Account\b")).click()
     screen.get_by_role("button", name="Sign Out", exact=True).click()
+    screen.get_by_role("alertdialog", name="Sign out of this browser?").get_by_role(
+        "button", name="Sign out", exact=True
+    ).click()
     expect(sign_in).to_be_visible()
     screen.get_by_label("Password").fill(PASSWORD)
     sign_in.click()
@@ -184,6 +192,7 @@ def test_2_login_logout_and_an_expired_session(downstream, tmp_path, screen):
     with screen.expect_response(f"{server.url}/api/leftovers") as refused:
         downloads.click()
     assert refused.value.status == 401
+    expect(heading(screen, "Session expired")).to_be_visible()
     expect(sign_in).to_be_visible()
 
 
@@ -191,19 +200,23 @@ def test_3_series_set_up_and_stop_managing(downstream, tmp_path, screen):
     server = downstream(configured(tmp_path))
     server.log_in(screen)
     screen.goto(server.url)
-    expect(heading(screen, "Managed")).to_be_visible()
-    expect(heading(screen, "Available to Manage")).to_be_visible()
+    expect(heading(screen, "Home")).to_be_visible()
+    nav(screen, "Library").click()
+    expect(heading(screen, "Library")).to_be_visible()
     screen.get_by_role("link", name=re.compile("The Long Field")).click()
     expect(heading(screen, "The Long Field")).to_be_visible()
-    screen.get_by_role("button", name=re.compile("^Service")).click()
-    screen.get_by_role("dialog").get_by_role("button", name=re.compile("ATVP|Apple TV")).click()
-    screen.get_by_label("Series", exact=True).fill("The Long Field")
-    screen.get_by_role("button", name="Search").click()
-    screen.get_by_role("radio", name=re.compile("The Long Field")).check()
-    screen.get_by_role("button", name="Check").click()
-    expect(on_screen(screen, re.compile(r"\d+ episodes"))).to_be_visible()  # what the probe found
-    screen.get_by_role("radio", name="Use Suggested Numbering").check()  # Sonarr's season 1 is the service's 2
-    screen.get_by_role("button", name="Start Managing").click()
+    screen.get_by_role("button", name="Set up service", exact=True).click()
+    panel = screen.get_by_role("dialog", name="Episode matching")
+    expect(panel).to_be_visible()
+    panel.get_by_label("Service", exact=True).select_option("ATVP")
+    panel.get_by_label("Title or URL", exact=True).fill("The Long Field")
+    panel.get_by_role("button", name="Search", exact=True).click()
+    panel.get_by_role("button", name=re.compile("The Long Field")).click()
+    panel.get_by_role("button", name="Check match", exact=True).click()
+    expect(panel.locator(".m31-good")).to_contain_text(re.compile(r"\d+ episodes"))  # what the probe found
+    panel.get_by_role("button", name="Use suggested", exact=True).click()  # Sonarr's season 1 is the service's 2
+    panel.get_by_role("button", name="Review changes", exact=True).click()
+    panel.get_by_role("button", name="Save match", exact=True).click()
     managed = lambda: server.config()["series"].get(900002) or {}
     wait_until(
         lambda: (
@@ -212,26 +225,35 @@ def test_3_series_set_up_and_stop_managing(downstream, tmp_path, screen):
             and managed().get("season_map") == {1: 2}
         )
     )
+    expect(panel).to_be_hidden()
     assert_accessible(screen)
-    nav(screen, "Series").click()
-    screen.get_by_role("link", name=re.compile("Harbor Lights")).click()
-    screen.get_by_role("button", name="Stop Managing").click()
-    screen.get_by_role("alertdialog").get_by_role("button", name="Stop Managing").click()
-    wait_until(lambda: 900001 not in server.config()["series"])
+
+    screen.get_by_role("button", name="Series setup", exact=True).click()
+    expect(panel).to_be_visible()
+    panel.get_by_role("button", name="Stop Managing", exact=True).click()
+    panel.locator("[data-match-confirm-stop]").click()
+    wait_until(lambda: 900002 not in server.config()["series"])
+    expect(heading(screen, "Library")).to_be_visible()
+    expect(screen.get_by_role("link", name=re.compile(r"The Long Field.*Available to manage"))).to_be_visible()
 
 
 def test_4_episodes_download_the_missing_ones(downstream, tmp_path, screen):
     server = downstream(configured(tmp_path))
     server.log_in(screen)
     screen.goto(server.url)
-    expect(heading(screen, "Managed")).to_be_visible()  # the Series screen, where a signed-in visit lands
+    expect(heading(screen, "Home")).to_be_visible()
+    nav(screen, "Library").click()
+    expect(heading(screen, "Library")).to_be_visible()
     screen.get_by_role("link", name=re.compile("Harbor Lights")).click()
-    screen.get_by_role("link", name="All Episodes").click()
-    expect(heading(screen, "Episodes")).to_be_visible()
+    expect(heading(screen, "Harbor Lights")).to_be_visible()
     screen.get_by_role("checkbox", name=re.compile("S01E03")).check()
-    expect(on_screen(screen, "1 Selected")).to_be_visible()
-    screen.get_by_role("button", name="Download").click()
+    review = screen.get_by_role("button", name="Review (1)", exact=True)
+    expect(review).to_be_enabled()
+    review.click()
+    dialog = screen.get_by_role("dialog")
+    dialog.get_by_role("button", name="Start 1 download", exact=True).click()
     wait_until(lambda: jobs_for(server, "S01E03"), 15)
+    expect(dialog).to_be_hidden()
     assert_accessible(screen)
 
 
@@ -251,7 +273,14 @@ def test_5_downloads(downstream, tmp_path, screen):
     expect(log).not_to_contain_text(OVERWRITTEN)  # a bare \r wrote over it
     expect(log).not_to_contain_text("\x1b[")
     nav(screen, "Downloads").click()  # back to the list: a wide window opens the log in place, with no step to go back
-    screen.get_by_role("button", name="Sync Now").click()  # takes S01E04, the one aired within auto_days
+    # Trigger library sync from the Notification Bell's Activity view (takes S01E04, aired within auto_days).
+    screen.get_by_role("button", name=re.compile(r"^Notifications\b")).click()
+    bell = screen.locator("dialog.bell-panel[open]")
+    expect(bell).to_be_visible()
+    bell.locator(".bell-sync-footer").click()
+    bell.get_by_role("button", name="Sync now", exact=True).click()
+    bell.get_by_role("button", name="Close", exact=True).click()
+    expect(bell).to_have_count(0)
     screen.get_by_role("textbox", name=JOB_PROMPT).fill("123456")  # answer the download's question
     screen.get_by_role("button", name="Send").click()
     wait_until(lambda: "123456" in server.downloader.answers, 15)
@@ -304,7 +333,8 @@ def test_6_services(downstream, tmp_path, screen):
     server = downstream(configured(tmp_path))
     server.log_in(screen)
     screen.goto(server.url)
-    nav(screen, "Services").click()  # from wherever a signed-in visit lands
+    nav(screen, "Settings").click()
+    screen.get_by_role("main").get_by_role("link", name=re.compile(r"^Services\b")).click()
     expect(heading(screen, "Services")).to_be_visible()
     apple = screen.get_by_role("region", name=re.compile("ATVP|Apple TV"))
     apple.get_by_role("button", name="Add Cookies").click()
@@ -345,7 +375,7 @@ def test_7_settings(downstream, tmp_path, screen):
     screen.get_by_role("button", name="Save").click()
     wait_until(lambda: server.config()["settings"]["sonarr_downloads"] == MOVED_DOWNLOADS)
     main.get_by_role("link", name="Settings", exact=True).click()
-    main.get_by_role("link", name=re.compile(r"^Account & Security\b")).click()
+    main.get_by_role("link", name=re.compile(r"^Account\b")).click()
     screen.get_by_role("button", name="Password").click()
     screen.get_by_role("dialog").get_by_label("Current Password").fill(PASSWORD)
     screen.get_by_role("dialog").get_by_label("New Password").fill("a-new-beta-password")
@@ -387,14 +417,9 @@ def test_8_catch_up_and_stats(downstream, tmp_path, screen):
     seed_history(tmp_path)
     server = downstream(configured(tmp_path))
     server.log_in(screen)
-    screen.goto(f"{server.url}/#/downloads")
-    # the ways in (#488): the sidebar's when wide, else Downloads' own rows, and back to them from a screen inside
-    way = (
-        screen.get_by_role("navigation", name="DownStream")
-        if screen.viewport_size["width"] >= 800
-        else screen.get_by_role("navigation", name="More downloads")
-    )
-    way.get_by_role("link", name="Catch-Up", exact=True).click()
+    screen.goto(server.url)
+    expect(heading(screen, "Home")).to_be_visible()
+    screen.get_by_role("main").get_by_role("link", name=re.compile(r"^Catch-up\b")).click()
     expect(heading(screen, "Catch-Up")).to_be_visible()
     screen.get_by_label("Aired", exact=True).select_option(label="Last 7 Days")
     screen.locator("[data-expand]").first.click()
@@ -407,13 +432,14 @@ def test_8_catch_up_and_stats(downstream, tmp_path, screen):
     expect(screen.locator("#live")).to_have_text("1 episode queued")
     expect(screen.get_by_role("checkbox", name=re.compile("Episode 4"))).to_have_count(0)  # queued: not offered again
     wait_until(lambda: jobs_for(server, "S01E04"), 15)
+    screen.locator("main").evaluate("m => Promise.all(m.getAnimations().map(a => a.finished))")
     assert_accessible(screen)
-    if screen.viewport_size["width"] < 800:
-        screen.get_by_role("main").get_by_role("link", name="Downloads").click()
-    way.get_by_role("link", name="Stats", exact=True).click()
+    nav(screen, "Settings").click()
+    screen.get_by_role("main").get_by_role("link", name=re.compile(r"^Statistics\b")).click()
     expect(heading(screen, "Stats")).to_be_visible()
     expect(screen.get_by_role("region", name="Last 30 Days")).to_contain_text("75%")
     expect(
         screen.get_by_role("region", name="By Service").get_by_role("row", name=re.compile(r"^Apple TV\+"))
     ).to_be_visible()
+    screen.locator("main").evaluate("m => Promise.all(m.getAnimations().map(a => a.finished))")
     assert_accessible(screen)

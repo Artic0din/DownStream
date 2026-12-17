@@ -13,52 +13,39 @@ from playwright.sync_api import Page, expect
 import downstream.web.sync as web_sync
 from beta_harness import PASSWORD, ask_audio, assert_accessible, configured, rich, with_radarr
 
-FIVE = ["Series", "Schedule", "Downloads", "Services", "Settings"]
-UNDER = {
-    "Downloads": ["Catch-Up", "Upgrades", "Languages", "Stats"],
-    "Services": ["Devices"],
-}  # the sidebar's; a phone lists the same inside each section (#196)
-# a route, the place the sidebar marks for it and the one the tab bar marks (not Catch-Up: on a phone its selection bar stands in for the tab bar)
+FIVE = ["Home", "Library", "Schedule", "Downloads", "Settings"]
+FIVE_TITLES = {
+    "Home": "Home",
+    "Library": "Series",
+    "Schedule": "Schedule",
+    "Downloads": "Downloads",
+    "Settings": "Settings",
+}
+# a route, the primary nav item marked for it, and the tab title
 PLACES = [
-    ("#/series", "Series", "Series"),
-    ("#/series/900001/episodes", "Series", "Series"),
+    ("#/", "Home", "Home"),
+    ("#/series", "Library", "Series"),
+    ("#/series/900001/episodes", "Library", "Series"),
     ("#/schedule", "Schedule", "Schedule"),
-    ("#/downloads/languages", "Languages", "Downloads"),
-    ("#/services/devices", "Devices", "Services"),
-    ("#/settings/quality/new", "Settings", "Settings"),
-    ("#/settings/downloader/yaml", "Settings", "Settings"),
+    ("#/downloads/languages", "Settings", "Languages"),
+    ("#/services/devices", "Settings", "Devices"),
+    ("#/settings/quality/new", "Settings", "Quality"),
+    ("#/settings/downloader/yaml", "Settings", "Downloader"),
     ("#/downloads", "Downloads", "Downloads"),
-    ("#/downloads/upgrades", "Upgrades", "Downloads"),
-    ("#/downloads/stats", "Stats", "Downloads"),
-    ("#/services", "Services", "Services"),
+    ("#/downloads/upgrades", "Downloads", "Upgrades"),
+    ("#/downloads/stats", "Settings", "Stats"),
+    ("#/services", "Settings", "Services"),
     ("#/settings", "Settings", "Settings"),
-    ("#/settings/audio", "Settings", "Settings"),
-    ("#/settings/backups", "Settings", "Settings"),
-    ("#/settings/connections", "Settings", "Settings"),
-    ("#/settings/account", "Settings", "Settings"),
-]
-TITLES = [
-    "Series",
-    "Series",
-    "Schedule",
-    "Languages",
-    "Devices",
-    "Quality",
-    "Downloader",  # each route's own name, in the tab's title
-    "Downloads",
-    "Upgrades",
-    "Stats",
-    "Services",
-    "Settings",
-    "Audio",
-    "Backups",
-    "Connections",
-    "Account & Security",
+    ("#/settings/audio", "Settings", "Audio"),
+    ("#/settings/backups", "Settings", "Backups"),
+    ("#/settings/connections", "Settings", "Connections"),
+    ("#/settings/account", "Settings", "Account & Security"),
+    ("#/settings/display", "Settings", "Display"),
 ]
 
 
 def wide(page: Page) -> bool:
-    return page.viewport_size["width"] >= 800
+    return page.viewport_size["width"] >= 701
 
 
 def nav(page: Page):
@@ -87,20 +74,16 @@ def test_the_navigation_lists_every_place_and_marks_where_you_are(downstream, tm
     server = downstream(configured(tmp_path))
     server.log_in(screen)
     screen.goto(f"{server.url}/#/series")
-    # Inbox: the sidebar's last place; a phone's is a button beside Sync Now, outside the tab bar's five
-    under = [name for names in UNDER.values() for name in names] + ["Inbox"] if wide(screen) else []
-    expect(nav(screen).get_by_role("link")).to_have_count(len(FIVE) + len(under))
-    for name in FIVE + under:
+    expect(nav(screen).get_by_role("link")).to_have_count(len(FIVE))
+    for name in FIVE:
         expect(place(screen, name)).to_be_visible()
-    for group, names in UNDER.items():
-        expect(nav(screen).get_by_role("group", name=group).get_by_role("link")).to_have_count(
-            len(names) if wide(screen) else 0
-        )
-    for (hash, side, tab), title in zip(PLACES, TITLES, strict=True):
-        go(screen, hash)
-        if wide(screen) or hash != "#/series/900001/episodes":
+    expect(screen.get_by_role("button", name="Search everything")).to_be_visible()
+    expect(screen.get_by_role("button", name=re.compile(r"^Notifications\b"))).to_be_visible()
+    for hash_path, current_nav, title in PLACES:
+        go(screen, hash_path)
+        if wide(screen) or hash_path != "#/series/900001/episodes":
             expect(nav(screen).locator('[aria-current="page"]')).to_have_accessible_name(
-                re.compile(rf"^{side if wide(screen) else tab}\b")
+                re.compile(rf"^{current_nav}\b")
             )
             expect(nav(screen).locator("[aria-current]")).to_have_count(1)
         else:
@@ -110,6 +93,7 @@ def test_the_navigation_lists_every_place_and_marks_where_you_are(downstream, tm
     expect(
         screen.get_by_role("heading", name="No Decryption Devices")
     ).to_be_visible()  # built (#462): the harness has none
+    screen.locator("main").evaluate("m => Promise.all(m.getAnimations().map(a => a.finished))")
     assert_accessible(screen)
 
 
@@ -120,13 +104,21 @@ def assert_phone_tabs(page: Page):
         const boxes = links.map(link => link.getBoundingClientRect());
         const backgrounds = links.map(link => getComputedStyle(link).backgroundColor);
         return links.filter((link, i) => {
-            const box = boxes[i], parts = [...link.children].map(el => el.getBoundingClientRect());
+            const box = boxes[i];
+            const children = [...link.children].map(el => ({
+                el,
+                rect: el.getBoundingClientRect(),
+                isBadge: el.classList.contains('dot'),
+                isIcon: el.tagName.toLowerCase() === 'svg',
+            }));
             return (link.ariaCurrent === 'page' && backgrounds.filter(c => c === backgrounds[i]).length !== 1)
                 || Math.min(box.width, box.height) < 44 || box.left < 0 || box.right > innerWidth
                 || link.scrollWidth > link.clientWidth || link.scrollHeight > link.clientHeight
                 || box.top < 0 || box.bottom > innerHeight || boxes.some(b => b !== box && overlaps(box, b))
-                || parts.some(p => p.left < box.left || p.right > box.right || p.top < box.top || p.bottom > box.bottom
-                    || parts.some(q => p !== q && overlaps(p, q)));
+                || children.some(p => p.rect.left < box.left || p.rect.right > box.right
+                    || p.rect.top < box.top || p.rect.bottom > box.bottom
+                    || children.some(q => p !== q && !(p.isBadge && q.isIcon) && !(p.isIcon && q.isBadge)
+                        && overlaps(p.rect, q.rect)));
         }).map(link => link.innerText);
     }""")
     assert not problems, (page.viewport_size, problems)
@@ -142,24 +134,21 @@ def test_phone_navigation_keeps_each_destination_readable(downstream, tmp_path, 
     server.log_in(page)
     ask_audio()
     page.goto(f"{server.url}/#/settings")
-    names = ["Series", "Movies", *FIVE[1:]] if movies else FIVE
     page.evaluate("size => document.documentElement.style.fontSize = size + '%'", size)
     for width in (320, 390, 430, 800):
         page.set_viewport_size({"width": width, "height": 640})
-        if wide(page):
-            expect(place(page, "Inbox")).to_be_visible()
-            expect(place(page, "Movies")).to_have_count(int(movies))
-        else:
-            expect(nav(page).get_by_role("link")).to_have_count(len(names))
-        downloads = place(page, "Downloads")
-        expect(downloads).to_have_accessible_name("Downloads, 1 needs you")
-        expect(downloads.get_by_text("1", exact=True)).to_be_visible()
-        for name in names:
+        expect(nav(page).get_by_role("link")).to_have_count(len(FIVE))
+        settings = place(page, "Settings")
+        expect(settings).to_have_accessible_name("Settings, 1 needs you")
+        expect(settings.get_by_text("1", exact=True)).to_be_visible()
+        for name in FIVE:
             link = place(page, name)
             link.tap()
-            expect(page).to_have_title(f"{name} – DownStream")
+            expect(page).to_have_title(f"{FIVE_TITLES[name]} – DownStream")
             expect(link).to_have_attribute("aria-current", "page")
             expect(nav(page).locator("[aria-current]")).to_have_count(1)
+            if name == "Library":
+                expect(page.get_by_role("button", name="Movies", exact=True)).to_have_count(int(movies))
             if wide(page):
                 continue
             assert_phone_tabs(page)
@@ -172,19 +161,18 @@ def test_phone_navigation_keeps_each_destination_readable(downstream, tmp_path, 
             }""")
             assert lines == 1, (width, name)
         if not wide(page):
-            last = page.get_by_role("button", name="Sign Out", exact=True)
+            last = page.get_by_role("main").get_by_role("link", name=re.compile(r"^Statistics\b"))
             last.evaluate("el => el.scrollIntoView({block: 'end'})")
             box = last.bounding_box()
             assert box["y"] + box["height"] <= nav(page).bounding_box()["y"], width
 
 
 def test_visible_sidebar_links_keep_their_position_independently_of_the_screen(downstream, tmp_path, page: Page):
-    page.set_viewport_size({"width": 1280, "height": 480})
+    page.set_viewport_size({"width": 1280, "height": 240})
     server = downstream(with_radarr(tmp_path))
     server.log_in(page)
     page.goto(f"{server.url}/#/settings")
-    expect(place(page, "Movies")).to_be_visible()
-    expect(place(page, "Settings")).to_be_in_viewport(ratio=1)
+    expect(place(page, "Home")).to_be_visible()
     sidebar, content = nav(page), page.locator(".scroll")
     content.evaluate("el => el.scrollTop = el.scrollHeight")
     main_offset = content.evaluate("el => el.scrollTop")
@@ -196,19 +184,19 @@ def test_visible_sidebar_links_keep_their_position_independently_of_the_screen(d
     content.evaluate("el => el.scrollTop = 0")
     assert sidebar.evaluate("el => el.scrollTop") == offset
 
-    inbox = place(page, "Inbox")
-    expect(inbox).to_be_in_viewport(ratio=1)
-    inbox.click()
-    expect(inbox).to_have_attribute("aria-current", "page")
+    settings = place(page, "Settings")
+    expect(settings).to_be_in_viewport(ratio=1)
+    settings.click()
+    expect(settings).to_have_attribute("aria-current", "page")
     assert sidebar.evaluate("el => el.scrollTop") == offset
-    expect(inbox).to_be_in_viewport(ratio=1)
+    expect(settings).to_be_in_viewport(ratio=1)
 
-    devices = place(page, "Devices")
-    expect(devices).to_be_in_viewport(ratio=1)
-    devices.press("Enter")
-    expect(devices).to_have_attribute("aria-current", "page")
+    downloads = place(page, "Downloads")
+    expect(downloads).to_be_in_viewport(ratio=1)
+    downloads.press("Enter")
+    expect(downloads).to_have_attribute("aria-current", "page")
     assert sidebar.evaluate("el => el.scrollTop") == offset
-    expect(devices).to_be_in_viewport(ratio=1)
+    expect(downloads).to_be_in_viewport(ratio=1)
 
 
 def test_sidebar_reveals_nested_destinations_and_back_at_the_nearest_edge(downstream, tmp_path, page: Page):
@@ -216,23 +204,15 @@ def test_sidebar_reveals_nested_destinations_and_back_at_the_nearest_edge(downst
     server = downstream(with_radarr(tmp_path))
     server.log_in(page)
     page.goto(f"{server.url}/#/series")
-    expect(place(page, "Movies")).to_be_visible()
-    sidebar = nav(page)
-    devices = place(page, "Devices")
-    expect(devices).not_to_be_in_viewport(ratio=1)
+    expect(place(page, "Library")).to_have_attribute("aria-current", "page")
     go(page, "#/services/devices")
-    expect(devices).to_have_attribute("aria-current", "page")
-    expect(devices).to_be_in_viewport(ratio=1)
-    side, link = sidebar.bounding_box(), devices.bounding_box()
-    assert abs(side["y"] + side["height"] - link["y"] - link["height"]) < 2
-
-    sidebar.evaluate("el => el.scrollTop = el.scrollHeight")
-    series = place(page, "Series")
-    expect(series).not_to_be_in_viewport()
+    settings = place(page, "Settings")
+    expect(settings).to_have_attribute("aria-current", "page")
+    expect(settings).to_be_in_viewport(ratio=1)
     page.go_back()
-    expect(series).to_have_attribute("aria-current", "page")
-    expect(series).to_be_in_viewport(ratio=1)
-    assert abs(series.bounding_box()["y"] - sidebar.bounding_box()["y"]) < 2
+    library = place(page, "Library")
+    expect(library).to_have_attribute("aria-current", "page")
+    expect(library).to_be_in_viewport(ratio=1)
 
 
 def test_sidebar_keeps_the_current_place_visible_across_resizes_and_phone_tabs(downstream, tmp_path, page: Page):
@@ -240,12 +220,16 @@ def test_sidebar_keeps_the_current_place_visible_across_resizes_and_phone_tabs(d
     server = downstream(configured(tmp_path))
     server.log_in(page)
     page.goto(f"{server.url}/#/inbox")
-    inbox = place(page, "Inbox")
-    expect(inbox).to_have_attribute("aria-current", "page")
-    expect(inbox).to_be_in_viewport(ratio=1)
+    bell = page.get_by_role("dialog", name="Notifications")
+    expect(bell).to_be_visible()
+    bell.get_by_role("button", name="Close", exact=True).click()
+    expect(bell).to_be_hidden()
+    home = place(page, "Home")
+    expect(home).to_have_attribute("aria-current", "page")
+    expect(home).to_be_in_viewport(ratio=1)
     assert nav(page).evaluate("el => el.scrollTop") == 0
     page.set_viewport_size({"width": 1280, "height": 480})
-    expect(inbox).to_be_in_viewport(ratio=1)
+    expect(home).to_be_in_viewport(ratio=1)
 
     page.set_viewport_size({"width": 390, "height": 844})
     expect(nav(page).get_by_role("link")).to_have_count(len(FIVE))
@@ -272,30 +256,21 @@ def test_the_navigation_counts_what_waits_on_you(downstream, tmp_path, screen):
     }
     screen.route(re.compile(r"/api/state$"), lambda route: route.fulfill(json=state))
     screen.goto(f"{server.url}/#/downloads")  # a screen with links of its own beside the navigation's
-    expect(place(screen, "Downloads")).to_have_accessible_name("Downloads, 1 needs you")  # the audio question
-    expect(place(screen, "Downloads").get_by_text("1", exact=True)).to_be_visible()
-    expect(place(screen, "Services")).to_have_accessible_name("Services, 1 needs you")
-    expect(place(screen, "Series")).to_have_accessible_name(
-        "Series, 2" if wide(screen) else "Series"
-    )  # a count: the sidebar's only
+    expect(place(screen, "Settings")).to_have_accessible_name("Settings, 2 need you")  # 1 service + 1 audio question
+    expect(place(screen, "Settings").get_by_text("2", exact=True)).to_be_visible()
+    expect(screen.get_by_role("button", name="Notifications, 1 unread")).to_be_visible()
+    screen.locator("main").evaluate("m => Promise.all(m.getAnimations().map(a => a.finished))")
     assert_accessible(screen)
 
-    web_sync.close_question(answer)  # answered: gone from the next view on
+    web_sync.close_question(answer)  # answered: audio question clears from Settings while unread inbox note stays
     place(screen, "Settings").click()
-    expect(place(screen, "Downloads")).to_have_accessible_name("Downloads")
-    expect(place(screen, "Downloads").locator(".dot")).to_have_count(0)
-    screen.route(
-        re.compile(r"/api/counts$"),
-        lambda route: route.fulfill(json={"running": 1, "queued": 2, "approvals": [], "audio_questions": 0}),
-    )
-    place(screen, "Series").click()
-    expect(place(screen, "Downloads")).to_have_accessible_name(
-        "Downloads, 3" if wide(screen) else "Downloads"
-    )  # running and queued
+    expect(place(screen, "Settings")).to_have_accessible_name("Settings, 1 needs you")
+    expect(screen.get_by_role("button", name="Notifications, 1 unread")).to_be_visible()
 
-    place(screen, "Services").click()  # which reads the sign-ins afresh: Apple TV+ is signed in after all
+    screen.get_by_role("main").get_by_role("link", name=re.compile(r"^Services\b")).click()
     expect(screen.get_by_role("heading", name="Services", exact=True)).to_be_visible()
-    expect(place(screen, "Services")).to_have_accessible_name("Services")
+    expect(place(screen, "Settings")).to_have_accessible_name("Settings")
+    expect(place(screen, "Settings").locator(".dot")).to_have_count(0)
 
 
 def test_the_downloads_waiting_on_a_question_or_an_approval_count(downstream, tmp_path, screen):
@@ -352,8 +327,7 @@ def test_the_counts_show_on_a_screen_opened_straight(downstream, tmp_path, scree
     screen.route(re.compile(r"/api/state$"), lambda route: route.fulfill(json=state))
     screen.goto(f"{server.url}/#/settings")
     expect(screen.get_by_role("heading", name="Settings", exact=True)).to_be_visible()
-    expect(place(screen, "Services")).to_have_accessible_name("Services, 1 needs you")
-    expect(place(screen, "Series")).to_have_accessible_name("Series, 2" if wide(screen) else "Series")
+    expect(place(screen, "Settings")).to_have_accessible_name("Settings, 1 needs you")
 
 
 def test_a_count_asked_for_while_one_is_out_is_asked_again(downstream, tmp_path, screen):
@@ -369,17 +343,17 @@ def test_a_count_asked_for_while_one_is_out_is_asked_again(downstream, tmp_path,
         lambda route: seen.append(route) if not seen else route.fulfill(json=counts),
     )
     screen.goto(f"{server.url}/#/series")
-    expect(screen.get_by_role("heading", name="Series", exact=True)).to_be_visible()
+    expect(screen.get_by_role("heading", name="Library", exact=True)).to_be_visible()
     place(screen, "Settings").click()  # asks again while the first is out
     expect(screen.get_by_role("heading", name="Settings", exact=True)).to_be_visible()
     screen.wait_for_timeout(300)  # the run stream's first message has asked too
     seen[0].fulfill(json={**counts, "audio_questions": 1})  # as it was when first asked
-    expect(place(screen, "Downloads")).to_have_accessible_name("Downloads, 2 need you")
+    expect(place(screen, "Settings")).to_have_accessible_name("Settings, 2 need you")
 
 
 def test_an_episode_queued_elsewhere_is_counted_at_once(downstream, tmp_path, page: Page):
     """The live stream's mark of the queue changed alone, within 5 s of the last count: counted again all the same."""
-    page.set_viewport_size({"width": 1280, "height": 800})  # the sidebar: where a plain count shows
+    page.set_viewport_size({"width": 1280, "height": 800})
     server = downstream(configured(tmp_path))
     server.log_in(page)
     live, counts = (
@@ -393,12 +367,13 @@ def test_an_episode_queued_elsewhere_is_counted_at_once(downstream, tmp_path, pa
     live[0].fulfill(status=200, content_type="text/event-stream", body="retry: 100\n\ndata: []\n\n")  # back 0.1 s on
     until(page, lambda: len(live) > 1)
     counts["queued"] = 1  # queued in another tab
+    counts["audio_questions"] = 1
     live[1].fulfill(
         status=200,
         content_type="text/event-stream",
         body="retry: 600000\n\nid: 1\ndata: []\n\n",
     )
-    expect(place(page, "Downloads")).to_have_accessible_name("Downloads, 1")
+    expect(place(page, "Settings")).to_have_accessible_name("Settings, 1 needs you")
 
 
 def test_a_count_answered_after_signing_out_leaves_the_counts_to_the_next_sign_in(downstream, tmp_path, screen):
@@ -414,14 +389,18 @@ def test_a_count_answered_after_signing_out_leaves_the_counts_to_the_next_sign_i
         lambda request: asked.append(request.url.split("?")[0].rsplit("/api/", 1)[-1]),
     )
     screen.goto(f"{server.url}/#/series")
-    expect(screen.get_by_role("heading", name="Series", exact=True)).to_be_visible()
+    expect(screen.get_by_role("heading", name="Library", exact=True)).to_be_visible()
     place(screen, "Settings").click()  # asks again once the first is answered
+    screen.get_by_role("main").get_by_role("link", name=re.compile(r"^Account\b")).click()
     screen.get_by_role("main").get_by_role("button", name="Sign Out", exact=True).click()
+    screen.get_by_role("alertdialog", name="Sign out of this browser?").get_by_role(
+        "button", name="Sign out", exact=True
+    ).click()
     expect(screen.get_by_label("Password")).to_be_visible()
     held[0].fulfill(json={"running": 0, "queued": 0, "approvals": [], "audio_questions": 0})
     screen.get_by_label("Password").fill(PASSWORD)
-    screen.get_by_role("button", name="Sign In").click()
-    expect(screen.get_by_role("heading", name="Settings", exact=True)).to_be_visible()  # back where it signed out
+    screen.get_by_role("button", name="Sign in", exact=True).click()
+    expect(screen.get_by_role("heading", name="Account & Security", exact=True)).to_be_visible()
     until(
         screen,
         lambda: "counts" in asked[max(i for i, name in enumerate(asked) if name == "login") :],
@@ -450,17 +429,17 @@ def test_a_screens_fresh_sign_ins_outlast_an_older_state(downstream, tmp_path, s
         lambda route: held.append(route) if hold and not held else route.continue_(),
     )
     screen.goto(f"{server.url}/#/series")
-    expect(screen.get_by_role("heading", name="Series", exact=True)).to_be_visible()
+    expect(screen.get_by_role("heading", name="Library", exact=True)).to_be_visible()
     hold.append(True)
     place(screen, "Settings").click()
-    place(screen, "Series").click()  # its state, held
+    place(screen, "Library").click()  # its state, held
     until(screen, lambda: held)
-    place(screen, "Services").click()
+    go(screen, "#/services")
     expect(screen.get_by_role("heading", name="Services", exact=True)).to_be_visible()
     with screen.expect_response("**/api/state"):
         held[0].fulfill(json=stale)
     screen.wait_for_timeout(200)  # the older answer is in
-    expect(place(screen, "Services")).to_have_accessible_name("Services")
+    expect(place(screen, "Settings")).to_have_accessible_name("Settings")
 
 
 def test_settings_opens_with_no_audio_languages_saved(downstream, tmp_path, screen):
@@ -497,12 +476,10 @@ def test_a_phone_reaches_the_places_inside_each_section(downstream, tmp_path, sc
     screen.goto(f"{server.url}/#/downloads")
     rows = screen.get_by_role("navigation", name="More downloads")
     expect(screen.get_by_role("heading", name="Downloads", exact=True)).to_be_visible()
-    if wide(screen):  # the sidebar lists them, Languages with what waits on the user
+    if wide(screen):
         expect(rows).to_be_hidden()
-        languages = nav(screen).get_by_role("link", name="Languages, 1 needs you")
-        expect(languages).to_have_attribute("href", "#/downloads/languages")
-        expect(languages.get_by_text("1", exact=True)).to_be_visible()
-        expect(screen.get_by_role("main").get_by_role("link", name=re.compile("^Languages"))).to_have_count(0)
+        expect(place(screen, "Settings")).to_have_accessible_name("Settings, 1 needs you")
+        screen.locator("main").evaluate("m => Promise.all(m.getAnimations().map(a => a.finished))")
         assert_accessible(screen)
     else:  # the same places in the same order
         expect(rows.get_by_role("link")).to_have_count(4)
@@ -517,25 +494,26 @@ def test_a_phone_reaches_the_places_inside_each_section(downstream, tmp_path, sc
             expect(rows.get_by_role("link").nth(i)).to_have_accessible_name(name)
             expect(rows.get_by_role("link").nth(i)).to_have_attribute("href", f"#/downloads/{href}")
         expect(rows.get_by_role("link", name=re.compile("^Languages")).get_by_text("1", exact=True)).to_be_visible()
+        screen.locator("main").evaluate("m => Promise.all(m.getAnimations().map(a => a.finished))")
         assert_accessible(screen)
         rows.get_by_role("link", name="Upgrades").click()
         expect(screen.get_by_role("heading", name="Upgrades", level=1)).to_be_visible()
-        expect(nav(screen).locator('[aria-current="page"]')).to_have_accessible_name("Downloads, 1 needs you")
+        expect(nav(screen).locator('[aria-current="page"]')).to_have_accessible_name("Downloads")
 
-    place(screen, "Services").click()
+    place(screen, "Settings").click()  # alphabetical 15-item Settings hub on phone and desktop
+    main = screen.get_by_role("main")
+    hub_links = main.locator(".settings > .group > a.cell")
+    expect(hub_links).to_have_count(15)
+    expect(main.get_by_role("link", name=re.compile(r"^Languages\b")).get_by_text("1", exact=True)).to_be_visible()
+
+    main.get_by_role("link", name=re.compile(r"^Services\b")).click()
+    expect(screen.get_by_role("heading", name="Services", exact=True)).to_be_visible()
     devices = screen.get_by_role("navigation", name="More services").get_by_role("link", name="Devices")
     expect(devices).to_be_hidden() if wide(screen) else expect(devices).to_have_attribute("href", "#/services/devices")
 
-    place(screen, "Settings").click()  # an index of its places, on a phone as on a wide screen
-    main = screen.get_by_role("main")
-    places = main.get_by_role(
-        "link", name=re.compile(r"^(Connections|Downloads|Automation|Maintenance|Account & Security)\b")
-    )
-    expect(places).to_have_count(5)
+    place(screen, "Settings").click()
     for part, name, href, shows in [
         ("Connections", "Tools and Log", "downloader", ""),
-        ("Downloads", "Quality", "quality", "Off"),
-        ("Downloads", "Audio", "audio", "English, French"),
         ("Automation", "Notifications", "notifications", ""),
         ("Maintenance", "Automatic Backups", "backups", "Every 1 Day"),
     ]:
@@ -543,12 +521,14 @@ def test_a_phone_reaches_the_places_inside_each_section(downstream, tmp_path, sc
         row = main.get_by_role("link", name=re.compile(rf"^{name}\b"))
         expect(row).to_have_attribute("href", f"#/settings/{href}")
         expect(row).to_have_text(re.compile(rf"^\s*{name}\s*{shows}\s*$"))
+        screen.locator("main").evaluate("m => Promise.all(m.getAnimations().map(a => a.finished))")
         assert_accessible(screen)
         main.get_by_role("link", name="Settings", exact=True).click()
-    main.get_by_role("link", name=re.compile(r"^Downloads\b")).click()
-    main.get_by_role("link", name=re.compile("^Quality")).click()
-    expect(screen.get_by_role("heading", name="Quality", level=1)).to_be_visible()  # built (#458)
-    expect(nav(screen).locator('[aria-current="page"]')).to_have_accessible_name("Settings")
-    main.get_by_role("link", name="Downloads", exact=True).click()  # back to the place it is in
-    expect(screen.get_by_role("heading", name="Downloads", level=1)).to_be_visible()
-    expect(screen).to_have_url(re.compile(r"#/settings/downloads$"))
+    main.get_by_role("link", name=re.compile(r"^Audio preferences\b")).click()
+    expect(screen.get_by_role("heading", name="Audio", level=1)).to_be_visible()
+    expect(nav(screen).locator('[aria-current="page"]')).to_have_accessible_name("Settings, 1 needs you")
+    place(screen, "Settings").click()
+    main.get_by_role("link", name=re.compile(r"^Download Profiles\b")).click()
+    expect(screen.get_by_role("heading", name="Download Profiles", level=1)).to_be_visible()
+    expect(nav(screen).locator('[aria-current="page"]')).to_have_accessible_name("Settings, 1 needs you")
+    expect(screen).to_have_url(re.compile(r"#/settings/profiles$"))

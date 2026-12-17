@@ -1,4 +1,4 @@
-import { useRouterState } from '@tanstack/react-router';
+import { useNavigate, useRouterState } from '@tanstack/react-router';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { HttpError } from '../../api/index';
 import { useAppRuntime, useAppState } from '../../app/index';
@@ -6,7 +6,6 @@ import { queryKeys, type StatePayload } from '../../query/index';
 import { FailedScreen, Icon, Skeleton, say } from '../../ui/index';
 import { SeriesEpisodesView } from './SeriesEpisodesView';
 import { SeriesOverviewView } from './SeriesOverviewView';
-import { SeriesSetupView } from './SeriesSetupView';
 import { asAppState } from './seriesHelpers';
 
 export interface SeriesDetailScreenProps {
@@ -19,6 +18,7 @@ let pendingRecheckTvdb = 0;
 
 export function SeriesDetailScreen({ tvdb, view }: SeriesDetailScreenProps) {
   const runtime = useAppRuntime();
+  const navigate = useNavigate();
   const isLeaving = useRouterState({
     select: (s) =>
       s.status === 'pending' && (s.resolvedLocation?.pathname ?? '') !== s.location.pathname,
@@ -253,19 +253,7 @@ export function SeriesDetailScreen({ tvdb, view }: SeriesDetailScreenProps) {
 
   const seriesConfig = state.config.series?.[tvdb];
 
-  if (!seriesConfig || view === 'setup') {
-    return (
-      <SeriesSetupView
-        key={`setup-${tvdb}`}
-        state={state}
-        series={series}
-        config={seriesConfig}
-        onSavedForRecheck={handleSavedForRecheck}
-      />
-    );
-  }
-
-  if (view === 'episodes') {
+  if (view === 'episodes' && seriesConfig) {
     return (
       <SeriesEpisodesView
         key={`episodes-${tvdb}`}
@@ -283,7 +271,20 @@ export function SeriesDetailScreen({ tvdb, view }: SeriesDetailScreenProps) {
       series={series}
       config={seriesConfig}
       autoCheck={pendingRecheckTvdb === series.tvdbId}
+      initialMatchOpen={view === 'setup'}
+      onMatchClose={
+        view === 'setup'
+          ? () => {
+              void navigate({
+                to: '/series/$tvdb',
+                params: { tvdb: String(series.tvdbId) },
+                replace: true,
+              });
+            }
+          : undefined
+      }
       onConsumeAutoCheck={handleConsumeAutoCheck}
+      onSavedForRecheck={handleSavedForRecheck}
       onConfigUpdated={handleConfigUpdated}
     />
   );

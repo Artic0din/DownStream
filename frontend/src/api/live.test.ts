@@ -6,6 +6,8 @@ import {
   type DocumentVisibilityLike,
   type EventSourceLike,
   type EventSourceMessageLike,
+  type LiveConnectionState,
+  type OnlineWindowLike,
 } from './live';
 import { createSessionController } from './session';
 
@@ -54,6 +56,28 @@ class FakeVisibilityDocument implements DocumentVisibilityLike {
   setHidden(next: boolean): void {
     this.hidden = next;
     for (const listener of [...this.listeners]) {
+      listener();
+    }
+  }
+}
+
+class FakeOnlineWindow implements OnlineWindowLike {
+  online = true;
+  private readonly onlineListeners = new Set<() => void>();
+  private readonly offlineListeners = new Set<() => void>();
+
+  addEventListener(type: 'online' | 'offline', listener: () => void): void {
+    (type === 'online' ? this.onlineListeners : this.offlineListeners).add(listener);
+  }
+
+  removeEventListener(type: 'online' | 'offline', listener: () => void): void {
+    (type === 'online' ? this.onlineListeners : this.offlineListeners).delete(listener);
+  }
+
+  setOnline(next: boolean): void {
+    this.online = next;
+    const set = next ? this.onlineListeners : this.offlineListeners;
+    for (const listener of [...set]) {
       listener();
     }
   }
@@ -363,6 +387,92 @@ describe('session-scoped live SSE and counts controller', () => {
     streams[1]?.emit(JSON.stringify([{ id: 'fresh' }]), 'fresh');
     expect(oldWatcher).not.toHaveBeenCalled();
 
+    live.dispose();
+  });
+
+  it('tracks connected, reconnecting, and offline states and supports reconnectNow()', async () => {
+    vi.useFakeTimers();
+    const streams: FakeEventSource[] = [];
+    const doc = new FakeVisibilityDocument();
+    const win = new FakeOnlineWindow();
+    const fetchCalls: string[] = [];
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation((input) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      fetchCalls.push(url);
+      if (url === '/api/busy') {
+        return Promise.resolve(jsonResponse({ running: 0, queued: 0, approvals: [] }));
+      }
+      return Promise.resolve(
+        jsonResponse({ running: 0, queued: 0, approvals: [], audio_questions: 0 }),
+      );
+    });
+    const session = createSessionController({ fetchImpl: fetchMock });
+    const seenStates: LiveConnectionState[] = [];
+
+    const live = createLiveController({
+      session,
+      createEventSource: (url) => {
+        const es = new FakeEventSource(url);
+        streams.push(es);
+        return es;
+      },
+      getDocument: () => doc,
+      getWindow: () => win,
+      isOnline: () => win.online,
+    });
+
+    const unsub = live.subscribeConnection((state) => {
+      seenStates.push(state);
+    });
+
+    expect(live.getConnectionState()).toBe('connected');
+    session.enterApp();
+    expect(live.getConnectionState()).toBe('connected');
+
+    // First error -> reconnecting
+    streams[0]?.fail();
+    expect(live.getConnectionState()).toBe('reconnecting');
+
+    // Advance backoff so stream #2 opens, then second consecutive error -> offline
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(streams).toHaveLength(2);
+    streams[1]?.fail();
+    expect(live.getConnectionState()).toBe('offline');
+
+    // reconnectNow() clears backoff, sets reconnecting, probes /api/busy, reconnects SSE, and calls askCounts()
+    const callsBefore = fetchCalls.length;
+    live.reconnectNow();
+    expect(live.getConnectionState()).toBe('reconnecting');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetchCalls.slice(callsBefore)).toContain('/api/busy');
+    expect(fetchCalls.slice(callsBefore)).toContain('/api/counts');
+    expect(streams).toHaveLength(3);
+
+    // Valid message restores connected state
+    streams[2]?.emit('[]', 'ok-1');
+    expect(live.getConnectionState()).toBe('connected');
+
+    // Browser offline/online events transition to offline and auto-reconnect
+    win.setOnline(false);
+    expect(live.getConnectionState()).toBe('offline');
+    win.setOnline(true);
+    expect(live.getConnectionState()).toBe('reconnecting');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(streams).toHaveLength(4);
+    streams[3]?.emit('[]', 'ok-2');
+    expect(live.getConnectionState()).toBe('connected');
+
+    expect(seenStates).toEqual([
+      'reconnecting',
+      'offline',
+      'reconnecting',
+      'connected',
+      'offline',
+      'reconnecting',
+      'connected',
+    ]);
+
+    unsub();
     live.dispose();
   });
 });

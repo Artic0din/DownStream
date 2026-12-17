@@ -5,8 +5,9 @@ export interface RouteMeta {
 }
 
 const ROUTE_RULES: ReadonlyArray<readonly [RegExp, RouteMeta]> = [
+  [/^\/$/, { label: 'Home', screen: 'home' }],
   [/^\/series$/, { label: 'Series', screen: 'series' }],
-  [/^\/series\/\d+(?:\/(?:episodes|setup))?$/, { label: 'Series', screen: 'detail' }],
+  [/^\/series\/\d+(?:\/(?:episodes(?:\/\d+)?|setup))?$/, { label: 'Series', screen: 'detail' }],
   [/^\/movies(?:\/\d+)?$/, { label: 'Movies', screen: 'series detail movies' }],
   [/^\/schedule$/, { label: 'Schedule', screen: 'schedule' }],
   [
@@ -20,7 +21,7 @@ const ROUTE_RULES: ReadonlyArray<readonly [RegExp, RouteMeta]> = [
   [/^\/services$/, { label: 'Services', screen: 'services' }],
   [/^\/services\/devices$/, { label: 'Devices', screen: 'devices' }],
   [
-    /^\/settings(?:\/(?:connections|downloads|automation|availability|maintenance|account))?$/,
+    /^\/settings(?:\/(?:connections|downloads|automation|availability|maintenance|account|display))?$/,
     { label: 'Settings', screen: 'settings' },
   ],
   [/^\/settings\/quality(?:\/(?:new|\d+))?$/, { label: 'Quality', screen: 'quality' }],
@@ -37,8 +38,8 @@ const ROUTE_RULES: ReadonlyArray<readonly [RegExp, RouteMeta]> = [
 ];
 
 const DEFAULT_META: RouteMeta = {
-  label: 'Series',
-  screen: 'series',
+  label: 'Home',
+  screen: 'home',
 };
 
 const SETTINGS_PART_LABELS: Readonly<Record<string, string>> = {
@@ -48,6 +49,7 @@ const SETTINGS_PART_LABELS: Readonly<Record<string, string>> = {
   '/settings/availability': 'Availability',
   '/settings/maintenance': 'Maintenance',
   '/settings/account': 'Account & Security',
+  '/settings/display': 'Display',
 };
 
 export function resolveRouteMeta(pathname: string): RouteMeta {
