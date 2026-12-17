@@ -536,6 +536,7 @@ def test_session_boundary_clears_held_refresh_downloads_and_setup_drafts(downstr
             held_state.pop(0).fulfill(json=stale_answer)
         except Exception:
             held_state.clear()
+    assert page.evaluate("url => import(url).then(({ S }) => S === null)", app_url)
 
     # 6. Sign in to Session 2 with Downloads reads delayed: zero previous-session rows, approvals, or drafts.
     phase["stage"] = "session2_delayed"
@@ -548,7 +549,7 @@ def test_session_boundary_clears_held_refresh_downloads_and_setup_drafts(downstr
     page.evaluate("location.hash = '#/downloads'")
     expect(page.get_by_role("heading", name="Downloads", exact=True)).to_be_visible()
     _until_route(page, lambda: len(held_session2) >= 2)
-    expect(page.get_by_text("OLD-1234")).to_have_count(0)
+    expect(on_screen(page, "OLD-1234")).to_have_count(0)
     expect(page.locator("main .hrow")).to_have_count(0)
     expect(page.locator("main .ask")).to_have_count(0)
 
@@ -657,7 +658,7 @@ def test_proxy_user_change_on_visibility_resume_resets_session_state(downstream,
     page.evaluate("location.hash = '#/downloads'")
     expect(page.get_by_role("heading", name="Downloads", exact=True)).to_be_visible()
     _until_route(page, lambda: len(held_bob) >= 2)
-    expect(page.get_by_text("ALICE-99")).to_have_count(0)
+    expect(on_screen(page, "ALICE-99")).to_have_count(0)
     expect(page.locator("main .hrow")).to_have_count(0)
     expect(page.locator("main .ask")).to_have_count(0)
 

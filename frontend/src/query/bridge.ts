@@ -155,6 +155,8 @@ export function createQueryBridge(options: QueryBridgeOptions): QueryBridge {
   let got = 0;
   let signedAt = 0;
   let configSavedAt = 0;
+  let saveSeq = 0;
+  let appliedSaveSeq = 0;
   let navSavedAt = 0;
   let latestAuth: Record<string, Record<string, unknown>> | null = null;
   let savedConfig: ConfigSnapshot | null = null;
@@ -393,6 +395,7 @@ export function createQueryBridge(options: QueryBridgeOptions): QueryBridge {
     saveOptions?: { legacy?: boolean },
   ): Promise<T> {
     const startGen = session.getGeneration();
+    const mySaveSeq = ++saveSeq;
     const currentCache = legacyCache;
     const saved = saveOptions?.legacy
       ? await session.http.legacySaveConfig<T>(config, unit, edits, extra)
@@ -403,6 +406,10 @@ export function createQueryBridge(options: QueryBridgeOptions): QueryBridge {
       }
       return saved;
     }
+    if (mySaveSeq < appliedSaveSeq) {
+      return saved;
+    }
+    appliedSaveSeq = mySaveSeq;
     configSavedAt = asked;
     savedConfig = saved;
     currentCache['savedAt'] = asked;
@@ -457,6 +464,10 @@ export function createQueryBridge(options: QueryBridgeOptions): QueryBridge {
     const existing = inFlightShared.get(keyId);
 
     const isLatestCommit = (reqSeq: number): boolean => {
+      const currentEpoch = invalidationEpoch.get(keyId) ?? 0;
+      if (epoch !== currentEpoch) {
+        return false;
+      }
       const prev = committedOrder.get(keyId);
       return prev === undefined || epoch > prev.epoch || (epoch === prev.epoch && reqSeq >= prev.seq);
     };
@@ -577,7 +588,11 @@ export function createQueryBridge(options: QueryBridgeOptions): QueryBridge {
   async function resetSession(resetOptions: ResetSessionOptions = {}): Promise<void> {
     // 1. Run screen unmount / cleanup FIRST so cleanup writers (e.g. series.js keep()) finish
     //    before ds:* sessionStorage keys are purged.
-    resetOptions.beforeClearStorage?.();
+    try {
+      resetOptions.beforeClearStorage?.();
+    } catch {
+      // Never skip sign-in lock reset, cache clear, or ds:* purge if unmount cleanup throws.
+    }
 
     // 2. Clear active sign-in lock so the next session starts unblocked.
     signInLock.reset();
@@ -606,6 +621,7 @@ export function createQueryBridge(options: QueryBridgeOptions): QueryBridge {
     got = ++asked;
     signedAt = 0;
     configSavedAt = 0;
+    appliedSaveSeq = ++saveSeq;
     navSavedAt = 0;
     latestAuth = null;
     savedConfig = null;
