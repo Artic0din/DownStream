@@ -1308,7 +1308,12 @@
   }
 
   .lib-row-info {
-    display: contents;
+    display: grid;
+    grid-column: 1 / 3;
+    grid-row: 1 / 4;
+    grid-template-columns: subgrid;
+    grid-template-rows: subgrid;
+    gap: inherit;
   }
 
   .lib-row-poster {
@@ -1323,6 +1328,11 @@
 
   .lib-row-sub {
     display: none;
+  }
+
+  .lib-row-date,
+  .lib-row-qual {
+    pointer-events: none;
   }
 
   .lib-row-date {
