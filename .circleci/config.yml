@@ -320,6 +320,7 @@ workflows:
           filters: *all
       - docker-publish:
           requires: [lint-and-security, test-unit, test-playwright]
+          context: downstream-ghcr
           serial-group: << pipeline.project.slug >>/ghcr-publish
           filters:
             branches:

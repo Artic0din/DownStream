@@ -272,6 +272,8 @@ def test_ci_only_the_publish_job_touches_the_registry_token() -> None:
     workflow = next(iter(ci["workflows"].values()))
     entries = {name: opts for job in workflow["jobs"] for name, opts in job.items()}
     publish = entries["docker-publish"]
+    assert publish["context"] == "downstream-ghcr"
+    assert all("context" not in opts for name, opts in entries.items() if name != "docker-publish")
     assert publish["serial-group"].endswith("/ghcr-publish")
     assert publish["requires"] == ["lint-and-security", "test-unit", "test-playwright"]
     assert publish["filters"]["branches"] == {"only": "main"}
