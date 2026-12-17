@@ -923,7 +923,7 @@ def series_network(tmdb_id: str, given: str, *, pending: dict | None = None) -> 
     """Sonarr's network for the series, else the TMDB network the calendar cached."""
     if given:
         return given
-    entry = pending if pending is not None else read_json(NETWORKS_CACHE, {}).get(str(tmdb_id))
+    entry = pending if pending is not None else _read_tmdb_network(tmdb_id)
     return str((entry or {}).get("name") or "")
 
 
@@ -954,36 +954,6 @@ def read_json_cached(path: Path, default, *, strict: bool = False, invalid_raise
 def _invalidate_json_cache(path: Path) -> None:
     with _json_cache_lock:
         _json_cache.pop(path, None)
-
-
-def _merge_json_cache(
-    path: Path,
-    lock: threading.Lock,
-    updates: dict,
-    *,
-    allow_overwrite: Callable[[object, object], bool] | None = None,
-) -> bool:
-    """Atomically merge `updates` under `lock`; leave unreadable files intact."""
-    with lock:
-        try:
-            current = read_json(path, {}, strict=True)
-        except OSError as error:
-            print(
-                f"Could not read {path.name} for cache update: {type(error).__name__}",
-                flush=True,
-            )
-            return False
-        changed = False
-        for k, v in updates.items():
-            if allow_overwrite is not None and k in current and not allow_overwrite(current[k], v):
-                continue
-            current[k] = v
-            changed = True
-        if not changed:
-            return False
-        write_atomic(path, json.dumps(current))
-        _invalidate_json_cache(path)
-        return True
 
 
 def _load_config_cached() -> Mapping[str, object]:
@@ -3812,21 +3782,164 @@ async def sent_notifications(request):
     )
 
 
-TMDB_CACHE = sonarr_sync.DATA / "tmdb_cache.json"
+TMDB_CACHE = sonarr_sync.DATA / "tmdb_cache.json"  # legacy path (migrated to state.db cache_entries)
+TMDB_SUGGEST_STORE = state_db.TMDB_SUGGEST_STORE
+TMDB_NETWORKS_STORE = state_db.TMDB_NETWORKS_STORE
+TMDB_PROVIDERS_STORE = state_db.TMDB_PROVIDERS_STORE
 TMDB_CACHE_DAYS = 7
 # Bump when SITES, NETWORKS, unwrap or scrape rules change so week-old caches re-scrape.
 SUGGEST_MAP = 9
 
 
-TMDB_CACHE_LOCK = threading.Lock()
+def _checked_updated_at(entry: object) -> str:
+    return str(entry.get("checked") or "") if isinstance(entry, Mapping) else ""
+
+
+def _tmdb_cache_target(
+    store: str,
+    filename: str,
+    target: JobCoordinator | state_db.StateDB | Path | None = None,
+) -> tuple[state_db.StateDB, str, Path]:
+    if target is None:
+        target = sonarr_sync.current_coordinator()
+    if isinstance(target, JobCoordinator):
+        db = target.state_db()
+        return db, store, db.path.parent / filename
+    if isinstance(target, state_db.StateDB):
+        return target, store, target.path.parent / filename
+    resolved = Path(target).resolve(strict=False)
+    db = state_db.StateDB.for_path(resolved.parent / "state.db")
+    scoped_store = store if resolved.name == filename else f"{store}:{resolved.name}"
+    return db, scoped_store, resolved
+
+
+def _ensure_tmdb_cache_migrated(db: state_db.StateDB, store: str, legacy_path: Path) -> None:
+    db.ensure_store_migrated(
+        store,
+        lambda target: target.migrate_json_dict_cache(
+            store,
+            legacy_path,
+            updated_at_fn=_checked_updated_at,
+            value_filter=lambda v: isinstance(v, dict),
+        ),
+    )
+
+
+def _read_tmdb_cache_entry(
+    store: str,
+    filename: str,
+    key: int | str,
+    target: JobCoordinator | state_db.StateDB | Path | None = None,
+) -> dict[str, object] | None:
+    db, scoped_store, legacy_path = _tmdb_cache_target(store, filename, target)
+    try:
+        _ensure_tmdb_cache_migrated(db, scoped_store, legacy_path)
+        entry = db.get_cache_entry(scoped_store, str(key))
+    except OSError as error:
+        print(f"Could not read {store}: {type(error).__name__}", flush=True)
+        return None
+    return entry if isinstance(entry, dict) else None
+
+
+def _read_tmdb_cache_entries(
+    store: str,
+    filename: str,
+    keys: Sequence[str] | None = None,
+    target: JobCoordinator | state_db.StateDB | Path | None = None,
+) -> dict[str, dict[str, object]]:
+    db, scoped_store, legacy_path = _tmdb_cache_target(store, filename, target)
+    try:
+        _ensure_tmdb_cache_migrated(db, scoped_store, legacy_path)
+        entries = db.get_cache_entries(scoped_store, keys)
+    except OSError as error:
+        print(f"Could not read {store}: {type(error).__name__}", flush=True)
+        return {}
+    return {k: v for k, v in entries.items() if isinstance(v, dict)}
+
+
+def _write_tmdb_cache_entries(
+    store: str,
+    filename: str,
+    batch: Mapping[str, Mapping[str, object]],
+    target: JobCoordinator | state_db.StateDB | Path | None = None,
+) -> bool:
+    if not batch:
+        return True
+    db, scoped_store, legacy_path = _tmdb_cache_target(store, filename, target)
+    try:
+        _ensure_tmdb_cache_migrated(db, scoped_store, legacy_path)
+        db.set_cache_entries(scoped_store, batch, updated_at_fn=_checked_updated_at)
+        return True
+    except OSError as error:
+        print(f"Could not update {store}: {type(error).__name__}", flush=True)
+        return False
+
+
+def _read_tmdb_suggest(
+    tmdb_id: int | str,
+    target: JobCoordinator | state_db.StateDB | Path | None = None,
+) -> dict[str, object] | None:
+    return _read_tmdb_cache_entry(TMDB_SUGGEST_STORE, "tmdb_cache.json", tmdb_id, target)
+
+
+def _read_tmdb_suggests(
+    target: JobCoordinator | state_db.StateDB | Path | None = None,
+) -> dict[str, dict[str, object]]:
+    return _read_tmdb_cache_entries(TMDB_SUGGEST_STORE, "tmdb_cache.json", None, target)
+
+
+def _write_tmdb_suggest(
+    tmdb_id: int | str,
+    entry: Mapping[str, object],
+    target: JobCoordinator | state_db.StateDB | Path | None = None,
+) -> bool:
+    return _write_tmdb_cache_entries(TMDB_SUGGEST_STORE, "tmdb_cache.json", {str(tmdb_id): entry}, target)
+
+
+def _read_tmdb_network(
+    tmdb_id: int | str,
+    target: JobCoordinator | state_db.StateDB | Path | None = None,
+) -> dict[str, object] | None:
+    return _read_tmdb_cache_entry(TMDB_NETWORKS_STORE, "tmdb_networks.json", tmdb_id, target)
+
+
+def _read_tmdb_networks(
+    keys: Sequence[str] | None = None,
+    target: JobCoordinator | state_db.StateDB | Path | None = None,
+) -> dict[str, dict[str, object]]:
+    return _read_tmdb_cache_entries(TMDB_NETWORKS_STORE, "tmdb_networks.json", keys, target)
+
+
+def _write_tmdb_networks(
+    batch: Mapping[str, Mapping[str, object]],
+    target: JobCoordinator | state_db.StateDB | Path | None = None,
+) -> bool:
+    return _write_tmdb_cache_entries(TMDB_NETWORKS_STORE, "tmdb_networks.json", batch, target)
+
+
+def _read_tmdb_provider(
+    country: str,
+    target: JobCoordinator | state_db.StateDB | Path | None = None,
+) -> dict[str, object] | None:
+    return _read_tmdb_cache_entry(TMDB_PROVIDERS_STORE, "tmdb_providers.json", country, target)
+
+
+def _write_tmdb_provider(
+    country: str,
+    entry: Mapping[str, object],
+    target: JobCoordinator | state_db.StateDB | Path | None = None,
+) -> bool:
+    return _write_tmdb_cache_entries(TMDB_PROVIDERS_STORE, "tmdb_providers.json", {country: entry}, target)
 
 
 async def suggest(request):
     """TMDB's where-to-watch links, cached a week per series: opening a series costs no request."""
-    tmdb_id = request.match_info["tmdb_id"]
-    countries = read_config()["tmdb_countries"]
-    cache = await asyncio.to_thread(read_json_cached, TMDB_CACHE, {})
-    hit = cache.get(tmdb_id)
+    coord = _coordinator(request)
+    tmdb_id_int = _parse_positive_int_id(request.match_info["tmdb_id"], "TMDB ID")
+    tmdb_id = str(tmdb_id_int)
+    with sonarr_sync.on_coordinator(coord):
+        countries = read_config()["tmdb_countries"]
+    hit = await asyncio.to_thread(_read_tmdb_suggest, tmdb_id, coord)
 
     def suggest_stale(entry: dict | None) -> bool:
         if not entry or entry.get("countries") != countries:
@@ -3849,7 +3962,10 @@ async def suggest(request):
         kept = hit if hit and hit.get("countries") == countries else None
         try:
             domains = await _service_domains_async(request)
-            found = await asyncio.gather(*(asyncio.to_thread(tmdb_links, int(tmdb_id), c, domains) for c in countries))
+            with sonarr_sync.on_coordinator(coord):
+                found = await asyncio.gather(
+                    *(asyncio.to_thread(tmdb_links, tmdb_id_int, c, domains) for c in countries)
+                )
         except EngineError as e:
             if not kept:
                 raise web.HTTPBadGateway(text=no_credentials(e))
@@ -3860,8 +3976,9 @@ async def suggest(request):
             found = None  # keep the old links rather than show nothing
         if found is not None:
             links = without_covered_episodes(merge_countries(found))
-            links = await _run_ui_sync(searched_in_place, links, int(tmdb_id))
-            links = await _run_ui_sync(named_titles, links, int(tmdb_id))
+            with sonarr_sync.on_coordinator(coord):
+                links = await _run_ui_sync(searched_in_place, links, tmdb_id_int)
+                links = await _run_ui_sync(named_titles, links, tmdb_id_int)
             # Prefer at read time only: cache keeps Channel rows so a later-uninstalled home still leaves them.
             hit = {
                 "countries": countries,
@@ -3869,20 +3986,20 @@ async def suggest(request):
                 "map": SUGGEST_MAP,
                 "links": links,
             }
-            # Read and merge off the event loop under lock: concurrent lookups never overwrite each other.
-            await asyncio.to_thread(_merge_json_cache, TMDB_CACHE, TMDB_CACHE_LOCK, {tmdb_id: hit})
+            await asyncio.to_thread(_write_tmdb_suggest, tmdb_id, hit, coord)
     try:
         domains = await _service_domains_async(request)
     except EngineError:
         domains = {}
-    lookups = _network_lookups.get(asyncio.get_running_loop())
+    lookups = _get_network_lookups(asyncio.get_running_loop(), coord, create=False)
     pending = lookups.pending.get(tmdb_id) if lookups is not None else None
-    shown = await _run_ui_sync(
-        lambda: prefer_download_links(
-            installed_links(hit["links"]),
-            series_network(tmdb_id, request.query.get("network", ""), pending=pending),
+    with sonarr_sync.on_coordinator(coord):
+        shown = await _run_ui_sync(
+            lambda: prefer_download_links(
+                installed_links(hit["links"]),
+                series_network(tmdb_id, request.query.get("network", ""), pending=pending),
+            )
         )
-    )
     return web.json_response(
         {
             "links": shown,
@@ -9130,7 +9247,7 @@ async def calendar(request):
     )
 
 
-NETWORKS_CACHE = sonarr_sync.DATA / "tmdb_networks.json"
+NETWORKS_CACHE = sonarr_sync.DATA / "tmdb_networks.json"  # legacy path (migrated to state.db cache_entries)
 NETWORKS_DAYS = 7  # streaming catalogues move faster than networks
 
 
@@ -9170,16 +9287,16 @@ def tmdb_network(tmdb_id: int) -> dict:
     }
 
 
-PROVIDERS_CACHE = sonarr_sync.DATA / "tmdb_providers.json"
+PROVIDERS_CACHE = sonarr_sync.DATA / "tmdb_providers.json"  # legacy path (migrated to state.db cache_entries)
 
 
 def brand_logos(country: str) -> dict[str, dict]:
     """Each brand's own name and logo in a country (provider_logos), from TMDB's provider list asked once a week:
     what a Channel-only brand shows in the schedule. TMDB unreachable: the last list, else none."""
-    cache = read_json(PROVIDERS_CACHE, {})
-    entry = cache.get(country) or {}
+    coord = sonarr_sync.current_coordinator()
+    entry = _read_tmdb_provider(country, coord) or {}
     fresh_after = (datetime.now(timezone.utc) - timedelta(days=NETWORKS_DAYS)).isoformat()
-    if entry.get("checked", "") >= fresh_after:
+    if str(entry.get("checked") or "") >= fresh_after:
         return entry.get("logos") or {}
     try:
         r = requests.get(
@@ -9191,20 +9308,21 @@ def brand_logos(country: str) -> dict[str, dict]:
         logos = provider_logos(r.json().get("results") or [])
     except (requests.RequestException, ValueError):
         return entry.get("logos") or {}
-    cache[country] = {"checked": datetime.now(timezone.utc).isoformat(), "logos": logos}
-    write_atomic(PROVIDERS_CACHE, json.dumps(cache))
+    _write_tmdb_provider(country, {"checked": datetime.now(timezone.utc).isoformat(), "logos": logos}, coord)
     return logos
 
 
-NETWORKS_LOCK = threading.Lock()
-NETWORKS_FLUSH_DELAY = 0.05  # seconds to collect nearby completions before rewriting the cache
+NETWORKS_FLUSH_DELAY = 0.05  # seconds to collect nearby completions before writing the cache batch
 NETWORKS_RETRY_DELAY = 30.0
 NETWORKS_RETRY_MAX_DELAY = 300.0
 TMDB_CONCURRENCY = 8
 
 
 class _NetworkLookups:
-    def __init__(self) -> None:
+    def __init__(self, coordinator: JobCoordinator | None = None) -> None:
+        self._coordinator_ref: weakref.ref[JobCoordinator] | None = (
+            weakref.ref(coordinator) if coordinator is not None else None
+        )
         self.limit = asyncio.Semaphore(TMDB_CONCURRENCY)
         self.inflight: dict[int, asyncio.Task[tuple[int, dict | None]]] = {}
         self.pending: dict[str, dict] = {}
@@ -9212,19 +9330,35 @@ class _NetworkLookups:
         self.flush_stopping = asyncio.Event()
         self.writes = 0
 
-    async def read_cache(self) -> dict:
+    def _coordinator(self) -> JobCoordinator | None:
+        if self._coordinator_ref is None:
+            return sonarr_sync.current_coordinator()
+        return self._coordinator_ref()
+
+    async def read_cache(self, keys: Sequence[str] | None = None) -> dict:
+        coord = self._coordinator()
+        if coord is None:
+            return {}
         while True:
             writes = self.writes
-            cache = await asyncio.to_thread(read_json_cached, NETWORKS_CACHE, {})
-            # A disk snapshot taken before a flush can outlive the pending entries it is missing.
+            cache = await asyncio.to_thread(_read_tmdb_networks, keys, coord)
+            # A snapshot taken before a flush can outlive the pending entries it is missing.
             if writes == self.writes:
-                return cache | self.pending if self.pending else cache
+                if not self.pending:
+                    return cache
+                if keys is None:
+                    return cache | self.pending
+                overlay = {str(k): self.pending[str(k)] for k in keys if str(k) in self.pending}
+                return cache | overlay if overlay else cache
 
     def start_flush(self) -> None:
         if self.pending and (self.flush_task is None or self.flush_task.done()):
             self.flush_task = asyncio.create_task(self.flush(NETWORKS_FLUSH_DELAY))
 
     async def flush(self, delay: float) -> None:
+        coord = self._coordinator()
+        if coord is None:
+            return
         next_delay = delay
         retry_delay = NETWORKS_RETRY_DELAY
         while self.pending:
@@ -9234,7 +9368,7 @@ class _NetworkLookups:
                     return
             batch = self.pending.copy()
             try:
-                saved = await asyncio.to_thread(_merge_json_cache, NETWORKS_CACHE, NETWORKS_LOCK, batch)
+                saved = await asyncio.to_thread(_write_tmdb_networks, batch, coord)
             except Exception as error:
                 print(
                     f"TMDB network cache write failed: {type(error).__name__}",
@@ -9250,15 +9384,19 @@ class _NetworkLookups:
             self.writes += 1
             for key, entry in batch.items():
                 # A lookup may have replaced this result while the write was in progress.
-                if self.pending[key] is entry:
+                if self.pending.get(key) is entry:
                     del self.pending[key]
             next_delay = delay
             retry_delay = NETWORKS_RETRY_DELAY
 
     async def lookup(self, tmdb_id: int) -> tuple[int, dict | None]:
+        coord = self._coordinator()
+        if coord is None:
+            return tmdb_id, None
         async with self.limit:
             try:
-                found = await asyncio.to_thread(tmdb_network, tmdb_id)
+                with sonarr_sync.on_coordinator(coord):
+                    found = await asyncio.to_thread(tmdb_network, tmdb_id)
                 entry = {**found, "checked": datetime.now(timezone.utc).isoformat()}
             except requests.RequestException:
                 return tmdb_id, None  # try again next time
@@ -9274,12 +9412,37 @@ class _NetworkLookups:
         return tmdb_id, entry
 
 
-_network_lookups: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _NetworkLookups] = weakref.WeakKeyDictionary()
+_network_lookups: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop,
+    weakref.WeakKeyDictionary[JobCoordinator, _NetworkLookups],
+] = weakref.WeakKeyDictionary()
 
 
-async def flush_networks_on_cleanup(_app: web.Application) -> AsyncIterator[None]:
+def _get_network_lookups(
+    loop: asyncio.AbstractEventLoop,
+    coord: JobCoordinator | None = None,
+    *,
+    create: bool = True,
+) -> _NetworkLookups | None:
+    resolved = coord if coord is not None else sonarr_sync.current_coordinator()
+    by_coord = _network_lookups.get(loop)
+    if by_coord is None:
+        if not create:
+            return None
+        by_coord = weakref.WeakKeyDictionary()
+        _network_lookups[loop] = by_coord
+    lookups = by_coord.get(resolved)
+    if lookups is None and create:
+        lookups = by_coord[resolved] = _NetworkLookups(resolved)
+    return lookups
+
+
+async def flush_networks_on_cleanup(app: web.Application | None) -> AsyncIterator[None]:
     yield
-    lookups = _network_lookups.pop(asyncio.get_running_loop(), None)
+    raw_coord = app.get("_coordinator") if isinstance(app, Mapping) else None
+    coord = raw_coord if isinstance(raw_coord, JobCoordinator) else sonarr_sync.current_coordinator()
+    by_coord = _network_lookups.get(asyncio.get_running_loop())
+    lookups = by_coord.pop(coord, None) if by_coord is not None else None
     if lookups is not None:
         lookups.flush_stopping.set()  # Skip any retry delay without interrupting a write already in progress.
         inflight = tuple(lookups.inflight.values())
@@ -9296,16 +9459,14 @@ async def flush_networks_on_cleanup(_app: web.Application) -> AsyncIterator[None
 
 async def networks(request):
     """Network and local services of the series asked for, cached a week: TMDB is asked once per series."""
-    try:
-        ids = sorted({int(i) for i in request.query.get("tmdb", "").split(",") if i})[:200]
-    except ValueError:
-        raise web.HTTPBadRequest(text="tmdb must be comma-separated numbers")
-    country = sonarr_sync.SETTINGS["country"]
+    coord = _coordinator(request)
+    raw_ids = [part.strip() for part in request.query.get("tmdb", "").split(",") if part.strip()]
+    ids = sorted({_parse_positive_int_id(part, "tmdb") for part in raw_ids})[:200]
+    country = coord.settings()["country"]
     loop = asyncio.get_running_loop()
-    lookups = _network_lookups.get(loop)
-    if lookups is None:
-        lookups = _network_lookups[loop] = _NetworkLookups()
-    cache = await lookups.read_cache()
+    lookups = _get_network_lookups(loop, coord, create=True)
+    assert lookups is not None
+    cache = await lookups.read_cache([str(i) for i in ids])
     lookups.start_flush()
     fresh_after = (datetime.now(timezone.utc) - timedelta(days=NETWORKS_DAYS)).isoformat()
 
@@ -9320,8 +9481,10 @@ async def networks(request):
             or any("kind" not in (p or {}) or "section" not in (p or {}) for p in providers)  # before kind/section
         )
 
+    with sonarr_sync.on_coordinator(coord):
+        has_tmdb_key = bool(tmdb_key())
     todo = [i for i in ids if stale(cache.get(str(i)) or {})]
-    if todo and tmdb_key():
+    if todo and has_tmdb_key:
         inflight = lookups.inflight
         tasks = []
         for i in todo:
@@ -9336,7 +9499,8 @@ async def networks(request):
             **cache,
             **{str(tid): data for tid, data in results if data is not None},
         }
-    logos = await asyncio.to_thread(brand_logos, country) if tmdb_key() else {}
+    with sonarr_sync.on_coordinator(coord):
+        logos = await asyncio.to_thread(brand_logos, country) if has_tmdb_key else {}
     try:
         domains = await _service_domains_async(request)
     except EngineError:

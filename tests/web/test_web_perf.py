@@ -115,7 +115,7 @@ def test_networks_concurrent_preserves_cache_deduplicates_and_does_not_starve_bu
 
     asyncio.run(run())
 
-    saved = json.loads(web.NETWORKS_CACHE.read_text())
+    saved = web._read_tmdb_networks()
     expected_ids = {str(i) for i in range(1, 21)}
     assert set(saved) == expected_ids, f"lost cache entries: missing={expected_ids - set(saved)}"
     # Singleflight: each of the 20 IDs should have been queried only once despite overlap on 10..14.
@@ -146,11 +146,12 @@ def test_networks_persists_lookup_when_request_is_cancelled(tmp_path, monkeypatc
                     await request
             finally:
                 release.set()
-            await web._network_lookups[loop].inflight[1]
+            await web._get_network_lookups(loop, create=False).inflight[1]
 
     asyncio.run(run())
-    assert web.NETWORKS_CACHE.exists(), "cancelled request lost the completed TMDB lookup"
-    assert json.loads(web.NETWORKS_CACHE.read_text())["1"]["name"] == "Network"
+    saved = web._read_tmdb_network("1")
+    assert saved is not None, "cancelled request lost the completed TMDB lookup"
+    assert saved["name"] == "Network"
 
 
 def test_networks_cleanup_cancels_queued_lookups_and_saves_completed(tmp_path, monkeypatch):
@@ -177,7 +178,7 @@ def test_networks_cleanup_cancels_queued_lookups_and_saves_completed(tmp_path, m
         async with asynccontextmanager(web.configure_executor)(None):
             cleanup = asynccontextmanager(web.flush_networks_on_cleanup)(None)
             await cleanup.__aenter__()
-            lookups = web._network_lookups[loop] = web._NetworkLookups()
+            lookups = web._get_network_lookups(loop, create=True)
             try:
                 await lookups.lookup(1)
                 lookups.inflight.update({i: asyncio.create_task(lookups.lookup(i)) for i in range(2, 201)})
@@ -190,7 +191,7 @@ def test_networks_cleanup_cancels_queued_lookups_and_saves_completed(tmp_path, m
 
     asyncio.run(run())
     assert sorted(calls) == list(range(1, slots + 2))
-    saved = json.loads(web.NETWORKS_CACHE.read_text())
+    saved = web._read_tmdb_networks()
     assert set(saved) == {"1"}
     assert saved["1"]["name"] == "Net1"
 
@@ -223,13 +224,13 @@ def test_networks_older_batch_does_not_overwrite_newer_lookup(tmp_path, monkeypa
             older = asyncio.create_task(web.networks(SimpleNamespace(query={"tmdb": "1,2"})))
             try:
                 await asyncio.wait_for(slow_started.wait(), timeout=5)
-                lookups = web._network_lookups[loop]
+                lookups = web._get_network_lookups(loop, create=False)
                 owner = lookups.inflight.get(1)
                 if owner is not None:
                     await owner
                 await lookups.flush_task
                 # Expire ID 1 while the original batch is still waiting for ID 2.
-                web.NETWORKS_CACHE.write_text(json.dumps({"1": {"checked": ""}}))
+                web._write_tmdb_networks({"1": {"checked": ""}})
                 newer = await web.networks(SimpleNamespace(query={"tmdb": "1"}))
                 assert json.loads(newer.text)["1"]["name"] == "New"
             finally:
@@ -237,7 +238,7 @@ def test_networks_older_batch_does_not_overwrite_newer_lookup(tmp_path, monkeypa
                 await older
 
     asyncio.run(run())
-    saved = json.loads(web.NETWORKS_CACHE.read_text())
+    saved = web._read_tmdb_networks()
     assert saved["1"]["name"] == "New"
     assert saved["2"]["name"] == "Slow"
 
@@ -255,32 +256,32 @@ def test_networks_newer_lookup_survives_in_progress_cache_write(tmp_path, monkey
         },
     )
     release = threading.Event()
-    write_atomic = web.write_atomic
+    write_networks = web._write_tmdb_networks
 
     async def run():
         loop = asyncio.get_running_loop()
         writing_old = asyncio.Event()
 
-        def gated_write(path, content):
-            if json.loads(content)["1"]["name"] == "Old":
+        def gated_write(batch, target=None):
+            if batch.get("1", {}).get("name") == "Old":
                 loop.call_soon_threadsafe(writing_old.set)
                 assert release.wait(5), "old cache write was never released"
-            write_atomic(path, content)
+            return write_networks(batch, target)
 
-        monkeypatch.setattr(web, "write_atomic", gated_write)
+        monkeypatch.setattr(web, "_write_tmdb_networks", gated_write)
         async with asynccontextmanager(web.flush_networks_on_cleanup)(None):
-            lookups = web._network_lookups[loop] = web._NetworkLookups()
+            lookups = web._get_network_lookups(loop, create=True)
             await lookups.lookup(1)
             try:
                 await asyncio.wait_for(writing_old.wait(), timeout=5)
                 await lookups.lookup(1)
-                assert (await lookups.read_cache())["1"]["name"] == "New"
+                assert (await lookups.read_cache(["1"]))["1"]["name"] == "New"
             finally:
                 release.set()
             await lookups.flush_task
 
     asyncio.run(run())
-    assert json.loads(web.NETWORKS_CACHE.read_text())["1"]["name"] == "New"
+    assert web._read_tmdb_network("1")["name"] == "New"
 
 
 @pytest.mark.parametrize("failure", ["lookup", "cache-write"])
@@ -298,10 +299,10 @@ def test_networks_error_does_not_drop_successful_lookups(tmp_path, monkeypatch, 
     monkeypatch.setattr(web, "tmdb_network", fetch)
     if failure == "cache-write":
 
-        def denied(*args):
+        def denied(*args, **kwargs):
             raise PermissionError("network cache not writable")
 
-        monkeypatch.setattr(web, "write_atomic", denied)
+        monkeypatch.setattr(web, "_write_tmdb_networks", denied)
 
     async def run():
         async with asynccontextmanager(web.flush_networks_on_cleanup)(None):
@@ -361,22 +362,21 @@ def test_networks_coalesces_cold_cache_writes(tmp_path, monkeypatch):
     )
     ids = {str(i) for i in range(1, 21)}
     writes = 0
-    write_atomic = web.write_atomic
+    write_networks = web._write_tmdb_networks
 
-    def count_write(path, content):
+    def count_write(batch, target=None):
         nonlocal writes
-        if path == web.NETWORKS_CACHE:
-            writes += 1
-        write_atomic(path, content)
+        writes += 1
+        return write_networks(batch, target)
 
-    monkeypatch.setattr(web, "write_atomic", count_write)
+    monkeypatch.setattr(web, "_write_tmdb_networks", count_write)
 
     async def run():
         response = await web.networks(SimpleNamespace(query={"tmdb": ",".join(sorted(ids))}))
         assert set(json.loads(response.text)) == ids
 
         async def wait_for_cache():
-            while set(web.read_json(web.NETWORKS_CACHE, {})) != ids:
+            while set(web._read_tmdb_networks()) != ids:
                 await asyncio.sleep(0.01)
 
         await asyncio.wait_for(wait_for_cache(), timeout=5)
@@ -396,33 +396,34 @@ def test_networks_retries_failed_write_without_another_request(tmp_path, monkeyp
         "tmdb_network",
         lambda tid: {"name": "Network", "network_country": "US", "providers": {}},
     )
-    write_atomic = web.write_atomic
+    write_networks = web._write_tmdb_networks
     attempts = 0
 
     async def run():
         loop = asyncio.get_running_loop()
         written = asyncio.Event()
 
-        def fail_once(path, content):
+        def fail_once(batch, target=None):
             nonlocal attempts
             attempts += 1
             if attempts == 1:
                 raise PermissionError("network cache temporarily not writable")
-            write_atomic(path, content)
+            saved = write_networks(batch, target)
             loop.call_soon_threadsafe(written.set)
+            return saved
 
-        monkeypatch.setattr(web, "write_atomic", fail_once)
+        monkeypatch.setattr(web, "_write_tmdb_networks", fail_once)
         async with asynccontextmanager(web.flush_networks_on_cleanup)(None):
             response = await web.networks(SimpleNamespace(query={"tmdb": "1"}))
             assert json.loads(response.text)["1"]["name"] == "Network"
             await asyncio.wait_for(written.wait(), timeout=1)
-            assert json.loads(web.NETWORKS_CACHE.read_text())["1"]["name"] == "Network"
+            assert web._read_tmdb_network("1")["name"] == "Network"
 
     asyncio.run(run())
     assert attempts == 2
 
 
-def test_networks_retries_cache_merge_after_read_failure(tmp_path, monkeypatch):
+def test_networks_retries_cache_flush_after_storage_failure(tmp_path, monkeypatch):
     web = _reload_web(tmp_path, monkeypatch)
     monkeypatch.setattr(web, "NETWORKS_RETRY_DELAY", 0.01)
     monkeypatch.setattr(web, "tmdb_key", lambda: "fake-key")
@@ -433,41 +434,42 @@ def test_networks_retries_cache_merge_after_read_failure(tmp_path, monkeypatch):
         "tmdb_network",
         lambda tid: {"name": f"Net{tid}", "network_country": "US", "providers": {}},
     )
-    path = web.NETWORKS_CACHE
     existing = {"1": {"name": "Existing"}}
-    path.write_text(json.dumps(existing))
-    assert web.read_json_cached(path, {}) == existing
-    read_text = type(path).read_text
-    failed_read = threading.Event()
-    readable = False
+    assert web._write_tmdb_networks(existing) is True
+    assert web._read_tmdb_networks() == existing
+    db = web.sonarr_sync.current_coordinator().state_db()
+    orig_set = db.set_cache_entries
+    failed_write = threading.Event()
+    writable = False
 
-    def read_cache(target, *args, **kwargs):
-        if target == path and not readable:
-            failed_read.set()
-            raise OSError("temporary NAS read failure")
-        return read_text(target, *args, **kwargs)
+    def flaky_set(store, items, **kwargs):
+        if store == web.TMDB_NETWORKS_STORE and not writable:
+            failed_write.set()
+            raise web.state_db.StateDBError("temporary NAS storage failure")
+        return orig_set(store, items, **kwargs)
 
-    monkeypatch.setattr(type(path), "read_text", read_cache)
+    monkeypatch.setattr(db, "set_cache_entries", flaky_set)
 
     async def run():
-        nonlocal readable
-        response = await web.networks(SimpleNamespace(query={"tmdb": "2"}))
-        assert json.loads(response.text)["2"]["name"] == "Net2"
-        assert await asyncio.to_thread(failed_read.wait, 5), "cache merge never tried to read the file"
-        assert json.loads(read_text(path)) == existing, "failed read wiped existing cache entries"
-        readable = True
+        nonlocal writable
+        async with asynccontextmanager(web.flush_networks_on_cleanup)(None):
+            response = await web.networks(SimpleNamespace(query={"tmdb": "2"}))
+            assert json.loads(response.text)["2"]["name"] == "Net2"
+            assert await asyncio.to_thread(failed_write.wait, 5), "cache flush never tried to persist"
+            assert web._read_tmdb_networks() == existing, "failed write wiped existing cache entries"
+            writable = True
 
-        response = await web.networks(SimpleNamespace(query={"tmdb": "3"}))
-        assert json.loads(response.text)["3"]["name"] == "Net3"
+            response = await web.networks(SimpleNamespace(query={"tmdb": "3"}))
+            assert json.loads(response.text)["3"]["name"] == "Net3"
 
-        async def wait_for_cache():
-            while set(json.loads(path.read_text())) != {"1", "2", "3"}:
-                await asyncio.sleep(0.01)
+            async def wait_for_cache():
+                while set(web._read_tmdb_networks()) != {"1", "2", "3"}:
+                    await asyncio.sleep(0.01)
 
-        await asyncio.wait_for(wait_for_cache(), timeout=5)
+            await asyncio.wait_for(wait_for_cache(), timeout=5)
 
     asyncio.run(run())
-    assert json.loads(path.read_text())["2"]["name"] == "Net2"
+    assert web._read_tmdb_network("2")["name"] == "Net2"
 
 
 def test_suggest_prefers_pending_network_over_disk_cache(tmp_path, monkeypatch):
@@ -495,7 +497,7 @@ def test_suggest_prefers_pending_network_over_disk_cache(tmp_path, monkeypatch):
     web.NETWORKS_CACHE.write_text(json.dumps({"1": {"name": "PBS"}}))
 
     async def run():
-        lookups = web._network_lookups[asyncio.get_running_loop()] = web._NetworkLookups()
+        lookups = web._get_network_lookups(asyncio.get_running_loop(), create=True)
         lookups.pending["1"] = {"name": "BBC One"}
         return await web.suggest(SimpleNamespace(match_info={"tmdb_id": "1"}, query={}))
 
