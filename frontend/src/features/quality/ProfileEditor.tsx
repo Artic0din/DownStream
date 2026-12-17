@@ -373,6 +373,7 @@ export function ProfileEditor({
     setSelectedTitle(value);
     setEpisodes([]);
     setSelectedEpisode('');
+    markEdited();
     if (!value.startsWith('s')) {
       return;
     }
@@ -832,6 +833,7 @@ export function ProfileEditor({
                       value={selectedEpisode}
                       onChange={(e) => {
                         setSelectedEpisode(e.target.value);
+                        markEdited();
                       }}
                     >
                       {episodes.map((ep) => (
