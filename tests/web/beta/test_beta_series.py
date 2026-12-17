@@ -148,13 +148,15 @@ def card(episode: int = 1003, **more) -> dict:
 
 def ran(data, outcome: str, n: int = 1, numbering: dict | None = None, after: int = 0) -> None:
     """n downloads of Harbor Lights S01E04 that ended so, a minute apart; numbering: the newest one's own."""
-    runs = data / "runs"
-    runs.mkdir(exist_ok=True)
+    from downstream.web.state_db import StateDB
+
+    cards: list[tuple[str, dict]] = []
     for i in range(n):
         started = SEEDED + timedelta(minutes=after + i)
         run = f"{started:%Y%m%d-%H%M%S}-00000{i}-900001-S01E04"
-        (runs / f"{run}.json").write_text(
-            json.dumps(
+        cards.append(
+            (
+                run,
                 {
                     "id": run,
                     "series": "Harbor Lights",
@@ -172,9 +174,10 @@ def ran(data, outcome: str, n: int = 1, numbering: dict | None = None, after: in
                     "detail": "",
                     "attempts": 1,
                     **({"numbering": numbering} if numbering and i == n - 1 else {}),
-                }
+                },
             )
         )
+    StateDB.for_path(data / "state.db").upsert_runs(cards)
 
 
 def ep(season: int, number: int, airs: str, has_file: bool = False, **more) -> dict:

@@ -1236,14 +1236,22 @@ WAITING_TO_IMPORT = "downloader-900001-S01E02"
 WAITING_TO_DELETE = "downloader-900001-S01E01"
 
 
+def _seed_run_cards(data: Path, items: list[tuple[str, dict]]) -> None:
+    from downstream.web.state_db import StateDB
+
+    db = StateDB.for_path(data / "state.db")
+    db.upsert_runs(items)
+
+
 def seed_downloads(data: Path) -> None:
     """A failed download in the history (with its log) and two episodes waiting in the downloads folder, each with
     the run that left it there: what waits is named by its last run's series."""
     runs = data / "runs"
     runs.mkdir(exist_ok=True)
     started = SEEDED
-    (runs / f"{FAILED_RUN}.json").write_text(
-        json.dumps(
+    cards: list[tuple[str, dict]] = [
+        (
+            FAILED_RUN,
             {
                 "id": FAILED_RUN,
                 "series": "Harbor Lights",
@@ -1260,14 +1268,15 @@ def seed_downloads(data: Path) -> None:
                 "cause": "session expired",
                 "detail": "",
                 "attempts": 1,
-            }
+            },
         )
-    )
+    ]
     (runs / f"{FAILED_RUN}.log").write_text(FAILED_LOG)
     for n, folder in enumerate((WAITING_TO_IMPORT, WAITING_TO_DELETE), 1):
         kept = f"{started:%Y%m%d-%H%M%S}-00000{n}-900001-{folder[-6:]}"
-        (runs / f"{kept}.json").write_text(
-            json.dumps(
+        cards.append(
+            (
+                kept,
                 {
                     "id": kept,
                     "series": "Harbor Lights",
@@ -1283,12 +1292,13 @@ def seed_downloads(data: Path) -> None:
                     "cause": "Download only: not imported",
                     "detail": "",
                     "attempts": 1,
-                }
+                },
             )
         )
         waiting = data / "downloads" / folder
         waiting.mkdir(parents=True)
         (waiting / f"Harbor.Lights.{folder[-6:]}.1080p.WEB-DL.mkv").write_bytes(bytes(4096))
+    _seed_run_cards(data, cards)
 
 
 HISTORY = [
@@ -1302,13 +1312,13 @@ HISTORY = [
 
 def seed_history(data: Path) -> None:
     """Downloads that ended over the last eight weeks and before, for Stats: four of the last 30 days, one of 50 days ago."""
-    runs = data / "runs"
-    runs.mkdir(exist_ok=True)
+    cards: list[tuple[str, dict]] = []
     for n, (episode, service, days, minutes, outcome) in enumerate(HISTORY):
         started = SEEDED - timedelta(days=days)
         run = f"{started:%Y%m%d-%H%M%S}-00010{n}-900001-{episode}"
-        (runs / f"{run}.json").write_text(
-            json.dumps(
+        cards.append(
+            (
+                run,
                 {
                     "id": run,
                     "series": "Harbor Lights",
@@ -1324,9 +1334,10 @@ def seed_history(data: Path) -> None:
                     "cause": "" if outcome == "downloaded" else "session expired",
                     "detail": "",
                     "attempts": 1,
-                }
+                },
             )
         )
+    _seed_run_cards(data, cards)
 
 
 def ask_audio(episode: int = 1003, *, watched: bool = False) -> str:
