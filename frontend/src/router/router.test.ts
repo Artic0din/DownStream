@@ -35,9 +35,11 @@ describe('TanStack hash router routes', () => {
     readonly expectedScreen: string;
     readonly expectedLabel: string;
   }> = [
+    { path: '/', expectedPath: '/', expectedScreen: 'home', expectedLabel: 'Home' },
     { path: '/series', expectedPath: '/series', expectedScreen: 'series', expectedLabel: 'Series' },
     { path: '/series/900001', expectedPath: '/series/900001', expectedScreen: 'detail', expectedLabel: 'Series' },
     { path: '/series/900001/episodes', expectedPath: '/series/900001/episodes', expectedScreen: 'detail', expectedLabel: 'Series' },
+    { path: '/series/900001/episodes/42', expectedPath: '/series/900001/episodes/42', expectedScreen: 'detail', expectedLabel: 'Series' },
     { path: '/series/900001/setup', expectedPath: '/series/900001/setup', expectedScreen: 'detail', expectedLabel: 'Series' },
     { path: '/movies', expectedPath: '/movies', expectedScreen: 'series detail movies', expectedLabel: 'Movies' },
     { path: '/movies/550', expectedPath: '/movies/550', expectedScreen: 'series detail movies', expectedLabel: 'Movies' },
@@ -58,6 +60,7 @@ describe('TanStack hash router routes', () => {
     { path: '/settings/availability', expectedPath: '/settings/availability', expectedScreen: 'settings', expectedLabel: 'Availability' },
     { path: '/settings/maintenance', expectedPath: '/settings/maintenance', expectedScreen: 'settings', expectedLabel: 'Maintenance' },
     { path: '/settings/account', expectedPath: '/settings/account', expectedScreen: 'settings', expectedLabel: 'Account & Security' },
+    { path: '/settings/display', expectedPath: '/settings/display', expectedScreen: 'settings', expectedLabel: 'Display' },
     { path: '/settings/quality', expectedPath: '/settings/quality', expectedScreen: 'quality', expectedLabel: 'Quality' },
     { path: '/settings/quality/new', expectedPath: '/settings/quality/new', expectedScreen: 'quality', expectedLabel: 'Quality' },
     { path: '/settings/quality/3', expectedPath: '/settings/quality/3', expectedScreen: 'quality', expectedLabel: 'Quality' },
@@ -103,15 +106,21 @@ describe('TanStack hash router routes', () => {
     );
   });
 
+  it('redirects unknown catch-all routes to Home (/)', async () => {
+    const history = createMemoryHistory({ initialEntries: ['/unknown/route'] });
+    const router = createAppRouter({ history });
+    await router.load();
+    expect(router.state.location.pathname).toBe('/');
+  });
+
   it.each([
-    '/',
-    '/unknown/route',
     '/series/not-a-number',
     '/series/abc/setup',
+    '/series/900001/episodes/not-a-number',
     '/movies/not-a-number',
     '/settings/quality/invalid',
     '/settings/profiles/invalid',
-  ])('redirects fallback path %s to /series', async (initialPath) => {
+  ])('redirects invalid param path %s to /series', async (initialPath) => {
     const history = createMemoryHistory({ initialEntries: [initialPath] });
     const router = createAppRouter({ history });
     await router.load();

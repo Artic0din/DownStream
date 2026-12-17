@@ -30,7 +30,13 @@ export type IconName =
   | 'copy'
   | 'plus'
   | 'lang'
-  | 'folder';
+  | 'folder'
+  | 'home'
+  | 'library'
+  | 'bell'
+  | 'grid'
+  | 'list'
+  | 'sliders';
 
 export interface IconProps {
   name: IconName;

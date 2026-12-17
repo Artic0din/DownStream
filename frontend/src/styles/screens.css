@@ -1,3 +1,8 @@
+[data-screen~="home"] {
+  .home-grid { display: grid; gap: var(--s4); }
+  .home-quick { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: var(--s3); }
+}
+
 [data-screen~="series"] {
   /* Series (#451): the library search box and poster shelf. */
   .search { display: flex; align-items: center; gap: 8px; height: 40px; padding: 0 14px; border-radius: 999px; background: var(--control-2); color: var(--label-2); }

@@ -6,7 +6,8 @@ export type SettingsPart =
   | 'automation'
   | 'availability'
   | 'maintenance'
-  | 'account';
+  | 'account'
+  | 'display';
 
 export interface SettingsScreenProps {
   part?: SettingsPart;
@@ -271,6 +272,7 @@ export const PARTS: ReadonlyArray<readonly [string, string]> = [
   ['availability', 'Availability'],
   ['maintenance', 'Maintenance'],
   ['account', 'Account & Security'],
+  ['display', 'Display'],
 ];
 
 export const PART_FIELDS: Record<SettingsPart, readonly string[]> = {
@@ -329,6 +331,7 @@ export const PART_FIELDS: Record<SettingsPart, readonly string[]> = {
   ],
   maintenance: ['history_days', 'history_keep', 'debug'],
   account: ['proxy_auth_header', 'proxy_auth_from'],
+  display: [],
 };
 
 export function toStr(value: unknown): string {
