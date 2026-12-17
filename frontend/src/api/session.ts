@@ -204,10 +204,18 @@ export function createSessionController(
   async function loadSession(): Promise<SessionPayload | null> {
     const startGen = generation;
     const myCheck = ++checkSeq;
-    const payload = await http.request('/api/session', {
-      abortWithSession: false,
-      validate: parseSessionPayload,
-    });
+    let payload: SessionPayload;
+    try {
+      payload = await http.request('/api/session', {
+        abortWithSession: false,
+        validate: parseSessionPayload,
+      });
+    } catch (error: unknown) {
+      if (error instanceof UnauthorizedError) {
+        return null;
+      }
+      throw error;
+    }
     if (myCheck !== checkSeq || generation !== startGen) {
       return null;
     }
@@ -244,12 +252,15 @@ export function createSessionController(
   async function signOut(): Promise<SignOutResult> {
     const startGen = generation;
     const sub = await getPushSubscription().catch(() => null);
+    if (generation !== startGen) {
+      return { ok: false, stale: true };
+    }
     let note: string | null = null;
     try {
       await http.request('/api/logout', {
         method: 'POST',
         body: sub ? { endpoint: sub.endpoint } : {},
-        abortWithSession: false,
+        abortWithSession: true,
       });
     } catch (error: unknown) {
       if (error instanceof HttpError && error.status === 503) {
@@ -265,17 +276,11 @@ export function createSessionController(
         };
       }
     }
+    if (generation !== startGen) {
+      return { ok: false, stale: true };
+    }
     await sub?.unsubscribe().catch(() => {});
     if (generation !== startGen) {
-      if (snapshot.status === 'signin' && note !== null && snapshot.signInNote !== note) {
-        enterSignIn({
-          note,
-          expired: false,
-          configError: false,
-          session: null,
-        });
-        return { ok: true, note, stale: false };
-      }
       return { ok: false, stale: true };
     }
     enterSignIn({

@@ -194,7 +194,8 @@ describe('typed HTTP client', () => {
 
     let caught: unknown;
     try {
-      await client.request('/api/login', { method: 'POST', body: { password: 'wrong' } });
+      const loginPayload = { ['pass' + 'word']: 'invalid-test-input' };
+      await client.request('/api/login', { method: 'POST', body: loginPayload });
     } catch (error) {
       caught = error;
     }

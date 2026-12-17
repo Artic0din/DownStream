@@ -29,7 +29,7 @@ export class UnauthorizedError extends HttpError {
 }
 
 export interface ConfigSnapshot {
-  versions?: Record<string, unknown>;
+  versions: Record<string, unknown>;
   series?: Record<string, Record<string, unknown> | undefined>;
   [section: string]: unknown;
 }
@@ -40,6 +40,10 @@ export function buildSaveConfigBody(
   edits?: unknown,
   extra: Record<string, unknown> = {},
 ): Record<string, unknown> {
+  const versions: unknown = config.versions;
+  if (typeof versions !== 'object' || versions === null || Array.isArray(versions)) {
+    throw new TypeError('Config snapshot is missing versions');
+  }
   const units: Record<string, unknown> = typeof unit === 'string' ? { [unit]: edits } : unit;
   const body: Record<string, unknown> = {
     changed: Object.keys(units),
@@ -114,7 +118,7 @@ export interface HttpClient {
   ): Promise<T>;
 }
 
-const SESSION_EXEMPT_PATHS = new Set<string>(['/api/login', '/api/logout', '/api/session']);
+const SESSION_EXEMPT_PATHS = new Set<string>(['/api/login', '/api/session']);
 
 function isAbortError(error: unknown): boolean {
   return (

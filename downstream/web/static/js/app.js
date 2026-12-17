@@ -491,7 +491,7 @@ async function route(kbd = keyboard()) {
   } catch {
     const check = await api('/api/session').then(parseSessionPayload).catch(e => ({ error: e.message }));
     if (myNav !== navSeq || !isApp()) return;
-    if (check.logged_in === false) return session.enterSignIn({ expired: true });
+    if (check.logged_in === false) return session.enterSignIn({ expired: false });
     const mounted = place && app.querySelector('main')?.childElementCount > 0;
     if (mounted) {
       turn = mountedTurn;

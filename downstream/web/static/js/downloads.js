@@ -557,6 +557,8 @@ export function render(main, p) {
   entering = false;
   draw();
   const tick = setInterval(() => S.live.length && refresh(), 5000);
+  const onVis = () => { if (!document.hidden) showLog(); };
+  document.addEventListener('visibilitychange', onVis);
   return () => {
     root = null;
     optsSeq++;
@@ -565,6 +567,7 @@ export function render(main, p) {
     stopSync();
     stopLive();
     clearInterval(tick);
+    document.removeEventListener('visibilitychange', onVis);
     closeLog();
     terminal?.dispose();
     terminal = null;

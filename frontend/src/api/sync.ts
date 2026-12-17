@@ -177,7 +177,10 @@ export function createSyncController(options: SyncControllerOptions): SyncContro
         },
       );
 
-    if (!session.isCurrent(gen) || !isAuthenticated()) {
+    if (!session.isCurrent(gen)) {
+      return;
+    }
+    if (!isAuthenticated()) {
       syncPosting = false;
       syncing = false;
       return;
