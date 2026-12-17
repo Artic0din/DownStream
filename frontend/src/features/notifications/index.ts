@@ -1,1 +1,1 @@
-export { NotificationsScreen } from './NotificationsStub';
+export { NotificationsScreen } from './NotificationsScreen';

@@ -1,5 +1,2 @@
-export {
-  SettingsScreen,
-  type SettingsPart,
-  type SettingsScreenProps,
-} from './SettingsStub';
+export { SettingsScreen } from './SettingsScreen';
+export type { SettingsPart, SettingsScreenProps } from './types';

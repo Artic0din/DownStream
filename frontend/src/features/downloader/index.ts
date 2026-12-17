@@ -1,4 +1,1 @@
-export {
-  DownloaderScreen,
-  type DownloaderScreenProps,
-} from './DownloaderStub';
+export { DownloaderScreen, type DownloaderScreenProps } from './DownloaderScreen';

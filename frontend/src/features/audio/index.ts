@@ -1,1 +1,1 @@
-export { AudioScreen } from './AudioStub';
+export { AudioScreen } from './AudioScreen';
