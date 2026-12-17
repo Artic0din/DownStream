@@ -1,0 +1,598 @@
+"""Unit and integration tests for downstream.web.state_db (PR-0 / #453)."""
+
+from __future__ import annotations
+
+import asyncio
+import gc
+import logging
+import os
+import sqlite3
+import stat
+import threading
+import weakref
+from pathlib import Path
+
+import aiohttp.test_utils
+import pytest
+
+from downstream.web import state_db
+from downstream.web.coordinator import JobCoordinator
+from downstream.web.state_db import StateDB, StateDBError
+
+
+def _mode(path: Path) -> int:
+    return stat.S_IMODE(path.stat().st_mode)
+
+
+def test_state_db_opens_wal_full_and_private_permissions(tmp_path: Path):
+    db_path = tmp_path / "state.db"
+    db = StateDB.for_path(db_path)
+    try:
+        with db.read() as conn:
+            journal = conn.execute("PRAGMA journal_mode").fetchone()[0].lower()
+            synchronous = conn.execute("PRAGMA synchronous").fetchone()[0]
+            fk = conn.execute("PRAGMA foreign_keys").fetchone()[0]
+            mmap = conn.execute("PRAGMA mmap_size").fetchone()[0]
+            busy = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+            user_ver = conn.execute("PRAGMA user_version").fetchone()[0]
+        assert journal == "wal"
+        assert synchronous == 2  # FULL
+        assert fk == 1
+        assert mmap == 0
+        assert busy >= 10000
+        assert user_ver == state_db.SCHEMA_VERSION
+        if os.name != "nt":
+            assert _mode(db_path) == 0o600
+            for suffix in ("-wal", "-shm"):
+                sidecar = Path(f"{db_path}{suffix}")
+                if sidecar.exists():
+                    assert _mode(sidecar) == 0o600
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("fstype", ["nfs", "nfs4", "cifs", "smb3", "fuse.sshfs", "9p"])
+def test_network_fs_denylist_falls_back_to_delete_extra(tmp_path: Path, monkeypatch, caplog, fstype: str):
+    monkeypatch.setattr(state_db, "_detect_filesystem_type", lambda _path: fstype)
+    db_path = tmp_path / f"net-{fstype}.db"
+    with caplog.at_level(logging.WARNING, logger="downstream.web.state_db"):
+        db = StateDB(db_path)
+        try:
+            with db.read() as conn:
+                journal = conn.execute("PRAGMA journal_mode").fetchone()[0].lower()
+                synchronous = conn.execute("PRAGMA synchronous").fetchone()[0]
+            assert journal == "delete"
+            assert synchronous == 3  # EXTRA
+            assert db.journal_mode == "delete"
+            assert any(fstype in rec.message for rec in caplog.records)
+        finally:
+            db.close()
+
+
+@pytest.mark.parametrize("fstype", ["btrfs", "ext4", "xfs", "zfs", "apfs", "tmpfs", "overlay"])
+def test_local_filesystems_use_wal_full(tmp_path: Path, monkeypatch, fstype: str):
+    monkeypatch.setattr(state_db, "_detect_filesystem_type", lambda _path: fstype)
+    db_path = tmp_path / f"local-{fstype}.db"
+    db = StateDB(db_path)
+    try:
+        assert db.journal_mode == "wal"
+        with db.read() as conn:
+            assert conn.execute("PRAGMA synchronous").fetchone()[0] == 2
+    finally:
+        db.close()
+
+
+def test_proc_mounts_prefers_active_overmount(tmp_path: Path, monkeypatch):
+    mounts = tmp_path / "mounts"
+    mounts.write_text(
+        "/dev/sda1 /data ext4 rw 0 0\nnas:/export /data nfs4 rw 0 0\n",
+        encoding="utf-8",
+    )
+    orig_path = state_db.Path
+
+    class _FakePath(type(Path())):
+        def __new__(cls, *args, **kwargs):
+            if args == ("/proc/mounts",):
+                return mounts
+            return orig_path(*args, **kwargs)
+
+    monkeypatch.setattr(state_db, "Path", _FakePath)
+    assert state_db._detect_filesystem_type(orig_path("/data/state.db")) == "nfs4"
+
+
+def test_loose_existing_corrupt_sidecar_is_tightened_on_open(tmp_path: Path):
+    if os.name == "nt" or os.geteuid() == 0:
+        pytest.skip("POSIX non-root chmod test")
+    db_path = tmp_path / "state.db"
+    old_corrupt = tmp_path / "state.db.corrupt-20260101-000000-000000"
+    old_corrupt.write_bytes(b"corrupt")
+    os.chmod(old_corrupt, 0o644)
+    db = StateDB(db_path)
+    try:
+        db.ensure_ready()
+        assert _mode(old_corrupt) == 0o600
+    finally:
+        db.close()
+
+
+def test_state_db_gc_evicts_from_registry_without_reference_cycle(tmp_path: Path):
+    db_path = (tmp_path / "gc.db").resolve()
+    db = StateDB.for_path(db_path)
+    db.ensure_ready()
+    ref = weakref.ref(db)
+    del db
+    gc.collect()
+    assert ref() is None
+    assert db_path not in state_db._REGISTRY
+
+
+def test_sqlite_errors_convert_to_state_db_error_subclassing_oserror(tmp_path: Path):
+    db = StateDB(tmp_path / "state.db")
+    try:
+        with pytest.raises(OSError) as exc_info:
+            with db.write() as conn:
+                conn.execute(
+                    "INSERT INTO schema_migrations(store, source_path, migrated_at, row_count) VALUES (NULL, 'x', 'now', 0)"
+                )
+        err = exc_info.value
+        assert isinstance(err, StateDBError)
+        assert isinstance(err, OSError)
+        assert isinstance(err.__cause__, sqlite3.Error)
+        assert err.sqlite_errorcode is not None
+    finally:
+        db.close()
+
+
+def test_readonly_database_raises_state_db_error_without_quarantine(tmp_path: Path):
+    if os.name == "nt" or os.geteuid() == 0:
+        pytest.skip("POSIX non-root chmod test")
+    db_path = tmp_path / "ro.db"
+    seed = StateDB(db_path)
+    with seed.write() as conn:
+        seed.bump_revision(conn, "ro")
+    seed.close()
+
+    os.chmod(db_path, 0o400)
+    os.chmod(tmp_path, 0o500)
+    ro_db = StateDB(db_path)
+    try:
+        with pytest.raises(StateDBError):
+            with ro_db.write() as conn:
+                ro_db.bump_revision(conn, "ro")
+        assert not list(tmp_path.glob("ro.db.corrupt-*"))
+    finally:
+        ro_db.close()
+        os.chmod(tmp_path, 0o700)
+        os.chmod(db_path, 0o600)
+
+
+def test_busy_database_is_not_quarantined(tmp_path: Path):
+    db_path = tmp_path / "state.db"
+    seed = StateDB(db_path)
+    with seed.write() as conn:
+        rev = seed.bump_revision(conn, "runs")
+    assert rev == 1
+    seed.close()
+
+    blocker = sqlite3.connect(db_path, isolation_level=None)
+    try:
+        blocker.execute("BEGIN EXCLUSIVE")
+        busy_db = StateDB(db_path, busy_timeout_ms=50)
+        try:
+            with pytest.raises(StateDBError):
+                busy_db.ensure_ready()
+            assert not list(tmp_path.glob("state.db.corrupt-*"))
+            assert db_path.exists()
+        finally:
+            busy_db.close()
+    finally:
+        blocker.execute("ROLLBACK")
+        blocker.close()
+
+    # Original data survived untouched.
+    check = StateDB(db_path)
+    try:
+        with check.read() as conn:
+            assert check.read_revision(conn, "runs") == 1
+    finally:
+        check.close()
+
+
+def test_notadb_file_is_quarantined_and_recreated(tmp_path: Path):
+    db_path = tmp_path / "state.db"
+    db_path.write_bytes(b"definitely not a sqlite database header" * 100)
+    if os.name != "nt":
+        os.chmod(db_path, 0o644)
+
+    recovered: list[Path] = []
+    db = StateDB(db_path)
+    db.register_corruption_handler(lambda quarantined: recovered.append(quarantined))
+    try:
+        db.ensure_ready()
+        assert db.recovered_from_corruption is True
+        assert db.quarantined_path is not None
+        assert db.quarantined_path.exists()
+        assert recovered == [db.quarantined_path]
+        if os.name != "nt":
+            assert _mode(db.quarantined_path) == 0o600
+            assert _mode(db_path) == 0o600
+        with db.read() as conn:
+            assert conn.execute("PRAGMA quick_check(1)").fetchall() == [("ok",)]
+    finally:
+        db.close()
+
+
+def test_corrupt_page_detected_by_quick_check_row_is_quarantined(tmp_path: Path):
+    db_path = tmp_path / "state.db"
+    seed = StateDB(db_path)
+    with seed.write() as conn:
+        conn.execute("CREATE TABLE scratch_corrupt (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
+        for i in range(400):
+            conn.execute("INSERT INTO scratch_corrupt VALUES (?, ?)", (f"k{i:04d}", "x" * 200))
+    seed.close()
+
+    # Corrupt a non-header data page so sqlite3.connect() succeeds, while PRAGMA quick_check(1) returns a text row != 'ok'.
+    raw = bytearray(db_path.read_bytes())
+    assert len(raw) >= 16384
+    raw[8192 : 8192 + 128] = b"\xff" * 128
+    db_path.write_bytes(bytes(raw))
+
+    db = StateDB(db_path)
+    try:
+        db.ensure_ready()
+        assert db.recovered_from_corruption is True
+        assert db.quarantined_path is not None
+        assert db.quarantined_path.exists()
+        with db.read() as conn:
+            assert conn.execute("PRAGMA quick_check(1)").fetchall() == [("ok",)]
+    finally:
+        db.close()
+
+
+def test_store_revisions_and_cache_token_are_consistent_across_threads(tmp_path: Path):
+    db_path = tmp_path / "state.db"
+    db = StateDB.for_path(db_path)
+    try:
+        with db.read() as conn:
+            t0 = db.cache_token(conn, "movies")
+        assert t0[2] == 0
+
+        tokens_from_worker: list[tuple[Path, int, int]] = []
+
+        def writer():
+            with db.write() as wconn:
+                r = db.bump_revision(wconn, "movies")
+                assert r == 1
+            with db.read() as rconn:
+                tokens_from_worker.append(db.cache_token(rconn, "movies"))
+
+        t = threading.Thread(target=writer)
+        t.start()
+        t.join()
+
+        with db.read() as conn:
+            t1 = db.cache_token(conn, "movies")
+        assert t1 == tokens_from_worker[0]
+        assert t1[2] == 1
+        assert t1 != t0
+    finally:
+        db.close()
+
+
+def test_write_rolls_back_on_base_exception(tmp_path: Path):
+    db = StateDB(tmp_path / "state.db")
+    try:
+
+        class _Abort(BaseException):
+            pass
+
+        with pytest.raises(_Abort):
+            with db.write() as conn:
+                db.bump_revision(conn, "inbox")
+                raise _Abort()
+
+        with db.read() as conn:
+            assert db.read_revision(conn, "inbox") == 0
+    finally:
+        db.close()
+
+
+def test_16_thread_concurrent_read_write_stress(tmp_path: Path):
+    db = StateDB.for_path(tmp_path / "state.db")
+    errors: list[BaseException] = []
+    threads_count = 16
+    ops_per_thread = 50
+
+    def worker(idx: int):
+        try:
+            for step in range(ops_per_thread):
+                with db.write() as conn:
+                    db.bump_revision(conn, "stress")
+                if step % 5 == 0:
+                    with db.read() as conn:
+                        val = db.read_revision(conn, "stress")
+                        assert val >= 1
+        except BaseException as exc:
+            errors.append(exc)
+
+    try:
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(threads_count)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert not errors
+        with db.read() as conn:
+            assert db.read_revision(conn, "stress") == threads_count * ops_per_thread
+    finally:
+        db.close()
+
+
+def test_registry_shares_instance_for_resolved_and_symlinked_paths(tmp_path: Path):
+    real_dir = tmp_path / "real"
+    real_dir.mkdir()
+    link_dir = tmp_path / "link"
+    link_dir.symlink_to(real_dir)
+
+    db1 = StateDB.for_path(real_dir / "state.db")
+    db2 = StateDB.for_path(link_dir / "state.db")
+    try:
+        assert db1 is db2
+    finally:
+        db1.close()
+
+
+def test_coordinator_state_db_tracks_dynamic_data_dir(tmp_path: Path):
+    d1 = tmp_path / "d1"
+    d2 = tmp_path / "d2"
+    d1.mkdir()
+    d2.mkdir()
+    current = [d1]
+    coord = JobCoordinator(data_dir=lambda: current[0])
+    try:
+        db1 = coord.state_db()
+        assert db1.path == (d1 / "state.db").resolve()
+        current[0] = d2
+        db2 = coord.state_db()
+        assert db2.path == (d2 / "state.db").resolve()
+        assert db2 is not db1
+    finally:
+        coord.close_state_db()
+        db1.close()
+
+
+def test_migrate_store_validates_row_counts_and_is_idempotent(tmp_path: Path, caplog):
+    db = StateDB(tmp_path / "state.db")
+    try:
+        with db.write() as conn:
+            conn.execute("CREATE TABLE demo (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
+
+        bad_src = tmp_path / "bad.json"
+        bad_src.write_text('{"a": null}', encoding="utf-8")
+
+        # 1) Plain INSERT fails on NOT NULL -> rolls back, no marker, source kept intact.
+        with pytest.raises(StateDBError):
+            db.migrate_store(
+                "demo_bad",
+                bad_src,
+                lambda _p: [("a", None)],
+                lambda conn, rows: sum(
+                    conn.execute("INSERT INTO demo(k, v) VALUES (?, ?)", row).rowcount for row in rows
+                ),
+            )
+        assert bad_src.exists()
+        assert not (tmp_path / "bad.json.migrated").exists()
+        assert not db.is_migrated("demo_bad")
+
+        # 2) Row-count mismatch rolls back without marking migrated.
+        mismatch_src = tmp_path / "mismatch.json"
+        mismatch_src.write_text("{}", encoding="utf-8")
+        with pytest.raises(StateDBError):
+            db.migrate_store(
+                "demo_mismatch",
+                mismatch_src,
+                lambda _p: [("a", "1"), ("b", "2")],
+                lambda conn, rows: conn.execute("INSERT INTO demo(k, v) VALUES (?, ?)", rows[0]).rowcount,
+            )
+        assert mismatch_src.exists()
+        assert not db.is_migrated("demo_mismatch")
+
+        # 3) Valid migration commits atomically and archives source preserving 0o600.
+        ok_src = tmp_path / "ok.json"
+        ok_src.write_text("{}", encoding="utf-8")
+        if os.name != "nt":
+            os.chmod(ok_src, 0o600)
+        migrated = db.migrate_store(
+            "demo_ok",
+            ok_src,
+            lambda _p: [("a", "1"), ("b", "2")],
+            lambda conn, rows: sum(conn.execute("INSERT INTO demo(k, v) VALUES (?, ?)", row).rowcount for row in rows),
+        )
+        assert migrated is True
+        assert db.is_migrated("demo_ok")
+        assert not ok_src.exists()
+        archived = tmp_path / "ok.json.migrated"
+        assert archived.exists()
+        if os.name != "nt":
+            assert _mode(archived) == 0o600
+
+        # 4) Reappearing legacy file after migration logs warning and does NOT re-import.
+        ok_src.write_text('{"reappeared": true}', encoding="utf-8")
+        with caplog.at_level(logging.WARNING, logger="downstream.web.state_db"):
+            again = db.migrate_store(
+                "demo_ok",
+                ok_src,
+                lambda _p: [("c", "3")],
+                lambda conn, rows: sum(
+                    conn.execute("INSERT INTO demo(k, v) VALUES (?, ?)", row).rowcount for row in rows
+                ),
+            )
+        assert again is False
+        assert any("demo_ok" in rec.message for rec in caplog.records)
+        with db.read() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM demo").fetchone()[0] == 2
+
+        # 5) Interrupted post-commit archive finishes rename on next call without re-importing.
+        archived.unlink()
+        assert ok_src.exists()
+        again2 = db.migrate_store(
+            "demo_ok",
+            ok_src,
+            lambda _p: [("d", "4")],
+            lambda conn, rows: sum(conn.execute("INSERT INTO demo(k, v) VALUES (?, ?)", row).rowcount for row in rows),
+        )
+        assert again2 is False
+        assert not ok_src.exists()
+        assert archived.exists()
+
+        # 6) Fresh install (row_count=0) warns and leaves a later-appearing legacy file untouched.
+        fresh_src = tmp_path / "fresh.json"
+        assert db.migrate_store("demo_fresh", fresh_src, lambda _p: [], lambda _c, _r: 0) is False
+        fresh_src.write_text('{"late": true}', encoding="utf-8")
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="downstream.web.state_db"):
+            assert db.migrate_store("demo_fresh", fresh_src, lambda _p: [], lambda _c, _r: 0) is False
+        assert fresh_src.exists()
+        assert not (tmp_path / "fresh.json.migrated").exists()
+        assert any("demo_fresh" in rec.message for rec in caplog.records)
+    finally:
+        db.close()
+
+
+def test_backup_to_produces_consistent_private_snapshot(tmp_path: Path):
+    db = StateDB(tmp_path / "state.db")
+    try:
+        with db.write() as conn:
+            db.bump_revision(conn, "runs")
+            db.bump_revision(conn, "runs")
+        dest = tmp_path / "backups" / "state-copy.db"
+        out = db.backup_to(dest)
+        assert out == dest
+        assert dest.exists()
+        if os.name != "nt":
+            assert _mode(dest) == 0o600
+        snap = sqlite3.connect(dest)
+        try:
+            assert snap.execute("PRAGMA quick_check(1)").fetchall() == [("ok",)]
+            assert snap.execute("SELECT rev FROM store_revisions WHERE store='runs'").fetchone()[0] == 2
+        finally:
+            snap.close()
+    finally:
+        db.close()
+
+
+def test_dead_thread_pruning_and_cross_thread_close(tmp_path: Path):
+    db = StateDB(tmp_path / "state.db")
+    try:
+
+        def short_lived():
+            with db.write() as conn:
+                db.bump_revision(conn, "threads")
+
+        for _ in range(5):
+            t = threading.Thread(target=short_lived)
+            t.start()
+            t.join()
+
+        # Touch from main thread triggers dead-thread pruning; cross-thread close raises no ProgrammingError.
+        with db.read() as conn:
+            assert db.read_revision(conn, "threads") == 5
+        assert db.open_connection_count() == 1
+    finally:
+        db.close()
+    assert db.open_connection_count() == 0
+
+
+def test_build_app_startup_and_shutdown_lifecycle_order(tmp_path: Path, monkeypatch):
+    from downstream.downloader.core.engine import FakeEngine
+    from downstream.web import web as web_mod
+
+    events: list[str] = []
+    loop_started_evt: asyncio.Event | None = None
+    coord = JobCoordinator(data_dir=tmp_path, engine=FakeEngine())
+    db = coord.state_db()
+    orig_migrate = db.migrate_all
+    orig_close_locked = db._close_locked
+
+    def tracked_migrate():
+        events.append("migrate_all")
+        return orig_migrate()
+
+    def tracked_close_locked():
+        events.append("state_db_close")
+        return orig_close_locked()
+
+    monkeypatch.setattr(db, "migrate_all", tracked_migrate)
+    monkeypatch.setattr(db, "_close_locked", tracked_close_locked)
+    monkeypatch.setattr(web_mod, "resume_queue", lambda coordinator=None: (events.append("restore_queue"), 0)[1])
+
+    async def probe_loop():
+        events.append("loop_started")
+        if loop_started_evt is not None:
+            loop_started_evt.set()
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            events.append("loop_stopped")
+            raise
+
+    coord.loops.register("probe_loop", probe_loop)
+
+    async def run():
+        nonlocal loop_started_evt
+        loop_started_evt = asyncio.Event()
+        app = web_mod.build_app(coordinator=coord, register_loops=False)
+        server = aiohttp.test_utils.TestServer(app)
+        await server.start_server()
+        await asyncio.wait_for(loop_started_evt.wait(), timeout=2.0)
+        await server.close()
+
+    asyncio.run(run())
+
+    assert events.index("migrate_all") < events.index("restore_queue")
+    assert events.index("restore_queue") < events.index("loop_started")
+    assert events.index("loop_stopped") < events.index("state_db_close")
+
+
+def test_shared_coordinator_state_db_refcounts_cleanup(tmp_path: Path, monkeypatch):
+    from downstream.downloader.core.engine import FakeEngine
+    from downstream.web import web as web_mod
+
+    coord = JobCoordinator(data_dir=tmp_path, engine=FakeEngine())
+    db = coord.state_db()
+    closes: list[int] = []
+    orig_close_locked = db._close_locked
+    monkeypatch.setattr(db, "_close_locked", lambda: (closes.append(1), orig_close_locked())[1])
+    monkeypatch.setattr(web_mod, "resume_queue", lambda coordinator=None: 0)
+
+    async def run():
+        app1 = web_mod.build_app(coordinator=coord, register_loops=False)
+        app2 = web_mod.build_app(coordinator=coord, register_loops=False)
+        s1 = aiohttp.test_utils.TestServer(app1)
+        s2 = aiohttp.test_utils.TestServer(app2)
+        await s1.start_server()
+        await s2.start_server()
+        await s1.close()
+        assert closes == []  # app2 still active
+        await s2.close()
+        assert len(closes) == 1  # last app closed
+
+    asyncio.run(run())
+
+
+def test_state_db_cleanup_ctx_releases_refcount_when_migrate_raises(tmp_path: Path, monkeypatch):
+    from downstream.downloader.core.engine import FakeEngine
+    from downstream.web import web as web_mod
+
+    coord = JobCoordinator(data_dir=tmp_path, engine=FakeEngine())
+    db = coord.state_db()
+    monkeypatch.setattr(db, "migrate_all", lambda: (_ for _ in ()).throw(StateDBError("boom")))
+
+    async def run():
+        app = web_mod.build_app(coordinator=coord, register_loops=False)
+        server = aiohttp.test_utils.TestServer(app)
+        with pytest.raises(StateDBError):
+            await server.start_server()
+
+    asyncio.run(run())
+    assert db._active_users == 0
