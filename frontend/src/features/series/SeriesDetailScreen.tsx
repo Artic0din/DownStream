@@ -74,6 +74,7 @@ export function SeriesDetailScreen({ tvdb, view }: SeriesDetailScreenProps) {
         runtime.queryClient.setQueryData<StatePayload>(queryKeys.state, fresh);
         if (staleStillRunning) {
           let restoring = false;
+          let protectedSnapshot: StatePayload = fresh;
           unsub = runtime.queryClient.getQueryCache().subscribe((event) => {
             if (
               restoring ||
@@ -81,11 +82,34 @@ export function SeriesDetailScreen({ tvdb, view }: SeriesDetailScreenProps) {
             ) {
               return;
             }
-            if (event.type === 'updated' && event.action.type === 'success') {
+            if (event.type === 'removed') {
+              unsub?.();
+              unsub = null;
+              return;
+            }
+            if (event.type !== 'updated') {
+              return;
+            }
+            if (event.action.type === 'fetch' || event.action.type === 'error') {
+              unsub?.();
+              unsub = null;
+              return;
+            }
+            if (event.action.type === 'success') {
+              if (event.action.manual) {
+                const manualData = event.action.data as StatePayload | undefined;
+                if (manualData) {
+                  protectedSnapshot = manualData;
+                }
+                return;
+              }
               const current = runtime.queryClient.getQueryData<StatePayload>(queryKeys.state);
-              if (current !== fresh) {
+              if (current !== protectedSnapshot) {
                 restoring = true;
-                runtime.queryClient.setQueryData<StatePayload>(queryKeys.state, fresh);
+                runtime.queryClient.setQueryData<StatePayload>(
+                  queryKeys.state,
+                  protectedSnapshot,
+                );
                 restoring = false;
               }
               unsub?.();

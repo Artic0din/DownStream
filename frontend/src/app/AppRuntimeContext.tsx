@@ -501,10 +501,18 @@ export function AppRuntimeProvider({
     }
   }, [runtime, sessionSnapshot]);
 
+  const disposeTimerRef = useRef<number | null>(null);
   useEffect(() => {
+    if (disposeTimerRef.current !== null) {
+      window.clearTimeout(disposeTimerRef.current);
+      disposeTimerRef.current = null;
+    }
     return () => {
       if (ownsRuntime) {
-        runtime.dispose();
+        disposeTimerRef.current = window.setTimeout(() => {
+          disposeTimerRef.current = null;
+          runtime.dispose();
+        }, 0);
       }
     };
   }, [ownsRuntime, runtime]);
