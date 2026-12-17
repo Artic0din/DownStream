@@ -24345,12 +24345,21 @@ def test_still_on_serve_sqlite_fast_exit_and_latest_run_overrides_older_unconfir
     fake.on_call("jobs.get", lambda job_id, **_: checked.append(job_id) or {"status": "downloading"})
     sync.set_engine(fake)
 
-    # 1. No unconfirmed runs -> fast-exit returns None without querying Downloader.
+    # 1. No unconfirmed runs -> fast-exit returns None without querying episode rows or Downloader.
+    latest_calls: list[list[int]] = []
+    real_latest = sync.latest_runs_for_episodes
+
+    def spy_latest(episode_ids, *args, **kwargs):
+        latest_calls.append(list(episode_ids))
+        return real_latest(episode_ids, *args, **kwargs)
+
+    monkeypatch.setattr(sync, "latest_runs_for_episodes", spy_latest)
     sync.write_run_card(
         "20261101-100000-000001-111-S01E01",
         {"id": "20261101-100000-000001-111-S01E01", "episodeId": 10, "instance": "", "outcome": "failed"},
     )
     assert web.still_on_serve([10], "") is None
+    assert latest_calls == []
     assert checked == []
 
     # 2. Latest run has unconfirmed_job -> blocks while job is still downloading.

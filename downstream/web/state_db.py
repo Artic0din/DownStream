@@ -1241,17 +1241,27 @@ class StateDB:
         def _archive_files(paths: Sequence[Path]) -> None:
             if not paths:
                 return
-            archive_dir.mkdir(parents=True, exist_ok=True)
-            moved = False
-            for src in paths:
-                try:
-                    os.replace(src, archive_dir / src.name)
-                    moved = True
-                except FileNotFoundError:
-                    continue
-            if moved:
-                fsync_directory(archive_dir, ignore_errnos=FSYNC_UNSUPPORTED_ERRNOS)
-                fsync_directory(runs_dir, ignore_errnos=FSYNC_UNSUPPORTED_ERRNOS)
+            try:
+                archive_dir.mkdir(parents=True, exist_ok=True)
+                moved = False
+                for src in paths:
+                    try:
+                        os.replace(src, archive_dir / src.name)
+                        moved = True
+                    except FileNotFoundError:
+                        continue
+                    except OSError as exc:
+                        log.warning(
+                            "Could not archive migrated run card %s to %s: %s",
+                            src.name,
+                            archive_dir,
+                            exc,
+                        )
+                if moved:
+                    fsync_directory(archive_dir, ignore_errnos=FSYNC_UNSUPPORTED_ERRNOS)
+                    fsync_directory(runs_dir, ignore_errnos=FSYNC_UNSUPPORTED_ERRNOS)
+            except OSError as exc:
+                log.warning("Could not finish archiving migrated run cards in %s: %s", runs_dir, exc)
 
         def _scan_json_files() -> list[Path] | None:
             try:
@@ -1326,10 +1336,16 @@ class StateDB:
         for path in json_files:
             try:
                 raw = path.read_text(encoding="utf-8")
-                parsed = json.loads(raw)
             except FileNotFoundError:
                 continue
-            except (OSError, ValueError, RecursionError) as exc:
+            except UnicodeDecodeError as exc:
+                log.warning("Skipping corrupt legacy run card %s during SQLite migration: %s", path.name, exc)
+                continue
+            except OSError as exc:
+                raise StateDBError(f"Cannot read legacy run card {path}: {exc}") from exc
+            try:
+                parsed = json.loads(raw)
+            except (ValueError, RecursionError) as exc:
                 log.warning("Skipping corrupt legacy run card %s during SQLite migration: %s", path.name, exc)
                 continue
             if not isinstance(parsed, dict):

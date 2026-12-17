@@ -1069,3 +1069,49 @@ def test_runs_incremental_cache_invalidates_on_delete_reinsert_and_generation_ch
         assert not (fresh_dir / ".migrated-json" / "r-new.json").exists()
     finally:
         db2.close()
+
+
+def test_migrate_runs_dir_aborts_on_io_error_and_tolerates_post_commit_archive_error(tmp_path: Path, monkeypatch):
+    runs_dir = tmp_path / "runs"
+    runs_dir.mkdir()
+    card_path = runs_dir / "r-io.json"
+    card_path.write_text(json.dumps({"id": "r-io", "outcome": "downloaded"}), encoding="utf-8")
+
+    # 1. Transient read OSError aborts migration without setting marker so retry succeeds.
+    db = StateDB(tmp_path / "state.db")
+    try:
+        orig_read_text = Path.read_text
+
+        def flaky_read_text(self, *args, **kwargs):
+            if self == card_path:
+                raise PermissionError("transient EACCES")
+            return orig_read_text(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", flaky_read_text)
+        with pytest.raises(StateDBError, match="Cannot read legacy run card"):
+            db.migrate_runs_dir(runs_dir)
+        assert not db.is_migrated(state_db.RUNS_STORE)
+        assert card_path.is_file()
+
+        monkeypatch.setattr(Path, "read_text", orig_read_text)
+        # 2. Post-commit archive OSError warns instead of blocking access to the committed SQLite store.
+        orig_replace = state_db.os.replace
+
+        def fail_archive(src, dst):
+            if Path(src) == card_path:
+                raise OSError("archive EIO")
+            return orig_replace(src, dst)
+
+        monkeypatch.setattr(state_db.os, "replace", fail_archive)
+        assert db.migrate_runs_dir(runs_dir) is True
+        assert db.is_migrated(state_db.RUNS_STORE) is True
+        assert db.get_run("r-io")["outcome"] == "downloaded"
+        assert card_path.is_file()
+
+        # Next run finishes the interrupted archive cleanly once os.replace works again.
+        monkeypatch.setattr(state_db.os, "replace", orig_replace)
+        assert db.migrate_runs_dir(runs_dir) is False
+        assert not card_path.exists()
+        assert (runs_dir / ".migrated-json" / "r-io.json").is_file()
+    finally:
+        db.close()
