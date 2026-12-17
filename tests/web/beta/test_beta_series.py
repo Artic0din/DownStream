@@ -421,7 +421,7 @@ def test_a_series_only_in_another_sonarr_opens_checks_and_downloads_there(downst
     page.get_by_role("button", name="Check Episodes", exact=True).click()  # its ladder offers Check for Upgrades too
     expect(on_screen(page, re.compile(r"^Season 1 · 4 episodes$"))).to_be_visible()
     expect(page.locator(".hero .acts").get_by_role("img", name="Apple TV+")).to_be_visible()
-    assert "900001" not in server.web.read_json(server.web.SERVICE_LISTS, {})
+    assert "900001" not in server.web._read_service_lists()
     page.get_by_role("button", name="Download Harbor Lights S01E04").click()
     wait_until(
         lambda: any(c.get("instance") == "sonarr-4k" for c in server.web.live_run_cards()),
@@ -2173,9 +2173,7 @@ def test_set_up_checks_without_saving_and_the_series_is_checked_once_managed(dow
     page.get_by_label("Series", exact=True).fill(SERIES[1][3])
     page.get_by_role("button", name="Check").click()
     page.get_by_role("radio", name="Use Suggested Numbering").check()
-    assert "900002" not in (
-        json.loads(server.web.SERVICE_LISTS.read_text()) if server.web.SERVICE_LISTS.exists() else {}
-    )  # a preview
+    assert "900002" not in server.web._read_service_lists()  # a preview
     page.get_by_role("button", name="Start Managing").click()
     expect(heading(page, "Missing")).to_be_visible()
     expect(page.locator("[data-listing]")).to_contain_text(

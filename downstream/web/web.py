@@ -4657,7 +4657,7 @@ _TRACKS_MAX_SEASONS = 50
 async def series_tracks(request):
     """Probe representative episode tracks per requested season for manual track selection."""
     coord = _coordinator(request)
-    tvdb = int(request.match_info["tvdb"])
+    tvdb = _parse_positive_int_id(request.match_info["tvdb"], "series ID")
     body = await json_object(request)
 
     raw_seasons = body.get("seasons")
@@ -4718,7 +4718,6 @@ async def series_tracks(request):
         pass
     services_list = [{"tag": tag, "name": service_names.get(tag, tag)} for tag in configured_tags]
 
-    lists_path = coord.data_path("service_lists.json")
     ordered = sources.ordered_sources(show, config)
     unique_tags = sources.unique_service_tags(ordered)
 
@@ -4730,7 +4729,7 @@ async def series_tracks(request):
             raise web.HTTPNotFound(text=f"Series {tvdb} not found in Sonarr")
         eps_list = client.episodes(target, series_id=serie["id"])
 
-        raw_hit = read_json(lists_path, {}).get(str(tvdb)) if not inst else None
+        raw_hit = _read_service_list_entry(tvdb, coord) if not inst else None
         cached_hit = raw_hit if same_listing(raw_hit, show, config=config) else None
         cached_available = {str(k): v for k, v in (cached_hit.get("available") or {}).items()} if cached_hit else {}
         cached_sources = (
@@ -11498,28 +11497,110 @@ def probe_one(
     }
 
 
-SERVICE_LISTS = sonarr_sync.DATA / "service_lists.json"  # the last "What's on <service>?" of each series
+SERVICE_LISTS = sonarr_sync.DATA / "service_lists.json"  # legacy path (migrated to state.db cache_entries)
+SERVICE_LISTS_STORE = state_db.SERVICE_LISTS_STORE
 SERVICE_LIST_EVERY = timedelta(days=7)  # each series' listing is asked again in the background after this
 SERVICE_LIST_PAUSE = 2.0  # seconds between two series asked of their services
 
 
 SERVICE_LIST_FORMAT = 2  # 2: title matches say whether they are the episode's very title ("same", 1.5.0)
 SERVICE_LIST_MATCHING = 2  # bump when title-matching rules change: kept listings re-list over a week
-service_lists_lock = threading.Lock()  # the sync's threads and the page's checks write it at once
+
+
+def _service_list_updated_at(entry: object) -> str:
+    return str(entry.get("checked") or "") if isinstance(entry, Mapping) else ""
+
+
+def _service_lists_target(
+    target: JobCoordinator | state_db.StateDB | Path | None = None,
+) -> tuple[state_db.StateDB, str, Path]:
+    if target is None:
+        target = sonarr_sync.current_coordinator()
+    if isinstance(target, JobCoordinator):
+        db = target.state_db()
+        return db, SERVICE_LISTS_STORE, db.path.parent / "service_lists.json"
+    if isinstance(target, state_db.StateDB):
+        return target, SERVICE_LISTS_STORE, target.path.parent / "service_lists.json"
+    resolved = Path(target).resolve(strict=False)
+    db = state_db.StateDB.for_path(resolved.parent / "state.db")
+    store = SERVICE_LISTS_STORE if resolved.name == "service_lists.json" else f"{SERVICE_LISTS_STORE}:{resolved.name}"
+    return db, store, resolved
+
+
+def _ensure_service_lists_migrated(db: state_db.StateDB, store: str, legacy_path: Path) -> None:
+    db.ensure_store_migrated(
+        store,
+        lambda target: target.migrate_json_dict_cache(
+            store,
+            legacy_path,
+            updated_at_fn=_service_list_updated_at,
+            value_filter=lambda v: isinstance(v, dict),
+        ),
+    )
+
+
+def _read_service_list_entry(
+    tvdb: int | str,
+    target: JobCoordinator | state_db.StateDB | Path | None = None,
+) -> dict[str, object] | None:
+    db, store, legacy_path = _service_lists_target(target)
+    try:
+        _ensure_service_lists_migrated(db, store, legacy_path)
+        entry = db.get_cache_entry(store, str(tvdb))
+    except OSError:
+        return None
+    return entry if isinstance(entry, dict) else None
+
+
+def _read_service_lists(
+    target: JobCoordinator | state_db.StateDB | Path | None = None,
+    tvdb_keys: Sequence[str] | None = None,
+) -> dict[str, dict[str, object]]:
+    db, store, legacy_path = _service_lists_target(target)
+    try:
+        _ensure_service_lists_migrated(db, store, legacy_path)
+        entries = db.get_cache_entries(store, tvdb_keys)
+    except OSError:
+        return {}
+    return {k: v for k, v in entries.items() if isinstance(v, dict)}
+
+
+def _write_service_list_entry(
+    tvdb: int | str,
+    entry: Mapping[str, object],
+    target: JobCoordinator | state_db.StateDB | Path | None = None,
+) -> None:
+    db, store, legacy_path = _service_lists_target(target)
+    _ensure_service_lists_migrated(db, store, legacy_path)
+    payload = dict(entry)
+    db.set_cache_entry(store, str(tvdb), payload, updated_at=_service_list_updated_at(payload))
 
 
 def keep_elsewhere(tvdb: int, show: dict, elsewhere: dict, expected_checked: str, started: int) -> None:
-    lists_path = sonarr_sync.current_coordinator().data_path("service_lists.json")
-    with service_lists_lock:
-        lists = read_json(lists_path, {})
-        listing = lists.get(str(tvdb))
-        if same_listing(listing, show) and listing.get("checked") == expected_checked:
-            if started < listing.get("elsewhere_started", 0) <= time.time_ns():
-                return
-            listing.update(
-                elsewhere=elsewhere, elsewhere_checked=datetime.now(timezone.utc).isoformat(), elsewhere_started=started
-            )
-            write_atomic(lists_path, json.dumps(lists))
+    coord = sonarr_sync.current_coordinator()
+    cfg = _read_config_raw()
+    db, store, legacy_path = _service_lists_target(coord)
+    key = str(tvdb)
+    try:
+        _ensure_service_lists_migrated(db, store, legacy_path)
+        with db.write() as conn:
+            listing = db.get_cache_entry_in(conn, store, key)
+            if (
+                isinstance(listing, dict)
+                and same_listing(listing, show, config=cfg)
+                and listing.get("checked") == expected_checked
+            ):
+                if started < listing.get("elsewhere_started", 0) <= time.time_ns():
+                    return
+                updated = {
+                    **listing,
+                    "elsewhere": elsewhere,
+                    "elsewhere_checked": datetime.now(timezone.utc).isoformat(),
+                    "elsewhere_started": started,
+                }
+                db.upsert_cache_entries_in(conn, store, {key: updated}, updated_at=_service_list_updated_at(updated))
+    except OSError as error:
+        print(f"Could not update {SERVICE_LISTS_STORE}: {type(error).__name__}", flush=True)
 
 
 def keep_service_list(
@@ -11535,122 +11616,145 @@ def keep_service_list(
     """The listing, each season's best quality there (season_qualities) and the seasons found on other services
     (seasons_elsewhere): a listing without them keeps the last ones for the same service and URL."""
     coord = sonarr_sync.current_coordinator()
-    lists_path = coord.data_path("service_lists.json")
-    with service_lists_lock:
-        lists = read_json(lists_path, {})
-        now = datetime.now(timezone.utc).isoformat()
-        was = lists.get(str(tvdb))
-        if qualities_patch is not None:
-            if not same_listing(was, show):
-                return None
-            merged_q = dict(was.get("qualities") or {})
-            q_at = dict(was.get("qualities_at") or {})
-            now_ns = time.time_ns()
-            applied = False
-            for k, v in qualities_patch.items():
-                prev_t = q_at.get(k, 0)
-                if qualities_started and isinstance(prev_t, int) and qualities_started < prev_t <= now_ns:
-                    continue
-                if v is None:
-                    merged_q.pop(k, None)
-                else:
-                    merged_q[k] = v
-                if qualities_started:
-                    q_at[k] = qualities_started
-                applied = True
-            if not applied:
-                return was.get("checked")
-            checked_at = now if (advance_checked or not was.get("qualities_checked")) else was["qualities_checked"]
-            lists[str(tvdb)] = {
-                **was,
-                "qualities": merged_q,
-                "qualities_checked": checked_at,
-                **({"qualities_at": q_at} if q_at else {}),
-            }
-            write_atomic(lists_path, json.dumps(lists))
-            return lists[str(tvdb)]["checked"]
-        started = found.get("_probe_started", 0)
-        # Ignore future timestamps if this machine's clock was corrected.
-        if started and started < (was or {}).get("probe_started", 0) <= time.time_ns():
-            return None  # another probe began later and already saved its result
-        multi = sonarr_sync.is_multi_source(show)
-        cfg = _read_config_raw()
-        profile_stamp = profile_fingerprint(show, cfg)
-        kept = (
-            {
-                k: was[k]
-                for k in (
-                    "qualities",
-                    "qualities_checked",
-                    "qualities_at",
-                    "elsewhere",
-                    "elsewhere_checked",
-                    "elsewhere_started",
-                )
-                if k in was
-            }
-            if same_listing(was, show, config=cfg)
-            else {}
-        )
-        if qualities is not None:
-            merged_q = dict(kept.get("qualities") or {})
-            q_at = dict(kept.get("qualities_at") or {})
-            now_ns = time.time_ns()
-            if qualities_started:
-                for k, v in qualities.items():
+    cfg = _read_config_raw()
+    db, store, legacy_path = _service_lists_target(coord)
+    key = str(tvdb)
+    try:
+        _ensure_service_lists_migrated(db, store, legacy_path)
+    except OSError as error:
+        print(f"Could not update {SERVICE_LISTS_STORE}: {type(error).__name__}", flush=True)
+        return None
+    if qualities_patch is not None:
+        try:
+            with db.write() as conn:
+                raw_was = db.get_cache_entry_in(conn, store, key)
+                was = raw_was if isinstance(raw_was, dict) else None
+                if not same_listing(was, show, config=cfg):
+                    return None
+                now = datetime.now(timezone.utc).isoformat()
+                merged_q = dict(was.get("qualities") or {})
+                q_at = dict(was.get("qualities_at") or {})
+                now_ns = time.time_ns()
+                applied = False
+                for k, v in qualities_patch.items():
                     prev_t = q_at.get(k, 0)
-                    if isinstance(prev_t, int) and qualities_started < prev_t <= now_ns:
+                    if qualities_started and isinstance(prev_t, int) and qualities_started < prev_t <= now_ns:
                         continue
-                    merged_q[k] = v
-                    q_at[k] = qualities_started
-                for k in list(merged_q):
-                    if k not in qualities:
-                        prev_t = q_at.get(k, 0)
-                        if not (isinstance(prev_t, int) and qualities_started < prev_t <= now_ns):
-                            merged_q.pop(k, None)
-                            q_at[k] = qualities_started
-                kept.update(qualities=merged_q, qualities_checked=now, **({"qualities_at": q_at} if q_at else {}))
-            else:
-                kept.update(qualities=qualities, qualities_checked=now)
-        if elsewhere is not None:
-            kept.update(elsewhere=elsewhere, elsewhere_checked=now)
-        if multi:
-            ordered = sources.ordered_sources(show, cfg)
-            primary_service = show.get("service") or (ordered[0]["service"] if ordered else "")
-            primary_title = str(show.get("title") or (ordered[0]["title"] if ordered else ""))
-            eff_show = show
-            multi_fields = {
-                **({"sources": found["sources"]} if "sources" in found else {}),
-                "sources_signature": _sources_signature(show, cfg),
-            }
-        else:
-            eff_show = sources.materialize_single_source(show)
-            primary_service = eff_show["service"]
-            primary_title = str(eff_show["title"])
-            multi_fields = {}
-        lists[str(tvdb)] = {
-            "checked": now,
-            **({"probe_started": started} if started else {}),
-            "service": primary_service,
-            "title": primary_title,
-            "numbering": listing_numbering(eff_show),
-            **({"profile_stamp": profile_stamp} if profile_stamp else {}),
-            "pages": {
-                k: {"url": v["url"], "count": v["count"]} for k, v in (found.get("pages") or {}).items() if "count" in v
-            },  # listed, even empty
-            "available": found["available"],
-            "titles": found["titles"],
-            "local_titles": found.get("local_titles") or {},
-            "titlesAgree": found.get("titlesAgree", True),
-            **({"untrusted": True} if found.get("untrusted") else {}),
-            **({"number_conflicts": sorted(found["number_conflicts"])} if found.get("number_conflicts") else {}),
-            **multi_fields,
-            "v": SERVICE_LIST_FORMAT,
-            "matching": SERVICE_LIST_MATCHING,
-            **kept,
+                    if v is None:
+                        merged_q.pop(k, None)
+                    else:
+                        merged_q[k] = v
+                    if qualities_started:
+                        q_at[k] = qualities_started
+                    applied = True
+                if not applied:
+                    return was.get("checked")
+                checked_at = now if (advance_checked or not was.get("qualities_checked")) else was["qualities_checked"]
+                updated = {
+                    **was,
+                    "qualities": merged_q,
+                    "qualities_checked": checked_at,
+                    **({"qualities_at": q_at} if q_at else {}),
+                }
+                db.upsert_cache_entries_in(conn, store, {key: updated}, updated_at=_service_list_updated_at(updated))
+                return updated.get("checked")
+        except OSError as error:
+            print(f"Could not update {SERVICE_LISTS_STORE}: {type(error).__name__}", flush=True)
+            return None
+
+    started = found.get("_probe_started", 0)
+    multi = sonarr_sync.is_multi_source(show)
+    profile_stamp = profile_fingerprint(show, cfg)
+    if multi:
+        ordered = sources.ordered_sources(show, cfg)
+        primary_service = show.get("service") or (ordered[0]["service"] if ordered else "")
+        primary_title = str(show.get("title") or (ordered[0]["title"] if ordered else ""))
+        eff_show = show
+        multi_fields = {
+            **({"sources": found["sources"]} if "sources" in found else {}),
+            "sources_signature": _sources_signature(show, cfg),
         }
-        write_atomic(lists_path, json.dumps(lists))
-        return lists[str(tvdb)]["checked"]
+    else:
+        eff_show = sources.materialize_single_source(show)
+        primary_service = eff_show["service"]
+        primary_title = str(eff_show["title"])
+        multi_fields = {}
+    numbering = listing_numbering(eff_show)
+
+    try:
+        with db.write() as conn:
+            now = datetime.now(timezone.utc).isoformat()
+            raw_was = db.get_cache_entry_in(conn, store, key)
+            was = raw_was if isinstance(raw_was, dict) else None
+            # Ignore future timestamps if this machine's clock was corrected.
+            if started and started < (was or {}).get("probe_started", 0) <= time.time_ns():
+                return None  # another probe began later and already saved its result
+            kept = (
+                {
+                    k: was[k]
+                    for k in (
+                        "qualities",
+                        "qualities_checked",
+                        "qualities_at",
+                        "elsewhere",
+                        "elsewhere_checked",
+                        "elsewhere_started",
+                    )
+                    if k in was
+                }
+                if same_listing(was, show, config=cfg)
+                else {}
+            )
+            if qualities is not None:
+                merged_q = dict(kept.get("qualities") or {})
+                q_at = dict(kept.get("qualities_at") or {})
+                now_ns = time.time_ns()
+                if qualities_started:
+                    for k, v in qualities.items():
+                        prev_t = q_at.get(k, 0)
+                        if isinstance(prev_t, int) and qualities_started < prev_t <= now_ns:
+                            continue
+                        merged_q[k] = v
+                        q_at[k] = qualities_started
+                    for k in list(merged_q):
+                        if k not in qualities:
+                            prev_t = q_at.get(k, 0)
+                            if not (isinstance(prev_t, int) and qualities_started < prev_t <= now_ns):
+                                merged_q.pop(k, None)
+                                q_at[k] = qualities_started
+                    kept.update(qualities=merged_q, qualities_checked=now, **({"qualities_at": q_at} if q_at else {}))
+                else:
+                    kept.update(qualities=qualities, qualities_checked=now)
+            if elsewhere is not None:
+                kept.update(elsewhere=elsewhere, elsewhere_checked=now)
+            entry = {
+                "checked": now,
+                **({"probe_started": started} if started else {}),
+                "service": primary_service,
+                "title": primary_title,
+                "numbering": numbering,
+                **({"profile_stamp": profile_stamp} if profile_stamp else {}),
+                "pages": {
+                    k: {"url": v["url"], "count": v["count"]}
+                    for k, v in (found.get("pages") or {}).items()
+                    if "count" in v
+                },  # listed, even empty
+                "available": found["available"],
+                "titles": found["titles"],
+                "local_titles": found.get("local_titles") or {},
+                "titlesAgree": found.get("titlesAgree", True),
+                **({"untrusted": True} if found.get("untrusted") else {}),
+                **({"number_conflicts": sorted(found["number_conflicts"])} if found.get("number_conflicts") else {}),
+                **multi_fields,
+                "v": SERVICE_LIST_FORMAT,
+                "matching": SERVICE_LIST_MATCHING,
+                **kept,
+            }
+            db.upsert_cache_entries_in(conn, store, {key: entry}, updated_at=now)
+            return entry["checked"]
+    except OSError as error:
+        print(f"Could not update {SERVICE_LISTS_STORE}: {type(error).__name__}", flush=True)
+        return None
 
 
 def _update_multi_service_list_source(
@@ -11660,9 +11764,8 @@ def _update_multi_service_list_source(
     found: Mapping,
     cfg: Mapping,
 ) -> None:
-    """Refresh only ``single_show`` inside an existing combined multi-source ``service_lists.json`` entry."""
+    """Refresh only ``single_show`` inside an existing combined multi-source service listing."""
     coord = sonarr_sync.current_coordinator()
-    lists_path = coord.data_path("service_lists.json")
     ordered = sources.ordered_sources(saved_show, cfg)
     svc = str(single_show.get("service") or "").strip()
     ttl = str(single_show.get("title") or "").strip()
@@ -11675,36 +11778,41 @@ def _update_multi_service_list_source(
     unique_tags = sources.unique_service_tags(ordered)
     skey = sources.source_key(matched_src["service"], matched_src["title"], unique_services=unique_tags)
     started = int(found.get("_probe_started") or 0)
-    with service_lists_lock:
-        lists = read_json(lists_path, {})
-        was = lists.get(str(tvdb))
-        if not same_listing(was, dict(saved_show), config=cfg) or not isinstance(was.get("sources"), dict):
-            return
-        prev_started = int(was.get("probe_started") or 0)
-        if started and started < prev_started <= time.time_ns():
-            return
-        updated_sources = dict(was["sources"])
-        updated_sources[skey] = _build_per_source_probe_entry(matched_src, found)
-        merged = _merge_multi_source_probe(ordered, updated_sources, str_keys=True)
-        entry = {
-            **was,
-            **({"probe_started": max(started, prev_started)} if started else {}),
-            "available": merged["available"],
-            "titles": merged["titles"],
-            "local_titles": merged["local_titles"],
-            "titlesAgree": merged["titlesAgree"],
-            "sources": updated_sources,
-        }
-        if merged.get("untrusted"):
-            entry["untrusted"] = True
-        else:
-            entry.pop("untrusted", None)
-        if merged.get("number_conflicts"):
-            entry["number_conflicts"] = sorted(merged["number_conflicts"])
-        else:
-            entry.pop("number_conflicts", None)
-        lists[str(tvdb)] = entry
-        write_atomic(lists_path, json.dumps(lists))
+    db, store, legacy_path = _service_lists_target(coord)
+    key = str(tvdb)
+    try:
+        _ensure_service_lists_migrated(db, store, legacy_path)
+        with db.write() as conn:
+            raw_was = db.get_cache_entry_in(conn, store, key)
+            was = raw_was if isinstance(raw_was, dict) else None
+            if not same_listing(was, dict(saved_show), config=cfg) or not isinstance(was.get("sources"), dict):
+                return
+            prev_started = int(was.get("probe_started") or 0)
+            if started and started < prev_started <= time.time_ns():
+                return
+            updated_sources = dict(was["sources"])
+            updated_sources[skey] = _build_per_source_probe_entry(matched_src, found)
+            merged = _merge_multi_source_probe(ordered, updated_sources, str_keys=True)
+            entry = {
+                **was,
+                **({"probe_started": max(started, prev_started)} if started else {}),
+                "available": merged["available"],
+                "titles": merged["titles"],
+                "local_titles": merged["local_titles"],
+                "titlesAgree": merged["titlesAgree"],
+                "sources": updated_sources,
+            }
+            if merged.get("untrusted"):
+                entry["untrusted"] = True
+            else:
+                entry.pop("untrusted", None)
+            if merged.get("number_conflicts"):
+                entry["number_conflicts"] = sorted(merged["number_conflicts"])
+            else:
+                entry.pop("number_conflicts", None)
+            db.upsert_cache_entries_in(conn, store, {key: entry}, updated_at=_service_list_updated_at(entry))
+    except OSError as error:
+        print(f"Could not update {SERVICE_LISTS_STORE}: {type(error).__name__}", flush=True)
 
 
 def title_matches(show: dict, ep: dict, *, inst: Mapping | None = None) -> dict:
@@ -11830,13 +11938,11 @@ async def service_list(request):
     """The series' last check of what its service has, whatever its age (the page says it), for the service and
     URL it has now: the weekly refresh keeps it current."""
     coord = _coordinator(request)
-    tvdb = request.match_info["tvdb"]
-    lists_path = coord.data_path("service_lists.json")
-    lists = await asyncio.to_thread(read_json_cached, lists_path, {})
-    hit = lists.get(tvdb)
+    tvdb = _parse_positive_int_id(request.match_info["tvdb"], "series ID")
+    hit = await asyncio.to_thread(_read_service_list_entry, tvdb, coord)
     with sonarr_sync.on_coordinator(coord):
         cfg = _read_config_raw()
-    show = (cfg.get("series") or {}).get(int(tvdb)) or {}
+    show = (cfg.get("series") or {}).get(tvdb) or {}
     return web.json_response(hit if same_listing(hit, show, config=cfg) else None)
 
 
@@ -12117,7 +12223,8 @@ def refresh_service_lists(now: datetime) -> int:
         show and ((show.get("service") and show.get("title")) or sonarr_sync.is_multi_source(show))
     )
     cfg_full = read_config()
-    series, lists = cfg_full["series"], read_json(SERVICE_LISTS, {})
+    coord = sonarr_sync.current_coordinator()
+    series, lists = cfg_full["series"], _read_service_lists(coord)
     fresh = lambda hit, key: bool(hit.get(key)) and now - datetime.fromisoformat(hit[key]) < SERVICE_LIST_EVERY
     library = sonarr_sync._sonarr_client().series_by_tvdb(
         sonarr_sync.sonarr_target(),
@@ -12314,15 +12421,30 @@ async def probe(request):
     show = body.get("show") or {}
     if not show.get("service") or not show.get("title"):
         raise web.HTTPBadRequest(text="Pick a service and its URL first")
+
     # the page holds a proxy's credentials masked: the saved series' are put back, as on save, a Sonarr renamed in the
     # page found by the Sonarr list it sends. Set Up's Check names it by savedTvdbId alone: a tvdbId also keeps the
     # listing and searches the other services
-    saved = body.get("tvdbId") or body.get("savedTvdbId")
+    def _opt_tvdb(raw: object, label: str) -> int | None:
+        if isinstance(raw, bool):
+            raise web.HTTPBadRequest(text=f"Invalid {label}")
+        if raw in (None, "", 0):
+            return None
+        if isinstance(raw, int):
+            if not (1 <= raw <= MAX_SQLITE_INT):
+                raise web.HTTPBadRequest(text=f"Invalid {label}")
+            return raw
+        if isinstance(raw, str):
+            return _parse_positive_int_id(raw.strip(), label)
+        raise web.HTTPBadRequest(text=f"Invalid {label}")
+
+    tvdb_id = _opt_tvdb(body.get("tvdbId"), "tvdbId")
+    saved_tvdb_id = tvdb_id if tvdb_id is not None else _opt_tvdb(body.get("savedTvdbId"), "savedTvdbId")
     with sonarr_sync.on_coordinator(coord):
         config = read_config()
     real_series(
         show,
-        config["series"].get(int(saved)) if saved else None,
+        config["series"].get(saved_tvdb_id) if saved_tvdb_id is not None else None,
         sonarr_was(body.get("sonarrs"), config["settings"].get("sonarrs")),
     )
 
@@ -12354,7 +12476,6 @@ async def probe(request):
         **({"fallback": norm_fallback} if norm_fallback is not None else {}),
     }
     inst = None
-    lists_path = coord.data_path("service_lists.json")
 
     try:
         with sonarr_sync.on_coordinator(coord):
@@ -12371,13 +12492,13 @@ async def probe(request):
                 )
             )
             saved_qualities = {}
-            if body.get("tvdbId"):
+            if tvdb_id is not None:
                 main_sonarr = inst is None
                 if not main_sonarr:
-                    prior = (await asyncio.to_thread(read_json, lists_path, {})).get(str(body["tvdbId"]))
+                    prior = await asyncio.to_thread(_read_service_list_entry, tvdb_id, coord)
                     checked = prior.get("checked") if same_listing(prior, show) else None
                 else:
-                    checked = await asyncio.to_thread(keep_service_list, int(body["tvdbId"]), show, found)
+                    checked = await asyncio.to_thread(keep_service_list, tvdb_id, show, found)
                 elsewhere_series = {
                     "id": int(body.get("seriesId") or 0),
                     "title": str(body.get("title") or ""),
@@ -12388,14 +12509,12 @@ async def probe(request):
                     )
                 except (EngineError, requests.RequestException, ValueError) as err:
                     found["elsewhere_error"] = no_credentials(err)
-                    saved = (await asyncio.to_thread(read_json, lists_path, {})).get(str(body["tvdbId"]))
+                    saved = await asyncio.to_thread(_read_service_list_entry, tvdb_id, coord)
                     found["elsewhere"] = saved.get("elsewhere", {}) if same_listing(saved, show) else {}
                 if checked and "elsewhere_error" not in found:
-                    await asyncio.to_thread(
-                        keep_elsewhere, int(body["tvdbId"]), show, found["elsewhere"], checked, started
-                    )
+                    await asyncio.to_thread(keep_elsewhere, tvdb_id, show, found["elsewhere"], checked, started)
                 if main_sonarr:
-                    saved_hit = (await asyncio.to_thread(read_json, lists_path, {})).get(str(body["tvdbId"]))
+                    saved_hit = await asyncio.to_thread(_read_service_list_entry, tvdb_id, coord)
                     if same_listing(saved_hit, show):
                         saved_qualities = {
                             k: saved_hit[k] for k in ("qualities", "qualities_checked") if k in saved_hit
@@ -12493,7 +12612,6 @@ async def probe_qualities(request):
     raw_series_id = body.get("seriesId")
     req_series_id = _int_field(raw_series_id, "seriesId", min_value=0) if raw_series_id not in (None, "") else 0
     refresh = bool(body.get("refresh"))
-    lists_path = coord.data_path("service_lists.json")
     inst = sonarr_named(str(body.get("sonarr") or ""), coordinator=coord)
     if inst:
         show = sonarr_sync.instance_config(inst, {**config, "series": {0: show}})["series"][0]
@@ -12502,7 +12620,7 @@ async def probe_qualities(request):
         client = sonarr_sync._sonarr_client(coord)
         target = sonarr_sync.sonarr_target(inst, coordinator=coord)
         inst_kw = {"inst": inst} if inst is not None else {}
-        hit = read_json(lists_path, {}).get(str(tvdb)) if (tvdb and not inst) else None
+        hit = _read_service_list_entry(tvdb, coord) if (tvdb and not inst) else None
         same = same_listing(hit, show, config=config)
         before = dict(hit.get("qualities") or {}) if same else {}
         prev_checked = hit.get("qualities_checked") if same else None
@@ -12609,7 +12727,7 @@ async def probe_qualities(request):
                         advance_checked=full_refresh,
                     )
             if persistable and tvdb and not inst:
-                latest_hit = read_json(lists_path, {}).get(str(tvdb)) or {}
+                latest_hit = _read_service_list_entry(tvdb, coord) or {}
                 if same_listing(latest_hit, show):
                     merged = dict(latest_hit.get("qualities") or {})
                     qualities_checked = latest_hit.get("qualities_checked") or qualities_checked
@@ -14766,7 +14884,9 @@ def scan_upgrades_in(inst: dict | None, name: str, only: set | None = None) -> b
         {k: v.get("ladder") for k, v in seen.items()},
         set(),
     )  # elsewhere: failed, their last find of another service, page or ladder
-    lists = {} if inst else read_json(SERVICE_LISTS, {})  # kept with the main Sonarr's episode ids only
+    lists = (
+        {} if inst else _read_service_lists(sonarr_sync.current_coordinator())
+    )  # kept with the main Sonarr's episode ids only
     try:
         work = upgrade_candidates(config, only, inst=inst) if inst is not None else upgrade_candidates(config, only)
         if only:
@@ -17224,8 +17344,7 @@ def sonarr_codes_of_service(tvdb: int, codes: list[str]) -> tuple[dict[str, str]
         e for e in client.episodes(target, series_id=series[0]["id"]) if e["seasonNumber"] > 0 or e.get("episodeNumber")
     ]
     code_of = {e["id"]: f"S{e['seasonNumber']:02}E{e['episodeNumber']:02}" for e in eps}
-    lists_path = coord.data_path("service_lists.json")
-    hit = read_json(lists_path, {}).get(str(tvdb)) or {}
+    hit = _read_service_list_entry(tvdb, coord) or {}
     # of the series' service, URL and numbering now: a listing kept from before a numbering change maps the old way
     compatible = same_listing(hit, show) and hit.get("v") == SERVICE_LIST_FORMAT
     stale = compatible and hit.get("matching") != SERVICE_LIST_MATCHING

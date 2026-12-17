@@ -516,7 +516,7 @@ def test_multi_service_probe_series_season_qualities_and_listing_persistence(tmp
 
     # Persist in service_lists.json and validate same_listing invalidation on priority/source changes
     web.keep_service_list(349464, show, found, qualities=qualities)
-    saved = web.read_json(web.SERVICE_LISTS, {})["349464"]
+    saved = web._read_service_lists()["349464"]
     assert saved["qualities"]["1"]["service"] == "STAN"
     assert "sources" in saved
     assert web.same_listing(saved, show, config=config) is True
@@ -1437,7 +1437,7 @@ def test_download_title_matches_preserves_combined_multi_source_service_list(tmp
     single_stan = {"service": "STAN", "title": "https://www.stan.com.au/watch/fbi"}
     res = web.title_matches(single_stan, ep1)
     assert 101 in res["available"]
-    assert web.read_json(web.SERVICE_LISTS, {}) == {}
+    assert web._read_service_lists() == {}
 
     # 2. When a combined multi-source entry exists, title_matches updates ONLY STAN's slice and keeps the combined entry.
     show = config["series"][349464]
@@ -1479,7 +1479,7 @@ def test_download_title_matches_preserves_combined_multi_source_service_list(tmp
     )
     web.title_matches(single_stan, ep1)
 
-    saved = web.read_json(web.SERVICE_LISTS, {})["349464"]
+    saved = web._read_service_lists()["349464"]
     assert web.same_listing(saved, show, config=config) is True
     assert saved["qualities"]["1"]["service"] == "STAN"
     assert saved["sources"]["STAN"]["count"] == 2
@@ -2360,7 +2360,7 @@ def test_download_time_title_matches_does_not_merge_temporary_numbering_into_ser
         },
     }
     web.keep_service_list(349464, show, combined)
-    before_saved = web.read_json(web.SERVICE_LISTS, {})["349464"]
+    before_saved = web._read_service_lists()["349464"]
 
     # Temporary override numbering (season_offset=2) on STAN during retry download:
     temp_stan = {
@@ -2378,7 +2378,7 @@ def test_download_time_title_matches_does_not_merge_temporary_numbering_into_ser
     )
     web.title_matches(temp_stan, ep1)
 
-    after_saved = web.read_json(web.SERVICE_LISTS, {})["349464"]
+    after_saved = web._read_service_lists()["349464"]
     assert after_saved == before_saved
     assert after_saved["sources"]["STAN"]["available"]["101"]["service"] == "S01E01"
 

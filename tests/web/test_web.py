@@ -1542,9 +1542,9 @@ def test_a_service_list_is_kept_for_the_series_as_it_is(tmp_path, monkeypatch):
     show["episode_offset"] = 2  # another numbering: the listing matched episodes otherwise
     assert kept() is None
     del show["episode_offset"]
-    lists = json.loads(web.SERVICE_LISTS.read_text())
+    lists = web._read_service_lists()
     lists["84095"]["checked"] = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
-    web.SERVICE_LISTS.write_text(json.dumps(lists))
+    web._write_service_list_entry(84095, lists["84095"])
     assert kept()["available"] == {"2701": {"service": "S26E11"}}  # old, still shown, with its age
 
 
@@ -1585,7 +1585,7 @@ def test_manual_refresh_searches_other_services_and_returns_suggestions(tmp_path
     monkeypatch.setattr(web, "seasons_elsewhere", search)
     primary = {**found, "available": {"42": {"service": "S01E01"}}} if other_sonarr else found
     web.keep_service_list(1, show, primary, elsewhere=old)
-    before = json.loads(web.SERVICE_LISTS.read_text())["1"]["elsewhere_checked"]
+    before = web._read_service_list_entry(1)["elsewhere_checked"]
 
     class Request:
         async def json(self):
@@ -1604,10 +1604,11 @@ def test_manual_refresh_searches_other_services_and_returns_suggestions(tmp_path
         result.get("elsewhere_error") == {None: None, "limited": "Too many requests", "invalid": "bad season"}[failure]
     )
     assert (inst, web.seasons_elsewhere) in calls
-    assert json.loads(web.SERVICE_LISTS.read_text())["1"]["available"] == primary["available"]
-    assert json.loads(web.SERVICE_LISTS.read_text())["1"]["elsewhere"] == (old if failure else suggestion)
+    saved_entry = web._read_service_list_entry(1)
+    assert saved_entry["available"] == primary["available"]
+    assert saved_entry["elsewhere"] == (old if failure else suggestion)
     if failure:
-        assert json.loads(web.SERVICE_LISTS.read_text())["1"]["elsewhere_checked"] == before
+        assert saved_entry["elsewhere_checked"] == before
 
 
 def test_a_manual_search_does_not_overwrite_a_listing_refreshed_while_it_ran(tmp_path, monkeypatch):
@@ -1624,7 +1625,7 @@ def test_a_manual_search_does_not_overwrite_a_listing_refreshed_while_it_ran(tmp
 
     def search(*args):
         web.keep_service_list(1, show, newer, elsewhere={})
-        saved.append(json.loads(web.SERVICE_LISTS.read_text())["1"])
+        saved.append(web._read_service_list_entry(1))
         return {"2": {"service": "SBS", "url": "https://sbs/show", "count": 8}}
 
     monkeypatch.setattr(web, "seasons_elsewhere", search)
@@ -1634,7 +1635,7 @@ def test_a_manual_search_does_not_overwrite_a_listing_refreshed_while_it_ran(tmp
             return {"show": show, "seriesId": 10, "tvdbId": 1, "title": "Show"}
 
     asyncio.run(web.probe(Request()))
-    assert json.loads(web.SERVICE_LISTS.read_text())["1"] == saved[0]
+    assert web._read_service_list_entry(1) == saved[0]
 
 
 def test_older_probe_finishing_last_cannot_replace_newer_conflicts(tmp_path, monkeypatch):
@@ -1657,7 +1658,7 @@ def test_older_probe_finishing_last_cannot_replace_newer_conflicts(tmp_path, mon
     older = web.probe_series(show, 10, "older")
     web.keep_service_list(1, show, older)
     web.keep_service_list(1, show, older, qualities={"2": {}})
-    saved = json.loads(web.SERVICE_LISTS.read_text())["1"]
+    saved = web._read_service_list_entry(1)
     assert saved["available"] == {}
     assert saved["number_conflicts"] == [77]
     assert "qualities" not in saved
@@ -1674,7 +1675,7 @@ def test_older_elsewhere_result_cannot_overwrite_newer_coverage(tmp_path, monkey
     latest = {"2": {"service": "SBS", "count": 3}}
     web.keep_elsewhere(1, show, latest, checked, 20)
     web.keep_elsewhere(1, show, {}, checked, 10)
-    assert json.loads(web.SERVICE_LISTS.read_text())["1"]["elsewhere"] == latest
+    assert web._read_service_list_entry(1)["elsewhere"] == latest
 
 
 def test_service_lists_are_refreshed_weekly_one_series_at_a_time(tmp_path, monkeypatch):
@@ -1754,7 +1755,7 @@ def test_service_lists_are_refreshed_weekly_one_series_at_a_time(tmp_path, monke
         40,
     ]  # due: older than a week, never checked, or for another URL
     assert befores[40] is None  # the old URL's qualities are not kept for a season that fails on the new one
-    lists = json.loads(web.SERVICE_LISTS.read_text())
+    lists = web._read_service_lists()
     assert lists["2"]["available"] == {"20": {"service": "S01E01"}} and lists["4"]["title"] == "https://iview/moved"
     assert "3" not in lists  # failed: asked again next hour
     assert elsewhere == [20, 40] and lists["2"]["elsewhere"] == {
@@ -1780,7 +1781,7 @@ def test_service_lists_are_refreshed_weekly_one_series_at_a_time(tmp_path, monke
         }
 
     monkeypatch.setattr(web, "probe_series", partial)
-    assert web.refresh_service_lists(now) == 0 and "3" not in json.loads(web.SERVICE_LISTS.read_text())
+    assert web.refresh_service_lists(now) == 0 and "3" not in web._read_service_lists()
 
 
 def test_older_matching_version_refreshes_episode_list_only_and_clears_stale_warning(tmp_path, monkeypatch):
@@ -1913,7 +1914,7 @@ def test_older_matching_version_refreshes_episode_list_only_and_clears_stale_war
     assert web.refresh_service_lists(now + timedelta(hours=2)) == 0
     assert sorted(asked) == [20, 30]
 
-    lists_after = json.loads(web.SERVICE_LISTS.read_text())
+    lists_after = web._read_service_lists()
     for key in ("2", "3"):
         entry = lists_after[key]
         assert entry["v"] == web.SERVICE_LIST_FORMAT
@@ -2016,26 +2017,26 @@ def test_older_matching_version_refreshes_spread_across_weekly_passes(tmp_path, 
     big_library = {t: {"id": t, "title": f"Big {t}"} for t in range(1, 201)}
     monkeypatch.setattr(web, "read_config", lambda: {"series": big_series})
     monkeypatch.setattr(web.sonarr_sync, "sonarr_series", lambda wanted: big_library)
-    web.SERVICE_LISTS.write_text(
-        json.dumps(
-            {
-                str(t): {
-                    "checked": recent,
-                    "service": "IV",
-                    "title": f"https://iview/big{t}",
-                    "available": {},
-                    "titles": [],
-                    "titlesAgree": False,
-                    "v": web.SERVICE_LIST_FORMAT,
-                    "matching": web.SERVICE_LIST_MATCHING - 1,
-                    "qualities": {},
-                    "qualities_checked": recent,
-                    "elsewhere": {},
-                    "elsewhere_checked": recent,
-                }
-                for t in range(1, 201)
+    web.sonarr_sync.current_coordinator().state_db().set_cache_entries(
+        web.SERVICE_LISTS_STORE,
+        {
+            str(t): {
+                "checked": recent,
+                "service": "IV",
+                "title": f"https://iview/big{t}",
+                "available": {},
+                "titles": [],
+                "titlesAgree": False,
+                "v": web.SERVICE_LIST_FORMAT,
+                "matching": web.SERVICE_LIST_MATCHING - 1,
+                "qualities": {},
+                "qualities_checked": recent,
+                "elsewhere": {},
+                "elsewhere_checked": recent,
             }
-        )
+            for t in range(1, 201)
+        },
+        updated_at=recent,
     )
     big_asked = []
 
@@ -2064,7 +2065,6 @@ def test_older_matching_version_refreshes_spread_across_weekly_passes(tmp_path, 
 
 
 def test_a_season_missing_from_its_service_is_found_on_another_and_kept(tmp_path, monkeypatch):
-    import json
     import pytest
 
     monkeypatch.setenv("DOWNSTREAM_DATA", str(tmp_path))
@@ -2173,10 +2173,10 @@ def test_a_season_missing_from_its_service_is_found_on_another_and_kept(tmp_path
     web.keep_service_list(
         1, show, {"available": {}, "titles": []}, {"1": {"video": "1080p"}}
     )  # the qualities after keep it
-    kept = json.loads(web.SERVICE_LISTS.read_text())["1"]
+    kept = web._read_service_list_entry(1)
     assert kept["elsewhere"] == got and kept["elsewhere_checked"] and kept["qualities"] == {"1": {"video": "1080p"}}
     web.keep_service_list(1, {**show, "service": "STAN"}, {"available": {}, "titles": []})  # another service: dropped
-    assert "elsewhere" not in json.loads(web.SERVICE_LISTS.read_text())["1"]
+    assert "elsewhere" not in web._read_service_list_entry(1)
 
     def limited(show):
         raise _engine_error("too many requests", retry_after=60)
@@ -2217,8 +2217,6 @@ def test_a_season_pages_rate_limit_stops_the_listing(monkeypatch):
 
 
 def test_a_seasons_best_quality_is_asked_of_one_episode_and_kept_with_the_listing(tmp_path, monkeypatch):
-    import json
-
     monkeypatch.setenv("DOWNSTREAM_DATA", str(tmp_path))
     import downstream.web.sync
     import downstream.web.web
@@ -2282,7 +2280,7 @@ def test_a_seasons_best_quality_is_asked_of_one_episode_and_kept_with_the_listin
     }
     web.keep_service_list(1, show, {"available": {}, "titles": []}, got)
     web.keep_service_list(1, show, {"available": {}, "titles": []})  # a listing asked on the page keeps them
-    kept = json.loads(web.SERVICE_LISTS.read_text())["1"]
+    kept = web._read_service_list_entry(1)
     assert kept["qualities"] == got and kept["qualities_checked"]
     failing.add("S02E01")  # one season failed: its last answer stays
     assert web.season_qualities(show, {"id": 8, "tvdbId": 1, "title": "Split"}, found, got) == got
@@ -2987,7 +2985,7 @@ def test_untrusted_listing_refuses_number_and_absolute_matches_but_keeps_title_a
     assert probed_untrusted["season_map"] == {}
     show = {"service": "SBS", "title": "x"}
     real_keep_service_list(999, show, probed_untrusted)
-    saved = web.read_json(web.SERVICE_LISTS, {})
+    saved = web._read_service_lists()
     assert saved["999"].get("untrusted") is True
     assert web.upgrade_number(saved, {"tvdbId": 999}, show, sonarr[0]) is None
     monkeypatch.setattr(web, "read_config", lambda: {"series": {999: show}})
@@ -3067,13 +3065,11 @@ def test_season_page_sync_scopes_untrusted_check_to_its_own_season(tmp_path, mon
         fuzzy = web.probe_series(show, 1, "Show")
         assert fuzzy["available"][204].get("match") == "title" and not fuzzy["available"][204].get("same")
         web.keep_service_list(276515, show, fuzzy)
-        assert web.upgrade_number(web.read_json(web.SERVICE_LISTS, {}), {"tvdbId": 276515}, show, sonarr[9]) is None
+        assert web.upgrade_number(web._read_service_lists(), {"tvdbId": 276515}, show, sonarr[9]) is None
 
         manual = {**show, "episode_map": {"S02E04": "S01E04"}}
         web.keep_service_list(276515, manual, web.probe_series(manual, 1, "Show"))
-        assert (
-            web.upgrade_number(web.read_json(web.SERVICE_LISTS, {}), {"tvdbId": 276515}, manual, sonarr[9]) == "S01E04"
-        )
+        assert web.upgrade_number(web._read_service_lists(), {"tvdbId": 276515}, manual, sonarr[9]) == "S01E04"
 
     # Even with fewer than 5 pairs, exact Season 1 titles on Season 2's page still block Season 2 downloads
     monkeypatch.setattr(web, "list_titles", lambda show: service[:4])
@@ -3115,7 +3111,7 @@ def test_season_page_sync_scopes_untrusted_check_to_its_own_season(tmp_path, mon
     # The combined series cache must keep a season page's rejection separate from the main page.
     monkeypatch.setattr(web, "list_titles", lambda page: service[:4] if page.get("page_of") else [])
     web.keep_service_list(276515, show, web.probe_series(show, 1, "Show"))
-    saved = web.read_json(web.SERVICE_LISTS, {})
+    saved = web._read_service_lists()
     serie = {"tvdbId": 276515, "title": "Show", "id": 1}
     assert web.upgrade_number(saved, serie, show, sonarr[9]) is None
     assert web.upgrade_number({}, serie, show, sonarr[9]) == "S01E04"
@@ -3331,7 +3327,7 @@ def test_five_valid_crossover_pairs_do_not_trip_untrusted_guard(tmp_path, monkey
     probed_alias = web.probe_series(show, 1, "Show")
     assert 5 in probed_alias.get("number_conflicts", [])
     real_keep_service_list(1, show, probed_alias)
-    saved = web.read_json(web.SERVICE_LISTS, {})
+    saved = web._read_service_lists()
     assert 5 in saved["1"].get("number_conflicts", [])
     assert web.upgrade_number(saved, {"tvdbId": 1}, show, sonarr[4]) is None
 
@@ -4589,7 +4585,7 @@ def test_a_preview_check_uses_the_saved_proxy_credentials_and_keeps_nothing(tmp_
     assert status == 200, text
     assert [kw["options"]["proxy"] for _, kw in fake.recorded("catalogue.list_titles")] == [proxy]
     assert "pw456" not in text
-    assert searched == [] and not web.SERVICE_LISTS.exists() and web.read_config() == saved
+    assert searched == [] and not web._read_service_lists() and web.read_config() == saved
 
 
 def test_a_new_password_or_logging_out_others_forgets_every_push_device(tmp_path, monkeypatch):
@@ -15021,9 +15017,9 @@ def test_the_api_takes_the_services_own_numbering_and_decides_the_audio_upgrade(
     }
     show["episode_map"] = {"S17E46": "S04E06", "S17E47": "S04E07"}
     web.write_config({**web.read_config(), "series": {74796: show}})
-    listing = json.loads(web.SERVICE_LISTS.read_text())
-    listing["74796"]["numbering"] = web.listing_numbering(show)  # the listing is of the numbering the series has now
-    web.write_atomic(web.SERVICE_LISTS, json.dumps(listing))
+    listing = web._read_service_list_entry(74796)
+    listing["numbering"] = web.listing_numbering(show)  # the listing is of the numbering the series has now
+    web._write_service_list_entry(74796, listing)
 
     def sonarr_get(path, **p):
         if path == "series":
@@ -15047,15 +15043,14 @@ def test_the_api_takes_the_services_own_numbering_and_decides_the_audio_upgrade(
         "add_audio_soon",
         lambda ids, lang, *, batch: added.extend((i, lang) for i in ids),
     )
-    current = web.SERVICE_LISTS.read_text()
-    stale = json.loads(current)
-    stale["74796"]["matching"] -= 1
-    web.write_atomic(web.SERVICE_LISTS, json.dumps(stale))
+    current = web._read_service_list_entry(74796)
+    stale = {**current, "matching": current["matching"] - 1}
+    web._write_service_list_entry(74796, stale)
     assert web.sonarr_codes_of_service(74796, ["S04E05", "S04E06", "S04E07"]) == (
         {"S04E06": "S17E46", "S04E07": "S17E47"},
         ["S04E05"],
     )
-    web.write_atomic(web.SERVICE_LISTS, current)
+    web._write_service_list_entry(74796, current)
     found, missing = web.sonarr_codes_of_service(74796, ["S04E05", "S04E06", "S04E07", "S09E09"])
     assert found == {
         "S04E05": "S17E45",
@@ -23932,7 +23927,7 @@ def test_post_probe_preserves_cached_qualities_and_qualities_checked(tmp_path, m
     monkeypatch.setattr(web, "seasons_elsewhere", lambda *a: {})
     cached_q = {"1": {"video": "2160p HEVC DV", "audio": "EC3 5.1 Atmos"}}
     web.keep_service_list(7, show, {"available": {"101": {"service": "S01E01"}}, "titles": []}, qualities=cached_q)
-    prev_checked = json.loads(web.SERVICE_LISTS.read_text())["7"]["qualities_checked"]
+    prev_checked = web._read_service_list_entry(7)["qualities_checked"]
 
     async def go():
         async with TestClient(TestServer(web.app)) as client:
@@ -24056,10 +24051,10 @@ def test_post_probe_qualities_probes_missing_refreshes_persists_and_isolates_coo
             9, {"service": "ATVP", "title": "alt-show"}, {"available": {"101": {"service": "S01E01"}}, "titles": []}
         )
 
-    stored = json.loads(web.SERVICE_LISTS.read_text())
+    stored_entry = web._read_service_list_entry(7)
     flags = {"untrusted": True, "number_conflicts": [404], "sources": {"ATVP": {"available": found["available"]}}}
-    stored["7"].update(flags)
-    web.SERVICE_LISTS.write_text(json.dumps(stored))
+    stored_entry.update(flags)
+    web._write_service_list_entry(7, stored_entry)
 
     async def go():
         h = {"X-DownStream": "1"}
@@ -24131,7 +24126,7 @@ def test_post_probe_qualities_probes_missing_refreshes_persists_and_isolates_coo
         "2": {"video": "2160p HEVC DV", "audio": "EC3 5.1"},
     }
     assert probed_wanted[:3] == [["S02E01"], ["S01E01"], ["S02E01"]]
-    saved = json.loads(web.SERVICE_LISTS.read_text())["7"]
+    saved = web._read_service_list_entry(7)
     assert saved["qualities"] == b2["qualities"]
     assert saved["elsewhere"] == {"3": {"service": "DSNP", "url": "u", "count": 4}}
     assert err_st == 200 and "secretpass" not in err_txt
@@ -24139,8 +24134,8 @@ def test_post_probe_qualities_probes_missing_refreshes_persists_and_isolates_coo
     assert st_sonarr == 502
     assert alt_st == 200 and alt_b["qualities"] == {"1": {"video": "720p AVC SDR", "audio": "AAC 2.0"}}
     assert alt_wanted == [["S01E01"]]
-    assert "9" not in json.loads(web.SERVICE_LISTS.read_text())
-    assert json.loads((alt_coord.data_dir() / "service_lists.json").read_text())["9"]["qualities"] == alt_b["qualities"]
+    assert "9" not in web._read_service_lists()
+    assert web._read_service_list_entry(9, alt_coord)["qualities"] == alt_b["qualities"]
 
 
 def test_probe_qualities_validates_ints_merges_concurrently_and_clears_remote(tmp_path, monkeypatch):
@@ -24167,7 +24162,7 @@ def test_probe_qualities_validates_ints_merges_concurrently_and_clears_remote(tm
         },
         qualities={"1": {"video": "1080p AVC SDR", "audio": "AAC 2.0"}},
     )
-    old_checked = json.loads(web.SERVICE_LISTS.read_text())["7"]["qualities_checked"]
+    old_checked = web._read_service_list_entry(7)["qualities_checked"]
     monkeypatch.setattr(
         sync,
         "download_request",
@@ -24227,7 +24222,7 @@ def test_probe_qualities_validates_ints_merges_concurrently_and_clears_remote(tm
                 qualities_patch={"2": {"video": "480p AVC SDR", "audio": ""}},
                 qualities_started=older_t,
             )
-            after_older = json.loads(web.SERVICE_LISTS.read_text())["7"]["qualities"]
+            after_older = web._read_service_list_entry(7)["qualities"]
             return (
                 bad_float.status,
                 bad_season.status,
@@ -24306,7 +24301,7 @@ def test_season_qualities_uses_configured_worker_and_preserves_partial_results_o
         },
         qualities={"9": {"video": "720p AVC SDR", "audio": ""}},
     )
-    orig_checked = json.loads(web.SERVICE_LISTS.read_text())["11"]["qualities_checked"]
+    orig_checked = web._read_service_list_entry(11)["qualities_checked"]
 
     async def go():
         h = {"X-DownStream": "1"}
@@ -24320,7 +24315,7 @@ def test_season_qualities_uses_configured_worker_and_preserves_partial_results_o
     st = asyncio.run(go())
     assert st == 502
     assert worker_calls == [["S01E01"], ["S02E01"]]
-    saved = json.loads(web.SERVICE_LISTS.read_text())["11"]
+    saved = web._read_service_list_entry(11)
     assert saved["qualities"]["1"] == {"video": "2160p HEVC DV", "audio": "EC3 5.1 Atmos"}
     assert saved["qualities_checked"] == orig_checked
 
@@ -24334,7 +24329,7 @@ def test_season_qualities_uses_configured_worker_and_preserves_partial_results_o
         qualities_patch={"1": {"video": "480p AVC SDR", "audio": ""}},
         qualities_started=remove_t - 500,
     )
-    assert "1" not in json.loads(web.SERVICE_LISTS.read_text())["11"]["qualities"]
+    assert "1" not in web._read_service_list_entry(11)["qualities"]
 
 
 def test_still_on_serve_sqlite_fast_exit_and_latest_run_overrides_older_unconfirmed(tmp_path, monkeypatch):
@@ -24392,3 +24387,235 @@ def test_still_on_serve_sqlite_fast_exit_and_latest_run_overrides_older_unconfir
     )
     assert web.still_on_serve([10], "") is None
     assert checked == []
+
+
+def test_service_lists_sqlite_migration_lock_order_isolation_and_route_validation(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+
+    from aiohttp.test_utils import TestClient, TestServer
+    from downstream.web.sonarr import FakeSonarr
+
+    web = reloaded_web(tmp_path, monkeypatch)
+    sync = web.sonarr_sync
+    show = {"service": "IV", "title": "https://iview/show"}
+    web.write_config(
+        {
+            **web.read_config(),
+            "auth": {"password": web.hash_password("pw"), "secret": "s1"},
+            "series": {42: show},
+        }
+    )
+
+    # 1. Legacy service_lists.json migrates on first access and archives to .migrated.
+    legacy = {
+        "42": {
+            "checked": "2026-11-10T00:00:00+00:00",
+            "service": "IV",
+            "title": "https://iview/show",
+            "available": {"101": {"service": "S01E01"}},
+            "titles": [],
+            "v": web.SERVICE_LIST_FORMAT,
+            "matching": web.SERVICE_LIST_MATCHING,
+        },
+        "99": {
+            "checked": "2026-11-10T00:00:00+00:00",
+            "service": "STAN",
+            "title": "https://stan/other",
+            "available": {"202": {"service": "S01E01"}},
+            "titles": [],
+            "v": web.SERVICE_LIST_FORMAT,
+            "matching": web.SERVICE_LIST_MATCHING,
+        },
+    }
+    web.SERVICE_LISTS.write_text(json.dumps(legacy), encoding="utf-8")
+    assert web._read_service_list_entry(42)["available"] == {"101": {"service": "S01E01"}}
+    assert not web.SERVICE_LISTS.exists()
+    assert (tmp_path / "service_lists.json.migrated").is_file()
+
+    # 2. _read_config_raw() is NEVER called while state_db._write_lock is held across all 3 writers,
+    #    and migrated entries missing "checked" can be patched without KeyError.
+    db = sync.current_coordinator().state_db()
+    orig_read_cfg = web._read_config_raw
+    cfg_calls_under_lock: list[bool] = []
+
+    def spy_read_cfg():
+        cfg_calls_under_lock.append(db._write_lock.locked())
+        return orig_read_cfg()
+
+    monkeypatch.setattr(web, "_read_config_raw", spy_read_cfg)
+    checked = web.keep_service_list(42, show, {"available": {"101": {"service": "S01E01"}}, "titles": []})
+    assert checked
+    web.keep_service_list(
+        42,
+        show,
+        {"available": {}, "titles": []},
+        qualities_patch={"1": {"video": "1080p AVC SDR", "audio": "AAC 2.0"}},
+    )
+    web.keep_elsewhere(42, show, {"2": {"service": "STAN", "count": 4}}, checked, 100)
+    multi_show = {
+        "sources": [
+            {"service": "IV", "title": "https://iview/multi"},
+            {"service": "STAN", "title": "https://stan/multi"},
+        ]
+    }
+    web.keep_service_list(
+        55,
+        multi_show,
+        {
+            "available": {"301": {"service": "S01E01"}},
+            "titles": [],
+            "sources": {
+                "IV": {"service": "IV", "title": "https://iview/multi", "available": {}, "titles": [], "count": 0},
+                "STAN": {"service": "STAN", "title": "https://stan/multi", "available": {}, "titles": [], "count": 0},
+            },
+        },
+    )
+    web._update_multi_service_list_source(
+        55,
+        multi_show,
+        {"service": "IV", "title": "https://iview/multi"},
+        {"available": {"301": {"service": "S01E01"}}, "titles": [], "count": 1},
+        orig_read_cfg(),
+    )
+    assert cfg_calls_under_lock and not any(cfg_calls_under_lock)
+    # Untouched sibling row 99 survived single-row updates to 42 and 55.
+    assert web._read_service_list_entry(99)["available"] == {"202": {"service": "S01E01"}}
+
+    # Migrated entry lacking "checked" succeeds on qualities_patch without KeyError.
+    no_checked = {k: v for k, v in web._read_service_list_entry(42).items() if k != "checked"}
+    web._write_service_list_entry(42, no_checked)
+    assert (
+        web.keep_service_list(
+            42,
+            show,
+            {"available": {}, "titles": []},
+            qualities_patch={"2": {"video": "720p AVC SDR", "audio": ""}},
+        )
+        is None
+    )
+    assert web._read_service_list_entry(42)["qualities"]["2"]["video"] == "720p AVC SDR"
+
+    # Concurrent multi-threaded writes preserve distinct series rows.
+    monkeypatch.setattr(web, "_read_config_raw", orig_read_cfg)
+    errors: list[BaseException] = []
+
+    def writer(tid: int) -> None:
+        try:
+            web.keep_service_list(
+                1000 + tid,
+                {"service": "IV", "title": f"https://iview/t{tid}"},
+                {"available": {str(tid): {"service": "S01E01"}}, "titles": []},
+            )
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=writer, args=(i,)) for i in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5.0)
+    assert not errors
+    for i in range(8):
+        assert web._read_service_list_entry(1000 + i)["available"] == {str(i): {"service": "S01E01"}}
+
+    # 3. Coordinator isolation: refresh_service_lists and scan_upgrades_in read alt_coord.state_db(), not SERVICE_LISTS.
+    alt_dir = tmp_path / "alt-coord"
+    alt_coord = web.JobCoordinator(
+        data_dir=alt_dir,
+        sonarr=FakeSonarr(series=[{"id": 10, "tvdbId": 42, "title": "Show"}]),
+    )
+    try:
+        alt_coord.config_store.write(
+            {"settings": {}, "series": {42: show}},
+            writer=web.write_atomic,
+            serializer=web._dump_config_preserving_comments,
+        )
+        monkeypatch.setattr(web.time, "sleep", lambda s: None)
+        probed_alt: list[int] = []
+        monkeypatch.setattr(
+            web,
+            "probe_series",
+            lambda s, sid, title, *a, **kw: (
+                probed_alt.append(sid) or {"available": {"101": {"service": "S01E01"}}, "titles": []}
+            ),
+        )
+        monkeypatch.setattr(web, "season_qualities", lambda *a, **kw: {})
+        monkeypatch.setattr(web, "seasons_elsewhere", lambda *a, **kw: {})
+        now = datetime(2026, 11, 12, 9, tzinfo=timezone.utc)
+        with sync.on_coordinator(alt_coord):
+            assert web.refresh_service_lists(now) == 1
+            assert probed_alt == [10]
+            assert web._read_service_list_entry(42, alt_coord)["available"] == {"101": {"service": "S01E01"}}
+            assert web._read_service_list_entry(99, alt_coord) is None
+            seen_lists: list[dict] = []
+            orig_read_lists = web._read_service_lists
+            monkeypatch.setattr(
+                web,
+                "_read_service_lists",
+                lambda target=None, *a, **kw: seen_lists.append(orig_read_lists(target, *a, **kw)) or seen_lists[-1],
+            )
+            monkeypatch.setattr(web, "upgrade_candidates", lambda *a, **kw: [])
+            assert web.scan_upgrades_in(None, "") is True
+            assert seen_lists and "42" in seen_lists[-1] and "99" not in seen_lists[-1]
+            monkeypatch.setattr(web, "_read_service_lists", orig_read_lists)
+    finally:
+        alt_coord.state_db().close()
+
+    # 4. Malformed legacy service_lists.json degrades gracefully without poisoning cache_entries,
+    #    and repairing the file later migrates cleanly without UNIQUE constraint errors.
+    bad_dir = tmp_path / "bad-coord"
+    bad_dir.mkdir()
+    bad_file = bad_dir / "service_lists.json"
+    bad_file.write_text("{corrupt json", encoding="utf-8")
+    bad_coord = web.JobCoordinator(data_dir=bad_dir)
+    try:
+        bad_coord.state_db().migrate_all()
+        assert web._read_service_lists(bad_coord) == {}
+        with sync.on_coordinator(bad_coord):
+            assert web.keep_service_list(7, show, {"available": {}, "titles": []}) is None
+        assert bad_file.is_file()
+        assert not bad_coord.state_db().is_migrated(web.SERVICE_LISTS_STORE)
+        # Repair legacy JSON and verify clean migration + subsequent writes.
+        bad_file.write_text(
+            json.dumps({"7": {"checked": "2026-11-10T00:00:00+00:00", "service": "IV", "title": "https://iview/show"}}),
+            encoding="utf-8",
+        )
+        bad_coord.state_db().migrate_all()
+        assert bad_coord.state_db().is_migrated(web.SERVICE_LISTS_STORE)
+        assert not bad_file.exists()
+        assert (bad_dir / "service_lists.json.migrated").is_file()
+        assert web._read_service_list_entry(7, bad_coord)["service"] == "IV"
+    finally:
+        bad_coord.state_db().close()
+
+    # 5. GET /api/probe/{tvdb} and POST /api/probe validate positive 64-bit series IDs.
+    async def check_routes():
+        h = {"X-DownStream": "1"}
+        async with TestClient(TestServer(web.app)) as client:
+            await client.post("/api/login", json={"password": "pw"}, headers=h)
+            r_ok = await client.get("/api/probe/42", headers=h)
+            r_zero = await client.get("/api/probe/0", headers=h)
+            r_big = await client.get(f"/api/probe/{(1 << 63) + 1}", headers=h)
+            r_post_bool = await client.post("/api/probe", json={"show": show, "tvdbId": True}, headers=h)
+            r_post_bad = await client.post("/api/probe", json={"show": show, "tvdbId": "abc"}, headers=h)
+            r_post_big = await client.post("/api/probe", json={"show": show, "tvdbId": (1 << 63) + 1}, headers=h)
+            r_post_padded = await client.post(
+                "/api/probe",
+                json={"show": show, "seriesId": 10, "tvdbId": " 042 ", "title": "Show"},
+                headers=h,
+            )
+            return (
+                r_ok.status,
+                await r_ok.json(),
+                r_zero.status,
+                r_big.status,
+                r_post_bool.status,
+                r_post_bad.status,
+                r_post_big.status,
+                r_post_padded.status,
+            )
+
+    st_ok, body_ok, st_zero, st_big, st_bool, st_bad, st_pbig, st_pad = asyncio.run(check_routes())
+    assert st_ok == 200 and body_ok["available"] == {"101": {"service": "S01E01"}}
+    assert (st_zero, st_big, st_bool, st_bad, st_pbig) == (400, 400, 400, 400, 400)
+    assert st_pad == 200 and " 042 " not in web._read_service_lists()
