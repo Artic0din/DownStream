@@ -14,7 +14,7 @@ Run from the repository root with uv and the locked test dependencies.
 uv run --locked --python 3.13.18 --group test pytest -q tests/web/test_startup_recovery.py
 ```
 
-Expect 357 passes with no skips. The checker uses two real stores on one temporary file.
+Expect 357 passes with no skips. The checker uses two real SQLite-backed `JobStore` instances sharing one temporary `state.db`.
 It substitutes only the probe response. A fresh store reads the job before and after the merge.
 
 ## Read a failure
@@ -47,7 +47,7 @@ Last compared with `e04aab645896772a0b05aa869eaf162b7d20cedd`. Inspect changes i
 git diff e04aab645896772a0b05aa869eaf162b7d20cedd -- downstream/web/{jobs,sync}.py
 ```
 
-- In [jobs.py](../../../downstream/web/jobs.py), check `JobStore.reconcile_startup`, `_reconcile_child`, `JobChild` equality and the locked read and merge in `JobStore._update`.
+- In [jobs.py](../../../downstream/web/jobs.py), check `JobStore.reconcile_startup`, `_reconcile_child`, `JobChild` equality, and the `BEGIN IMMEDIATE` locked read and merge in `JobStore._update` / `JobStore._update_locked` (backed by `StateDB.write()` in [state_db.py](../../../downstream/web/state_db.py)).
   Compare the calls in `advance` with the current completion, cancellation, clearing, retry and attempt-start methods.
 - In [sync.py](../../../downstream/web/sync.py), check `probe_attempt` and `observe_attempt` for changes to reply shapes.
 

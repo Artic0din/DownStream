@@ -42,7 +42,7 @@ from downstream.web.files import FSYNC_UNSUPPORTED_ERRNOS, PRIVATE, fsync_direct
 
 log = logging.getLogger("downstream.web.state_db")
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 DEFAULT_BUSY_TIMEOUT_MS = 10_000
 WAL_AUTOCHECKPOINT_PAGES = 1000
 AVAILABILITY_STORE = "availability_cache"
@@ -53,6 +53,7 @@ TMDB_PROVIDERS_STORE = "tmdb_providers"
 TMDB_SUGGEST_STORE = "tmdb_suggest"
 MOVIES_STORE = "movies"
 INBOX_STORE = "inbox"
+JOBS_STORE = "jobs"
 _CACHE_KEY_CHUNK = 500
 _MAX_SQLITE_INT = (1 << 63) - 1
 _MIN_SQLITE_INT = -(1 << 63)
@@ -535,7 +536,8 @@ class StateDB:
     def register_corruption_handler(self, fn: Callable[[Path], None]) -> None:
         """Register a callback run immediately after corruption quarantine recreates the DB."""
         with self._write_lock:
-            self._corruption_handlers.append(fn)
+            if fn not in self._corruption_handlers:
+                self._corruption_handlers.append(fn)
 
     def acquire_lifecycle(self) -> None:
         """Increment reference count for an aiohttp app lifecycle sharing this ``StateDB``."""
@@ -728,6 +730,35 @@ class StateDB:
                     "CREATE INDEX IF NOT EXISTS idx_inbox_audio_pending ON inbox_items(action_kind, action_done) "
                     "WHERE action_kind = 'confirm-audio' AND action_done = 0"
                 )
+            if current_ver < 6:
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS jobs_meta (
+                        id INTEGER PRIMARY KEY CHECK (id = 1),
+                        schema_version INTEGER NOT NULL,
+                        paused_all INTEGER NOT NULL DEFAULT 0,
+                        paused_job_ids_json TEXT NOT NULL DEFAULT '[]',
+                        staged_job_ids_json TEXT NOT NULL DEFAULT '[]',
+                        staged_baselines_json TEXT NOT NULL DEFAULT '{}',
+                        legacy_migrated INTEGER NOT NULL DEFAULT 0,
+                        revision INTEGER NOT NULL DEFAULT 0
+                    )
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS jobs (
+                        id TEXT PRIMARY KEY NOT NULL,
+                        seq INTEGER NOT NULL,
+                        state TEXT NOT NULL,
+                        created_at TEXT NOT NULL,
+                        updated_at TEXT NOT NULL,
+                        payload_json TEXT NOT NULL
+                    )
+                    """
+                )
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_seq ON jobs(seq ASC)")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_state ON jobs(state, seq ASC)")
             if current_ver < SCHEMA_VERSION:
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.execute("COMMIT")

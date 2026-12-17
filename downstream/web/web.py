@@ -13817,15 +13817,17 @@ def admit_v1_grouped_downloads(
             results.append(jobs.Added(identifier))
         return document._replace(jobs=tuple(records))
 
+    cap_limit = _capacity_limit_for(active)
+
     def reserve() -> None:
         if refusal is not None:
             raise refusal
         slots = {result.job_id for result in results if isinstance(result, jobs.Added)}
         if audio_batch is not None:
             slots.add(audio_batch)
-        outcome = active.reserve_slots(
+        outcome = active._reserve_slots_locked(
             slots,
-            limit=_capacity_limit_for(active),
+            limit=cap_limit,
             deadline=deadline,
             cancel_event=cancelled,
         )
@@ -13845,7 +13847,7 @@ def admit_v1_grouped_downloads(
                 check_new_job()
             except web.HTTPException as error:
                 refusal = error
-        with active.jobs_lock:
+        with active.jobs_lock, active.capacity_lock:
             if store is not None and len(results) != len(requests):
                 store._update(merge, before_write=reserve)
             if audio_batch is not None and audio_batch not in pending:
@@ -14647,21 +14649,22 @@ def stage_activity_retry(
     coordinator: JobCoordinator | None = None,
 ) -> tuple[bool, jobs.DownstreamJob, jobs.DownstreamJob] | jobs.AlreadyQueued:
     active = sonarr_sync.current_coordinator(coordinator)
+    cap_limit = _capacity_limit_for(active)
     reserved = False
 
     def reserve() -> None:
         nonlocal reserved
         if batch not in active.running_jobs:
-            if not active.reserve_start(batch, _capacity_limit_for(active)):
+            if not active._reserve_start_locked(batch, cap_limit):
                 raise admission_refusal(jobs.ADMISSION_CAPACITY_REFUSAL)
             reserved = True
 
-    with active.jobs_lock:
+    with active.jobs_lock, active.capacity_lock:
         try:
             staged = store.stage_activity_retry(batch, normalized, reserve=reserve)
         except Exception as error:
             if reserved:
-                active.release_reserved_start(batch)
+                active._release_reserved_start_locked(batch)
             if not isinstance(error, jobs.JobStoreError) or not isinstance(error.__cause__, ValueError):
                 raise
             raise admission_refusal(

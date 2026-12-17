@@ -10253,7 +10253,8 @@ def test_migrated_numbering_survives_second_restart(tmp_path, monkeypatch, numbe
     sync.QUEUE_FILE.write_text(legacy)
     records = sync.job_store().migrate_legacy_queue(sync.QUEUE_FILE)
     assert records[0].request.runtime_options().get("numbering") == numbering
-    assert sync.save_queue() == sync.JOBS_FILE.read_text()
+    saved_token = sync.save_queue()
+    assert saved_token and saved_token == sync.job_store().revision_token()
     assert sync.QUEUE_FILE.read_text() == legacy
     assert sync.job_store().migrate_legacy_queue(sync.QUEUE_FILE) == records
 
@@ -10292,7 +10293,8 @@ def test_a_worker_starting_during_save_cannot_drop_its_job(tmp_path, monkeypatch
     sync.QUEUE_FILE.write_text(json.dumps({batch: [{"episodes": [7], "kind": "manual"}]}))
     (record,) = sync.job_store().migrate_legacy_queue(sync.QUEUE_FILE)
     sync.batch_jobs[batch] = [{"episodes": [{"id": 7}], "stubs": {}}]
-    assert sync.save_queue() == sync.JOBS_FILE.read_text()
+    saved_token = sync.save_queue()
+    assert saved_token and saved_token == sync.job_store().revision_token()
     assert sync.job_store().load() == (record,)
 
 

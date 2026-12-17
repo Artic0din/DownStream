@@ -3345,14 +3345,14 @@ def test_coordinator_reuses_persistent_job_store_and_hits_snapshot_cache(
     assert store1.admit(req, job_id="batch-cache").outcome == "added"
 
     parses = 0
-    orig_parse = jobs._parse_store_document
+    orig_decode = jobs._decode_meta_and_rows
 
-    def counting_parse(raw: bytes):
+    def counting_decode(*args, **kwargs):
         nonlocal parses
         parses += 1
-        return orig_parse(raw)
+        return orig_decode(*args, **kwargs)
 
-    monkeypatch.setattr(jobs, "_parse_store_document", counting_parse)
+    monkeypatch.setattr(jobs, "_decode_meta_and_rows", counting_decode)
     for _ in range(10):
         child = coord.durable_child("batch-cache", 7)
         assert child is not None and child.request.sonarr_episode_id == 7
@@ -3366,8 +3366,7 @@ def test_coordinator_reuses_persistent_job_store_and_hits_snapshot_cache(
 
 
 def test_idle_save_queue_avoids_lock_reparse_and_double_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import os
-    import time
+    from downstream.web import state_db
 
     coord = JobCoordinator(data_dir=tmp_path)
     store = coord.job_store()
@@ -3375,59 +3374,33 @@ def test_idle_save_queue_avoids_lock_reparse_and_double_read(tmp_path: Path, mon
     req = jobs.NormalizedJobRequest(None, None, (item,), {"kind": "manual"})
     store.admit(req, job_id="batch-idle")
     coord.ensure_migrated(store)
-    expected_text = coord.jobs_file().read_text(encoding="utf-8")
+    expected_token = store.revision_token()
+    assert expected_token
 
-    # Age jobs.json past the 2s coarse-mtime grace window and refresh the snapshot stat key once.
-    old = time.time() - 10
-    os.utime(coord.jobs_file(), (old, old))
-    coord.ensure_migrated(store)
-
-    locks = 0
+    writes = 0
     parses = 0
-    read_bytes_calls = 0
-    orig_lock = jobs._acquire_lock
-    orig_parse = jobs._parse_store_document
-    orig_read_bytes = jobs._read_bytes
+    orig_write = state_db.StateDB.write
+    orig_decode = jobs._decode_meta_and_rows
 
-    def counting_lock(target: Path):
-        nonlocal locks
-        locks += 1
-        return orig_lock(target)
+    def counting_write(self, *args, **kwargs):
+        nonlocal writes
+        writes += 1
+        return orig_write(self, *args, **kwargs)
 
-    def counting_parse(raw: bytes):
+    def counting_decode(*args, **kwargs):
         nonlocal parses
         parses += 1
-        return orig_parse(raw)
+        return orig_decode(*args, **kwargs)
 
-    def counting_read_bytes(path: Path):
-        nonlocal read_bytes_calls
-        if path == coord.jobs_file().resolve():
-            read_bytes_calls += 1
-        return orig_read_bytes(path)
-
-    monkeypatch.setattr(jobs, "_acquire_lock", counting_lock)
-    monkeypatch.setattr(jobs, "_parse_store_document", counting_parse)
-    monkeypatch.setattr(jobs, "_read_bytes", counting_read_bytes)
-
-    read_text_calls = 0
-    orig_read_text = Path.read_text
-
-    def counting_read_text(self: Path, *args, **kwargs):
-        nonlocal read_text_calls
-        if self == coord.jobs_file():
-            read_text_calls += 1
-        return orig_read_text(self, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "read_text", counting_read_text)
+    monkeypatch.setattr(state_db.StateDB, "write", counting_write)
+    monkeypatch.setattr(jobs, "_decode_meta_and_rows", counting_decode)
 
     first = coord.save_queue()
     second = coord.save_queue(first)
-    assert first == expected_text
-    assert second == expected_text
-    assert locks == 0
+    assert first == expected_token
+    assert second == expected_token
+    assert writes == 0
     assert parses == 0
-    assert read_bytes_calls == 0
-    assert read_text_calls == 0
 
     # When an in-memory pause needs persisting, store.set_job_paused runs under jobs_lock so a concurrent resume cannot be clobbered.
     lock_held_during_pause: list[bool] = []
@@ -3439,8 +3412,9 @@ def test_idle_save_queue_avoids_lock_reparse_and_double_read(tmp_path: Path, mon
 
     monkeypatch.setattr(store, "set_job_paused", spy_set_paused)
     coord.paused_jobs.add("batch-idle")
-    coord.save_queue()
+    updated_token = coord.save_queue()
     assert lock_held_during_pause == [True]
+    assert updated_token != expected_token
     assert store.get_job("batch-idle").state == "paused"
 
 
@@ -3460,19 +3434,19 @@ def test_iter_job_episodes_checks_durable_child_outside_jobs_lock(
     lock_states: list[bool] = []
     parses = 0
     orig_durable_child = coord.durable_child
-    orig_parse = jobs._parse_store_document
+    orig_decode = jobs._decode_meta_and_rows
 
     def spy_durable_child(batch, episode_id, sonarr=None):
         lock_states.append(coord.jobs_lock.locked())
         return orig_durable_child(batch, episode_id, sonarr)
 
-    def counting_parse(raw: bytes):
+    def counting_decode(*args, **kwargs):
         nonlocal parses
         parses += 1
-        return orig_parse(raw)
+        return orig_decode(*args, **kwargs)
 
     monkeypatch.setattr(coord, "durable_child", spy_durable_child)
-    monkeypatch.setattr(jobs, "_parse_store_document", counting_parse)
+    monkeypatch.setattr(jobs, "_decode_meta_and_rows", counting_decode)
 
     sleeps = 0
 

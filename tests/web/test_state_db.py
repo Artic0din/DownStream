@@ -1506,3 +1506,64 @@ def test_clean_approval_history_scrubs_already_migrated_sqlite_inbox(tmp_path: P
     assert [i["title"] for i in items] == ["Download complete", "Pairing failed for [approval removed]"]
     assert code not in items[1]["message"] and url not in items[1]["message"]
     assert sync.clean_approval_history() == {"cards": 0, "logs": 0, "inbox": 0, "sent": 0}
+
+
+def test_schema_v5_upgrades_to_v6_with_empty_jobs_meta_and_indexes(tmp_path: Path) -> None:
+    db_path = tmp_path / "state.db"
+    conn = sqlite3.connect(db_path)
+    conn.executescript(
+        """
+        CREATE TABLE schema_migrations (
+            store TEXT PRIMARY KEY NOT NULL,
+            source_path TEXT NOT NULL,
+            migrated_at TEXT NOT NULL,
+            row_count INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE store_revisions (
+            store TEXT PRIMARY KEY NOT NULL,
+            rev INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE movies_state (
+            tmdb_id TEXT PRIMARY KEY NOT NULL,
+            payload_json TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE inbox_meta (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            read_at TEXT
+        );
+        CREATE TABLE inbox_items (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            id TEXT NOT NULL UNIQUE,
+            at TEXT NOT NULL,
+            level TEXT NOT NULL,
+            dedupe_key TEXT,
+            action_kind TEXT,
+            action_done INTEGER NOT NULL DEFAULT 0,
+            payload_json TEXT NOT NULL
+        );
+        PRAGMA user_version = 5;
+        """
+    )
+    conn.close()
+
+    db = StateDB(db_path)
+    try:
+        db.ensure_ready()
+        with db.read() as read_conn:
+            assert read_conn.execute("PRAGMA user_version").fetchone()[0] == state_db.SCHEMA_VERSION
+            tables = {row[0] for row in read_conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            indexes = {row[0] for row in read_conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+            assert {"jobs_meta", "jobs"} <= tables
+            assert {"idx_jobs_seq", "idx_jobs_state"} <= indexes
+            assert read_conn.execute("SELECT COUNT(*) FROM jobs_meta").fetchone()[0] == 0
+            assert read_conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 0
+
+        # jobs_meta CHECK constraint enforces singleton id = 1.
+        with pytest.raises(StateDBError):
+            with db.write() as wconn:
+                wconn.execute(
+                    "INSERT INTO jobs_meta(id, schema_version) VALUES (2, 1)",
+                )
+    finally:
+        db.close()

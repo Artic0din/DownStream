@@ -16206,13 +16206,22 @@ def test_a_queued_jobs_own_season_map_is_read_back_as_the_sync_reads_it(tmp_path
             "numbering": {"episode_offset": "x"},
         }
     }
-    sync.JOBS_FILE.unlink()
+    sync.current_coordinator().close_state_db()
+    for path in (
+        sync.JOBS_FILE,
+        sync.DATA / ".jobs-migrated",
+        sync.DATA / "state.db",
+        sync.DATA / "state.db-wal",
+        sync.DATA / "state.db-shm",
+    ):
+        path.unlink(missing_ok=True)
+    sync.job_store()._snapshot = None
     sync.QUEUE_FILE.write_text(json.dumps(damaged))
     assert web.resume_queue() == 0
     assert got == {}
     with pytest.raises(sync.jobs.LegacyQueueConversionError):
         sync.save_queue()
-    assert not sync.JOBS_FILE.exists()
+    assert not sync.job_store().exists()
     assert json.loads(sync.QUEUE_FILE.read_text()) == damaged
 
 
@@ -18018,26 +18027,26 @@ def test_review_timeout_cannot_leave_a_late_job(tmp_path, monkeypatch):
         threading.Event(),
         threading.Event(),
     )
-    read = jobs._read_bytes
+    read = jobs.JobStore._read_document_in
     reconcile = jobs.JobStore.reconcile_admission
     reads = 0
     monkeypatch.setattr(web, "ADMISSION_TIMEOUT", 0.05)
     monkeypatch.setattr(web, "run_sync", lambda *args, **kw: pytest.fail("Worker started"))
 
-    def blocked_before_write(path):
+    def blocked_before_write(store, conn, db, **kwargs):
         nonlocal reads
-        raw = read(path)
+        result = read(store, conn, db, **kwargs)
         reads += 1
         if reads == 2:
             entered.set()
             assert release.wait(2)
-        return raw
+        return result
 
     def reconcile_after_timeout(store, normalized, **kwargs):
         reconciling.set()
         return reconcile(store, normalized, **kwargs)
 
-    monkeypatch.setattr(jobs, "_read_bytes", blocked_before_write)
+    monkeypatch.setattr(jobs.JobStore, "_read_document_in", blocked_before_write)
     monkeypatch.setattr(jobs.JobStore, "reconcile_admission", reconcile_after_timeout)
 
     async def request():

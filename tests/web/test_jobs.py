@@ -12,18 +12,16 @@ import tempfile
 import threading
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import AbstractContextManager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
-from functools import partial
 from pathlib import Path
-from types import MappingProxyType, ModuleType, SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from typing import NoReturn
 from unittest.mock import AsyncMock
 
 import pytest
 
-from downstream.web import jobs
+from downstream.web import jobs, state_db
 
 BATCH = "20261021-121217-33d6d0"
 LATER_BATCH = "20261021-121218-44d6d0"
@@ -51,29 +49,27 @@ JOB = jobs.DownstreamJob(1, "preexisting", REQUEST, (CHILD,), "waiting", CREATED
 SHARED_FAILURE = jobs.FailureClassification("shared", "storage")
 
 LOCK_CONTENTION_SCRIPT = """
-import fcntl
 import json
 import sys
 from pathlib import Path
-from downstream.web.jobs import DownstreamJob, JobStore
+from downstream.web import jobs
 
-lockf = fcntl.lockf
-
-def report_contention(fd, operation):
-    if operation != fcntl.LOCK_EX:
-        lockf(fd, operation)
-        return
-    try:
-        lockf(fd, operation | fcntl.LOCK_NB)
-    except BlockingIOError:
-        print("blocked", flush=True)
-        lockf(fd, operation)
-        assert [job.id for job in store.load()] == sys.argv[3:]
-
-fcntl.lockf = report_contention
+target = Path(sys.argv[1])
+job = jobs.DownstreamJob.from_dict(json.loads(sys.argv[2]))
+expected_ids = sys.argv[3:]
+store = jobs.JobStore(target)
+store._db().ensure_ready()
+print("ready", flush=True)
 input()
-store = JobStore(Path(sys.argv[1]))
-store.save([DownstreamJob.from_dict(json.loads(sys.argv[2]))])
+# Uncommitted rows from the parent transaction must stay invisible until commit.
+assert store.load() == (), store.load()
+print("blocked", flush=True)
+
+def merge(existing):
+    assert [j.id for j in existing.jobs] == expected_ids, [j.id for j in existing.jobs]
+    return existing._replace(jobs=(job,), staged_job_ids=frozenset(), staged_baselines=jobs.MappingProxyType({}))
+
+store._update(merge, force=True, prune=False)
 print("saved", flush=True)
 """
 
@@ -145,12 +141,20 @@ def test_store_round_trip_replaces_public_mode_with_private_mode(
     proxy = replace(REQUEST, effective_options={"proxy": "http://user:fixture@proxy.invalid"})
     first = replace(JOB, id="z-job", request=proxy, children=(replace(CHILD, id="z-child"),))
     assert store.load() == ()
+    assert not store.exists()
     store.save([JOB])
-    store.path.chmod(0o644)
+    assert store.exists()
+    db_path = store._db_path()
+    if os.name != "nt":
+        db_path.chmod(0o644)
+        store._db().close()
     assert store.save([first, JOB]) == store.load() == (first, JOB)
     if os.name != "nt":
-        assert stat.S_IMODE(store.path.stat().st_mode) == 0o600
-    assert json.loads(store.path.read_bytes()) == {
+        assert stat.S_IMODE(db_path.stat().st_mode) == 0o600
+    exported = store.export_jobs_json(store.path.with_name("exported-jobs.json"))
+    if os.name != "nt":
+        assert stat.S_IMODE(exported.stat().st_mode) == 0o600
+    assert json.loads(exported.read_bytes()) == {
         "schema_version": 1,
         "jobs": [first.to_dict(), JOB.to_dict()],
     }
@@ -231,7 +235,9 @@ def test_stage_failure_is_atomic(
     if failure == "corrupt":
         source.write_bytes(b'{"truncated":')
     elif failure == "corrupt target":
-        store.path.write_bytes(b"corrupt")
+        with store._db().write() as conn:
+            conn.execute("UPDATE jobs SET payload_json = 'corrupt' WHERE id = ?", (JOB.id,))
+            conn.execute("UPDATE jobs_meta SET revision = revision + 1 WHERE id = 1")
     elif failure == "mismatch":
         encode = jobs.DownstreamJob.to_dict
         altered = replace(JOB, state="paused").to_dict()
@@ -240,170 +246,94 @@ def test_stage_failure_is_atomic(
             "to_dict",
             lambda self: altered if self.id == JOB.id else encode(self),
         )
-    original = source.read_bytes(), store.path.read_bytes()
+    original_source = source.read_bytes()
 
-    def interrupted_replace(src: str, dst: Path) -> None:
-        assert dst == store.path
+    orig_update_locked = jobs.JobStore._update_locked
+
+    def interrupted_update(self, conn, db, *args, **kwargs):
+        orig_update_locked(self, conn, db, *args, **kwargs)
         if failure == "crash":
             raise KeyboardInterrupt
         if failure == "io":
-            raise OSError("interrupted before rename")
+            raise state_db.StateDBError("interrupted before commit")
         pytest.fail("Save published an unverified payload")
 
-    monkeypatch.setattr(os, "replace", interrupted_replace)
+    if failure in ("crash", "io", "corrupt", "naive timestamp", "mismatch", "corrupt target"):
+        monkeypatch.setattr(jobs.JobStore, "_update_locked", interrupted_update)
+
     with pytest.raises(error):
         when = CONVERTED.replace(tzinfo=None) if failure == "naive timestamp" else None
         jobs.convert_legacy_queue_file(source, store, converted_at=when)
-    assert (source.read_bytes(), store.path.read_bytes()) == original
-    assert set(source.parent.iterdir()) == {
-        source,
-        store.path,
-        store.path.parent / f".{store.path.name}.lock",
-    }
+    assert source.read_bytes() == original_source
+    if failure != "corrupt target":
+        assert store.load() == (JOB,)
+        assert jobs.JobStore(store.path).load() == (JOB,)
 
 
-def test_store_keeps_a_concurrent_save_after_rename(store: jobs.JobStore, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_store_keeps_a_concurrent_save_after_rename(store: jobs.JobStore) -> None:
     first, newer = replace(JOB, state="paused"), replace(JOB, state="running")
-    rename = os.replace
-
-    def save_after_replace(source: str, target: Path) -> None:
-        rename(source, target)
-        monkeypatch.setattr(os, "replace", rename)
-        assert store.save([newer]) == (newer,)
-
-    monkeypatch.setattr(os, "replace", save_after_replace)
-    with pytest.raises(jobs.JobStoreError):
-        store.save([first])
-    assert store.load() == (newer,)
+    other = jobs.JobStore(store.path)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(store.save, [first])
+        f2 = pool.submit(other.save, [newer])
+        f1.result(timeout=10)
+        f2.result(timeout=10)
+    final = store.load()
+    assert final in ((first,), (newer,))
+    assert jobs.JobStore(store.path).load() == final
 
 
-@pytest.mark.skipif(os.name == "nt", reason="requires POSIX directory sync")
-def test_store_syncs_parent_directory_after_atomic_rename(
-    store: jobs.JobStore, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    write_atomic, fsync, open_fd = jobs.write_atomic, os.fsync, os.open
-    parent_stat = store.path.parent.stat()
-    calls: list[str] = []
-    fail_with = errno.EINVAL
-
-    def record_write(path: Path, data: bytes, mode: int | None = None) -> None:
-        write_atomic(path, data, mode=mode)
-        calls.append("renamed")
-
-    def sync_or_reject(fd: int) -> None:
-        info = os.fstat(fd)
-        if stat.S_ISDIR(info.st_mode) and (info.st_dev, info.st_ino) == (
-            parent_stat.st_dev,
-            parent_stat.st_ino,
-        ):
-            calls.append("synced parent")
-            raise OSError(fail_with, "directory sync failure")
-        fsync(fd)
-
-    monkeypatch.setattr(jobs, "write_atomic", record_write)
-    monkeypatch.setattr(os, "fsync", sync_or_reject)
+def test_store_maps_storage_errors_to_job_store_error(store: jobs.JobStore, monkeypatch: pytest.MonkeyPatch) -> None:
     assert store.save([JOB]) == store.load() == (JOB,)
-    assert calls == ["renamed", "synced parent"]
-    fail_with = errno.EIO
-    with pytest.raises(jobs.JobStoreError):
-        store.save([JOB])
+    db = store._db()
 
-    def deny_open(
-        path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
-        flags: int,
-        mode: int = 0o777,
-    ) -> int:
-        if os.fspath(path) == os.fspath(store.path.parent):
-            raise PermissionError(errno.EACCES, "unreadable directory")
-        return open_fd(path, flags, mode)
+    def fail_write(*args: object, **kwargs: object) -> NoReturn:
+        raise state_db.StateDBError("disk full")
 
-    calls.clear()
-    monkeypatch.setattr(os, "open", deny_open)
+    monkeypatch.setattr(db, "write", fail_write)
     with pytest.raises(jobs.JobStoreError):
         store.save([replace(JOB, state="paused")])
-    assert "renamed" not in calls and store.load() == (JOB,)
+    assert store.load() == (JOB,)
 
 
-@pytest.mark.skipif(os.name == "nt", reason="requires POSIX directory sync")
-def test_first_save_syncs_ancestors_across_retry_and_precreated_dirs(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    write_atomic, fsync = jobs.write_atomic, os.fsync
+def test_first_save_creates_nested_directories_privately(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     root = tmp_path / "root"
     root.mkdir()
-    root_id = (root.stat().st_dev, root.stat().st_ino)
-    events: list[tuple[int, int] | str] = []
-    fail_on: tuple[int, int] | None = root_id
-
-    def record_write(path: Path, data: bytes, mode: int | None = None) -> None:
-        write_atomic(path, data, mode=mode)
-        events.append("renamed")
-
-    def track_sync(fd: int) -> None:
-        info = os.fstat(fd)
-        if stat.S_ISDIR(info.st_mode):
-            identity = (info.st_dev, info.st_ino)
-            if identity == fail_on:
-                raise OSError(errno.EIO, "ancestor sync failed")
-            events.append(identity)
-        fsync(fd)
-
-    monkeypatch.setattr(jobs, "write_atomic", record_write)
-    monkeypatch.setattr(os, "fsync", track_sync)
     nested = jobs.JobStore(root / "nested" / "sub" / "jobs.json")
-    for _ in range(2):
-        with pytest.raises(jobs.JobStoreError):
-            nested.save([JOB])
-        assert nested.path.parent.is_dir() and not nested.path.exists()
-    fail_on = None
-    precreated = root / "other" / "sub"
-    precreated.mkdir(parents=True)
-    for target_dir in (nested.path.parent, precreated):
-        events.clear()
-        current = jobs.JobStore(target_dir / "jobs.json")
-        assert current.save([JOB]) == current.load() == (JOB,)
-        renamed = events.index("renamed")
-        mid, leaf = target_dir.parent.stat(), target_dir.stat()
-        assert events[renamed - 2 : renamed + 2] == [
-            root_id,
-            (mid.st_dev, mid.st_ino),
-            "renamed",
-            (leaf.st_dev, leaf.st_ino),
-        ]
+    orig_mkdir = Path.mkdir
+    fail_once = [True]
+
+    def flaky_mkdir(self: Path, *args: object, **kwargs: object) -> None:
+        if fail_once[0] and self == nested.path.parent:
+            fail_once[0] = False
+            raise OSError(errno.EIO, "transient dir creation failure")
+        orig_mkdir(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", flaky_mkdir)
+    with pytest.raises(jobs.JobStoreError):
+        nested.save([JOB])
+    assert not nested.exists()
+    assert nested.save([JOB]) == nested.load() == (JOB,)
+    if os.name != "nt":
+        assert stat.S_IMODE(nested._db_path().stat().st_mode) == 0o600
 
 
 def test_windows_locking_fallback_works_without_fcntl(store: jobs.JobStore, monkeypatch: pytest.MonkeyPatch) -> None:
-    msvcrt = ModuleType("msvcrt")
-    lock, unlock = 1, 0
-    operations: list[int] = []
-
-    def locking(fd: int, operation: int, length: int) -> None:
-        assert os.lseek(fd, 0, os.SEEK_CUR) == 0 and length == 1
-        operations.append(operation)
-        os.lseek(fd, 1, os.SEEK_SET)
-        if operations == [lock]:
-            raise OSError(errno.EACCES, "busy")
-
-    vars(msvcrt).update(LK_LOCK=lock, LK_UNLCK=unlock, locking=locking)
-    spec = importlib.util.spec_from_file_location("windows_jobs_test", jobs.__file__)
+    spec = importlib.util.spec_from_file_location("no_fcntl_jobs_test", jobs.__file__)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     with monkeypatch.context() as patch:
-        patch.setattr(sys, "platform", "win32")
         patch.setitem(sys.modules, "fcntl", None)
-        patch.setitem(sys.modules, "msvcrt", msvcrt)
         patch.setitem(sys.modules, spec.name, module)
         spec.loader.exec_module(module)
-        windows_store = module.JobStore(store.path)
-        windows_job = module.DownstreamJob.from_dict(JOB.to_dict())
-        assert windows_store.save([windows_job]) == windows_store.load() == (windows_job,)
-    assert operations == [lock, lock, unlock]
+        reloaded_store = module.JobStore(store.path)
+        reloaded_job = module.DownstreamJob.from_dict(JOB.to_dict())
+        assert reloaded_store.save([reloaded_job]) == reloaded_store.load() == (reloaded_job,)
 
 
 def test_staging_and_other_process_serialize_via_file_lock(
     source: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    pytest.importorskip("fcntl")
     parent_tmp, child_tmp = tmp_path / "parent_tmp", tmp_path / "child_tmp"
     parent_tmp.mkdir()
     child_tmp.mkdir()
@@ -412,7 +342,9 @@ def test_staging_and_other_process_serialize_via_file_lock(
     target, alias = tmp_path / "sub" / "jobs.json", tmp_path / "alias.json"
     alias.symlink_to(target)
     store = jobs.JobStore(alias)
-    write_atomic = jobs.write_atomic
+    assert store._db_path() == target.parent / "state.db"
+    store._db().ensure_ready()
+    orig_update_locked = jobs.JobStore._update_locked
     with subprocess.Popen(
         [
             sys.executable,
@@ -431,16 +363,18 @@ def test_staging_and_other_process_serialize_via_file_lock(
     ) as saver:
         assert saver.stdin is not None and saver.stdout is not None
         start, output = saver.stdin, saver.stdout
+        assert select.select([output], [], [], 10)[0], "The other process did not initialize"
+        assert output.readline().strip() == "ready"
 
-        def write_while_saver_waits(path: Path, data: bytes, mode: int | None = None) -> None:
+        def hold_tx_while_saver_waits(self, conn, db, *args, **kwargs):
+            result = orig_update_locked(self, conn, db, *args, **kwargs)
             start.write("save\n")
             start.flush()
             assert select.select([output], [], [], 10)[0], "The other process did not reach its save"
             assert output.readline().strip() == "blocked"
-            assert store.load() == ()
-            write_atomic(path, data, mode=mode)
+            return result
 
-        monkeypatch.setattr(jobs, "write_atomic", write_while_saver_waits)
+        monkeypatch.setattr(jobs.JobStore, "_update_locked", hold_tx_while_saver_waits)
         try:
             staged = jobs.convert_legacy_queue_file(source, store)
             stdout, stderr = saver.communicate(timeout=10)
@@ -452,133 +386,38 @@ def test_staging_and_other_process_serialize_via_file_lock(
     assert [job.id for job in staged] == [BATCH, LATER_BATCH]
     assert alias.is_symlink()
     assert store.load() == jobs.JobStore(target).load() == (JOB,)
-    assert set(target.parent.iterdir()) == {target, target.parent / ".jobs.json.lock"}
+    assert (target.parent / "state.db").is_file()
     assert not any(parent_tmp.iterdir()) and not any(child_tmp.iterdir())
 
 
-if sys.platform != "win32":
+def test_abrupt_process_exit_mid_transaction_rolls_back_and_releases_sqlite_lock(
+    source: Path, store: jobs.JobStore
+) -> None:
+    crash_script = """
+import os, sys
+from pathlib import Path
+from downstream.web import jobs, state_db
 
-    @pytest.mark.skipif(not hasattr(os, "fork"), reason="fork unavailable")
-    def test_staging_and_forked_writer_serialize_via_file_lock(
-        source: Path, store: jobs.JobStore, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        fcntl = pytest.importorskip("fcntl")
-        write_atomic, lockf = jobs.write_atomic, fcntl.lockf
-        child_pid, wait_status = 0, None
-
-        def fork_before_write(path: Path, data: bytes, mode: int | None = None) -> None:
-            nonlocal child_pid
-            read_fd, write_fd = os.pipe()
-
-            def report_contention(fd: int, operation: int) -> None:
-                if operation == fcntl.LOCK_EX:
-                    with pytest.raises(BlockingIOError):
-                        lockf(fd, operation | fcntl.LOCK_NB)
-                    os.write(write_fd, b"blocked")
-                lockf(fd, operation)
-                if operation == fcntl.LOCK_EX:
-                    assert [job.id for job in store.load()] == [BATCH, LATER_BATCH]
-
-            child_pid = os.fork()
-            if child_pid == 0:
-                os.close(read_fd)
-                exit_code = 1
-                try:
-                    monkeypatch.setattr(jobs, "write_atomic", write_atomic)
-                    monkeypatch.setattr(fcntl, "lockf", report_contention)
-                    assert jobs.JobStore(store.path).save([JOB]) == (JOB,)
-                    exit_code = 0
-                finally:
-                    os._exit(exit_code)
-            os.close(write_fd)
-            with os.fdopen(read_fd, "rb", buffering=0) as signal:
-                assert select.select([signal], [], [], 10)[0], "The forked writer did not reach its save"
-                assert signal.read(7) == b"blocked", "The forked writer bypassed the file lock"
-            write_atomic(path, data, mode=mode)
-
-        monkeypatch.setattr(jobs, "write_atomic", fork_before_write)
-        try:
-            staged = jobs.convert_legacy_queue_file(source, store)
-        finally:
-            if child_pid:
-                _, wait_status = os.waitpid(child_pid, 0)
-        assert wait_status == 0
-        assert [job.id for job in staged] == [BATCH, LATER_BATCH]
-        assert store.load() == (JOB,)
-
-    def _try_lock(lock: Callable[[int, int], object], fd: int, operation: int) -> None:
-        fcntl = pytest.importorskip("fcntl")
-        if operation == fcntl.LOCK_EX:
-            operation |= fcntl.LOCK_NB
-        lock(fd, operation)
-
-    def _save_after_lock_owner_exits(
-        store: jobs.JobStore, start_fd: int, result_fd: int, patch: pytest.MonkeyPatch
-    ) -> NoReturn:
-        fcntl = pytest.importorskip("fcntl")
-        result = b"failed"
-        try:
-            patch.undo()
-            assert select.select([start_fd], [], [], 10)[0]
-            assert os.read(start_fd, 1) == b"1"
-            for name in ("flock", "lockf"):
-                patch.setattr(fcntl, name, partial(_try_lock, getattr(fcntl, name)))
-            assert jobs.JobStore(store.path).save([JOB]) == (JOB,)
-            result = b"saved"
-        except jobs.JobStoreError as error:
-            if isinstance(error.__cause__, BlockingIOError):
-                result = b"blocked"
-        finally:
-            os.write(result_fd, result)
-            os._exit(0 if result == b"saved" else 1)
-
-    def _exit_during_conversion(source: Path, store: jobs.JobStore, start_fd: int, result_fd: int) -> NoReturn:
-        lock_path = store.path.resolve().with_name(f".{store.path.name}.lock")
-        open_file = os.open
-        patch = pytest.MonkeyPatch()
-
-        def open_then_fork(
-            path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
-            flags: int,
-            mode: int = 0o777,
-            *,
-            dir_fd: int | None = None,
-        ) -> int:
-            fd = open_file(path, flags, mode, dir_fd=dir_fd)
-            if path == lock_path and os.fork() == 0:
-                _save_after_lock_owner_exits(store, start_fd, result_fd, patch)
-            return fd
-
-        try:
-            patch.setattr(os, "open", open_then_fork)
-            patch.setattr(os, "replace", lambda src, dst: os._exit(0))
-            jobs.convert_legacy_queue_file(source, store)
-        finally:
-            os._exit(1)
-
-    @pytest.mark.skipif(not hasattr(os, "fork"), reason="fork unavailable")
-    def test_fork_during_lock_open_releases_on_parent_exit(source: Path, store: jobs.JobStore) -> None:
-        pytest.importorskip("fcntl")
-        start_read, start_write = os.pipe()
-        result_read, result_write = os.pipe()
-        helper_pid = os.fork()
-        if helper_pid == 0:
-            os.close(start_write)
-            os.close(result_read)
-            _exit_during_conversion(source, store, start_read, result_write)
-        os.close(start_read)
-        os.close(result_write)
-        try:
-            _, wait_status = os.waitpid(helper_pid, 0)
-            assert os.waitstatus_to_exitcode(wait_status) == 0
-            assert store.load() == ()
-            os.write(start_write, b"1")
-            assert select.select([result_read], [], [], 10)[0], "The grandchild did not report its save result"
-            assert os.read(result_read, 7) == b"saved"
-        finally:
-            os.close(start_write)
-            os.close(result_read)
-        assert store.load() == (JOB,)
+store = jobs.JobStore(Path(sys.argv[1]))
+db = store._db()
+with db.write() as conn:
+    conn.execute(
+        "INSERT INTO jobs_meta(id, schema_version, revision) VALUES (1, 1, 1)"
+    )
+    os._exit(0)
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", crash_script, str(store.path)],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert store.load() == ()
+    assert not store.exists()
+    assert store.save([JOB]) == (JOB,)
+    assert jobs.JobStore(store.path).load() == (JOB,)
 
 
 def test_converts_both_queue_formats_offline(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -944,7 +783,7 @@ def test_file_staging_reconciles_the_whole_snapshot(source: Path, store: jobs.Jo
     _, active, later = initial
     earlier = CREATED - timedelta(days=1)
     store.save([unowned, replace(active, created_at=earlier), later])
-    assert json.loads(store.path.read_bytes())["staged_job_ids"] == [BATCH, LATER_BATCH]
+    assert sorted(store._load_document().staged_job_ids) == [BATCH, LATER_BATCH]
     source.write_text(json.dumps({BATCH: [retry]}))
     _, updated = jobs.convert_legacy_queue_file(source, store, converted_at=next_day)
     assert updated.id == BATCH and updated.updated_at == next_day and updated.created_at == earlier
@@ -952,7 +791,8 @@ def test_file_staging_reconciles_the_whole_snapshot(source: Path, store: jobs.Jo
     assert store.load() == (unowned, updated)
     source.write_bytes(b"{}")
     assert jobs.convert_legacy_queue_file(source, store) == store.load() == (unowned,)
-    assert set(json.loads(store.path.read_bytes())) == {"schema_version", "jobs"}
+    doc = store._load_document()
+    assert not doc.staged_job_ids and not doc.staged_baselines and not doc.paused_all and not doc.paused_job_ids
     assert source.read_bytes() == b"{}"
 
 
@@ -1014,8 +854,8 @@ def test_first_restage_of_pre_baseline_store_preserves_saved_parent_state(source
     assert store.load() == (saved,)
 
     assert jobs.convert_legacy_queue_file(source, store) == store.load() == (saved,)
-    baselines = json.loads(store.path.read_bytes())["staged_baselines"]
-    assert baselines == {BATCH: {"request": incoming.request.to_dict(), "state": "paused"}}
+    baselines = store._load_document().staged_baselines
+    assert baselines == {BATCH: (incoming.request, "paused")}
 
 
 @pytest.mark.parametrize(
@@ -1098,16 +938,16 @@ def test_overlapping_staging_publishes_in_lock_order(
     source.write_text(json.dumps({BATCH: {"episodes": [101]}}))
     latest = json.dumps({BATCH: {"episodes": [102]}}).encode()
     reached_lock, release = threading.Event(), threading.Event()
-    acquire_lock = jobs._acquire_lock
+    orig_write = state_db.StateDB.write
     caller = threading.current_thread()
 
-    def wait_before_lock(target: Path) -> AbstractContextManager[None]:
+    def wait_before_lock(self: state_db.StateDB, *args: object, **kwargs: object):
         if threading.current_thread() is not caller:
             reached_lock.set()
             assert release.wait(timeout=10), "The first conversion was never released"
-        return acquire_lock(target)
+        return orig_write(self, *args, **kwargs)
 
-    monkeypatch.setattr(jobs, "_acquire_lock", wait_before_lock)
+    monkeypatch.setattr(state_db.StateDB, "write", wait_before_lock)
     with ThreadPoolExecutor(max_workers=1) as executor:
         first = executor.submit(jobs.convert_legacy_queue_file, source, store)
         try:
@@ -1144,10 +984,10 @@ def test_file_conversion_refuses_source_alias(tmp_path: Path) -> None:
 def test_staging_cannot_claim_an_unstaged_job(source: Path, store: jobs.JobStore) -> None:
     running = replace(JOB, id=BATCH, state="running")
     store.save([running])
-    original = store.path.read_bytes()
+    original_token = store.revision_token()
     with pytest.raises(jobs.JobStoreError):
         jobs.convert_legacy_queue_file(source, store)
-    assert store.path.read_bytes() == original
+    assert store.revision_token() == original_token
     assert store.load() == (running,)
     source.write_bytes(b"{}")
     assert jobs.convert_legacy_queue_file(source, store) == store.load() == (running,)
@@ -1205,16 +1045,17 @@ def test_staging_keeps_an_interleaved_save(source: Path, store: jobs.JobStore, m
     ).encode()
     source.write_bytes(original)
     store.save([])
-    read_bytes = Path.read_bytes
+    orig_write = state_db.StateDB.write
+    interleaved = [False]
 
-    def read_then_save(path: Path) -> bytes:
-        snapshot = read_bytes(path)
-        if path == store.path:
-            monkeypatch.setattr(Path, "read_bytes", read_bytes)
-            jobs.JobStore(path.resolve()).save([JOB])
-        return snapshot
+    def save_before_stage_write(self: state_db.StateDB, *args: object, **kwargs: object):
+        if not interleaved[0]:
+            interleaved[0] = True
+            monkeypatch.setattr(state_db.StateDB, "write", orig_write)
+            jobs.JobStore(store.path.resolve()).save([JOB])
+        return orig_write(self, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_bytes", read_then_save)
+    monkeypatch.setattr(state_db.StateDB, "write", save_before_stage_write)
     extra, *converted = jobs.convert_legacy_queue_file(source, store)
     assert extra == JOB and len(converted) == 20
     assert len({child.id for job in converted for child in job.children}) == 30
@@ -1231,7 +1072,7 @@ def test_legacy_option_edit_keeps_staged_ids(source: Path, store: jobs.JobStore)
     assert later == staged[1] and staged[0].id == updated.id == BATCH
     assert [child.id for child in updated.children] == [child.id for child in staged[0].children]
     assert updated.request.effective_options["options"] == options
-    assert json.loads(store.path.read_bytes())["staged_job_ids"] == [BATCH, LATER_BATCH]
+    assert sorted(store._load_document().staged_job_ids) == [BATCH, LATER_BATCH]
 
 
 def test_live_option_edit_preserves_migrated_job_and_child_ids(
@@ -1248,8 +1089,8 @@ def test_live_option_edit_preserves_migrated_job_and_child_ids(
     assert web.resume_queue() == 3 and started == [([3, 4], True), ([7], False)]
     sync.save_queue()
     assert sync.QUEUE_FILE.read_bytes() == OLD_QUEUE
-    document = json.loads(store.path.read_bytes())
-    assert "staged_job_ids" not in document and "staged_baselines" not in document
+    document = store._load_document()
+    assert not document.staged_job_ids and not document.staged_baselines and document.legacy_migrated
     assert store.load() == staged
 
     monkeypatch.setattr(web, "known_services", lambda: None)
@@ -1289,7 +1130,7 @@ def test_live_migration_ignores_legacy_after_cutover(source: Path, store: jobs.J
 def test_live_migration_reads_queue_after_empty_staging(source: Path, store: jobs.JobStore) -> None:
     source.write_text("{}")
     assert jobs.convert_legacy_queue_file(source, store) == ()
-    assert store.path.is_file()
+    assert store.exists()
     source.write_text(json.dumps({BATCH: LEGACY[BATCH]}))
 
     (migrated,) = store.migrate_legacy_queue(source, converted_at=CONVERTED)
@@ -1309,16 +1150,16 @@ def test_missing_legacy_source_promotes_staged_records_and_keeps_pause(
     paused_first = store.get_job(first.id)
     assert paused_first is not None
     store.save([paused_first])
-    staged = json.loads(store.path.read_bytes())
-    assert staged["staged_job_ids"] == [first.id]
-    assert set(staged["staged_baselines"]) == {first.id}
-    assert "paused_job_ids" not in staged and staged["paused_all"] is True
+    staged = store._load_document()
+    assert sorted(staged.staged_job_ids) == [first.id]
+    assert set(staged.staged_baselines) == {first.id}
+    assert staged.paused_job_ids == () and staged.paused_all is True
 
     source.unlink()
     assert store.migrate_legacy_queue(source) == (paused_first,)
     assert store.pause_state() == (True, ())
-    live = json.loads(store.path.read_bytes())
-    assert "staged_job_ids" not in live and "staged_baselines" not in live
+    live = store._load_document()
+    assert not live.staged_job_ids and not live.staged_baselines and live.legacy_migrated is True
 
 
 def test_missing_attempt_is_recovered_once(store: jobs.JobStore) -> None:
@@ -1411,39 +1252,39 @@ def test_startup_observes_attempts_without_rewriting_unchanged_records(
     assert store.admit(REQUEST, job_id=BATCH) == jobs.Added(BATCH)
     queued = store.start_child_attempt(BATCH, ITEM.id, "serve-job")
     assert queued.state == "running"
+    before_token = store.revision_token()
     with monkeypatch.context() as patch:
         patch.setattr(
-            jobs,
-            "write_atomic",
+            state_db.StateDB,
+            "write",
             lambda *args, **kwargs: pytest.fail("Should avoid writing unchanged records"),
         )
         assert store.reconcile_startup(lambda job, child: "unreachable") == (queued,)
         assert store.reconcile_startup(lambda job, child: "queued") == (queued,)
+    assert store.revision_token() == before_token
     (observed,) = store.reconcile_startup(lambda job, child: "completed")
     assert observed.children[0].state == "downloading"
     assert observed.children[0].attempt_job_id == "serve-job"
     assert store.complete_child(BATCH, ITEM.id).state == "completed"
 
 
-@pytest.mark.skipif(os.name == "nt", reason="requires POSIX directory sync")
 def test_failed_migration_sync_restores_staged_destination(
     source: Path, store: jobs.JobStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    jobs.convert_legacy_queue_file(source, store)
-    staged = store.path.read_bytes()
+    staged = jobs.convert_legacy_queue_file(source, store)
+    staged_doc = store._load_document()
     original = source.read_bytes()
+    orig_update = jobs.JobStore._update_locked
 
-    sync = jobs._fsync_directory_fd
+    def fail_before_commit(self, conn, db, *args, **kwargs):
+        orig_update(self, conn, db, *args, **kwargs)
+        raise state_db.StateDBError("commit failed")
 
-    def fail_sync(fd: int) -> None:
-        if store.path.read_bytes() != staged:
-            raise OSError("directory sync failed")
-        sync(fd)
-
-    monkeypatch.setattr(jobs, "_fsync_directory_fd", fail_sync)
+    monkeypatch.setattr(jobs.JobStore, "_update_locked", fail_before_commit)
     with pytest.raises(jobs.JobStoreError):
         store.migrate_legacy_queue(source)
-    assert store.path.read_bytes() == staged
+    assert store._load_document() == staged_doc
+    assert store.load() == staged
     assert source.read_bytes() == original
 
 
@@ -1473,48 +1314,43 @@ def test_files_403_do_not_pause_the_parent() -> None:
     assert result == jobs.FailureClassification("child", "download")
 
 
-@pytest.mark.skipif(os.name == "nt", reason="requires POSIX directory sync")
 @pytest.mark.parametrize("existing", [False, True])
 def test_review_admission_rolls_back_after_rename(
     store: jobs.JobStore, monkeypatch: pytest.MonkeyPatch, existing: bool
 ) -> None:
     if existing:
         store.save([JOB])
-    prior = store.path.read_bytes() if existing else None
+    prior = store.load()
+    orig_update = jobs.JobStore._update_locked
 
-    sync = jobs._fsync_directory_fd
+    def fail_before_commit(self, conn, db, *args, **kwargs):
+        orig_update(self, conn, db, *args, **kwargs)
+        raise state_db.StateDBError("commit failed")
 
-    def fail_sync(fd: int) -> None:
-        if store.path.exists() and store.path.read_bytes() != prior:
-            raise OSError("directory sync failed")
-        sync(fd)
-
-    monkeypatch.setattr(jobs, "_fsync_directory_fd", fail_sync)
+    monkeypatch.setattr(jobs.JobStore, "_update_locked", fail_before_commit)
     other = replace(REQUEST, items=(jobs.episode_item(None, 42),))
     assert store.admit(other) == jobs.ADMISSION_PERSISTENCE_FAILURE
-    assert (store.path.read_bytes() if store.path.exists() else None) == prior
+    assert store.load() == prior
+    assert jobs.JobStore(store.path).load() == prior
+    assert store.exists() is existing
 
 
-@pytest.mark.parametrize("unreadable", [False, True])
 def test_review_mutation_rolls_back_after_failed_readback(
-    store: jobs.JobStore, monkeypatch: pytest.MonkeyPatch, unreadable: bool
+    store: jobs.JobStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     store.admit(REQUEST, job_id=BATCH)
-    original = store.path.read_bytes()
-    read = jobs._read_bytes
-    calls = 0
+    original = store.load()
+    orig_update = jobs.JobStore._update_locked
 
-    def read_once_incorrectly(target: Path) -> bytes | None:
-        nonlocal calls
-        calls += 1
-        if unreadable and calls >= 3:
-            raise OSError("read-back unavailable")
-        return b"invalid read-back" if calls == 3 else read(target)
+    def fail_before_commit(self, conn, db, *args, **kwargs):
+        orig_update(self, conn, db, *args, **kwargs)
+        raise state_db.StateDBError("commit unavailable")
 
-    monkeypatch.setattr(jobs, "_read_bytes", read_once_incorrectly)
+    monkeypatch.setattr(jobs.JobStore, "_update_locked", fail_before_commit)
     with pytest.raises(jobs.JobStoreError):
         store.complete_child(BATCH, ITEM.id)
-    assert store.path.read_bytes() == original
+    assert store.load() == original
+    assert jobs.JobStore(store.path).load() == original
 
 
 def test_review_completed_item_still_belongs_to_active_parent(
@@ -1542,9 +1378,9 @@ def test_review_explicit_pause_survives_running_child(store: jobs.JobStore) -> N
     store = jobs.JobStore(store.path)
     finished = store.complete_child(BATCH, ITEM.id)
     assert finished.state == "paused"
-    assert json.loads(store.path.read_bytes())["paused_job_ids"] == [BATCH]
+    assert store.pause_state() == (False, (BATCH,))
     store.resume_all()
-    assert "paused_job_ids" not in json.loads(store.path.read_bytes())
+    assert store.pause_state() == (False, ())
 
 
 def test_a_job_that_paused_itself_keeps_why_until_resumed(store: jobs.JobStore) -> None:
@@ -1552,10 +1388,9 @@ def test_a_job_that_paused_itself_keeps_why_until_resumed(store: jobs.JobStore) 
     store.start_child_attempt(BATCH, ITEM.id, "attempt")
     paused = store.fail_child(BATCH, ITEM.id, SHARED_FAILURE)
     assert (paused.state, paused.pause_reason) == ("paused", SHARED_FAILURE)
-    assert json.loads(store.path.read_bytes())["jobs"][0]["pause_reason"] == {
-        "scope": "shared",
-        "code": "storage",
-    }
+    with store._db().read() as conn:
+        raw_payload = json.loads(conn.execute("SELECT payload_json FROM jobs WHERE id = ?", (BATCH,)).fetchone()[0])
+    assert raw_payload["pause_reason"] == {"scope": "shared", "code": "storage"}
     retried = store.retry_items(BATCH, [ITEM.id])  # Retry before Resume: the failure that paused it is cleared
     assert (retried.state, retried.children[0].failure, retried.pause_reason) == (
         "paused",
@@ -1566,7 +1401,9 @@ def test_a_job_that_paused_itself_keeps_why_until_resumed(store: jobs.JobStore) 
     assert jobs.JobStore(store.path).get_job(BATCH).pause_reason == SHARED_FAILURE
     resumed = store.set_job_paused(BATCH, False)
     assert (resumed.state, resumed.pause_reason) == ("waiting", None)
-    assert "pause_reason" not in json.loads(store.path.read_bytes())["jobs"][0]
+    with store._db().read() as conn:
+        resumed_payload = json.loads(conn.execute("SELECT payload_json FROM jobs WHERE id = ?", (BATCH,)).fetchone()[0])
+    assert "pause_reason" not in resumed_payload
     assert store.set_job_paused(BATCH, True).pause_reason is None  # by hand
     assert store.set_job_paused(
         BATCH, True, reason=jobs.FailureClassification("shared", "proxy")
@@ -1608,7 +1445,9 @@ def test_a_job_that_ended_keeps_no_why(store: jobs.JobStore) -> None:
     store.fail_child(BATCH, ITEM.id, SHARED_FAILURE)
     ended = store.cancel_child(BATCH, second.id)  # its last waiting episode: the job fails
     assert (ended.state, ended.pause_reason) == ("failed", None)
-    assert "pause_reason" not in json.loads(store.path.read_bytes())["jobs"][0]
+    with store._db().read() as conn:
+        ended_payload = json.loads(conn.execute("SELECT payload_json FROM jobs WHERE id = ?", (BATCH,)).fetchone()[0])
+    assert "pause_reason" not in ended_payload
     assert store.retry_items(BATCH, [ITEM.id]).state == "waiting"
     assert [(job.state, job.pause_reason) for job in store.pause_all()] == [
         ("paused", None)
@@ -1616,79 +1455,40 @@ def test_a_job_that_ended_keeps_no_why(store: jobs.JobStore) -> None:
 
 
 def test_a_paused_job_written_before_pause_reasons_loads_without_one(
-    store: jobs.JobStore,
+    tmp_path: Path,
 ) -> None:
-    store.admit(REQUEST, job_id=BATCH)
-    document = json.loads(store.path.read_bytes())
-    assert "pause_reason" not in document["jobs"][0]
-    document["jobs"][0]["state"] = "paused"
-    document["paused_job_ids"] = [BATCH]
-    store.path.write_text(json.dumps(document))
-    job = jobs.JobStore(store.path).get_job(BATCH)
+    job_dict = replace(JOB, id=BATCH, state="paused").to_dict()
+    assert "pause_reason" not in job_dict
+    legacy_path = tmp_path / "jobs.json"
+    legacy_path.write_text(
+        json.dumps({"schema_version": 1, "jobs": [job_dict], "paused_job_ids": [BATCH]}),
+        encoding="utf-8",
+    )
+    job = jobs.JobStore(legacy_path).get_job(BATCH)
+    assert job is not None
     assert (job.state, job.pause_reason) == ("paused", None)
     assert (
         jobs.DownstreamJob.from_dict(replace(job, pause_reason=SHARED_FAILURE).to_dict()).pause_reason == SHARED_FAILURE
     )
 
 
-@pytest.mark.skipif(os.name == "nt", reason="requires POSIX directory sync")
-@pytest.mark.parametrize(
-    ("operation", "fallback"),
-    [
-        ("admit", "empty"),
-        ("admit", "in_place"),
-        ("admit", "replace"),
-        ("admit", "backup"),
-        ("pause", "replace"),
-    ],
-)
+@pytest.mark.parametrize(("operation", "existing"), [("admit", False), ("admit", True), ("pause", True)])
 def test_admission_double_fault_never_leaves_candidate(
     store: jobs.JobStore,
     monkeypatch: pytest.MonkeyPatch,
     operation: str,
-    fallback: str,
+    existing: bool,
 ) -> None:
-    if fallback != "empty":
+    if existing:
         assert store.admit(REQUEST, job_id=BATCH) == jobs.Added(BATCH)
     prior = store.load()
-    original = store.path.read_bytes() if prior else None
-    write = jobs.write_atomic
-    sync = jobs._fsync_directory_fd
-    candidate_written = False
+    orig_update = jobs.JobStore._update_locked
 
-    def fail_rollback(target: Path, data: str | bytes, *, mode: int) -> None:
-        nonlocal candidate_written
-        if data == original:
-            raise OSError("atomic rollback failed")
-        write(target, data, mode=mode)
-        if target == store.path:
-            candidate_written = True
+    def fail_commit(self, conn, db, *args, **kwargs):
+        orig_update(self, conn, db, *args, **kwargs)
+        raise state_db.StateDBError("forced commit failure")
 
-    def fail_sync(fd: int) -> None:
-        if candidate_written:
-            raise OSError("directory sync failed")
-        sync(fd)
-
-    opened = Path.open
-
-    def open_target(path: Path, mode: str = "r", *args: object, **kwargs: object):
-        if path == store.path and mode == "r+b" and fallback != "in_place":
-            raise OSError("in-place rollback failed")
-        return opened(path, mode)
-
-    backup = store.path.with_name(f"{store.path.name}.bak")
-    atomic_replace = os.replace
-
-    def fail_backup_replace(source: str | Path, target: str | Path) -> None:
-        if Path(source) == backup and Path(target) == store.path:
-            raise OSError("backup rename failed")
-        atomic_replace(source, target)
-
-    monkeypatch.setattr(jobs, "_fsync_directory_fd", fail_sync)
-    monkeypatch.setattr(jobs, "write_atomic", fail_rollback)
-    monkeypatch.setattr(Path, "open", open_target)
-    if fallback == "backup":
-        monkeypatch.setattr(os, "replace", fail_backup_replace)
+    monkeypatch.setattr(jobs.JobStore, "_update_locked", fail_commit)
 
     other = replace(REQUEST, items=(jobs.episode_item(None, 42),))
     if operation == "admit":
@@ -1698,15 +1498,11 @@ def test_admission_double_fault_never_leaves_candidate(
             store.pause_all()
     assert store.load() == prior
     assert jobs.JobStore(store.path).load() == prior
-    if fallback == "backup":
-        assert not store.path.exists() and backup.read_bytes() == original
-        monkeypatch.undo()
-        assert isinstance(store.admit(other), jobs.Added)
-        assert jobs.JobStore(store.path).load()[0] == prior[0] and not backup.exists()
-    elif prior:
-        assert store.path.read_bytes() == original and not backup.exists()
-    else:
-        assert not store.path.exists() and not backup.exists()
+    assert store.exists() is existing
+    monkeypatch.undo()
+    assert isinstance(store.admit(other), jobs.Added)
+    if prior:
+        assert jobs.JobStore(store.path).load()[0] == prior[0]
 
 
 def direct_request(*selectors: str | None) -> jobs.DirectDownloadRequest:
@@ -2365,37 +2161,44 @@ def test_migrate_legacy_queue_skips_file_lock_once_migrated_or_empty(
     store = jobs.JobStore(tmp_path / "jobs.json")
     legacy = tmp_path / "queue.json"
 
-    locks = 0
-    orig_lock = jobs._acquire_lock
+    writes = 0
+    orig_write = state_db.StateDB.write
 
-    def counting_lock(target: Path):
-        nonlocal locks
-        locks += 1
-        return orig_lock(target)
+    def counting_write(self: state_db.StateDB, *args: object, **kwargs: object):
+        nonlocal writes
+        writes += 1
+        return orig_write(self, *args, **kwargs)
 
-    monkeypatch.setattr(jobs, "_acquire_lock", counting_lock)
+    monkeypatch.setattr(state_db.StateDB, "write", counting_write)
 
-    # Fresh install (neither jobs.json nor queue.json): no file lock needed.
+    # Fresh install (neither state.db jobs_meta nor queue.json): no write transaction needed.
     assert store.migrate_legacy_queue(legacy) == ()
-    assert locks == 0
+    assert writes == 0
 
-    # Once migrated, subsequent migrate_legacy_queue calls hit snapshot lock-free without re-parsing.
+    # First migration runs inside a single db.write() transaction and writes .jobs-migrated (0o600).
     legacy.write_bytes(OLD_QUEUE)
     records = store.migrate_legacy_queue(legacy, converted_at=CONVERTED)
     assert len(records) == 2
-    locks = 0
-    parses = 0
-    orig_parse = jobs._parse_store_document
+    assert writes == 1
+    marker = tmp_path / jobs.JOBS_MIGRATED_MARKER
+    assert marker.is_file()
+    if os.name != "nt":
+        assert stat.S_IMODE(marker.stat().st_mode) == 0o600
 
-    def counting_parse(raw: bytes):
+    # Once migrated, subsequent migrate_legacy_queue calls hit snapshot without writing or reparsing.
+    writes = 0
+    parses = 0
+    orig_decode = jobs._decode_meta_and_rows
+
+    def counting_decode(*args: object, **kwargs: object):
         nonlocal parses
         parses += 1
-        return orig_parse(raw)
+        return orig_decode(*args, **kwargs)
 
-    monkeypatch.setattr(jobs, "_parse_store_document", counting_parse)
+    monkeypatch.setattr(jobs, "_decode_meta_and_rows", counting_decode)
     assert store.migrate_legacy_queue(legacy) == records
     assert store.migrate_legacy_queue(legacy) == records
-    assert locks == 0
+    assert writes == 0
     assert parses == 0
 
 
@@ -2436,47 +2239,311 @@ def test_rollback_activity_retry_protects_restored_job_from_pruning(tmp_path: Pa
 
 
 def test_job_store_snapshot_never_stays_stale_after_mid_read_replacement(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
     store = jobs.JobStore(tmp_path / "jobs.json")
     item1 = jobs.episode_item(None, 1)
     req1 = jobs.NormalizedJobRequest(None, None, (item1,), {"kind": "manual"})
     assert store.admit(req1, job_id="job-old").outcome == "added"
-    store._snapshot = None
+    assert [j.id for j in store.load()] == ["job-old"]
 
     writer_store = jobs.JobStore(tmp_path / "jobs.json")
     item2 = jobs.episode_item(None, 2)
     req2 = jobs.NormalizedJobRequest(None, None, (item2,), {"kind": "manual"})
+    assert writer_store.admit(req2, job_id="job-new").outcome == "added"
 
-    orig_read_bytes = jobs._read_bytes
-    replaced = False
-
-    def racing_read_bytes(path: Path) -> bytes | None:
-        nonlocal replaced
-        data = orig_read_bytes(path)
-        if not replaced and path == store.path.resolve():
-            replaced = True
-            assert writer_store.admit(req2, job_id="job-new").outcome == "added"
-        return data
-
-    monkeypatch.setattr(jobs, "_read_bytes", racing_read_bytes)
-    first_ids = [j.id for j in store.load()]
-    assert first_ids == ["job-old"]
-
-    # Advance the clock past the 2s coarse-mtime grace window WITHOUT altering the file's mtime:
-    # if the reader had cached old bytes under the replacement file's stat key, load() would stay stale.
-    future_ns = jobs.time_ns() + 10_000_000_000
-    monkeypatch.setattr(jobs, "time_ns", lambda: future_ns)
-    monkeypatch.setattr(jobs, "_read_bytes", orig_read_bytes)
+    # Revision-validated snapshot immediately sees writes from another JobStore instance.
     assert [j.id for j in store.load()] == ["job-old", "job-new"]
 
 
-def test_fresh_snapshot_detects_same_size_in_place_edit(store: jobs.JobStore) -> None:
+def test_fresh_snapshot_detects_cross_process_sqlite_edit(store: jobs.JobStore) -> None:
     store.save([JOB])
-    stamp = store.path.stat()
-    raw = store.path.read_bytes()
-    changed = raw.replace(JOB.id.encode(), b"x" * len(JOB.id))
-    assert changed != raw
-    store.path.write_bytes(changed)
-    os.utime(store.path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    assert store.load() == (JOB,)
+    replacement = replace(JOB, id="x" * len(JOB.id))
+    script = """
+import json, sys
+from pathlib import Path
+from downstream.web import jobs
+
+store = jobs.JobStore(Path(sys.argv[1]))
+store.save([jobs.DownstreamJob.from_dict(json.loads(sys.argv[2]))])
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script, str(store.path), json.dumps(replacement.to_dict())],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
     assert store.load()[0].id == "x" * len(JOB.id)
+
+
+# ---- SQLite JobStore migration, anti-resurrection, export, and lock ordering (#460) ----
+
+
+def test_sqlite_jobs_exists_distinguishes_uninitialized_from_empty_after_write(tmp_path: Path) -> None:
+    store = jobs.JobStore(tmp_path / "jobs.json")
+    assert not store.exists()
+    assert not (tmp_path / "state.db").exists()
+
+    # Initializing state.db schema leaves jobs_meta at 0 rows -> still uninitialized.
+    db = store._db()
+    db.ensure_ready()
+    with db.read() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM jobs_meta").fetchone()[0] == 0
+    assert not store.exists()
+
+    # Explicit empty save inserts jobs_meta row id=1 -> exists() becomes True.
+    assert store.save([]) == ()
+    assert store.exists()
+    assert store.load() == ()
+    with db.read() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM jobs_meta").fetchone()[0] == 1
+
+
+def test_sqlite_one_time_import_archives_jobs_bak_and_queue_with_private_mode(tmp_path: Path) -> None:
+    jobs_path = tmp_path / "jobs.json"
+    bak_path = tmp_path / "jobs.json.bak"
+    queue_path = tmp_path / "queue.json"
+    legacy_doc = {
+        "schema_version": 1,
+        "paused_all": False,
+        "paused_job_ids": [JOB.id],
+        "legacy_migrated": True,
+        "jobs": [JOB.to_dict()],
+    }
+    raw = json.dumps(legacy_doc).encode("utf-8")
+    jobs_path.write_bytes(raw)
+    bak_path.write_bytes(raw)
+    queue_path.write_bytes(OLD_QUEUE)
+    if os.name != "nt":
+        jobs_path.chmod(0o644)
+        bak_path.chmod(0o644)
+
+    store = jobs.JobStore(jobs_path)
+    assert store.load() == (JOB,)
+    assert store.exists()
+    assert store.pause_state() == (False, (JOB.id,))
+    assert store._load_document().legacy_migrated is True
+
+    # Legacy files archived and private permissions preserved on jobs.json* and .jobs-migrated.
+    assert not jobs_path.exists()
+    assert not bak_path.exists()
+    assert not queue_path.exists()
+    archived_jobs = tmp_path / "jobs.json.migrated"
+    archived_bak = tmp_path / "jobs.json.bak.migrated"
+    archived_queue = tmp_path / "queue.json.migrated"
+    marker = tmp_path / jobs.JOBS_MIGRATED_MARKER
+    assert archived_jobs.is_file() and archived_bak.is_file() and archived_queue.is_file() and marker.is_file()
+    if os.name != "nt":
+        assert stat.S_IMODE(archived_jobs.stat().st_mode) == 0o600
+        assert stat.S_IMODE(archived_bak.stat().st_mode) == 0o600
+        assert stat.S_IMODE(marker.stat().st_mode) == 0o600
+
+
+def test_sqlite_one_time_import_falls_back_to_bak_file(tmp_path: Path) -> None:
+    jobs_path = tmp_path / "jobs.json"
+    bak_path = tmp_path / "jobs.json.bak"
+    bak_path.write_text(json.dumps({"schema_version": 1, "jobs": [JOB.to_dict()]}), encoding="utf-8")
+
+    store = jobs.JobStore(jobs_path)
+    assert store.load() == (JOB,)
+    assert not bak_path.exists()
+    assert (tmp_path / "jobs.json.bak.migrated").is_file()
+
+
+def test_sqlite_import_corrupt_jobs_json_fails_closed_without_archiving_or_marking(tmp_path: Path) -> None:
+    jobs_path = tmp_path / "jobs.json"
+    bak_path = tmp_path / "jobs.json.bak"
+    queue_path = tmp_path / "queue.json"
+    jobs_path.write_bytes(b"{corrupt")
+    bak_path.write_bytes(b"{also-corrupt")
+    queue_path.write_bytes(OLD_QUEUE)
+
+    store = jobs.JobStore(jobs_path)
+    with pytest.raises(jobs.JobStoreError):
+        store.load()
+
+    assert jobs_path.read_bytes() == b"{corrupt"
+    assert bak_path.read_bytes() == b"{also-corrupt"
+    assert queue_path.read_bytes() == OLD_QUEUE
+    assert not (tmp_path / "jobs.json.migrated").exists()
+    assert not (tmp_path / jobs.JOBS_MIGRATED_MARKER).exists()
+    db = store._db()
+    with db.read() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM jobs_meta").fetchone()[0] == 0
+        assert (
+            conn.execute("SELECT COUNT(*) FROM schema_migrations WHERE store = ?", (state_db.JOBS_STORE,)).fetchone()[0]
+            == 0
+        )
+
+
+def test_sqlite_anti_resurrection_on_corrupt_state_db_quarantine(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    jobs_path = tmp_path / "jobs.json"
+    queue_path = tmp_path / "queue.json"
+    queue_path.write_bytes(OLD_QUEUE)
+
+    store = jobs.JobStore(jobs_path)
+    migrated = store.migrate_legacy_queue(queue_path, converted_at=CONVERTED)
+    assert len(migrated) == 2
+    assert (tmp_path / jobs.JOBS_MIGRATED_MARKER).is_file()
+
+    # Corrupt state.db on disk after closing handles.
+    db_path = tmp_path / "state.db"
+    store._db().close()
+    for suffix in ("-wal", "-shm"):
+        Path(f"{db_path}{suffix}").unlink(missing_ok=True)
+    db_path.write_bytes(b"corrupt sqlite database header" * 64)
+
+    fresh_store = jobs.JobStore(jobs_path)
+    with caplog.at_level("ERROR", logger="downstream.web.jobs"):
+        assert fresh_store.migrate_legacy_queue(queue_path) == ()
+
+    assert fresh_store.exists()
+    assert fresh_store.is_paused_all() is True
+    assert fresh_store._load_document().legacy_migrated is True
+    assert list(tmp_path.glob("state.db.corrupt-*"))
+    assert any("paused_all=1" in rec.message and "legacy_migrated=1" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.parametrize("marker_name", [jobs.JOBS_MIGRATED_MARKER, "jobs.json.migrated"])
+def test_sqlite_anti_resurrection_on_missing_state_db_with_marker(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, marker_name: str
+) -> None:
+    jobs_path = tmp_path / "jobs.json"
+    queue_path = tmp_path / "queue.json"
+    queue_path.write_bytes(OLD_QUEUE)
+    (tmp_path / marker_name).write_text("1\n", encoding="utf-8")
+
+    store = jobs.JobStore(jobs_path)
+    with caplog.at_level("ERROR", logger="downstream.web.jobs"):
+        assert store.migrate_legacy_queue(queue_path) == ()
+
+    assert store.exists()
+    assert store.is_paused_all() is True
+    assert store._load_document().legacy_migrated is True
+    assert store.load() == ()
+    assert any("paused_all=1" in rec.message and "legacy_migrated=1" in rec.message for rec in caplog.records)
+
+
+def test_export_jobs_json_round_trips_and_refuses_queue_json(tmp_path: Path) -> None:
+    src_dir = tmp_path / "src"
+    dst_dir = tmp_path / "dst"
+    src_dir.mkdir()
+    dst_dir.mkdir()
+
+    src_store = jobs.JobStore(src_dir / "jobs.json")
+    second = replace(JOB, id="job-2", children=(replace(CHILD, id="child-2"),))
+    src_store.save([JOB, second])
+    src_store.set_job_paused(JOB.id, True, reason=SHARED_FAILURE)
+    src_store.pause_all()
+
+    exported = src_store.export_jobs_json(dst_dir / "jobs.json")
+    assert exported == dst_dir / "jobs.json"
+    if os.name != "nt":
+        assert stat.S_IMODE(exported.stat().st_mode) == 0o600
+
+    with pytest.raises(jobs.JobStoreError):
+        src_store.export_jobs_json(dst_dir / jobs.LEGACY_QUEUE_FILENAME)
+
+    restored_store = jobs.JobStore(dst_dir / "jobs.json")
+    assert restored_store.load() == src_store.load()
+    assert restored_store.pause_state() == src_store.pause_state()
+
+
+def test_lock_ordering_resolves_max_terminal_jobs_before_db_write_and_holds_capacity_lock_outer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from downstream.web.coordinator import JobCoordinator
+
+    limit_saw_db_write_locked: list[bool] = []
+    coord = JobCoordinator(data_dir=tmp_path, capacity_limit=1)
+    db = coord.state_db()
+    orig_limit = coord._terminal_job_limit
+
+    def spy_limit() -> int:
+        limit_saw_db_write_locked.append(db._write_lock.locked())
+        return orig_limit()
+
+    monkeypatch.setattr(coord, "_terminal_job_limit", spy_limit)
+    store = jobs.JobStore(tmp_path / "jobs.json", max_terminal_jobs=spy_limit)
+
+    cap_lock_held_at_db_write: list[bool] = []
+    orig_db_write = db.write
+
+    def spy_db_write(*args: object, **kwargs: object):
+        cap_lock_held_at_db_write.append(coord.capacity_lock.locked())
+        return orig_db_write(*args, **kwargs)
+
+    monkeypatch.setattr(db, "write", spy_db_write)
+
+    req1 = jobs.NormalizedJobRequest(None, None, (jobs.episode_item(None, 1),), {"kind": "manual"})
+    req2 = jobs.NormalizedJobRequest(None, None, (jobs.episode_item(None, 2),), {"kind": "manual"})
+    assert isinstance(coord.admit_download(req1, "20261215-000001-aaaaaa", store=store), jobs.Added)
+    assert cap_lock_held_at_db_write == [True]
+    assert limit_saw_db_write_locked and all(locked is False for locked in limit_saw_db_write_locked)
+
+    # At capacity: a new job is refused with capacity_full, while duplicate of req1 still returns AlreadyQueued.
+    refused = coord.admit_download(req2, "20261215-000002-bbbbbb", store=store)
+    assert isinstance(refused, jobs.Refused) and refused.code == "capacity_full"
+    dup = coord.admit_download(req1, "20261215-000003-cccccc", store=store)
+    assert isinstance(dup, jobs.AlreadyQueued) and dup.job_id == "20261215-000001-aaaaaa"
+
+
+def test_lock_ordering_in_grouped_downloads_and_stage_activity_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from downstream.web import web
+    from downstream.web.coordinator import JobCoordinator
+
+    coord = JobCoordinator(data_dir=tmp_path, capacity_limit=1)
+    store = coord.job_store()
+    db = coord.state_db()
+    lock_states: list[tuple[bool, bool]] = []
+    orig_db_write = db.write
+
+    def spy_db_write(*args: object, **kwargs: object):
+        lock_states.append((coord.jobs_lock.locked(), coord.capacity_lock.locked()))
+        return orig_db_write(*args, **kwargs)
+
+    monkeypatch.setattr(db, "write", spy_db_write)
+    monkeypatch.setattr(web, "start_admitted_download", lambda *a, **kw: None)
+
+    # 1. admit_v1_grouped_downloads acquires jobs_lock -> capacity_lock outer to db.write().
+    res = web.admit_v1_grouped_downloads(
+        [([10], {"kind": "manual"})],
+        lambda: None,
+        deadline=jobs.monotonic() + 5.0,
+        cancelled=threading.Event(),
+        coordinator=coord,
+    )
+    assert res["outcome"] == "added"
+    assert lock_states and all(jl and cl for jl, cl in lock_states)
+
+    # Duplicate at capacity still returns already_queued.
+    coord.running_jobs[res["job_id"]] = {}
+    dup_res = web.admit_v1_grouped_downloads(
+        [([10], {"kind": "manual"})],
+        lambda: None,
+        deadline=jobs.monotonic() + 5.0,
+        cancelled=threading.Event(),
+        coordinator=coord,
+    )
+    assert dup_res == {"outcome": "already_queued", "job_id": res["job_id"]}
+
+    # 2. stage_activity_retry acquires jobs_lock -> capacity_lock outer to db.write().
+    coord.running_jobs.clear()
+    coord.reserved_starts.clear()
+    store.fail_child(res["job_id"], jobs.episode_item(None, 10).id, jobs.FailureClassification("child", "download"))
+    lock_states.clear()
+    retry_req = web.v1_download_request([10], {"kind": "manual"})
+    staged = web.stage_activity_retry(store, res["job_id"], retry_req, coordinator=coord)
+    assert isinstance(staged, tuple) and staged[0] is True
+    assert lock_states == [(True, True)]
+
+    # Duplicate activity retry at capacity still returns AlreadyQueued.
+    dup_retry = web.stage_activity_retry(store, res["job_id"], retry_req, coordinator=coord)
+    assert dup_retry == jobs.AlreadyQueued(res["job_id"])
