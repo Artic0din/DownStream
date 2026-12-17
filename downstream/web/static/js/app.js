@@ -520,7 +520,9 @@ const screens = new Map(), actions = ['actions.css'];
 const DEPS = { 'movies.css': ['series.css', 'detail.css'], 'detail.css': actions, 'downloads.css': actions,
   'catchup.css': actions, 'languages.css': actions, 'upgrades.css': actions }, stylesheets = new Map();
 const styleNames = n => n ? [...(DEPS[n] || []), n] : [];
-function dismissStaleBanner() {
+let staleDismissedTurn = -1;
+function dismissStaleBanner(userDismissed = false) {
+  if (userDismissed) staleDismissedTurn = turn;
   app?.querySelector('[data-stale-banner]')?.remove();
 }
 function showStaleBanner(message = 'DownStream was updated. Save any changes, then reload to load the latest files.') {
@@ -579,7 +581,10 @@ async function route(kbd = keyboard()) {
     if (mine !== turn || shown !== 'app') return;
     if (session.logged_in === false) return signIn();
     const mounted = place && app.querySelector('main')?.childElementCount > 0;
-    if (mounted && showStaleBanner(session.error || `Can’t load ${label}. Save any changes, then reload the page.`)) {
+    if (mounted) {
+      if (staleDismissedTurn !== mine) {
+        showStaleBanner(session.error || `Can’t load ${label}. Save any changes, then reload the page.`);
+      }
       if (location.hash !== place) history.replaceState(history.state, '', place);
       return;
     }
@@ -652,7 +657,7 @@ if (app) {
   }, true);
   app.addEventListener('click', e => {
     const button = e.target.closest('[data-reload], [data-dismiss-stale], [data-signout], [data-sync]');
-    if (button?.hasAttribute('data-dismiss-stale')) dismissStaleBanner();
+    if (button?.hasAttribute('data-dismiss-stale')) dismissStaleBanner(true);
     else if (button?.hasAttribute('data-reload')) location.reload();
     else if (button?.hasAttribute('data-sync')) { if (!off(button)) triggerSync(); }
     else if (button && !off(button)) signOut(button);

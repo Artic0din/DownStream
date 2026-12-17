@@ -7004,6 +7004,8 @@ def test_the_page_style_and_scripts_are_served_like_the_page(tmp_path, monkeypat
             assert entry_js == f"/{manifest['index.html']['file']}"
             assert entry_css == f"/{manifest['index.html']['css'][0]}"
 
+            from yarl import URL
+
             got = {}
             for path in (
                 "/",
@@ -7012,11 +7014,14 @@ def test_the_page_style_and_scripts_are_served_like_the_page(tmp_path, monkeypat
                 "/assets/stale-0123456789.js",
                 "/assets/nope.js",
                 "/assets/../web.py",
+                "/assets/%2e%2e/web.py",
+                "/assets/%2e%2e%2fweb.py",
                 "/manifest.json",
                 "/THIRD_PARTY_LICENSES.txt",
                 "/js/app.js",
             ):
-                r = await client.get(path)
+                target = URL.build(path=path, encoded=True) if "%" in path else path
+                r = await client.get(target)
                 got[path] = (
                     r.status,
                     r.headers.get("Cache-Control"),
@@ -7034,6 +7039,8 @@ def test_the_page_style_and_scripts_are_served_like_the_page(tmp_path, monkeypat
     assert got["/assets/stale-0123456789.js"][0] == 404
     assert got["/assets/nope.js"][0] == 404
     assert got["/assets/../web.py"][0] in (401, 404)
+    assert got["/assets/%2e%2e/web.py"][0] in (401, 404)
+    assert got["/assets/%2e%2e%2fweb.py"][0] == 404
     assert got["/manifest.json"][0] in (401, 404)
     assert got["/THIRD_PARTY_LICENSES.txt"][0] in (401, 404)
     assert got["/js/app.js"][0] in (401, 404)

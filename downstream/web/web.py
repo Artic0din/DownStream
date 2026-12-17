@@ -18831,6 +18831,10 @@ def main() -> None:
             sys.exit(f"{e}; nothing changed.")
         print("Password changed. Sign in again on every device.")
         return
+    try:
+        require_frontend_dist()
+    except FrontendBuildMissingError as exc:
+        sys.exit(str(exc))
     cleaned = sonarr_sync.clean_approval_history()
     if any(cleaned.values()):
         counts = ", ".join(f"{name}={count}" for name, count in cleaned.items())
