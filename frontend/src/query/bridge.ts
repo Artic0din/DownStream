@@ -16,6 +16,7 @@ import {
 import {
   createAppQueryClient,
   createSignInLock,
+  isSignInExclusivePath,
   speculativePrefetch,
   type SignInLock,
 } from './client';
@@ -485,8 +486,14 @@ export function createQueryBridge(options: QueryBridgeOptions): QueryBridge {
       return session.http.request<T>(path, requestOptions);
     };
 
+    const bypassCoalesce = signInLock.isActive() && isSignInExclusivePath(path);
     let requestPromise: Promise<T>;
-    if (existing !== undefined && existing.epoch === epoch && existing.navTurn === currentTurn) {
+    if (
+      !bypassCoalesce &&
+      existing !== undefined &&
+      existing.epoch === epoch &&
+      existing.navTurn === currentTurn
+    ) {
       requestPromise = existing.promise as Promise<T>;
     } else {
       const supersedePrevious = existing !== undefined;
