@@ -41,6 +41,12 @@ def test_mobile_service_logos(downstream, tmp_path, page, width, monkeypatch):
     page.goto(server.url)
     assert_logos_fit(page, ".home-svc-btn")
     assert_no_sideways_scroll(page)
+    page.get_by_role("button", name="Search everything").click()
+    page.locator(".gs-input").fill("Show 001")
+    expect(page.locator(".gs-svcs .service-logo")).to_have_count(7)
+    assert_logos_fit(page, ".gs-svcs")
+    expect(page.locator(".gs-copy")).to_be_visible()
+    page.keyboard.press("Escape")
     page.get_by_role("navigation").get_by_role("link", name="Library").click()
     for selector in (".lib-meta", ".lib-row-logos"):
         if selector == ".lib-row-logos":
@@ -85,6 +91,13 @@ def test_large_library_defers_distant_posters_and_restores_position(
     expect(page.locator(".lib-pos-text")).to_have_text("Title 1 of 359")
     assert server.url + "/services/ATVP.png?poster=359" not in requested
 
+    search = page.get_by_role("searchbox")
+    search.fill("358")
+    expect(page.locator(".lib-open")).to_have_count(1)
+    expect(page.locator(".lib-open")).to_contain_text("358")
+    search.clear()
+    expect(page.locator(".lib-pos-text")).to_have_text("Title 1 of 359")
+
     last = page.locator('.lib-open img[src$="poster=359"]')
     page.wait_for_function("""() => {
         const sc = document.querySelector('.scroll');
@@ -102,3 +115,12 @@ def test_large_library_defers_distant_posters_and_restores_position(
     expect(scroll).to_have_js_property("scrollTop", top)
     expect(last).to_be_in_viewport()
     assert_no_sideways_scroll(page)
+    if section == "movies":
+        title = page.locator('[data-item-key="700162"] .lib-open')
+        title.evaluate("el => el.closest('[data-item-key]').scrollIntoView({block: 'center'})")
+        offset = scroll.evaluate("el => el.scrollTop")
+        title.click()
+        expect(page.locator("main h1")).to_have_text("Film 162")
+        page.go_back()
+        expect(title).to_be_focused()
+        expect(scroll).to_have_js_property("scrollTop", offset)
