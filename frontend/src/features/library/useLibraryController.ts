@@ -25,6 +25,8 @@ import {
   type ScrollAnchorSnapshot,
 } from './libraryState';
 
+const LIBRARY_BATCH_SIZE = 48;
+
 export interface UseLibraryControllerOptions {
   readonly kind: LibraryKind;
   readonly routePath: '/series' | '/movies';
@@ -71,6 +73,8 @@ export interface LibraryController {
     title: string,
   ) => void;
   readonly handleOpenTitleAnchor: (key: string) => void;
+  readonly renderLimit: number;
+  readonly observeLastItem: (item: HTMLElement | null) => (() => void) | undefined;
   readonly topVisibleIndex: number;
   readonly showBackToTop: boolean;
   readonly scrollToTop: () => void;
@@ -181,6 +185,32 @@ export function useLibraryController({
   const [sortFilterOpen, setSortFilterOpen] = useState(false);
   const [batchReviewOpen, setBatchReviewOpen] = useState(false);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
+  const [renderLimit, setRenderLimit] = useState(() => {
+    const savedTop = peekReturnAnchor(routePath)?.scrollTop ?? initial.scroll;
+    if (savedTop === 0) {
+      return LIBRARY_BATCH_SIZE;
+    }
+    return initial.renderLimit ?? Number.MAX_SAFE_INTEGER;
+  });
+  const observeLastItem = useCallback((item: HTMLElement | null) => {
+    if (!item) {
+      return;
+    }
+    const root = getScrollContainer(item);
+    const observer = new IntersectionObserver(
+      ([entry]) => {
+        if (entry?.isIntersecting) {
+          observer.disconnect();
+          setRenderLimit((limit) => limit + LIBRARY_BATCH_SIZE);
+        }
+      },
+      { root, rootMargin: `0px 0px ${String(root?.clientHeight ?? 0)}px` },
+    );
+    observer.observe(item);
+    return () => {
+      observer.disconnect();
+    };
+  }, []);
   const [topVisibleIndex, setTopVisibleIndex] = useState(0);
   const [showBackToTop, setShowBackToTop] = useState(false);
 
@@ -207,11 +237,12 @@ export function useLibraryController({
         sort,
         view,
         selectedIds: selectedList,
+        renderLimit,
         scroll: scrollRestoredRef.current ? lastScrollTopRef.current : initial.scroll,
       });
     };
     persistRef.current();
-  }, [storageKey, query, service, status, dateBucket, sort, view, selectedList, initial.scroll]);
+  }, [storageKey, query, service, status, dateBucket, sort, view, selectedList, renderLimit, initial.scroll]);
 
   // Defer anchor consumption to a microtask so AppShell's passive effect sees the anchor
   // and skips focusing <h1>, while we restore once library items are in the DOM.
@@ -785,6 +816,8 @@ export function useLibraryController({
     closeContextMenu,
     handleItemContextMenu,
     handleOpenTitleAnchor,
+    renderLimit,
+    observeLastItem,
     topVisibleIndex,
     showBackToTop,
     scrollToTop,

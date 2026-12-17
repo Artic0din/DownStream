@@ -243,6 +243,7 @@ describe('libraryState filtering, sorting, and date bucketing', () => {
       view: 'list',
       selectedIds: ['101', '202'],
       scroll: 412,
+      renderLimit: 96,
     });
     expect(readLibraryState(key, validStatuses)).toEqual({
       q: 'silo',
@@ -253,6 +254,7 @@ describe('libraryState filtering, sorting, and date bucketing', () => {
       view: 'list',
       selectedIds: ['101', '202'],
       scroll: 412,
+      renderLimit: 96,
     });
 
     sessionStorage.setItem(
@@ -262,6 +264,7 @@ describe('libraryState filtering, sorting, and date bucketing', () => {
         filter: 'on',
         dateBucket: 'bogus',
         sort: 'bogus',
+        renderLimit: -10,
         view: 'grid',
       }),
     );

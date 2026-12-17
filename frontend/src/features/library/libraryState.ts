@@ -63,6 +63,7 @@ export interface LibraryPersistedState {
   readonly view: LibraryViewMode;
   readonly selectedIds: readonly string[];
   readonly scroll: number;
+  readonly renderLimit?: number;
 }
 
 export interface LibraryFilterCriteria {
@@ -180,13 +181,15 @@ export function matchesReleaseDateBucket(
   }
 }
 
+const alphabetical = new Intl.Collator('en-AU', { sensitivity: 'base' });
+
 export function sortServiceTagsAlphabetically(
   tags: readonly string[],
   resolveName: (tag: string) => string,
 ): string[] {
   const unique = [...new Set(tags.filter((tag) => tag.trim().length > 0))];
   return unique.sort((a, b) => {
-    const cmp = resolveName(a).localeCompare(resolveName(b), 'en-AU', { sensitivity: 'base' });
+    const cmp = alphabetical.compare(resolveName(a), resolveName(b));
     return cmp !== 0 ? cmp : a.localeCompare(b, 'en-AU');
   });
 }
@@ -214,7 +217,7 @@ export function filterAndSortLibrary<T extends LibrarySortableItem>(
 
   const sorted = [...filtered];
   sorted.sort((a, b) => {
-    const az = a.title.localeCompare(b.title, 'en-AU', { sensitivity: 'base' });
+    const az = alphabetical.compare(a.title, b.title);
     switch (criteria.sort) {
       case 'title-asc':
         return az || a.addedOrder - b.addedOrder;
@@ -341,6 +344,7 @@ export function readLibraryState(
     const selectedIds = Array.isArray(rec['selectedIds'])
       ? rec['selectedIds'].filter((id): id is string => typeof id === 'string' && id.length > 0)
       : [];
+    const renderLimit = rec['renderLimit'];
     const rawScroll = typeof rec['scroll'] === 'number' && Number.isFinite(rec['scroll'])
       ? Math.max(0, rec['scroll'])
       : 0;
@@ -353,6 +357,9 @@ export function readLibraryState(
       view,
       selectedIds,
       scroll: rawScroll,
+      ...(typeof renderLimit === 'number' && Number.isSafeInteger(renderLimit) && renderLimit > 0
+        ? { renderLimit }
+        : {}),
     };
   } catch {
     return fallback;
