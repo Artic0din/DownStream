@@ -60,6 +60,7 @@ import {
   type DlOptionSpec,
   type DownloadRun,
   type LeftoverItem,
+  type PaginatedRunsResponse,
   type SeriesArt,
 } from './downloadsModel';
 
@@ -85,7 +86,8 @@ interface RefSheetState {
 
 interface InPlaceCarryover {
   focusRowId: string;
-  runs: DownloadRun[] | null;
+  paginatedRuns: PaginatedRunsResponse | null;
+  rawRuns: DownloadRun[] | null;
   approvals: ApprovalItem[];
   leftovers: LeftoverItem[];
   questions: number;
@@ -135,8 +137,47 @@ function isAppNarrow(): boolean {
   return width > 0 && width < 800;
 }
 
+function isPaginatedRunsResponse(raw: unknown): raw is PaginatedRunsResponse {
+  return Boolean(raw && typeof raw === 'object' && !Array.isArray(raw));
+}
+
 function asDownloadRuns(raw: unknown): DownloadRun[] {
   return Array.isArray(raw) ? (raw as DownloadRun[]) : [];
+}
+
+function buildRunsUrl(
+  limit: number,
+  offset: number,
+  outcome: string,
+  runId: string | null,
+): string {
+  const q = new URLSearchParams({
+    paginated: '1',
+    limit: String(limit),
+    offset: String(offset),
+    outcome,
+  });
+  if (runId) {
+    q.set('run_id', runId);
+  }
+  return `/api/runs?${q.toString()}`;
+}
+
+function collectLoadedRuns(
+  paginated: PaginatedRunsResponse | null,
+  rawList: DownloadRun[] | null,
+): DownloadRun[] {
+  if (rawList) {
+    return rawList;
+  }
+  if (!paginated) {
+    return [];
+  }
+  return [
+    ...(paginated.queued ?? []),
+    ...paginated.items,
+    ...(paginated.selected ? [paginated.selected] : []),
+  ];
 }
 
 function asLeftovers(raw: unknown): LeftoverItem[] {
@@ -213,7 +254,12 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
 
   const [carryover] = useState<InPlaceCarryover | null>(() => consumeInPlaceCarryover());
 
-  const [runs, setRuns] = useState<DownloadRun[] | null>(() => carryover?.runs ?? null);
+  const [paginatedRuns, setPaginatedRuns] = useState<PaginatedRunsResponse | null>(
+    () => carryover?.paginatedRuns ?? null,
+  );
+  const [rawRuns, setRawRuns] = useState<DownloadRun[] | null>(
+    () => carryover?.rawRuns ?? null,
+  );
   const [approvals, setApprovals] = useState<ApprovalItem[]>(() => carryover?.approvals ?? []);
   const [leftovers, setLeftovers] = useState<LeftoverItem[]>(() => carryover?.leftovers ?? []);
   const [questions, setQuestions] = useState<number>(() => carryover?.questions ?? 0);
@@ -234,19 +280,44 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
     setLastRunProp(run);
     setOpenRun(run ?? null);
     setDetails('');
+    if (run && !collectLoadedRuns(paginatedRuns, rawRuns).some((r) => r.id === run)) {
+      setPaginatedRuns(null);
+      setRawRuns(null);
+    }
   }
 
   const mountedRef = useRef(true);
   const visitSeqRef = useRef(0);
+  const moreSeqRef = useRef(0);
   const optsSeqRef = useRef(0);
   const refSeqRef = useRef(0);
   const refOpenRef = useRef(false);
   const refreshInFlightRef = useRef<Promise<void> | null>(null);
   const refreshQueuedRef = useRef(false);
+  const filterRef = useRef(filter);
+  const limitRef = useRef(limit);
+  const openRunRef = useRef<string | null>(openRun);
+  const paginatedRunsRef = useRef<PaginatedRunsResponse | null>(paginatedRuns);
   const liveRunsRef = useRef<DownloadRun[]>(liveRuns);
   const prevLiveIdsRef = useRef<string | null>(null);
   const wasSyncingRef = useRef(syncing);
   const pendingRowFocusRef = useRef<{ id: string; expectRun: string | undefined } | null>(null);
+
+  useEffect(() => {
+    filterRef.current = filter;
+  }, [filter]);
+
+  useEffect(() => {
+    limitRef.current = limit;
+  }, [limit]);
+
+  useEffect(() => {
+    openRunRef.current = openRun;
+  }, [openRun]);
+
+  useEffect(() => {
+    paginatedRunsRef.current = paginatedRuns;
+  }, [paginatedRuns]);
 
   useEffect(() => {
     liveRunsRef.current = liveRuns;
@@ -257,6 +328,7 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
     return () => {
       mountedRef.current = false;
       visitSeqRef.current += 1;
+      moreSeqRef.current += 1;
       optsSeqRef.current += 1;
       refSeqRef.current += 1;
     };
@@ -342,50 +414,136 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
     };
   }, []);
 
-  const refresh = useCallback((): Promise<void> => {
-    if (refreshInFlightRef.current) {
-      refreshQueuedRef.current = true;
-      return refreshInFlightRef.current;
+  const refresh = useCallback(
+    (overrides?: { filter?: string; limit?: number; runId?: string | null }): Promise<void> => {
+      if (overrides?.filter !== undefined) {
+        filterRef.current = overrides.filter;
+      }
+      if (overrides?.limit !== undefined) {
+        limitRef.current = overrides.limit;
+      }
+      if (overrides?.runId !== undefined) {
+        openRunRef.current = overrides.runId;
+      }
+      if (refreshInFlightRef.current) {
+        refreshQueuedRef.current = true;
+        return refreshInFlightRef.current;
+      }
+      const startVisit = visitSeqRef.current;
+      const seq = ++moreSeqRef.current;
+      const reqLimit = Math.min(limitRef.current, 200);
+      const reqFilter = filterRef.current;
+      const reqRunId = openRunRef.current;
+      const task = (async () => {
+        try {
+          const [runsData, busyData, leftoversData] = await Promise.all([
+            runtime.http.request(buildRunsUrl(reqLimit, 0, reqFilter, reqRunId)),
+            runtime.http.request<BusyPayload>('/api/busy'),
+            runtime.http.request<LeftoversPayload>('/api/leftovers'),
+            runtime.sync.isSyncing() ? Promise.resolve() : checkSync(),
+          ]);
+          if (
+            !mountedRef.current ||
+            visitSeqRef.current !== startVisit ||
+            moreSeqRef.current !== seq
+          ) {
+            return;
+          }
+          if (Array.isArray(runsData)) {
+            setPaginatedRuns(null);
+            setRawRuns(asDownloadRuns(runsData));
+          } else if (isPaginatedRunsResponse(runsData)) {
+            setPaginatedRuns(runsData);
+            setRawRuns(null);
+          } else {
+            setPaginatedRuns(null);
+            setRawRuns([]);
+          }
+          setApprovals(busyData.approvals.filter((a) => Boolean(a.run)));
+          setLeftovers(asLeftovers(leftoversData.items));
+          setQuestions(Number(busyData.audio_questions) || 0);
+          setErrMap((prev) => omitKey(prev, 'load'));
+        } catch (caught: unknown) {
+          if (
+            !mountedRef.current ||
+            visitSeqRef.current !== startVisit ||
+            moreSeqRef.current !== seq
+          ) {
+            return;
+          }
+          const message = caught instanceof Error ? caught.message : String(caught);
+          setErrMap((prev) => ({ ...prev, load: message }));
+        } finally {
+          refreshInFlightRef.current = null;
+          if (refreshQueuedRef.current && mountedRef.current) {
+            refreshQueuedRef.current = false;
+            void refresh();
+          }
+        }
+      })();
+      refreshInFlightRef.current = task;
+      return task;
+    },
+    [checkSync, runtime.http, runtime.sync],
+  );
+
+  const loadMore = useCallback(async () => {
+    const current = paginatedRunsRef.current;
+    if (!current) {
+      return;
     }
     const startVisit = visitSeqRef.current;
-    const task = (async () => {
-      try {
-        const [runsData, busyData, leftoversData] = await Promise.all([
-          runtime.http.request('/api/runs'),
-          runtime.http.request<BusyPayload>('/api/busy'),
-          runtime.http.request<LeftoversPayload>('/api/leftovers'),
-          runtime.sync.isSyncing() ? Promise.resolve() : checkSync(),
-        ]);
-        if (!mountedRef.current || visitSeqRef.current !== startVisit) {
-          return;
-        }
-        setRuns(asDownloadRuns(runsData));
-        setApprovals(busyData.approvals.filter((a) => Boolean(a.run)));
-        setLeftovers(asLeftovers(leftoversData.items));
-        setQuestions(Number(busyData.audio_questions) || 0);
-        setErrMap((prev) => omitKey(prev, 'load'));
-      } catch (caught: unknown) {
-        if (!mountedRef.current || visitSeqRef.current !== startVisit) {
-          return;
-        }
-        const message = caught instanceof Error ? caught.message : String(caught);
-        setErrMap((prev) => ({ ...prev, load: message }));
-      } finally {
-        refreshInFlightRef.current = null;
-        if (refreshQueuedRef.current && mountedRef.current) {
-          refreshQueuedRef.current = false;
-          void refresh();
-        }
+    const seq = ++moreSeqRef.current;
+    const reqFilter = filterRef.current;
+    const offset = current.items.length;
+    try {
+      const next = await runtime.http.request(
+        buildRunsUrl(PAGE_SIZE, offset, reqFilter, openRunRef.current),
+      );
+      if (
+        !mountedRef.current ||
+        visitSeqRef.current !== startVisit ||
+        moreSeqRef.current !== seq ||
+        filterRef.current !== reqFilter ||
+        !isPaginatedRunsResponse(next)
+      ) {
+        return;
       }
-    })();
-    refreshInFlightRef.current = task;
-    return task;
-  }, [checkSync, runtime.http, runtime.sync]);
+      setPaginatedRuns((prev) => {
+        if (!prev) {
+          return next;
+        }
+        const seen = new Set(prev.items.map((r) => r.id));
+        const merged = [...prev.items, ...next.items.filter((r) => !seen.has(r.id))];
+        setLimit((curLimit) => Math.max(curLimit, merged.length));
+        return {
+          ...next,
+          items: merged,
+          batch_failures: {
+            ...(prev.batch_failures ?? {}),
+            ...(next.batch_failures ?? {}),
+          },
+        };
+      });
+      setErrMap((prev) => omitKey(prev, 'load'));
+    } catch (caught: unknown) {
+      if (
+        !mountedRef.current ||
+        visitSeqRef.current !== startVisit ||
+        moreSeqRef.current !== seq
+      ) {
+        return;
+      }
+      const message = caught instanceof Error ? caught.message : String(caught);
+      setErrMap((prev) => ({ ...prev, load: message }));
+    }
+  }, [runtime.http]);
 
-  // Initial load on mount / view change.
+  // Initial load on mount / view / route run-id change.
   useEffect(() => {
-    void refresh();
-  }, [refresh, view]);
+    openRunRef.current = run ?? null;
+    void refresh({ runId: run ?? null });
+  }, [refresh, view, run]);
 
   // Refresh when sync finishes.
   useEffect(() => {
@@ -433,23 +591,40 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
     return map;
   }, [appState?.series]);
 
+  const hasData = Boolean(paginatedRuns || rawRuns);
+
+  const loadedRuns = useMemo(
+    () => collectLoadedRuns(paginatedRuns, rawRuns),
+    [paginatedRuns, rawRuns],
+  );
+
+  const findRun = useCallback(
+    (id: string | null | undefined): DownloadRun | undefined =>
+      id ? loadedRuns.find((r) => r.id === id) : undefined,
+    [loadedRuns],
+  );
+
   const activeEpKeys = useMemo(() => {
     const set = new Set<string>();
     for (const c of liveRuns) {
       set.add(episodeKey(c));
     }
-    for (const c of runs ?? []) {
-      if (c.waiting) {
-        set.add(episodeKey(c));
-      }
+    const queuedNow = rawRuns
+      ? rawRuns.filter((c) => Boolean(c.waiting))
+      : (paginatedRuns?.queued ?? []);
+    for (const c of queuedNow) {
+      set.add(episodeKey(c));
     }
     return set;
-  }, [liveRuns, runs]);
+  }, [liveRuns, paginatedRuns, rawRuns]);
 
   const failuresByBatch = useMemo(() => {
     const map = new Map<string, number[]>();
+    if (!rawRuns) {
+      return map;
+    }
     const byKey = new Map<string, DownloadRun[]>();
-    for (const c of runs ?? []) {
+    for (const c of rawRuns) {
       if (!c.batch) {
         continue;
       }
@@ -473,7 +648,21 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
       map.set(key, failedIds);
     }
     return map;
-  }, [runs, activeEpKeys]);
+  }, [rawRuns, activeEpKeys]);
+
+  const failedItemsForRun = useCallback(
+    (h: DownloadRun): number[] => {
+      if (rawRuns) {
+        return failuresByBatch.get(batchKey(h)) ?? [];
+      }
+      const ids = (h.batch ? paginatedRuns?.batch_failures?.[h.batch] : undefined) ?? [];
+      const inst = h.instance ?? '';
+      return ids.filter(
+        (id) => !liveRuns.some((c) => (c.instance ?? '') === inst && c.episodeId === id),
+      );
+    },
+    [failuresByBatch, liveRuns, paginatedRuns, rawRuns],
+  );
 
   const isFree = useCallback(
     (h: DownloadRun): boolean => Boolean(h.episodeId) && !activeEpKeys.has(episodeKey(h)),
@@ -534,7 +723,8 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
         };
         setInPlaceCarryover({
           focusRowId: h.id,
-          runs,
+          paginatedRuns,
+          rawRuns,
           approvals,
           leftovers,
           questions,
@@ -549,7 +739,7 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
         e.currentTarget.focus({ preventScroll: true });
       }
     },
-    [approvals, filter, leftovers, limit, openRun, questions, runs],
+    [approvals, filter, leftovers, limit, openRun, paginatedRuns, questions, rawRuns],
   );
 
   const openJobOptions = useCallback(
@@ -1152,7 +1342,7 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
   };
 
   const renderLogActs = (h: DownloadRun, showRetry = true) => {
-    const failedIds = failuresByBatch.get(batchKey(h)) ?? [];
+    const failedIds = failedItemsForRun(h);
     const errorRef = extractErrorRef(h);
     const expanded = details === h.id;
     const batch = h.batch ?? '';
@@ -1518,8 +1708,16 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
                 if (!first) {
                   return null;
                 }
-                const allInBatch = (runs ?? []).filter((c) => c.batch === batch);
-                const doneCount = allInBatch.filter((c) => c.outcome === 'downloaded').length;
+                let doneCount = 0;
+                let totalCount = cs.length;
+                if (rawRuns) {
+                  const allInBatch = rawRuns.filter((c) => c.batch === batch);
+                  doneCount = allInBatch.filter((c) => c.outcome === 'downloaded').length;
+                  totalCount = allInBatch.length;
+                } else if (paginatedRuns?.batch_progress?.[batch]) {
+                  doneCount = paginatedRuns.batch_progress[batch].done;
+                  totalCount = paginatedRuns.batch_progress[batch].total;
+                }
                 const why = pausedByReason(first, svc);
                 const rec = renderRecovery(first);
                 return (
@@ -1533,7 +1731,7 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
                             .map((c) => c.sxxeyy)
                             .filter(Boolean)
                             .join(', '),
-                          `${String(doneCount)} of ${String(allInBatch.length)} done`,
+                          `${String(doneCount)} of ${String(totalCount)} done`,
                         )}
                       </div>
                       {why ? (
@@ -1592,7 +1790,7 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
   };
 
   const renderList = (selectedRunId: string | null) => {
-    if (!runs) {
+    if (!hasData) {
       return (
         <>
           {renderHead()}
@@ -1631,7 +1829,9 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
     }
 
     const asking = liveRuns.filter((c) => Boolean(c.prompt));
-    const waiting = runs.filter((c) => Boolean(c.waiting));
+    const waiting = rawRuns
+      ? rawRuns.filter((c) => Boolean(c.waiting))
+      : (paginatedRuns?.queued ?? []);
     const approvalPairs = approvals
       .map((a) => {
         const match = liveRuns.find((c) => c.id === a.run && !c.prompt);
@@ -1640,12 +1840,50 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
       .filter((pair): pair is readonly [ApprovalItem, DownloadRun] => pair !== null);
     const approvalRunSet = new Set(approvalPairs.map(([, c]) => c));
     const now = liveRuns.filter((c) => !c.prompt && !approvalRunSet.has(c));
-    const history = runs.filter((c) => !c.waiting && c.outcome !== 'running');
+    const fdef = HISTORY_FILTERS.find((f) => f.key === filter) ?? HISTORY_FILTERS[0];
+
+    let counts: Record<string, number>;
+    let shownPage: DownloadRun[];
+    let rest: number;
+    let hasAnyHistory: boolean;
+
+    if (rawRuns) {
+      const history = rawRuns.filter((c) => !c.waiting && c.outcome !== 'running');
+      hasAnyHistory = history.length > 0;
+      counts = Object.fromEntries(
+        HISTORY_FILTERS.map((f) => [
+          f.key,
+          f.key === 'all' ? history.length : history.filter(f.match).length,
+        ]),
+      );
+      const filtered = fdef ? history.filter(fdef.match) : history;
+      const openIdx = selectedRunId ? filtered.findIndex((h) => h.id === selectedRunId) : -1;
+      const page = filtered.slice(0, Math.max(limit, openIdx + 1));
+      shownPage = page;
+      rest = filtered.length - page.length;
+    } else if (paginatedRuns) {
+      counts = paginatedRuns.counts ?? { all: 0 };
+      const page = paginatedRuns.items;
+      hasAnyHistory = (counts['all'] ?? 0) > 0 || page.length > 0;
+      const sel =
+        selectedRunId &&
+        paginatedRuns.selected?.id === selectedRunId &&
+        !page.some((h) => h.id === selectedRunId)
+          ? paginatedRuns.selected
+          : null;
+      shownPage = sel ? [sel, ...page] : page;
+      rest = Math.max(0, paginatedRuns.total - page.length);
+    } else {
+      counts = { all: 0 };
+      shownPage = [];
+      rest = 0;
+      hasAnyHistory = false;
+    }
 
     if (
       liveRuns.length === 0 &&
       waiting.length === 0 &&
-      history.length === 0 &&
+      !hasAnyHistory &&
       leftovers.length === 0
     ) {
       return (
@@ -1663,12 +1901,6 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
 
     const hasCards = approvalPairs.length > 0 || asking.length > 0;
     const idle = !hasCards && now.length === 0 && waiting.length === 0;
-    const fdef = HISTORY_FILTERS.find((f) => f.key === filter) ?? HISTORY_FILTERS[0];
-    const filtered = fdef ? history.filter(fdef.match) : history;
-    const openIdx = selectedRunId ? filtered.findIndex((h) => h.id === selectedRunId) : -1;
-    const shownCount = Math.max(limit, openIdx + 1);
-    const page = filtered.slice(0, shownCount);
-    const rest = filtered.length - page.length;
 
     return (
       <>
@@ -1698,7 +1930,7 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
             {leftovers.length > 0
               ? renderWaitingRegion(<div className="group">{renderLeftoverRows()}</div>, false)
               : null}
-            {history.length > 0 ? (
+            {hasAnyHistory ? (
               <section aria-labelledby="hist" data-key="hist">
                 <div className="sec">
                   <h2 id="hist">History</h2>
@@ -1737,7 +1969,7 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
 
                 <div className="hfilters" role="group" aria-label="Filter history" data-key="hflt">
                   {HISTORY_FILTERS.map((f) => {
-                    const count = f.key === 'all' ? history.length : history.filter(f.match).length;
+                    const count = counts[f.key] ?? 0;
                     if (count === 0 && f.key !== 'all') {
                       return null;
                     }
@@ -1752,8 +1984,9 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
                         onClick={() => {
                           setFilter(f.key);
                           setLimit(PAGE_SIZE);
+                          let nextOpen = openRun;
                           if (openRun) {
-                            const openItem = runs.find((r) => r.id === openRun);
+                            const openItem = findRun(openRun);
                             if (!openItem || !f.match(openItem)) {
                               window.history.replaceState(
                                 window.history.state,
@@ -1761,7 +1994,15 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
                                 '#/downloads',
                               );
                               setOpenRun(null);
+                              nextOpen = null;
                             }
+                          }
+                          if (!rawRuns) {
+                            void refresh({
+                              filter: f.key,
+                              limit: PAGE_SIZE,
+                              runId: nextOpen,
+                            });
                           }
                         }}
                       >
@@ -1778,8 +2019,8 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
                 </div>
 
                 <div className="group">
-                  {page.length > 0 ? (
-                    page.map((h) => {
+                  {shownPage.length > 0 ? (
+                    shownPage.map((h) => {
                       const meta = outcomeOf(h);
                       const sel = h.id === selectedRunId;
                       const retry = canRetry(h);
@@ -1845,7 +2086,11 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
                       type="button"
                       data-more=""
                       onClick={() => {
-                        setLimit((n) => n + PAGE_SIZE);
+                        if (rawRuns) {
+                          setLimit((n) => n + PAGE_SIZE);
+                        } else {
+                          void loadMore();
+                        }
                       }}
                     >
                       <span>Show more ({rest})</span>
@@ -1873,7 +2118,7 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
               Log
             </h1>
           </div>
-          {runs ? (
+          {hasData ? (
             <EmptyState
               icon="down"
               title="No Log"
@@ -1918,7 +2163,7 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
       {renderWaitingRegion(
         leftovers.length > 0 ? (
           <div className="group">{renderLeftoverRows()}</div>
-        ) : runs ? (
+        ) : hasData ? (
           <EmptyState
             icon="tray"
             title="Nothing Waiting"
@@ -1934,8 +2179,8 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
 
   const pushedLabel =
     view === 'waiting' ? 'Ready to Import' : openRun && narrow ? 'Log' : '';
-  const matchedRun = openRun ? runs?.find((c) => c.id === openRun) : undefined;
-  const loadFailed = !runs && Boolean(errMap['load']);
+  const matchedRun = openRun ? findRun(openRun) : undefined;
+  const loadFailed = !hasData && Boolean(errMap['load']);
 
   return (
     <>

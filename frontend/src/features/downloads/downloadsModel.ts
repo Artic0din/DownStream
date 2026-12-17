@@ -74,6 +74,16 @@ export interface DownloadRun {
   retry_at?: number | null;
 }
 
+export interface PaginatedRunsResponse {
+  items: DownloadRun[];
+  total: number;
+  queued?: DownloadRun[];
+  counts?: Record<string, number>;
+  selected?: DownloadRun | null;
+  batch_progress?: Record<string, { done: number; total: number }>;
+  batch_failures?: Record<string, number[]>;
+}
+
 export interface LeftoverItem {
   folder: string;
   series?: string;

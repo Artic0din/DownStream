@@ -218,8 +218,13 @@ export function CatchUpScreen() {
         checkTimerRef.current = null;
         return;
       }
+      const batches = [...new Set(sentRef.current.values())].filter((b): b is string => Boolean(b));
+      const runsUrl =
+        batches.length > 0
+          ? `/api/runs?batch=${batches.map(encodeURIComponent).join(',')}`
+          : '/api/runs';
       void runtime.http
-        .request('/api/runs')
+        .request(runsUrl)
         .then(
           (raw) => {
             if (!mountedRef.current) {
