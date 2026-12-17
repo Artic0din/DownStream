@@ -113,7 +113,7 @@ def test_the_inbox_shows_what_waits_first_and_marks_read_and_clears(downstream, 
     assert_accessible(screen)
 
     bell.get_by_role("button", name="Mark all read").click()
-    expect(bell.get_by_role("button", name="Mark all read")).to_have_count(0)
+    expect(bell.locator("[data-read]")).to_have_count(0)
     assert sync.read_inbox()["read_at"] > past
 
     bell.get_by_role("button", name="Clear completed").click()

@@ -41,6 +41,7 @@ export function createSyncController(options: SyncControllerOptions): SyncContro
   let syncPosting = false;
   let err = '';
   let syncSeq = 0;
+  let clearTurn = 0;
   let syncTimer: ReturnType<typeof setTimeout> | null = null;
   let pollTimer: ReturnType<typeof setInterval> | null = null;
   let lastGen = session.getSnapshot().generation;
@@ -158,6 +159,7 @@ export function createSyncController(options: SyncControllerOptions): SyncContro
     }
     const gen = session.getGeneration();
     const visit = getTurn();
+    const myClearTurn = clearTurn;
     err = '';
     syncPosting = true;
     syncing = true;
@@ -202,11 +204,12 @@ export function createSyncController(options: SyncControllerOptions): SyncContro
     if (log !== null) {
       applySyncLog(log, mine, gen);
     }
-    if (!syncing && error !== null && visit === getTurn()) {
+    const sameVisit = visit === getTurn() && myClearTurn === clearTurn;
+    if (!syncing && error !== null && sameVisit) {
       err = error.message;
     }
     emit();
-    if (visit === getTurn()) {
+    if (sameVisit) {
       if (syncing) {
         options.onAnnounce?.('Syncing');
       } else if (error !== null) {
@@ -244,6 +247,7 @@ export function createSyncController(options: SyncControllerOptions): SyncContro
       return err;
     },
     clearError(): void {
+      clearTurn += 1;
       if (!err) {
         return;
       }

@@ -48,7 +48,7 @@ def test_saving_a_series_loses_no_key(downstream, tmp_path, page: Page):
     expect(panel.get_by_label("Title or URL", exact=True)).to_have_value(kept.pop(changed))
     panel.get_by_label("Title or URL", exact=True).fill(PASTED_TITLE)
     panel.get_by_role("button", name="Check match", exact=True).click()
-    expect(panel.get_by_text(re.compile(r"\d+ episodes"))).to_be_visible()
+    expect(panel.locator(".m31-good")).to_contain_text(re.compile(r"\d+ episodes"))
     panel.get_by_role("button", name="Review changes", exact=True).click()
     panel.get_by_role("button", name="Save match", exact=True).click()
     wait_until(lambda: leaves(server.config())[changed] == PASTED_TITLE)

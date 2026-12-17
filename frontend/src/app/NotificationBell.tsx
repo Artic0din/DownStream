@@ -497,6 +497,7 @@ export function NotificationBell() {
                 className="btn sm"
                 data-read=""
                 aria-busy={busyAct === 'read' ? 'true' : undefined}
+                aria-label={busyAct === 'read' ? 'Marking all read' : undefined}
                 onClick={() => {
                   runInboxAction('read', '/api/inbox/read', 'All marked read');
                 }}

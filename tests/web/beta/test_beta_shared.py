@@ -145,7 +145,7 @@ def test_saving_a_unit_keeps_every_other_key_and_sends_no_secret(downstream, tmp
     expect(title_field).to_be_visible()
     title_field.fill(PASTED_TITLE)
     panel.get_by_role("button", name="Check match", exact=True).click()
-    expect(panel.get_by_text(re.compile(r"\d+ episodes"))).to_be_visible()
+    expect(panel.locator(".m31-good")).to_contain_text(re.compile(r"\d+ episodes"))
     panel.get_by_role("button", name="Review changes", exact=True).click()
     panel.get_by_role("button", name="Save match", exact=True).click()
     wait_until(lambda: server.config()["series"][900001]["title"] == PASTED_TITLE)

@@ -213,7 +213,7 @@ def test_3_series_set_up_and_stop_managing(downstream, tmp_path, screen):
     panel.get_by_role("button", name="Search", exact=True).click()
     panel.get_by_role("button", name=re.compile("The Long Field")).click()
     panel.get_by_role("button", name="Check match", exact=True).click()
-    expect(panel.get_by_text(re.compile(r"\d+ episodes"))).to_be_visible()  # what the probe found
+    expect(panel.locator(".m31-good")).to_contain_text(re.compile(r"\d+ episodes"))  # what the probe found
     panel.get_by_role("button", name="Use suggested", exact=True).click()  # Sonarr's season 1 is the service's 2
     panel.get_by_role("button", name="Review changes", exact=True).click()
     panel.get_by_role("button", name="Save match", exact=True).click()

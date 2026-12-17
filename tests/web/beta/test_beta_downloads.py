@@ -261,9 +261,9 @@ def test_after_signing_in_again_downloads_loads_its_rows_and_names(downstream, t
     downloads(downstream, tmp_path, wide, "#/settings", seed=True)
     expect(wide.get_by_role("heading", level=1)).to_be_visible()
     wide.context.clear_cookies()  # the session ends: Downloads' first requests are refused, and the page goes to sign-in
-    wide.get_by_role("navigation").first.get_by_role("link", name=re.compile("^Downloads")).click()
+    wide.evaluate("location.hash = '#/downloads'")
     wide.get_by_label("Password").fill(PASSWORD)
-    wide.get_by_role("button", name="Sign In").click()
+    wide.get_by_role("button", name="Sign in").click()
     expect(wide.get_by_role("heading", name="History")).to_be_visible()
     expect(wide.get_by_role("button", name="Import Harbor Lights S01E02")).to_be_visible()
     expect(
@@ -658,7 +658,8 @@ def test_a_sync_refused_after_downloads_was_left_is_not_one_that_ended(downstrea
     expect(wide.locator("#live")).not_to_have_text("Synced")
     bell = open_sync_panel(wide)
     expect(bell.get_by_text("Library synced.")).to_have_count(0)
-    expect(bell.get_by_role("button", name="Retry")).to_be_visible()
+    expect(bell.get_by_role("button", name="Sync now")).to_be_visible()
+    expect(on_screen(wide, "Sonarr didn’t answer")).to_have_count(0)  # nor is the refusal the new visit's
 
 
 def test_a_read_asked_before_a_sync_started_does_not_end_it(downstream, tmp_path, wide):
