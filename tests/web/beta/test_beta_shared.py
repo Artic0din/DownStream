@@ -199,7 +199,7 @@ def test_a_stale_save_is_refused(downstream, tmp_path, screen):
 
 
 def test_one_live_stream_feeds_every_listener_and_the_badge_until_sign_out(downstream, tmp_path, screen):
-    server = downstream(configured(tmp_path))
+    server = downstream(configured(tmp_path), sweep=False)  # only the download asked below may open a question
     server.log_in(screen)
     screen.add_init_script(STREAMS)
     screen.goto(server.url)

@@ -136,7 +136,9 @@ def assert_phone_tabs(page: Page):
 @pytest.mark.parametrize("movies", [True, False], ids=["movies", "series"])
 @pytest.mark.parametrize("size", [100, 200])
 def test_phone_navigation_keeps_each_destination_readable(downstream, tmp_path, page: Page, movies, size):
-    server = downstream(with_radarr(tmp_path) if movies else configured(tmp_path))
+    # S01E04 aired three days ago and is missing. The hourly sweep would download it, and the fake
+    # downloader would ask a second question beside the audio one. The badge stays the one question.
+    server = downstream(with_radarr(tmp_path) if movies else configured(tmp_path), sweep=False)
     server.log_in(page)
     ask_audio()
     page.goto(f"{server.url}/#/settings")
@@ -257,7 +259,7 @@ def test_sidebar_keeps_the_current_place_visible_across_resizes_and_phone_tabs(d
 
 
 def test_the_navigation_counts_what_waits_on_you(downstream, tmp_path, screen):
-    server = downstream(configured(tmp_path))
+    server = downstream(configured(tmp_path), sweep=False)  # the missing S01E04 must not add a second question
     server.log_in(screen)
     answer = ask_audio()
 
@@ -489,7 +491,7 @@ def test_tab_from_the_last_episode_picked_goes_to_download(downstream, tmp_path,
 
 
 def test_a_phone_reaches_the_places_inside_each_section(downstream, tmp_path, screen):
-    server = downstream(rich(tmp_path))
+    server = downstream(rich(tmp_path), sweep=False)  # the missing S01E04 must not add a second question
     server.log_in(screen)
     ask_audio()
     screen.goto(f"{server.url}/#/downloads")
