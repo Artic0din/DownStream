@@ -133,8 +133,10 @@ def test_navigation_artwork_controls_and_badges(downstream, tmp_path, page: Page
     page.set_viewport_size({"width": 390, "height": 844})
     server = downstream(both_managed(tmp_path))
     airing_this_week(server.sonarr)
-    art = "https://art.test/image.svg"
-    page.route(art, lambda r: r.fulfill(content_type="image/svg+xml", body='<svg xmlns="http://www.w3.org/2000/svg"/>'))
+    art = "/services/test-art.png"
+    page.route(
+        "**" + art, lambda r: r.fulfill(content_type="image/svg+xml", body='<svg xmlns="http://www.w3.org/2000/svg"/>')
+    )
     images = [{"coverType": kind, "remoteUrl": art} for kind in ("fanart", "poster")]
     server.sonarr.changed[1] = {"images": images}
     server.sonarr.changed[2] = {"images": images, "monitored": False}

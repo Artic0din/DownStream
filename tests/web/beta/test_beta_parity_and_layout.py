@@ -244,8 +244,8 @@ def _seed_art_svg(page: Page) -> str:
         '<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="720">'
         '<rect width="1280" height="720" fill="#1d3557"/></svg>'
     )
-    url = "http://art.test/fanart.svg"
-    page.route(url, lambda route: route.fulfill(body=svg, content_type="image/svg+xml"))
+    url = "/services/fanart.png"
+    page.route("**" + url, lambda route: route.fulfill(body=svg, content_type="image/svg+xml"))
     return url
 
 

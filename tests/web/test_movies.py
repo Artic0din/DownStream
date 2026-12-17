@@ -1623,18 +1623,30 @@ def test_the_movie_routes_need_a_signed_in_page_never_an_api_key(page):
 def test_an_import_that_ends_while_radarr_answers_leaves_api_movies_on_the_count_before_it(page, monkeypatch):
     web, run = page
 
+    release = threading.Event()
+
     def listing(*a):
-        web.movies.imports_ended += 1  # an import ends while /api/movies waits on Radarr
+        if web.movies.imports_ended:
+            assert release.wait(5)
+        else:
+            web.movies.imports_ended = 1  # an import ends during the first read
         return []
 
-    monkeypatch.setattr(web.movies, "listing", listing)
+    monkeypatch.setattr(web.radarr, "radarr_movies", listing)
 
     async def steps(web, browser, script):
         await browser.post("/api/login", headers=PAGE, json={"password": "pw-for-tests"})
-        return await (await browser.get("/api/movies", headers=PAGE)).json()
+        first = await (await browser.get("/api/movies", headers=PAGE)).json()
+        assert web.movies.imports_ended == 1
+        try:
+            warm = await (await browser.get("/api/movies", headers=PAGE)).json()
+            return first, warm
+        finally:
+            release.set()
 
-    assert run(steps) == {"radarr": True, "movies": [], "ended": 0}
-    assert web.movies.imports_ended == 1  # the stream's 1 differs from 0: the screen loads again
+    expected = {"radarr": True, "movies": [], "ended": 0}
+    assert run(steps) == (expected, expected)
+    assert web.movies.imports_ended == 1
 
 
 @responses.activate

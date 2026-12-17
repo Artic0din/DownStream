@@ -5,6 +5,7 @@ Against the real server and its fakes: Radarr lists The Long Harbor, Night Ferry
 Downloader has The Long Harbor on Apple TV+ (2160p DV) and on Disney+ (1080p SDR), and Quiet Coast nowhere.
 """
 
+import asyncio
 import re
 
 import pytest
@@ -129,10 +130,17 @@ def test_the_shelf_lists_radarrs_movies_searched_and_filtered_by_status(downstre
     expect(screen.get_by_role("heading", name="Quiet Coast", level=1)).to_be_visible()
 
 
+def sync_movies(server):
+    """Publish a simulated external Radarr change before checking the updated shelf."""
+    shelf = server.web.app[server.web.catalogue.SHELVES]["movies"]
+    asyncio.run_coroutine_threadsafe(shelf.read(refresh=True), shelf.loop).result(5)
+
+
 def add_harbor_movies(server):
     server.sonarr.radarr.extend(
         {**FILM, "id": i, "tmdbId": 700000 + i, "title": f"Harbor {i}", "hasFile": i == 10} for i in range(10, 50)
     )
+    sync_movies(server)
 
 
 def assert_tab_stays_on_the_shelf(page: Page, top: int):
@@ -194,6 +202,7 @@ def test_back_to_the_scrolled_movie_shelf_restores_the_filters_and_focus(
         screen.set_viewport_size({"width": 390 if screen.viewport_size["width"] == 1280 else 1280, "height": 800})
     elif change == "import":
         next(m for m in server.sonarr.radarr if m["title"] == "Harbor 34")["hasFile"] = True
+        sync_movies(server)
     if back == "Back to Movies":
         main.get_by_role("link", name=re.compile(r"^(Back to )?Movies$")).click()
     else:
@@ -227,6 +236,7 @@ def test_back_after_a_movie_leaves_the_results_keeps_the_filters_until_cleared(d
     main.locator('.lib-tile[data-item-key="700001"] .lib-open').click()
     expect(main.get_by_role("heading", name="The Long Harbor")).to_be_visible()
     server.sonarr.radarr = [{**FILM, "hasFile": True}, ON_DISK, NOWHERE]
+    sync_movies(server)
     page.go_back()
 
     expect(main.get_by_role("heading", name="No Results for “Harbor”")).to_be_visible()
@@ -252,6 +262,7 @@ def test_movie_details_show_release_dates_without_a_timezone_shift(downstream, t
         "digitalRelease": "2024-03-01T00:00:00+11:00",
         "physicalRelease": "2025-01-01",
     }
+    sync_movies(server)
     movie_page(server, screen)
     dates = screen.get_by_role("region", name="Release Dates")
     expect(dates.locator(".cell")).to_have_text(["Digital 1 Mar 2024", "Physical 1 Jan 2025", "Theatrical 29 Feb 2024"])

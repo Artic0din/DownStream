@@ -48,7 +48,9 @@ from aiohttp import web
 
 from downstream.web import (
     __version__,
+    artwork,
     availability,
+    catalogue,
     cdm,
     cookies,
     eligibility,
@@ -1862,6 +1864,94 @@ def _service_names(entries):
     return {**names, **{ds.tag: ds.name for ds in displays}}
 
 
+def _tv_catalogue(coord):
+    with sonarr_sync.on_coordinator(coord):
+        series = sonarr_series()
+        config = _read_config_readonly(coord)
+        try:
+            scheduled = broadcast_next(config, datetime.now(timezone.utc), coord)
+            schedule = {"schedule": {str(k): v for k, v in scheduled.items()}}
+        except sonarr.SONARR_ERRORS:
+            scheduled = {}
+            schedule = {"schedule_failed": True}
+        series = [{**s, "nextAiring": scheduled[s["tvdbId"]]} if s["tvdbId"] in scheduled else s for s in series]
+        others, only_there = sonarrs_of_series({s["tvdbId"] for s in series})
+        if only_there:
+            series = sorted(series + only_there, key=lambda s: s["title"].lower())
+        art = {}
+        rows = [
+            {**row, **{field: artwork.local_url(row.get(field), art) for field in ("poster", "fanart", "clearlogo")}}
+            for row in series
+        ]
+        return {"series": rows, "others": others, "instances": instances_of_series(), "art": art, **schedule}
+
+
+def _movie_catalogue(coord):
+    url, key = movies.radarr_setup(coord)
+    fields = (
+        "id",
+        "tmdbId",
+        "title",
+        "year",
+        "inCinemas",
+        "digitalRelease",
+        "physicalRelease",
+        "overview",
+        "images",
+        "monitored",
+        "hasFile",
+        "movieFile",
+    )
+    art = {}
+    rows = []
+    for movie in radarr.radarr_movies(url, key):
+        row = {k: movie[k] for k in fields if k in movie}
+        row["images"] = [
+            {"coverType": image["coverType"], "remoteUrl": artwork.local_url(image.get("remoteUrl"), art)}
+            for image in movie.get("images") or []
+            if isinstance(image, dict) and image.get("coverType") in ("poster", "fanart")
+        ]
+        rows.append(row)
+    return {"movies": rows, "art": art}
+
+
+def _catalogue_context(coord):
+    def tv_source():
+        main = coord.sonarr_target().connection_key
+        others = {
+            name: sonarr.SonarrTarget.from_instance(inst).connection_key for name, inst in coord.sonarrs().items()
+        }
+        return catalogue.fingerprint((main, others)) if main[0] or others else ""
+
+    def movie_source():
+        target = movies.radarr_setup(coord)
+        return catalogue.fingerprint(target) if target[0] else ""
+
+    async def run(app):
+        db = coord.state_db()
+        shelves = {
+            "tv": catalogue.Shelf(db, "tv", tv_source, lambda: _tv_catalogue(coord), app[artwork.CACHE]),
+            "movies": catalogue.Shelf(
+                db,
+                "movies",
+                movie_source,
+                lambda: _movie_catalogue(coord),
+                app[artwork.CACHE],
+                lambda: movies.imports_ended,
+            ),
+        }
+        app[catalogue.SHELVES] = shelves
+        tasks = [asyncio.create_task(shelf.sync()) for shelf in shelves.values()]
+        try:
+            yield
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    return run
+
+
 async def state(request):
     async def downloader_side():
         try:  # the page still opens without Downloader, to fix its settings
@@ -1880,7 +1970,11 @@ async def state(request):
         except EngineError as e:
             return [], no_credentials(e), {}, {}, {}, []
 
-    sonarr_side = asyncio.ensure_future(asyncio.to_thread(sonarr_series))  # both at once: the slower one sets the pace
+    coord = _coordinator(request)
+    shelves = getattr(request, "app", {}).get(catalogue.SHELVES)
+    sonarr_side = asyncio.create_task(
+        shelves["tv"].read() if shelves and shelves["tv"].source() else asyncio.to_thread(_tv_catalogue, coord)
+    )
     (
         services,
         downloader_error,
@@ -1890,10 +1984,9 @@ async def state(request):
         service_entries,
     ) = await downloader_side()
     try:
-        series = await sonarr_side
+        snapshot = await sonarr_side or {"series": [], "others": {}, "instances": {}}
     except sonarr.SONARR_ERRORS as e:
         raise web.HTTPBadGateway(text=sonarr_failure(e))
-    coord = _coordinator(request)
 
     def _load_state_files() -> tuple[dict | None, dict, dict]:
         with sonarr_sync.on_coordinator(coord):
@@ -1903,14 +1996,8 @@ async def state(request):
     summary = await asyncio.to_thread(_run_summary, coord, authentication_entries, service_entries)
     config = await asyncio.to_thread(_read_config_readonly, coord)
     public = await asyncio.to_thread(_public_config_cached, coord, config)
-    try:  # a series with its own schedule: its next airing by it, the day the sync releases from
-        scheduled = await asyncio.to_thread(broadcast_next, config, datetime.now(timezone.utc), coord)
-    except sonarr.SONARR_ERRORS:
-        scheduled = {}  # Sonarr's dates, as before
-    series = [{**s, "nextAiring": scheduled[s["tvdbId"]]} if s["tvdbId"] in scheduled else s for s in series]
-    others, only_there = await asyncio.to_thread(sonarrs_of_series, {s["tvdbId"] for s in series})
-    if only_there:
-        series = sorted(series + only_there, key=lambda s: s["title"].lower())
+    series = snapshot["series"]
+    others = snapshot["others"]
     installed = set(services)
     update, news, backups = await asyncio.to_thread(_load_state_files)
     return web.json_response(
@@ -1937,7 +2024,7 @@ async def state(request):
             "network_services": {
                 str(s["tvdbId"]): tag for s in series if (tag := service_for_network(s.get("network"), installed))
             },
-            "instances": {str(k): v for k, v in (await asyncio.to_thread(instances_of_series)).items()},
+            "instances": {str(k): v for k, v in snapshot["instances"].items()},
             "sonarrs_of": {str(k): v for k, v in others.items()},
         }
     )
@@ -3470,7 +3557,16 @@ async def movie_list(request):
     # ended: read before Radarr is asked, so an import that ends while it answers still differs from the stream (#257)
     ended = movies.imports_ended
     try:
-        found = await asyncio.to_thread(movies.listing, url, key, coord)
+        shelves = getattr(request, "app", {}).get(catalogue.SHELVES)
+        snapshot = await shelves["movies"].read() if shelves else None
+        if shelves:
+            shelf = shelves["movies"]
+            if not snapshot or shelf.current["source"] != catalogue.fingerprint((url, key)):
+                raise web.HTTPServiceUnavailable(text="Library connection changed. Reload the page.")
+            ended = shelf.published
+        found = await asyncio.to_thread(
+            movies.listing, url, key, coord, library=snapshot["movies"] if snapshot else None
+        )
     except (requests.RequestException, ValueError) as e:
         raise web.HTTPBadGateway(text=radarr.radarr_failure(e))
     return web.json_response({"radarr": True, "movies": found, "ended": ended})
@@ -17118,7 +17214,8 @@ async def runs_live(request):
                 running = bool(coord.active_runs)
                 live = await asyncio.to_thread(live_cards) if running else []
                 waiting_ids = frozenset(coord.waiting)
-                ended = movies.imports_ended
+                shelves = getattr(request, "app", {}).get(catalogue.SHELVES)
+                ended = shelves["movies"].import_marker() if shelves else movies.imports_ended
                 if not running and idle_key == (waiting_ids, ended):
                     data, mark = last, queue
                 else:
@@ -18934,6 +19031,7 @@ UI_ROUTES = [
     *[web.get(path, static_file) for path in STATIC],
     web.get(r"/assets/{asset:[^/]+}", dist_asset),
     web.get("/api/state", state),
+    web.get("/artwork/{key}", artwork.serve),
     web.get("/api/services/{tag}", service_options),
     web.get(r"/api/suggest/{tmdb_id:\d+}", suggest),
     web.get("/api/ui/config", saved_config),
@@ -19127,6 +19225,8 @@ def _build_app_lifecycle(coordinator: JobCoordinator) -> tuple[list, list]:
     cleanup_ctx = [
         configure_executor,
         coordinator.state_db_cleanup_ctx(),
+        functools.partial(artwork.lifecycle, coordinator),
+        _catalogue_context(coordinator),
         flush_networks_on_cleanup,
         stop_downloader,
         rechecks,
