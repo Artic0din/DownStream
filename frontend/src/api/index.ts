@@ -51,13 +51,16 @@ export {
   LIVE_BACKOFF_MAX_MS,
   LIVE_STREAM_URL,
   createLiveController,
+  type ConnectionListener,
   type CountsListener,
   type DocumentVisibilityLike,
   type EventSourceLike,
   type EventSourceMessageLike,
+  type LiveConnectionState,
   type LiveController,
   type LiveControllerOptions,
   type LiveListener,
+  type OnlineWindowLike,
 } from './live';
 
 export {

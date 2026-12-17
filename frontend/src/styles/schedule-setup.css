@@ -1,0 +1,783 @@
+/* Slice 4: TasteLab Schedule & Exceptions (Rounds 27 A+B, 28 B) and Guided Setup / Auth Recovery (Round 26 A). */
+
+/* ---------- Schedule & Exceptions ---------- */
+
+[data-screen~="schedule"] {
+  .sched-page {
+    padding-top: var(--s5);
+  }
+
+  .sched-top {
+    display: flex;
+    align-items: center;
+    gap: 15px;
+    margin: 0 96px 20px 0;
+  }
+
+  .sched-top h1 {
+    margin: 0;
+  }
+
+  .sched-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px 12px;
+    flex-wrap: wrap;
+    margin: 0 0 18px;
+  }
+
+  .sched-range,
+  .sched-controls {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .sched-controls {
+    gap: 6px;
+  }
+
+  .sched-range-btn,
+  .sched-range-today,
+  .sched-select,
+  .sched-pill-btn {
+    background: var(--surface);
+    color: var(--label);
+    border: 1px solid var(--sep);
+    border-radius: 22px;
+    font: 600 var(--t-sub)/1 var(--font);
+    min-height: 40px;
+    padding: 0 14px;
+    transition: background-color var(--d1) var(--ease);
+  }
+
+  .sched-range-btn {
+    display: inline-grid;
+    place-items: center;
+    width: 40px;
+    padding: 0;
+  }
+
+  .sched-range-btn .ic {
+    width: 17px;
+    height: 17px;
+    stroke-width: 2;
+  }
+
+  .sched-range-btn .fwd {
+    transform: rotate(180deg);
+  }
+
+  .sched-range b {
+    min-width: 128px;
+    text-align: center;
+    font: 700 var(--t-body)/1.2 var(--font);
+  }
+
+  .sched-range-btn:disabled,
+  .sched-range-today:disabled,
+  .sched-pill-btn:disabled {
+    color: var(--label-3);
+    cursor: default;
+  }
+
+  @media (hover: hover) {
+    .sched-range-btn:not(:disabled):hover,
+    .sched-range-today:not(:disabled):hover,
+    .sched-pill-btn:not(:disabled):hover,
+    .sched-select:hover {
+      background: var(--surface-2);
+    }
+  }
+
+  .sched-switch {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    background: var(--control-2);
+    padding: 3px;
+    border-radius: 22px;
+  }
+
+  .sched-switch button {
+    font: 600 var(--t-sub)/1 var(--font);
+    min-height: 34px;
+    padding: 0 15px;
+    border-radius: 20px;
+    color: var(--label-2);
+    transition: background-color var(--d1) var(--ease), color var(--d1) var(--ease);
+  }
+
+  .sched-switch button[aria-pressed="true"] {
+    background: var(--surface);
+    color: var(--label);
+    box-shadow: 0 1px 4px oklch(0 0 0 / 0.12);
+  }
+
+  .sched-select {
+    appearance: none;
+    padding: 0 34px 0 14px;
+    cursor: pointer;
+    background-image:
+      linear-gradient(45deg, transparent 50%, var(--label-2) 50%),
+      linear-gradient(135deg, var(--label-2) 50%, transparent 50%);
+    background-position:
+      right 17px center,
+      right 12px center;
+    background-size: 5px 5px;
+    background-repeat: no-repeat;
+  }
+
+  /* Expandable issue summary (Round 28 B) */
+  .sched-status-wrap {
+    margin-bottom: 16px;
+  }
+
+  .sched-summary {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px 12px;
+    flex-wrap: wrap;
+    padding: 12px 16px;
+    border-radius: 14px;
+    background: var(--surface);
+    border: 1px solid var(--sep);
+    font-size: var(--t-sub);
+  }
+
+  .sched-issues-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font: 600 var(--t-sub)/1.25 var(--font);
+    color: var(--label);
+  }
+
+  .sched-issues-toggle.has-issues {
+    color: var(--warn);
+  }
+
+  .sched-next-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font: 500 var(--t-foot)/1.25 var(--font);
+    color: var(--label-2);
+  }
+
+  .sched-next-btn .ic {
+    width: 15px;
+    height: 15px;
+    stroke-width: 2;
+  }
+
+  @media (hover: hover) {
+    .sched-next-btn:hover {
+      color: var(--label);
+    }
+  }
+
+  .sched-issues {
+    display: grid;
+    gap: 8px;
+    margin-top: 10px;
+  }
+
+  .sched-issue-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding: 12px 16px;
+    border-radius: 14px;
+    background: var(--surface);
+    border: 1px solid var(--sep);
+  }
+
+  .sched-issue-copy {
+    flex: 1 1 180px;
+    min-width: 0;
+  }
+
+  .sched-issue-copy b {
+    display: block;
+    font: 600 var(--t-sub)/1.3 var(--font);
+    color: var(--warn);
+  }
+
+  .sched-issue-clear {
+    display: block;
+    font: 600 var(--t-sub)/1.3 var(--font);
+    color: var(--ok);
+  }
+
+  .sched-issue-copy small {
+    display: block;
+    margin-top: 3px;
+    font-size: var(--t-foot);
+    color: var(--label-2);
+    line-height: 1.4;
+  }
+
+  .sched-issue-acts {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  /* 7-column horizontal date strip (Round 27 A) */
+  .sched-strip {
+    display: grid;
+    grid-template-columns: repeat(7, minmax(0, 1fr));
+    gap: 7px;
+    margin-bottom: 24px;
+  }
+
+  .sched-strip button {
+    background: var(--surface);
+    border: 1px solid var(--sep);
+    padding: 13px 6px;
+    border-radius: 15px;
+    display: grid;
+    justify-items: center;
+    gap: 5px;
+    font: 500 var(--t-sub)/1.1 var(--font);
+    color: var(--label);
+    transition: background-color var(--d1) var(--ease), color var(--d1) var(--ease);
+  }
+
+  .sched-strip strong {
+    font: 700 21px/1.1 var(--font);
+  }
+
+  .sched-strip small {
+    font-size: var(--t-foot);
+    color: var(--label-2);
+    line-height: 1.3;
+  }
+
+  .sched-strip button[aria-pressed="true"] {
+    background: var(--control);
+    border-color: transparent;
+    color: var(--on-control);
+  }
+
+  .sched-strip button[aria-pressed="true"] small {
+    color: inherit;
+    opacity: 0.85;
+  }
+
+  @media (hover: hover) {
+    .sched-strip button:not([aria-pressed="true"]):hover {
+      background: var(--surface-2);
+    }
+  }
+
+  .sched-strip-sk {
+    background: var(--surface);
+    border: 1px solid var(--sep);
+    border-radius: 15px;
+    min-height: 82px;
+    padding: 16px 10px;
+    display: grid;
+    place-items: center;
+  }
+
+  /* Day block & release rows */
+  .sched-block {
+    margin-bottom: 24px;
+  }
+
+  .sched-block h2 {
+    font: 700 18px/1.25 var(--font);
+    margin: 0 0 12px;
+  }
+
+  .sched-rows {
+    border-radius: 16px;
+    overflow: hidden;
+    background: var(--surface);
+    border: 1px solid var(--sep);
+  }
+
+  .sched-item {
+    display: flex;
+    align-items: center;
+    width: 100%;
+    gap: 16px;
+    text-align: start;
+    padding: 12px 18px;
+    min-height: 74px;
+    transition: background-color var(--d1) var(--ease);
+  }
+
+  .sched-item + .sched-item {
+    border-top: 1px solid var(--sep);
+  }
+
+  @media (hover: hover) {
+    .sched-item:hover {
+      background: color-mix(in oklch, var(--control-2) 55%, transparent);
+    }
+  }
+
+  .sched-item time {
+    flex: none;
+    width: 74px;
+    font: 500 var(--t-sub)/1.25 var(--font);
+    color: var(--label-2);
+  }
+
+  .sched-poster {
+    position: relative;
+    flex: none;
+    width: 42px;
+    height: 62px;
+    border-radius: 7px;
+    overflow: hidden;
+    background: var(--surface-2);
+    display: grid;
+    place-items: center;
+    color: var(--label-3);
+  }
+
+  .sched-poster img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
+
+  .sched-poster::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    box-shadow: inset 0 0 0 1px var(--image-edge);
+    pointer-events: none;
+  }
+
+  .sched-poster.none .ic {
+    width: 18px;
+    height: 18px;
+  }
+
+  .sched-copy {
+    flex: 1;
+    min-width: 0;
+    display: grid;
+    gap: 2px;
+  }
+
+  .sched-copy b {
+    font: 600 var(--t-body)/1.3 var(--font);
+    color: var(--label);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .sched-copy > small {
+    font-size: var(--t-foot);
+    color: var(--label-2);
+    line-height: 1.4;
+  }
+
+  .sched-tags {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px 10px;
+    margin-top: 2px;
+  }
+
+  .sched-tag {
+    font: 600 var(--t-foot)/1.3 var(--font);
+  }
+
+  .sched-tag.ok {
+    color: var(--ok);
+  }
+
+  .sched-tag.warn {
+    color: var(--warn);
+  }
+
+  .sched-tag.neutral {
+    color: var(--label-2);
+  }
+
+  .sched-copy .change-tag {
+    color: var(--warn);
+    font: 600 var(--t-foot)/1.35 var(--font);
+    margin-top: 2px;
+  }
+
+  .sched-item .service-logo {
+    width: 27px;
+    height: 27px;
+    border-radius: 7px;
+    flex: none;
+    display: inline-grid;
+    place-items: center;
+    overflow: hidden;
+    background: var(--control-2);
+    box-shadow: inset 0 0 0 0.5px var(--sep);
+    font: 700 9px/1 var(--font);
+    color: var(--label);
+  }
+
+  .sched-item .service-logo img {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+  }
+
+  .sched-item .service-logo:not(:has(img:not([hidden])))::after {
+    content: attr(data-tag);
+  }
+
+  .sched-empty-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 16px 18px;
+    color: var(--label-2);
+    font-size: var(--t-sub);
+  }
+
+  .sched-meta {
+    margin-top: 8px;
+    padding-bottom: 30px;
+    color: var(--label-2);
+    font-size: var(--t-foot);
+  }
+
+  @container main (max-width: 750px) {
+    .sched-top {
+      gap: 7px;
+      margin-right: 88px;
+    }
+
+    .sched-top h1 {
+      font-size: 24px;
+    }
+
+    .sched-range-today,
+    .sched-select,
+    .sched-pill-btn {
+      font-size: var(--t-foot);
+      min-height: 36px;
+      padding: 0 11px;
+    }
+
+    .sched-select {
+      padding-right: 28px;
+    }
+
+    .sched-switch button {
+      padding: 0 10px;
+      font-size: var(--t-foot);
+    }
+
+    .sched-strip {
+      gap: 4px;
+    }
+
+    .sched-strip button {
+      padding: 10px 2px;
+      font-size: var(--t-cap);
+      border-radius: 11px;
+    }
+
+    .sched-strip strong {
+      font-size: 18px;
+    }
+
+    .sched-item {
+      gap: 9px;
+      padding: 11px 10px;
+    }
+
+    .sched-item time {
+      width: 56px;
+      font-size: var(--t-cap);
+    }
+
+    .sched-poster {
+      width: 36px;
+      height: 53px;
+    }
+
+    .sched-copy b {
+      font-size: var(--t-sub);
+    }
+
+    .sched-item .chev {
+      display: none;
+    }
+
+    .sched-issue-row {
+      padding: 12px;
+    }
+  }
+}
+
+/* ---------- Guided Setup, Expired Sign-in & Unreachable Recovery (Round 26 A) ---------- */
+
+.setup-shell {
+  min-height: 100%;
+  background: var(--bg);
+  color: var(--label);
+}
+
+.setup-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 15px 4%;
+  border-bottom: 1px solid var(--sep);
+  background: var(--surface);
+}
+
+.setup-wordmark {
+  width: 148px;
+  margin: 0;
+}
+
+.setup-main {
+  padding: 0 12px 40px;
+}
+
+.setup-card {
+  width: min(480px, 94%);
+  margin: clamp(28px, 7vh, 80px) auto;
+  padding: 28px;
+  border-radius: 22px;
+  background: var(--surface);
+  border: 1px solid var(--sep);
+  animation: setupCardEnter 125ms ease;
+}
+
+@keyframes setupCardEnter {
+  from {
+    opacity: 0.35;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.setup-form {
+  display: grid;
+  gap: 14px;
+}
+
+.setup-card h1 {
+  font: 700 29px/1.2 var(--font);
+  letter-spacing: -0.025em;
+  margin: 0 0 6px;
+}
+
+.setup-subheading {
+  font: 600 17px/1.3 var(--font);
+  margin: 8px 0 0;
+}
+
+.setup-copy {
+  font-size: var(--t-sub);
+  color: var(--label-2);
+  line-height: 1.45;
+}
+
+.setup-card .fcell {
+  padding: 0;
+}
+
+.setup-card .fcell > label {
+  font: 600 var(--t-sub)/1.25 var(--font);
+  color: var(--label);
+}
+
+.setup-card .field {
+  min-height: 46px;
+  background: var(--bg);
+  border-radius: 11px;
+  box-shadow: inset 0 0 0 1px var(--sep);
+}
+
+.setup-card select.field {
+  padding-right: 34px;
+  cursor: pointer;
+}
+
+.steps26 {
+  display: flex;
+  gap: 5px;
+  margin: 0 0 8px;
+}
+
+.steps26 i {
+  flex: 1;
+  height: 5px;
+  border-radius: 6px;
+  background: var(--sep);
+}
+
+.steps26 i.on {
+  background: var(--label);
+}
+
+.setup-test {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 4px 0;
+  flex-wrap: wrap;
+}
+
+.setup-test-status b {
+  font: 600 var(--t-sub)/1.25 var(--font);
+}
+
+.tone-ok {
+  color: var(--ok);
+}
+
+.tone-bad {
+  color: var(--bad);
+}
+
+.setup-buttons {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 8px;
+  flex-wrap: wrap;
+}
+
+.setup-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  font: 600 var(--t-sub)/1 var(--font);
+  min-height: 44px;
+  padding: 10px 18px;
+  border-radius: 22px;
+  background: var(--control-2);
+  color: var(--label);
+  transition: background-color var(--d1) var(--ease);
+}
+
+.setup-main-btn {
+  background: var(--control);
+  color: var(--on-control);
+  flex: 1;
+}
+
+.setup-sub-btn {
+  width: 100%;
+  background: none;
+  color: var(--label-2);
+}
+
+@media (hover: hover) {
+  .setup-btn:not(:disabled, [aria-disabled="true"]):hover {
+    background: var(--control-2-hover);
+  }
+
+  .setup-main-btn:not(:disabled, [aria-disabled="true"]):hover {
+    background: color-mix(in oklch, var(--control) 88%, var(--bg));
+  }
+
+  .setup-sub-btn:not(:disabled, [aria-disabled="true"]):hover {
+    background: var(--control-2);
+    color: var(--label);
+  }
+}
+
+.setup-alert {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  color: var(--warn);
+  font: 500 var(--t-sub)/1.4 var(--font);
+}
+
+.setup-alert .ic {
+  width: 17px;
+  height: 17px;
+  margin-top: 2px;
+  flex: none;
+}
+
+.setup-summary {
+  display: grid;
+}
+
+.setup-line {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 13px 0;
+  border-bottom: 1px solid var(--sep);
+  font-size: var(--t-sub);
+}
+
+.setup-line:last-child {
+  border-bottom: 0;
+}
+
+.setup-line span {
+  color: var(--label-2);
+}
+
+.setup-line b {
+  font-weight: 600;
+  text-align: end;
+}
+
+.setup-line-detail {
+  display: block;
+  margin-top: 3px;
+  font-size: var(--t-foot);
+  color: var(--bad);
+}
+
+.setup-fieldset {
+  display: grid;
+  gap: 8px;
+}
+
+.setup-fieldset > legend {
+  font: 600 var(--t-sub)/1.25 var(--font);
+  color: var(--label);
+  margin-bottom: 6px;
+}
+
+@media (max-width: 620px) {
+  .setup-card {
+    padding: 19px;
+    margin: 20px auto;
+  }
+
+  .setup-card h1 {
+    font-size: 25px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .setup-card {
+    animation: none;
+  }
+}

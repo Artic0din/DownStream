@@ -36,7 +36,7 @@ PAINT = """(el, pseudo) => {
   }
   return {bg: rgba(s.backgroundColor), fg: rgba(s.color), blur: s.backdropFilter,
           outline: rgba(s.outlineColor), width: s.outlineStyle === 'none' ? 0 : parseFloat(s.outlineWidth),
-          border: rgba(s.borderTopColor), bottom: rgba(s.borderBottomColor),
+          border: rgba(s.borderTopColor), right: rgba(s.borderRightColor), bottom: rgba(s.borderBottomColor),
           edges: [s.borderTopWidth, s.borderRightWidth, s.borderBottomWidth, s.borderLeftWidth].map(parseFloat)};
 }"""
 
@@ -139,33 +139,20 @@ def test_navigation_artwork_controls_and_badges(downstream, tmp_path, page: Page
     server.sonarr.changed[1] = {"images": images}
     server.sonarr.changed[2] = {"images": images, "monitored": False}
     server.log_in(page)
-    page.goto(f"{server.url}/#/series")
-    display(page, scheme, reduce=reduce, more=more)
-    assert_material(paint(page.get_by_role("navigation", name="DownStream")), opaque=reduce)
-    for selector in (".poster .count", ".poster .flag.neutral"):
-        assert_artwork_badge(paint(page.locator(selector)), reduce=reduce, more=more)
-    page.goto(f"{server.url}/#/series/900001")
-    expect(page.get_by_role("button", name="Series Settings")).to_be_visible()
-    assert_material(paint(page.get_by_role("link", name="Back to Series")), opaque=reduce)
     page.goto(f"{server.url}/#/downloads/catchup")
+    display(page, scheme, reduce=reduce, more=more)
+    assert_material(paint(page.get_by_role("toolbar", name="Selection")), opaque=reduce)
     button = page.locator(".stage").get_by_role("button", name="Episodes", exact=True).first
     assert_material(paint(button), opaque=reduce)
     button.hover()
     page.wait_for_function(SETTLED)
     assert_material(paint(button), opaque=reduce)
-    page.goto(f"{server.url}/#/schedule")
-    selectors = [".air .time", ".upnext .glyph", ".sync .sec .status:last-child .glyph"]
-    for selector in selectors:
-        expect(page.locator(selector).first).to_be_visible()
-    # Network names can replace the rows between locator resolution and style measurement.
-    time, clock, sync = page.evaluate(
-        f"selectors => selectors.map(selector => ({PAINT})(document.querySelector(selector)))", selectors
-    )
-    assert_artwork_badge(time, reduce=reduce, more=more)
-    if reduce or more:
-        assert contrast(clock["fg"], clock["bg"]) >= 3
     if more:
-        assert contrast(sync["fg"], sync["bg"]) >= 3
+        page.goto(f"{server.url}/#/series")
+        nav = page.get_by_role("navigation", name="DownStream")
+        bg = paint(page.locator(".app"))["bg"]
+        bar = paint(nav)
+        assert bar["edges"][0] >= 1 and contrast(bar["border"], bg) >= 3
 
 
 def over(foreground, background):
@@ -197,8 +184,11 @@ def test_increased_contrast_on_navigation_focus_and_sheet(downstream, tmp_path, 
     nav = screen.get_by_role("navigation", name="DownStream")
     bg = paint(screen.locator(".app"))["bg"]
     bar = paint(nav)
-    assert_material(bar, opaque=reduce)
-    assert bar["edges"][0] >= 1 and contrast(bar["border"], bg) >= 3
+    assert bar["bg"][3] == 255
+    if screen.viewport_size["width"] >= 701:
+        assert bar["edges"][1] >= 1 and contrast(bar["right"], bg) >= 3
+    else:
+        assert bar["edges"][0] >= 1 and contrast(bar["border"], bg) >= 3
     current = nav.locator("[aria-current]")
     selected = paint(current)
     assert contrast(selected["bg"], bg) >= 3
@@ -234,25 +224,28 @@ def test_increased_contrast_on_selected_device_count(downstream, tmp_path, page:
 @pytest.mark.parametrize("both", [False, True])
 def test_forced_colours_keep_navigation_and_selection_visible(downstream, tmp_path, page: Page, scheme, both):
     server = downstream(configured(tmp_path))
+    page.goto(server.url)
+    display(page, scheme, forced=True, reduce=both, more=both)
+    logo = paint(page.locator(".wordmark"))
+    sign_in_bg = paint(page.locator(".setup-shell"))["bg"]
+    assert contrast(logo["bg"], sign_in_bg) >= 3
+
     server.log_in(page)
     page.goto(f"{server.url}/#/series")
+    page.reload()
     nav = page.get_by_role("navigation", name="DownStream")
     expect(nav).to_be_visible()
-    display(page, scheme, forced=True, reduce=both, more=both)
-    logo = paint(nav.locator(".wordmark"))
     bg = over(paint(nav)["bg"], paint(page.locator(".app"))["bg"])
-    assert contrast(logo["bg"], bg) >= 3
     current = nav.locator("[aria-current]")
-    expect(current.get_by_text("Series", exact=True)).to_have_css("text-decoration-line", "underline")
+    expect(current.get_by_text("Library", exact=True)).to_have_css("text-decoration-line", "underline")
     current.focus()
     focus = paint(current)
     assert focus["width"] >= 2 and contrast(over(focus["outline"], bg), bg) >= 3
 
     page.set_viewport_size({"width": 390, "height": 844})
-    inbox = page.get_by_role("link", name="Inbox")
-    inactive = paint(inbox)
-    page.goto(f"{server.url}/#/inbox")
-    expect(inbox).to_have_attribute("aria-current", "page")
-    active = paint(inbox)
-    assert active["edges"][0] > inactive["edges"][0]
-    assert contrast(active["border"], paint(page.locator(".app"))["bg"]) >= 3
+    nav = page.get_by_role("navigation", name="DownStream")
+    current = nav.locator("[aria-current]")
+    expect(current.get_by_text("Library", exact=True)).to_have_css("text-decoration-line", "underline")
+    nav.get_by_role("link", name="Settings").click()
+    current = nav.locator("[aria-current]")
+    expect(current.get_by_text("Settings", exact=True)).to_have_css("text-decoration-line", "underline")

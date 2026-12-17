@@ -239,4 +239,25 @@ describe('session boundary controller', () => {
     expect(session.getSnapshot().proxyUser).toBe('relogged');
     expect(seen.at(-1)).toBe(`app:${String(session.getGeneration())}`);
   });
+
+  it('clears ds:return:title on explicit signOut but preserves it on session expiry', async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(jsonResponse({ logged_in: false }));
+    const session = createSessionController({ fetchImpl: fetchMock });
+
+    sessionStorage.setItem('ds:return:title', 'Dune: Part Two');
+    session.enterApp();
+    session.expire(new UnauthorizedError('Sign in first'));
+    expect(session.getSnapshot().status).toBe('signin');
+    expect(session.getSnapshot().expired).toBe(true);
+    expect(sessionStorage.getItem('ds:return:title')).toBe('Dune: Part Two');
+
+    session.enterApp();
+    const res = await session.signOut();
+    expect(res).toEqual({ ok: true, note: null, stale: false });
+    expect(session.getSnapshot().status).toBe('signin');
+    expect(session.getSnapshot().expired).toBe(false);
+    expect(sessionStorage.getItem('ds:return:title')).toBeNull();
+  });
 });

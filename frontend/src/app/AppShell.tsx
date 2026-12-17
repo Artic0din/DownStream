@@ -1,6 +1,5 @@
 import { Outlet, useMatches, useRouter, useRouterState } from '@tanstack/react-router';
 import {
-  Fragment,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -8,19 +7,10 @@ import {
   useRef,
   useState,
   type MouseEvent,
+  type RefObject,
 } from 'react';
 import type { StatePayload } from '../query/index';
-import {
-  Badge,
-  Banner,
-  ConfirmProvider,
-  Icon,
-  SyncButton,
-  Wordmark,
-  needing,
-  say,
-  type IconName,
-} from '../ui/index';
+import { Badge, ConfirmProvider, Icon, needing, type IconName } from '../ui/index';
 import {
   useAppRuntime,
   useAppState,
@@ -28,52 +18,74 @@ import {
   useLiveRuns,
   useSync,
 } from './AppRuntimeContext';
+import { CommandPalette } from './CommandPalette';
+import { FloatingProgress } from './FloatingProgress';
+import { GlobalSearchModal } from './GlobalSearchModal';
+import { NavigationProvider, useNavigation } from './NavigationContext';
+import { NotificationBell } from './NotificationBell';
 import { resolveRouteMeta } from './routeMeta';
 
-interface NavEntry {
+type TopNavId = 'home' | 'library' | 'schedule' | 'downloads' | 'settings';
+
+interface TopNavItem {
+  readonly id: TopNavId;
   readonly to: string;
   readonly label: string;
   readonly icon: IconName;
-  readonly children?: readonly NavEntry[];
+  readonly pinBottom?: boolean;
 }
 
-const SECTIONS: readonly NavEntry[] = [
-  { to: '/series', label: 'Series', icon: 'series' },
-  { to: '/movies', label: 'Movies', icon: 'play' },
-  { to: '/schedule', label: 'Schedule', icon: 'cal' },
-  {
-    to: '/downloads',
-    label: 'Downloads',
-    icon: 'down',
-    children: [
-      { to: '/downloads/catchup', label: 'Catch-Up', icon: 'catchup' },
-      { to: '/downloads/upgrades', label: 'Upgrades', icon: 'up' },
-      { to: '/downloads/languages', label: 'Languages', icon: 'lang' },
-      { to: '/downloads/stats', label: 'Stats', icon: 'stats' },
-    ],
-  },
-  {
-    to: '/services',
-    label: 'Services',
-    icon: 'key',
-    children: [{ to: '/services/devices', label: 'Devices', icon: 'chip' }],
-  },
-  { to: '/settings', label: 'Settings', icon: 'gear' },
-];
+function isLibraryPath(pathname: string): boolean {
+  return (
+    pathname === '/series' ||
+    pathname.startsWith('/series/') ||
+    pathname === '/movies' ||
+    pathname.startsWith('/movies/')
+  );
+}
 
-const INBOX_ENTRY: NavEntry = {
-  to: '/inbox',
-  label: 'Inbox',
-  icon: 'tray',
-};
+function isDownloadsPath(pathname: string): boolean {
+  return (
+    pathname === '/downloads' ||
+    pathname === '/downloads/waiting' ||
+    pathname.startsWith('/downloads/log/') ||
+    pathname === '/downloads/catchup' ||
+    pathname === '/downloads/upgrades'
+  );
+}
 
-const SIDEBAR_ENTRIES: readonly NavEntry[] = [...SECTIONS, INBOX_ENTRY];
+function isSettingsPath(pathname: string): boolean {
+  return (
+    pathname === '/settings' ||
+    pathname.startsWith('/settings/') ||
+    pathname === '/services' ||
+    pathname.startsWith('/services/') ||
+    pathname === '/downloads/languages' ||
+    pathname === '/downloads/stats'
+  );
+}
 
-const DEFAULT_STALE_MESSAGE =
-  'DownStream was updated. Save any changes, then reload to load the latest files.';
+function isHomePath(pathname: string): boolean {
+  return pathname === '/' || pathname === '/inbox';
+}
 
-function matchesSection(pathname: string, target: string): boolean {
-  return pathname === target || pathname.startsWith(`${target}/`);
+function isSchedulePath(pathname: string): boolean {
+  return pathname === '/schedule' || pathname.startsWith('/schedule/');
+}
+
+function matchesTopNav(id: TopNavId, pathname: string): boolean {
+  switch (id) {
+    case 'home':
+      return isHomePath(pathname);
+    case 'library':
+      return isLibraryPath(pathname);
+    case 'schedule':
+      return isSchedulePath(pathname);
+    case 'downloads':
+      return isDownloadsPath(pathname);
+    case 'settings':
+      return isSettingsPath(pathname);
+  }
 }
 
 function collectUsedServices(state: StatePayload | undefined): Set<string> {
@@ -128,13 +140,24 @@ function collectUsedServices(state: StatePayload | undefined): Set<string> {
   return used;
 }
 
-export function AppShell() {
+function prefersReducedMotion(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+    return false;
+  }
+  return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
+
+interface AppShellInnerProps {
+  scrollRef: RefObject<HTMLDivElement | null>;
+}
+
+function AppShellInner({ scrollRef }: AppShellInnerProps) {
   const router = useRouter();
   const resolvedPathname = useRouterState({
     select: (s) => (s.resolvedLocation ?? s.location).pathname,
   });
   const matches = useMatches();
-  const pathname = resolvedPathname || '/series';
+  const pathname = resolvedPathname || '/';
   const mainKey = matches[matches.length - 1]?.id ?? pathname;
   const routeMeta = useMemo(() => resolveRouteMeta(pathname), [pathname]);
   const [mainRev, setMainRev] = useState(0);
@@ -144,41 +167,36 @@ export function AppShell() {
   const { state, hasRadarr } = useAppState();
   const { counts, askCounts } = useCounts();
   const { runs } = useLiveRuns();
-  const { state: syncState, triggerSync, checkSync, clearError: clearSyncError } = useSync();
+  const { checkSync, clearError: clearSyncError } = useSync();
+  const {
+    overlay,
+    lastLibraryTab,
+    staleUpdateMessage,
+    openBell,
+    openGlobalSearch,
+    peekReturnAnchor,
+    consumeReturnAnchor,
+  } = useNavigation();
 
   const sideRef = useRef<HTMLElement | null>(null);
-  const scrollRef = useRef<HTMLDivElement | null>(null);
   const mainRef = useRef<HTMLElement | null>(null);
   const didMountRef = useRef(false);
 
-  const [staleMessage, setStaleMessage] = useState<string | null>(null);
-  const [staleDismissedPath, setStaleDismissedPath] = useState<string | null>(null);
-  const visibleStaleMessage = staleMessage;
-
-  const activeTab = useMemo(
-    () => SIDEBAR_ENTRIES.find((entry) => matchesSection(pathname, entry.to)),
-    [pathname],
+  const navItems = useMemo<readonly TopNavItem[]>(
+    () => [
+      { id: 'home', to: '/', label: 'Home', icon: 'home' },
+      {
+        id: 'library',
+        to: lastLibraryTab === 'movies' && hasRadarr ? '/movies' : '/series',
+        label: 'Library',
+        icon: 'library',
+      },
+      { id: 'schedule', to: '/schedule', label: 'Schedule', icon: 'cal' },
+      { id: 'downloads', to: '/downloads', label: 'Downloads', icon: 'down' },
+      { id: 'settings', to: '/settings', label: 'Settings', icon: 'gear', pinBottom: true },
+    ],
+    [lastLibraryTab, hasRadarr],
   );
-  const activeSideTarget = useMemo(() => {
-    const child = activeTab?.children?.find((entry) => matchesSection(pathname, entry.to));
-    return child?.to ?? activeTab?.to ?? null;
-  }, [activeTab, pathname]);
-
-  const revealCurrentPlace = useCallback(() => {
-    const side = sideRef.current;
-    const current = side?.querySelector<HTMLElement>('[aria-current]');
-    if (!side || !current || !current.offsetHeight) {
-      return;
-    }
-    const top = side.getBoundingClientRect().top + side.clientTop;
-    const bottom = top + side.clientHeight;
-    const box = current.getBoundingClientRect();
-    if (box.top < top) {
-      side.scrollTop -= Math.ceil(top - box.top);
-    } else if (box.bottom > bottom) {
-      side.scrollTop += Math.ceil(box.bottom - bottom);
-    }
-  }, []);
 
   // Keep [data-screen] on #app and default document.title synchronized before child screen effects run.
   useLayoutEffect(() => {
@@ -194,7 +212,7 @@ export function AppShell() {
     };
   }, [routeMeta]);
 
-  // Listen for explicit screen redraws and skipped view transitions followed by navigation back.
+  // Listen for explicit screen redraws and skipped view transitions.
   useEffect(() => {
     const onRedraw = () => {
       setMainRev((n) => n + 1);
@@ -217,24 +235,70 @@ export function AppShell() {
     };
   }, [router]);
 
-  // Reset scroll position before child screen effects restore saved shelf scroll offsets.
+  // Reset scroll position ONLY when no pending Back return anchor exists for this route.
+  // Also run motion17 B opacity-only fade (125ms, 0.45 -> 1) and cancel overlapping animations on rapid nav.
   useLayoutEffect(() => {
-    if (scrollRef.current) {
+    const hasAnchor = Boolean(peekReturnAnchor(pathname));
+    if (!hasAnchor && scrollRef.current) {
       scrollRef.current.scrollTop = 0;
     }
-  }, [mainKey]);
 
-  // Route change effects: badge/sync refresh, focus h1, reveal sidebar item.
+    const mainEl = mainRef.current;
+    if (!mainEl || typeof mainEl.animate !== 'function') {
+      return;
+    }
+    if (typeof mainEl.getAnimations === 'function') {
+      for (const anim of mainEl.getAnimations()) {
+        anim.cancel();
+      }
+    }
+    if (!didMountRef.current || prefersReducedMotion()) {
+      return;
+    }
+    mainEl.animate(
+      [{ opacity: 0.45 }, { opacity: 1 }],
+      {
+        duration: 125,
+        easing: 'cubic-bezier(0.2, 0.75, 0.25, 1)',
+        fill: 'none',
+      },
+    );
+  }, [mainKey, pathname, peekReturnAnchor, scrollRef]);
+
+  // Route change effects: badge/sync refresh, restore Back anchor or focus h1.
   useEffect(() => {
     clearSyncError();
     void askCounts();
     if (!routeMeta.skipCheckSync) {
       void checkSync();
     }
-    revealCurrentPlace();
 
     if (!didMountRef.current) {
       didMountRef.current = true;
+      return;
+    }
+
+    const pendingAnchor = peekReturnAnchor(pathname);
+    if (pendingAnchor && !pendingAnchor.fromGlobalSearch) {
+      const raf = requestAnimationFrame(() => {
+        const anchor = consumeReturnAnchor(pathname);
+        if (!anchor) {
+          return;
+        }
+        if (scrollRef.current) {
+          scrollRef.current.scrollTop = anchor.scrollTop;
+        }
+        if (anchor.focusSelector) {
+          const target = mainRef.current?.querySelector<HTMLElement>(anchor.focusSelector);
+          target?.focus({ preventScroll: true });
+        }
+      });
+      return () => {
+        cancelAnimationFrame(raf);
+      };
+    }
+
+    if (pendingAnchor) {
       return;
     }
 
@@ -287,39 +351,12 @@ export function AppShell() {
     askCounts,
     checkSync,
     clearSyncError,
-    revealCurrentPlace,
+    peekReturnAnchor,
+    consumeReturnAnchor,
+    scrollRef,
   ]);
 
-  // Reveal current sidebar entry when Movies visibility toggles or viewport resizes.
-  useEffect(() => {
-    revealCurrentPlace();
-  }, [hasRadarr, revealCurrentPlace]);
-
-  useEffect(() => {
-    window.addEventListener('resize', revealCurrentPlace);
-    return () => {
-      window.removeEventListener('resize', revealCurrentPlace);
-    };
-  }, [revealCurrentPlace]);
-
-  // Non-destructive stale-chunk reload banner on vite:preloadError.
-  useEffect(() => {
-    const onPreloadError = (event: Event) => {
-      event.preventDefault();
-      if (staleDismissedPath === pathname) {
-        return;
-      }
-      setStaleMessage(DEFAULT_STALE_MESSAGE);
-      say(`Update Available. ${DEFAULT_STALE_MESSAGE}`);
-    };
-    window.addEventListener('vite:preloadError', onPreloadError);
-    return () => {
-      window.removeEventListener('vite:preloadError', onPreloadError);
-    };
-  }, [pathname, staleDismissedPath]);
-
-  // Compute navigation badge counts matching app.js nav().
-  const { needCounts, plainCounts } = useMemo(() => {
+  const { navNeedCounts, bellUnreadCount, bellPendingCount } = useMemo(() => {
     const waits =
       runs?.filter(
         (card) =>
@@ -332,33 +369,33 @@ export function AppShell() {
       ([tag, authInfo]) => Boolean(authInfo['needs_user_action']) && usedServices.has(tag),
     ).length;
 
-    const need: Record<string, number> = {
-      '/downloads': waits + (counts?.audio_questions ?? 0),
-      '/services': servicesNeeding,
-      '/inbox': counts?.unread ?? 0,
-      '/downloads/languages': counts?.audio_questions ?? 0,
+    const audioQuestions = counts?.audio_questions ?? 0;
+    const unread = counts?.unread ?? 0;
+    const pending = waits + audioQuestions;
+
+    const need: Record<TopNavId, number> = {
+      home: 0,
+      library: 0,
+      schedule: 0,
+      downloads: waits,
+      settings: servicesNeeding + audioQuestions,
     };
-    const plain: Record<string, number> = {
-      '/series': state?.series?.length ?? 0,
-      '/downloads': counts ? counts.running + counts.queued : 0,
+
+    return {
+      navNeedCounts: need,
+      bellUnreadCount: unread,
+      bellPendingCount: pending,
     };
-    return { needCounts: need, plainCounts: plain };
   }, [runs, counts, state]);
 
-  const computeLinkA11y = (entry: NavEntry, isSidebar: boolean) => {
-    const need = needCounts[entry.to] ?? 0;
-    const plain = !need && isSidebar ? (plainCounts[entry.to] ?? 0) : 0;
-    let ariaLabel: string | undefined;
-    if (need > 0) {
-      ariaLabel =
-        entry.to === INBOX_ENTRY.to
-          ? `${entry.label}, ${String(need)} unread`
-          : needing(entry.label, need);
-    } else if (plain > 0) {
-      ariaLabel = `${entry.label}, ${String(plain)}`;
-    }
-    return { need, plain, ariaLabel };
-  };
+  const bellBadgeCount = Math.max(bellUnreadCount, bellPendingCount);
+  const bellHasUpdateDot = bellBadgeCount === 0 && Boolean(staleUpdateMessage);
+  const bellAriaLabel =
+    bellBadgeCount > 0
+      ? `Notifications, ${String(bellBadgeCount)} unread`
+      : staleUpdateMessage
+        ? 'Notifications, update available'
+        : 'Notifications';
 
   const navigateNav = useCallback(
     (event: MouseEvent<HTMLAnchorElement>, to: string) => {
@@ -378,130 +415,69 @@ export function AppShell() {
     [router],
   );
 
-  const renderNavLink = (entry: NavEntry, isSidebar: boolean) => {
-    const { need, plain, ariaLabel } = computeLinkA11y(entry, isSidebar);
-    const isCurrent = isSidebar
-      ? activeSideTarget === entry.to
-      : activeTab?.to === entry.to;
-    const isHidden = entry.to === '/movies' && !hasRadarr;
-
+  const renderNavLink = (item: TopNavItem) => {
+    const isCurrent = matchesTopNav(item.id, pathname);
+    const need = navNeedCounts[item.id];
+    const ariaLabel = need > 0 ? needing(item.label, need) : undefined;
     return (
       <a
-        key={entry.to}
-        href={`#${entry.to}`}
-        hidden={isHidden}
+        key={item.id}
+        href={`#${item.to}`}
+        className={item.pinBottom ? 'nav-settings' : undefined}
         aria-current={isCurrent ? 'page' : undefined}
         aria-label={ariaLabel}
         onClick={(event) => {
-          navigateNav(event, entry.to);
+          navigateNav(event, item.to);
         }}
       >
-        <Icon name={entry.icon} />
-        <span>{entry.label}</span>
-        {need > 0 ? (
-          <Badge count={need} variant="dot" />
-        ) : plain > 0 ? (
-          <Badge count={plain} variant="plain" />
-        ) : null}
+        <Icon name={item.icon} />
+        <span>{item.label}</span>
+        {need > 0 ? <Badge count={need} variant="dot" /> : null}
       </a>
     );
   };
 
-  const inboxA11y = computeLinkA11y(INBOX_ENTRY, false);
-  const inboxCurrent = activeTab?.to === INBOX_ENTRY.to;
-
   return (
     <ConfirmProvider routeKey={pathname}>
-      <nav ref={sideRef} className="side material" aria-label="DownStream">
-        <div className="brand" aria-hidden="true">
-          <Wordmark />
-        </div>
-        {SIDEBAR_ENTRIES.map((entry) => (
-          <Fragment key={entry.to}>
-            {renderNavLink(entry, true)}
-            {entry.children ? (
-              <div className="kids" role="group" aria-label={entry.label}>
-                {entry.children.map((child) => renderNavLink(child, true))}
-              </div>
-            ) : null}
-          </Fragment>
-        ))}
-        <div className="side-foot">
-          <SyncButton
-            size="block"
-            state={syncState}
-            onTrigger={() => {
-              void triggerSync();
-            }}
-          />
-        </div>
+      <nav ref={sideRef} className="side" aria-label="DownStream">
+        {navItems.map(renderNavLink)}
       </nav>
 
+      <div className="top-utils">
+        <button
+          type="button"
+          className="util-btn"
+          data-global-search-trigger=""
+          aria-label="Search everything"
+          aria-expanded={overlay.kind === 'global-search'}
+          onClick={(event) => {
+            openGlobalSearch({ returnFocus: event.currentTarget });
+          }}
+        >
+          <Icon name="search" />
+        </button>
+        <button
+          type="button"
+          className="util-btn"
+          data-bell-trigger=""
+          aria-label={bellAriaLabel}
+          aria-expanded={overlay.kind === 'bell'}
+          onClick={(event) => {
+            openBell({ returnFocus: event.currentTarget });
+          }}
+        >
+          <Icon name="bell" />
+          {bellBadgeCount > 0 ? (
+            <span className="util-badge num" aria-hidden="true">
+              {bellBadgeCount > 99 ? '99+' : bellBadgeCount}
+            </span>
+          ) : bellHasUpdateDot ? (
+            <span className="util-dot" aria-hidden="true" />
+          ) : null}
+        </button>
+      </div>
+
       <div ref={scrollRef} className="scroll">
-        <header className="mbar narrow-only">
-          <span className="mbrand" aria-hidden="true">
-            <Wordmark />
-          </span>
-          <span className="acts">
-            <a
-              className="icon-btn"
-              href={`#${INBOX_ENTRY.to}`}
-              aria-current={inboxCurrent ? 'page' : undefined}
-              aria-label={inboxA11y.ariaLabel}
-              onClick={(event) => {
-                navigateNav(event, INBOX_ENTRY.to);
-              }}
-            >
-              <Icon name={INBOX_ENTRY.icon} />
-              <span className="sr">Inbox</span>
-              {inboxA11y.need > 0 ? <Badge count={inboxA11y.need} variant="dot" /> : null}
-            </a>
-            <SyncButton
-              size="sm"
-              state={syncState}
-              onTrigger={() => {
-                void triggerSync();
-              }}
-            />
-          </span>
-        </header>
-
-        {visibleStaleMessage ? (
-          <div className="stale-host" data-stale-banner="">
-            <Banner
-              tone="bad"
-              icon="alert"
-              title="Update Available"
-              text={visibleStaleMessage}
-              action={
-                <span className="acts">
-                  <button
-                    className="btn sm"
-                    type="button"
-                    data-dismiss-stale=""
-                    onClick={() => {
-                      setStaleDismissedPath(pathname);
-                      setStaleMessage(null);
-                    }}
-                  >
-                    Dismiss
-                  </button>
-                  <button
-                    className="btn sm primary"
-                    type="button"
-                    data-reload=""
-                    onClick={() => {
-                      window.location.reload();
-                    }}
-                  >
-                    Reload
-                  </button>
-                </span>
-              }
-            />
-          </div>
-        ) : null}
-
         <main
           key={`${mainKey}:${String(mainRev)}`}
           ref={mainRef}
@@ -513,9 +489,23 @@ export function AppShell() {
         </main>
       </div>
 
-      <nav className="tabbar material" aria-label="DownStream">
-        {SECTIONS.map((entry) => renderNavLink(entry, false))}
+      <nav className="tabbar" aria-label="DownStream">
+        {navItems.map(renderNavLink)}
       </nav>
+
+      <NotificationBell />
+      <GlobalSearchModal />
+      <CommandPalette />
+      <FloatingProgress />
     </ConfirmProvider>
+  );
+}
+
+export function AppShell() {
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  return (
+    <NavigationProvider scrollRef={scrollRef}>
+      <AppShellInner scrollRef={scrollRef} />
+    </NavigationProvider>
   );
 }

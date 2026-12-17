@@ -62,6 +62,18 @@ export interface SessionController extends SessionScope {
   dispose(): void;
 }
 
+const RETURN_TITLE_STORAGE_KEY = 'ds:return:title';
+
+function clearReturnTitle(): void {
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.removeItem(RETURN_TITLE_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage access errors.
+  }
+}
+
 async function defaultGetPushSubscription(): Promise<PushSubscriptionLike | null> {
   if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) {
     return null;
@@ -331,6 +343,7 @@ export function createSessionController(
     if (generation !== startGen) {
       return { ok: false, stale: true };
     }
+    clearReturnTitle();
     enterSignIn({
       note,
       expired: false,

@@ -158,4 +158,32 @@ describe('sync polling controller', () => {
 
     sync.dispose();
   });
+
+  it('notifies subscribers when clearError clears a sync error', async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(textResponse('Sonarr did not answer', 502))
+      .mockResolvedValueOnce(jsonResponse({ running: false, updated: null }));
+
+    const session = createSessionController({ fetchImpl: fetchMock });
+    const listener = vi.fn();
+    const sync = createSyncController({ session });
+    sync.onSync(listener);
+    session.enterApp();
+
+    await sync.triggerSync();
+    expect(sync.getError()).toContain('Sonarr did not answer');
+
+    listener.mockClear();
+    sync.clearError();
+    expect(sync.getError()).toBe('');
+    expect(listener).toHaveBeenCalledWith({ syncing: false, synced: false, err: '' });
+
+    // Clearing again when no error exists is a no-op
+    listener.mockClear();
+    sync.clearError();
+    expect(listener).not.toHaveBeenCalled();
+
+    sync.dispose();
+  });
 });

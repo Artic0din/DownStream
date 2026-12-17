@@ -61,7 +61,7 @@ def test_series_settings_skips_keyboard_motion_and_restores_pointer_feedback(dow
         activate()
         expect(sheet).to_be_visible()
         opening = motion(page)
-        assert "dialog-opacity" in opening
+        assert ("dialog-opacity" in opening) == (preference == "no-preference")
         assert ("dialog-translate" in opening) == (preference == "no-preference")
         page.keyboard.press("Escape")
         expect_visible_focus(settings)
@@ -87,26 +87,29 @@ def test_space_changes_a_setting_and_save_announces_it_without_motion(downstream
 
 
 def test_space_cancels_a_confirmation_without_a_press_or_dismissal_animation(downstream, tmp_path, page):
-    open_screen(downstream, tmp_path, page)
-    stop = page.get_by_role("button", name="Stop Managing")
+    from beta_harness import seed_downloads
+
+    seed_downloads(tmp_path)
+    open_screen(downstream, tmp_path, page, path="downloads")
+    clear_hist = page.get_by_role("button", name="Clear History")
     cancel = page.get_by_role("alertdialog").get_by_role("button", name="Cancel")
-    stop.evaluate("""button => button.addEventListener('transitionrun', e => {
+    clear_hist.evaluate("""button => button.addEventListener('transitionrun', e => {
         if (e.target === button && !e.pseudoElement) motion.push('button-' + e.propertyName);
     })""")
 
-    stop.press("Space")
+    clear_hist.press("Space")
     expect_visible_focus(cancel)
     assert motion(page) == []
     page.keyboard.down("Space")
     assert motion(page) == []
     page.keyboard.up("Space")
-    expect_visible_focus(stop)
+    expect_visible_focus(clear_hist)
     assert motion(page) == []
 
-    stop.hover()
+    clear_hist.hover()
     page.mouse.down()
     assert "button-scale" in motion(page)
-    expect(stop).to_have_css("scale", "0.96")
+    expect(clear_hist).to_have_css("scale", "0.96")
     page.mouse.up()
     expect(cancel).to_be_focused()
     assert "dialog-scale" in motion(page)
@@ -139,10 +142,10 @@ def test_screen_changes_crossfade_only_for_pointer_navigation(
     page.wait_for_function("() => !document.documentElement.matches(':active-view-transition')")
     assert motion(page) == []
 
-    nav.get_by_role("link", name="Series").click()
+    nav.get_by_role("link", name="Library").click()
     expect(page).to_have_title("Series – DownStream")
     page.wait_for_function("() => !document.documentElement.matches(':active-view-transition')")
-    assert "::view-transition-new(root)" in motion(page)
+    assert ("::view-transition-new(root)" in motion(page)) == (preference == "no-preference")
 
 
 def test_clicking_discard_keeps_the_keyboard_destination_immediate(downstream, tmp_path, page):
