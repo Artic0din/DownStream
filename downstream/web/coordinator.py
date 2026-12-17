@@ -50,34 +50,44 @@ log = logging.getLogger("downstream.web.coordinator")
 
 
 def _register_default_migrators(db: state_db.StateDB, *, runs_dir: Path | None = None) -> None:
-    def _migrate_availability(target: state_db.StateDB) -> None:
-        try:
-            target.migrate_json_dict_cache(
-                state_db.AVAILABILITY_STORE,
-                target.path.parent / "availability_cache.json",
-                updated_at_fn=lambda v: str(v.get("checked") or "") if isinstance(v, Mapping) else "",
-                value_filter=lambda v: isinstance(v, dict),
-            )
-        except state_db.LegacyStoreFormatError as exc:
-            log.warning("Skipping malformed legacy availability_cache.json: %s", exc)
+    def _make_checked_cache_migrator(store: str, filename: str) -> Callable[[state_db.StateDB], None]:
+        def _migrate(target: state_db.StateDB) -> None:
+            try:
+                target.migrate_json_dict_cache(
+                    store,
+                    target.path.parent / filename,
+                    updated_at_fn=lambda v: str(v.get("checked") or "") if isinstance(v, Mapping) else "",
+                    value_filter=lambda v: isinstance(v, dict),
+                )
+            except state_db.LegacyStoreFormatError as exc:
+                log.warning("Skipping malformed legacy %s: %s", filename, exc)
 
-    def _migrate_service_lists(target: state_db.StateDB) -> None:
-        try:
-            target.migrate_json_dict_cache(
-                state_db.SERVICE_LISTS_STORE,
-                target.path.parent / "service_lists.json",
-                updated_at_fn=lambda v: str(v.get("checked") or "") if isinstance(v, Mapping) else "",
-                value_filter=lambda v: isinstance(v, dict),
-            )
-        except state_db.LegacyStoreFormatError as exc:
-            log.warning("Skipping malformed legacy service_lists.json: %s", exc)
+        return _migrate
 
-    db.register_migrator(state_db.AVAILABILITY_STORE, _migrate_availability)
+    db.register_migrator(
+        state_db.AVAILABILITY_STORE,
+        _make_checked_cache_migrator(state_db.AVAILABILITY_STORE, "availability_cache.json"),
+    )
     db.register_migrator(
         state_db.RUNS_STORE,
         lambda target: target.migrate_runs_dir(runs_dir if runs_dir is not None else target.path.parent / "runs"),
     )
-    db.register_migrator(state_db.SERVICE_LISTS_STORE, _migrate_service_lists)
+    db.register_migrator(
+        state_db.SERVICE_LISTS_STORE,
+        _make_checked_cache_migrator(state_db.SERVICE_LISTS_STORE, "service_lists.json"),
+    )
+    db.register_migrator(
+        state_db.TMDB_NETWORKS_STORE,
+        _make_checked_cache_migrator(state_db.TMDB_NETWORKS_STORE, "tmdb_networks.json"),
+    )
+    db.register_migrator(
+        state_db.TMDB_PROVIDERS_STORE,
+        _make_checked_cache_migrator(state_db.TMDB_PROVIDERS_STORE, "tmdb_providers.json"),
+    )
+    db.register_migrator(
+        state_db.TMDB_SUGGEST_STORE,
+        _make_checked_cache_migrator(state_db.TMDB_SUGGEST_STORE, "tmdb_cache.json"),
+    )
 
 
 RETRY_FIRST = 10**9  # Retries take negative order numbers so they run before queued manual picks.
