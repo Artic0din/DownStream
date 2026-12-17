@@ -20,7 +20,6 @@ from pathlib import Path
 
 import pytest
 import yaml
-from axe_playwright_python.sync_playwright import Axe
 from playwright.sync_api import Page, expect
 
 import downstream.web
@@ -281,10 +280,9 @@ def _banner_boxes(page: Page, card: str, art: str):
     ).json_value()
 
 
-def _assert_accessible_excluding(page: Page, exclude: list[str]) -> None:
+def _assert_accessible_settled(page: Page) -> None:
     page.locator("main").evaluate("m => Promise.all(m.getAnimations().map(a => a.finished))")
-    results = Axe().run(page, context={"exclude": [[selector] for selector in exclude]})
-    assert results.violations_count == 0, results.generate_report()
+    assert_accessible(page)
 
 
 def test_hero_banners_full_bleed_no_veil_no_split_slab(downstream, tmp_path, screen: Page):
@@ -297,16 +295,14 @@ def test_hero_banners_full_bleed_no_veil_no_split_slab(downstream, tmp_path, scr
     expect(page.get_by_role("heading", name="Library", level=1)).to_be_visible()
     expect(page.locator(".veil")).to_have_count(0)
     expect(page.locator("article").first).to_be_visible()
-    # Out-of-scope a11y bugs in library.css (.warn 4.3:1) and SeriesScreen.tsx (.lib-choose-btn label mismatch).
-    _assert_accessible_excluding(page, [".warn", ".lib-choose-btn"])
+    _assert_accessible_settled(page)
 
     page.goto(f"{server.url}/#/series/900001")
     expect(page.locator(".detail-head.series-head")).to_be_visible()
     expect(page.locator(".detail-head .veil")).to_have_count(0)
     poster_img = page.locator(".detail-head .detail-poster img")
     expect(poster_img).to_be_visible()
-    # Out-of-scope a11y bugs in details.css (.detail-pill.warn 4.3:1, .ep-row.unaired 3.7:1).
-    _assert_accessible_excluding(page, [".detail-pill.warn", ".ep-row.unaired"])
+    _assert_accessible_settled(page)
 
 
 @pytest.mark.parametrize("motion", ["reduce", "no-preference"])
@@ -374,8 +370,7 @@ def test_series_detail_desktop_layout_and_collapsed_seasons(downstream, tmp_path
     expect(season_tab).to_have_attribute("aria-pressed", "true")
     expect(page.get_by_role("toolbar", name="Episode selection")).to_be_visible()
     expect(page.locator("[data-episode-row]").first).to_be_visible()
-    # Out-of-scope a11y bugs in details.css (.detail-pill.warn 4.3:1, .ep-row.unaired 3.7:1).
-    _assert_accessible_excluding(page, [".detail-pill.warn", ".ep-row.unaired"])
+    _assert_accessible_settled(page)
 
     # Full desktop width on Episodes (no 860px cap)
     page.goto(f"{server.url}/#/series/900001/episodes")

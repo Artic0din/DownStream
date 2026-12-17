@@ -244,7 +244,11 @@ export function createSyncController(options: SyncControllerOptions): SyncContro
       return err;
     },
     clearError(): void {
+      if (!err) {
+        return;
+      }
       err = '';
+      emit();
     },
     onSync(listener: SyncListener): () => void {
       listeners.add(listener);
