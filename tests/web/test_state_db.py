@@ -1567,3 +1567,304 @@ def test_schema_v5_upgrades_to_v6_with_empty_jobs_meta_and_indexes(tmp_path: Pat
                 )
     finally:
         db.close()
+
+
+def test_query_runs_paginated_filters_virtual_outcomes_progress_and_failures(tmp_path: Path) -> None:
+    db = StateDB(tmp_path / "state.db")
+    try:
+        rows = [
+            # Active running card (ended=None, id in active_runs) -> excluded from history & counts.
+            (
+                "20261217-100009-000001-100-S01E09",
+                {
+                    "id": "20261217-100009-000001-100-S01E09",
+                    "episodeId": 109,
+                    "tvdbId": 100,
+                    "sxxeyy": "S01E09",
+                    "outcome": "running",
+                    "ended": None,
+                    "batch": "b-mix",
+                },
+            ),
+            # Interrupted card (ended=None, NOT in active_runs) -> counted under 'all' and 'stopped'.
+            (
+                "20261217-100008-000001-100-S01E08",
+                {
+                    "id": "20261217-100008-000001-100-S01E08",
+                    "episodeId": 108,
+                    "tvdbId": 100,
+                    "sxxeyy": "S01E08",
+                    "outcome": "running",
+                    "ended": None,
+                    "batch": "b-other",
+                },
+            ),
+            # Batch b-fail: ep 201 failed newest, ep 202 failed then downloaded newest, ep 203 failed newest, ep 204 failed but queued.
+            (
+                "20261217-100007-000001-100-S02E02",
+                {
+                    "id": "20261217-100007-000001-100-S02E02",
+                    "episodeId": 202,
+                    "tvdbId": 100,
+                    "sxxeyy": "S02E02",
+                    "outcome": "downloaded",
+                    "ended": "2026-12-17T10:00:07+00:00",
+                    "batch": "b-fail",
+                },
+            ),
+            (
+                "20261217-100006-000001-100-S02E01",
+                {
+                    "id": "20261217-100006-000001-100-S02E01",
+                    "episodeId": 201,
+                    "tvdbId": 100,
+                    "sxxeyy": "S02E01",
+                    "outcome": "failed",
+                    "ended": "2026-12-17T10:00:06+00:00",
+                    "batch": "b-fail",
+                },
+            ),
+            (
+                "20261217-100005-000001-100-S02E03",
+                {
+                    "id": "20261217-100005-000001-100-S02E03",
+                    "episodeId": 203,
+                    "tvdbId": 100,
+                    "sxxeyy": "S02E03",
+                    "outcome": "failed",
+                    "ended": "2026-12-17T10:00:05+00:00",
+                    "batch": "b-fail",
+                },
+            ),
+            (
+                "20261217-100004-000001-100-S02E04",
+                {
+                    "id": "20261217-100004-000001-100-S02E04",
+                    "episodeId": 204,
+                    "tvdbId": 100,
+                    "sxxeyy": "S02E04",
+                    "outcome": "failed",
+                    "ended": "2026-12-17T10:00:04+00:00",
+                    "batch": "b-fail",
+                },
+            ),
+            (
+                "20261217-100003-000001-100-S02E02",
+                {
+                    "id": "20261217-100003-000001-100-S02E02",
+                    "episodeId": 202,
+                    "tvdbId": 100,
+                    "sxxeyy": "S02E02",
+                    "outcome": "failed",
+                    "ended": "2026-12-17T10:00:03+00:00",
+                    "batch": "b-fail",
+                },
+            ),
+            # Kept / import / unavailable / cancelled / paused batch progress.
+            (
+                "20261217-100002-000001-100-S03E01",
+                {
+                    "id": "20261217-100002-000001-100-S03E01",
+                    "episodeId": 301,
+                    "tvdbId": 100,
+                    "sxxeyy": "S03E01",
+                    "outcome": "import",
+                    "ended": "2026-12-17T10:00:02+00:00",
+                    "batch": "b-paused",
+                },
+            ),
+            (
+                "20261217-100001-000001-100-S03E02",
+                {
+                    "id": "20261217-100001-000001-100-S03E02",
+                    "episodeId": 302,
+                    "tvdbId": 100,
+                    "sxxeyy": "S03E02",
+                    "outcome": "downloaded",
+                    "ended": "2026-12-17T10:00:01+00:00",
+                    "batch": "b-paused",
+                },
+            ),
+            (
+                "20261217-100000-000001-100-S03E03",
+                {
+                    "id": "20261217-100000-000001-100-S03E03",
+                    "episodeId": 303,
+                    "tvdbId": 100,
+                    "sxxeyy": "S03E03",
+                    "outcome": "unavailable",
+                    "ended": "2026-12-17T10:00:00+00:00",
+                    "batch": "b-u",
+                },
+            ),
+        ]
+        db.upsert_runs(rows)
+        queued = [
+            {
+                "id": "waiting-204",
+                "episodeId": 204,
+                "tvdbId": 100,
+                "sxxeyy": "S02E04",
+                "waiting": True,
+                "outcome": "running",
+                "batch": "b-fail",
+            },
+            {
+                "id": "waiting-303",
+                "episodeId": 303,
+                "tvdbId": 100,
+                "sxxeyy": "S03E03",
+                "waiting": True,
+                "paused": True,
+                "outcome": "running",
+                "batch": "b-paused",
+            },
+            {
+                "id": "waiting-304",
+                "episodeId": 304,
+                "tvdbId": 100,
+                "sxxeyy": "S03E04",
+                "waiting": True,
+                "paused": True,
+                "outcome": "running",
+                "batch": "b-paused",
+            },
+        ]
+
+        page1 = db.query_runs_paginated(
+            limit=3,
+            offset=0,
+            outcome="all",
+            run_id="20261217-100000-000001-100-S03E03",
+            active_runs={"20261217-100009-000001-100-S01E09"},
+            queued_cards=queued,
+        )
+        assert page1["counts"] == {
+            "all": 9,
+            "downloaded": 2,
+            "failed": 4,
+            "stopped": 1,
+            "kept": 1,
+            "unavailable": 1,
+        }
+        assert page1["total"] == 9 and page1["has_more"] is True
+        assert [c["id"] for c in page1["items"]] == [
+            "20261217-100008-000001-100-S01E08",
+            "20261217-100007-000001-100-S02E02",
+            "20261217-100006-000001-100-S02E01",
+        ]
+        assert page1["items"][0]["outcome"] == "interrupted"
+        # Deep-linked run_id outside page 1 returned in selected without shifting items/offset.
+        assert page1["selected"] is not None and page1["selected"]["id"] == "20261217-100000-000001-100-S03E03"
+        # Paused job progress: 1 downloaded out of 2 DB rows + 2 queued = 4 total.
+        assert page1["batch_progress"] == {"b-paused": {"done": 1, "total": 4}}
+        # b-fail retryable failures: ep 201 and 203 (202 is now downloaded; 204 is currently queued).
+        assert page1["batch_failures"] == {"b-fail": [201, 203]}
+
+        # Grouped filters: stopped includes interrupted, kept includes import.
+        stopped = db.query_runs_paginated(
+            limit=20,
+            offset=0,
+            outcome="stopped",
+            active_runs={"20261217-100009-000001-100-S01E09"},
+            queued_cards=queued,
+        )
+        assert stopped["total"] == 1 and [c["id"] for c in stopped["items"]] == ["20261217-100008-000001-100-S01E08"]
+        assert stopped["has_more"] is False
+
+        kept = db.query_runs_paginated(
+            limit=20,
+            offset=0,
+            outcome="kept",
+            active_runs={"20261217-100009-000001-100-S01E09"},
+            queued_cards=queued,
+        )
+        assert kept["total"] == 1 and [c["id"] for c in kept["items"]] == ["20261217-100002-000001-100-S03E01"]
+    finally:
+        db.close()
+
+
+def test_api_runs_paginated_batch_and_bare_endpoints(tmp_path: Path, monkeypatch) -> None:
+    import asyncio
+    import importlib
+
+    from aiohttp.test_utils import TestClient, TestServer
+
+    import downstream.web.sync as sync_mod
+    import downstream.web.web as web_mod
+
+    monkeypatch.setenv("DOWNSTREAM_DATA", str(tmp_path))
+    sync = importlib.reload(sync_mod)
+    web = importlib.reload(web_mod)
+    coord = web.COORDINATOR
+    db, _ = coord.runs_state_db()
+    db.upsert_runs(
+        [
+            (
+                f"20261217-1200{i:02d}-000001-900001-S01E{i:02d}",
+                {
+                    "id": f"20261217-1200{i:02d}-000001-900001-S01E{i:02d}",
+                    "series": "Harbor Lights",
+                    "tvdbId": 900001,
+                    "sxxeyy": f"S01E{i:02d}",
+                    "episodeId": 1000 + i,
+                    "outcome": "failed" if i % 2 == 0 else "downloaded",
+                    "started": f"2026-12-17T12:00:{i:02d}+00:00",
+                    "ended": f"2026-12-17T12:00:{i:02d}+00:00",
+                    "batch": "batch-a" if i < 3 else "batch-b",
+                },
+            )
+            for i in range(6)
+        ]
+    )
+    coord.waiting["waiting-9999"] = {
+        "id": "waiting-9999",
+        "episodeId": 9999,
+        "tvdbId": 900001,
+        "sxxeyy": "S02E01",
+        "waiting": True,
+        "outcome": "running",
+        "batch": "batch-a",
+    }
+
+    async def scenario() -> None:
+        app = web.web.Application()
+        app.router.add_get("/api/runs", web.runs)
+        async with TestClient(TestServer(app)) as client:
+            # Bare /api/runs remains a backward-compatible JSON list.
+            bare = await client.get("/api/runs")
+            assert bare.status == 200
+            bare_data = await bare.json()
+            assert isinstance(bare_data, list) and len(bare_data) == 7
+
+            # Paginated + filtered + deep-link.
+            pag = await client.get(
+                "/api/runs?paginated=1&limit=2&offset=0&outcome=all&run_id=20261217-120000-000001-900001-S01E00"
+            )
+            assert pag.status == 200
+            body = await pag.json()
+            assert len(body["items"]) == 2
+            assert body["total"] == 6 and body["has_more"] is True
+            assert body["counts"]["failed"] == 3 and body["counts"]["downloaded"] == 3
+            assert body["selected"]["id"] == "20261217-120000-000001-900001-S01E00"
+            assert [q["id"] for q in body["queued"]] == ["waiting-9999"]
+
+            # Multi-batch query includes matching queued_cards() + DB history rows.
+            by_batch = await client.get("/api/runs?batch=batch-a")
+            assert by_batch.status == 200
+            batch_cards = await by_batch.json()
+            assert {c["id"] for c in batch_cards} == {
+                "waiting-9999",
+                "20261217-120000-000001-900001-S01E00",
+                "20261217-120001-000001-900001-S01E01",
+                "20261217-120002-000001-900001-S01E02",
+            }
+
+            # Validation rejects invalid outcome/limit/offset.
+            assert (await client.get("/api/runs?paginated=1&outcome=bogus")).status == 400
+            assert (await client.get("/api/runs?paginated=1&limit=0")).status == 400
+            assert (await client.get("/api/runs?paginated=1&offset=-1")).status == 400
+
+    asyncio.run(scenario())
+    coord.close_state_db()
+    del sync

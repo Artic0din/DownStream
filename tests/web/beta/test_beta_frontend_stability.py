@@ -503,7 +503,7 @@ def test_stale_async_modals_and_timers_do_not_leak_after_route_leave(downstream,
         "batch": "job-1",
         "live": {"progress": 20},
     }
-    page.route(re.compile(r"/api/runs$"), lambda r: r.fulfill(json=[run_with_ref, live_batch]))
+    page.route(re.compile(r"/api/runs(\?.*)?$"), lambda r: r.fulfill(json=[run_with_ref, live_batch]))
     page.goto(f"{server.url}/#/downloads/log/{FAILED_RUN}")
     expect(page.get_by_role("button", name="Error ref abc12345")).to_be_visible()
     page.get_by_role("button", name="Error ref abc12345").click()
@@ -535,9 +535,9 @@ def test_stale_async_modals_and_timers_do_not_leak_after_route_leave(downstream,
 
     # 3. Catch-Up checking timer must cancel on route leave.
     runs_after: list[str] = []
-    page.unroute(re.compile(r"/api/runs$"))
+    page.unroute(re.compile(r"/api/runs(\?.*)?$"))
     page.route(
-        re.compile(r"/api/runs$"),
+        re.compile(r"/api/runs(\?.*)?$"),
         lambda r: (runs_after.append(r.request.url), r.fulfill(json=[]))[1],
     )
     page.route(
@@ -676,7 +676,7 @@ def test_downloads_encodes_special_ids_in_action_urls(downstream, tmp_path, page
     server = downstream(configured(tmp_path))
     server.log_in(page)
     seen_urls: list[str] = []
-    page.route(re.compile(r"/api/runs$"), lambda r: r.fulfill(json=[paused, hist]))
+    page.route(re.compile(r"/api/runs(\?.*)?$"), lambda r: r.fulfill(json=[paused, hist]))
     page.route(
         re.compile(r"/api/(runs|jobs)/"),
         lambda r: (seen_urls.append(r.request.url), r.fulfill(json={}))[1],

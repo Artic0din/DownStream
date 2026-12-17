@@ -556,7 +556,7 @@ def test_a_press_of_sync_now_sends_one_sync(downstream, tmp_path, wide):
 def test_a_sync_running_shows_before_the_rest_has_loaded(downstream, tmp_path, wide):
     quiet(wide)
     answer(wide, "log", {"running": True, "updated": None})
-    wide.route(re.compile(r"/api/runs$"), lambda route: None)  # never answers
+    wide.route(re.compile(r"/api/runs(\?.*)?$"), lambda route: None)  # never answers
     downloads(downstream, tmp_path, wide)
     expect(wide.get_by_role("button", name="Syncing")).to_have_attribute("aria-disabled", "true")
 
@@ -587,7 +587,7 @@ def test_a_sync_whose_answer_was_lost_while_a_read_was_out_shows_no_error(downst
     quiet(wide)
     held = []
     wide.route(
-        re.compile(r"/api/runs$"),
+        re.compile(r"/api/runs(\?.*)?$"),
         lambda route: route.fallback() if held else held.append(route),
     )  # the first read stays out
     wide.route(re.compile(r"/api/sync$"), lambda route: route.abort())
@@ -979,3 +979,59 @@ def test_storage_failure_and_paused_job_keep_their_direct_recovery_actions(downs
         2 if screen.viewport_size["width"] == 1280 else 1
     )
     assert_accessible(screen)
+
+
+def test_real_paginated_runs_filter_show_more_and_deep_link(downstream, tmp_path, wide):
+    from downstream.web import state_db
+
+    server = downstream(configured(tmp_path))
+    db = state_db.StateDB(server.data / "state.db")
+    try:
+        db.upsert_runs(
+            [
+                (
+                    f"20261217-12{i:04d}-000001-900001-S01E{i + 1:02d}",
+                    {
+                        "id": f"20261217-12{i:04d}-000001-900001-S01E{i + 1:02d}",
+                        "series": "Harbor Lights",
+                        "tvdbId": 900001,
+                        "sxxeyy": f"S01E{i + 1:02d}",
+                        "episodeId": 2000 + i,
+                        "service": "ATVP",
+                        "outcome": "failed" if i % 5 == 0 else "downloaded",
+                        "cause": "Service timed out" if i % 5 == 0 else "",
+                        "started": DONE["started"],
+                        "ended": DONE["ended"],
+                    },
+                )
+                for i in range(35)
+            ]
+        )
+    finally:
+        db.close()
+
+    seen_urls: list[str] = []
+    wide.on("request", lambda req: seen_urls.append(req.url) if "/api/runs?" in req.url else None)
+    streams(wide, [])
+    server.log_in(wide)
+    wide.goto(f"{server.url}/#/downloads")
+    expect(wide.locator(".hrow")).to_have_count(20)
+    expect(wide.get_by_role("button", name="Show more (15)")).to_be_visible()
+    assert any("paginated=1" in u and "limit=20" in u and "offset=0" in u for u in seen_urls)
+
+    # Show more fetches offset=20 and appends the remaining 15 rows.
+    wide.get_by_role("button", name="Show more (15)").click()
+    expect(wide.locator(".hrow")).to_have_count(35)
+    assert any("paginated=1" in u and "offset=20" in u for u in seen_urls)
+
+    # Outcome filter fetches outcome=failed from server and renders the 7 failed rows.
+    wide.get_by_role("button", name=re.compile(r"^Failed\b")).click()
+    expect(wide.locator(".hrow")).to_have_count(7)
+    assert any("paginated=1" in u and "outcome=failed" in u for u in seen_urls)
+
+    # Deep-linking to an older downloaded run (outside Failed and outside page 1) fetches run_id and opens it in place.
+    old_id = "20261217-120001-000001-900001-S01E02"
+    wide.goto(f"{server.url}/#/downloads/log/{old_id}")
+    expect(wide.locator(f'[data-key="l:{old_id}"]')).to_be_visible()
+    assert any(f"run_id={old_id}" in u for u in seen_urls)
+    assert_accessible(wide)

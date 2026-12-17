@@ -16899,8 +16899,145 @@ def _history_json(coord: JobCoordinator) -> bytes:
     return body
 
 
+def _runs_by_batches(coord: JobCoordinator, batches: list[str]) -> list[dict]:
+    later = deferred_retries(coord)
+    at = {(e.get("sonarr") or "", e.get("episode")): e.get("at") for e in later}
+    batch_set = set(batches)
+    if run_cards is not _RUN_CARDS_IMPL:
+        return _with_retries([c for c in run_cards() if c.get("batch") in batch_set], at)
+    active = frozenset(coord.active_runs)
+    queued = [c for c in coord.queued_cards() if c.get("batch") in batch_set]
+    db, runs_dir = coord.runs_state_db()
+    db.ensure_store_migrated(state_db.RUNS_STORE, lambda target: target.migrate_runs_dir(runs_dir))
+    disk = db.list_runs_by_batches(batches)
+    return _with_retries(queued + _history_cards(disk, active), at)
+
+
+def _paginated_runs_from_cards(
+    all_cards: list[dict],
+    *,
+    limit: int,
+    offset: int,
+    outcome: str,
+    run_id: str | None,
+    at: dict,
+) -> dict:
+    cards = _with_retries(all_cards, at)
+    queued = [c for c in cards if c.get("waiting")]
+    history = [c for c in cards if not c.get("waiting") and c.get("outcome") != "running"]
+    predicates = {
+        "all": lambda c: True,
+        "downloaded": lambda c: c.get("outcome") == "downloaded",
+        "failed": lambda c: c.get("outcome") == "failed",
+        "stopped": lambda c: c.get("outcome") in ("stopped", "cancelled", "interrupted"),
+        "kept": lambda c: c.get("outcome") in ("kept", "import"),
+        "unavailable": lambda c: c.get("outcome") == "unavailable",
+    }
+    counts = {k: sum(1 for c in history if fn(c)) for k, fn in predicates.items()}
+    filtered = [c for c in history if predicates[outcome](c)]
+    items = filtered[offset : offset + limit]
+    selected = None
+    if run_id and not any(c.get("id") == run_id for c in items) and not any(c.get("id") == run_id for c in queued):
+        selected = next((c for c in cards if c.get("id") == run_id), None)
+
+    paused_batches = list(dict.fromkeys(str(c["batch"]) for c in queued if c.get("paused") and c.get("batch")))
+    batch_progress = {
+        b: {
+            "done": sum(1 for c in cards if c.get("batch") == b and c.get("outcome") == "downloaded"),
+            "total": sum(1 for c in cards if c.get("batch") == b),
+        }
+        for b in paused_batches
+    }
+
+    page_batches = {str(c["batch"]) for c in (*items, *([selected] if selected is not None else [])) if c.get("batch")}
+    active_ep_keys = {
+        (str(c.get("instance") or ""), c.get("tvdbId"), str(c.get("sxxeyy") or ""))
+        for c in cards
+        if c.get("waiting") or c.get("outcome") == "running"
+    }
+    batch_failures: dict[str, list[int]] = {}
+    if page_batches:
+        seen_ep: set[tuple[str, int]] = set()
+        for c in cards:
+            b_val = c.get("batch")
+            ep_id = c.get("episodeId")
+            if not b_val or str(b_val) not in page_batches or type(ep_id) is not int:
+                continue
+            pair = (str(b_val), ep_id)
+            if pair in seen_ep:
+                continue
+            seen_ep.add(pair)
+            ep_key = (str(c.get("instance") or ""), c.get("tvdbId"), str(c.get("sxxeyy") or ""))
+            if c.get("outcome") == "failed" and ep_key not in active_ep_keys:
+                batch_failures.setdefault(str(b_val), []).append(ep_id)
+
+    total = counts[outcome]
+    return {
+        "items": items,
+        "selected": selected,
+        "queued": queued,
+        "counts": counts,
+        "batch_progress": batch_progress,
+        "batch_failures": batch_failures,
+        "total": total,
+        "has_more": (offset + len(items)) < total,
+    }
+
+
+def _paginated_runs(
+    coord: JobCoordinator,
+    *,
+    limit: int,
+    offset: int,
+    outcome: str,
+    run_id: str | None,
+) -> dict:
+    later = deferred_retries(coord)
+    at = {(e.get("sonarr") or "", e.get("episode")): e.get("at") for e in later}
+    if run_cards is not _RUN_CARDS_IMPL:
+        return _paginated_runs_from_cards(
+            run_cards(), limit=limit, offset=offset, outcome=outcome, run_id=run_id, at=at
+        )
+    active = frozenset(coord.active_runs)
+    queued = _with_retries(copy.deepcopy(coord.queued_cards()), at)
+    db, runs_dir = coord.runs_state_db()
+    db.ensure_store_migrated(state_db.RUNS_STORE, lambda target: target.migrate_runs_dir(runs_dir))
+    page = db.query_runs_paginated(
+        limit=limit,
+        offset=offset,
+        outcome=outcome,
+        run_id=run_id,
+        active_runs=active,
+        queued_cards=queued,
+    )
+    items = _with_retries(page["items"], at)
+    selected = _with_retries([page["selected"]], at)[0] if page["selected"] is not None else None
+    return {
+        "items": items,
+        "selected": selected,
+        "queued": queued,
+        "counts": page["counts"],
+        "batch_progress": page["batch_progress"],
+        "batch_failures": page["batch_failures"],
+        "total": page["total"],
+        "has_more": page["has_more"],
+    }
+
+
+def _parse_int_query(request, name: str, default: int, *, minimum: int, maximum: int | None = None) -> int:
+    raw = request.query.get(name)
+    if raw in (None, ""):
+        return default
+    if not (raw.isascii() and raw.isdigit()):
+        raise web.HTTPBadRequest(text=f"Invalid {name}")
+    value = int(raw)
+    if value < minimum or (maximum is not None and value > maximum):
+        raise web.HTTPBadRequest(text=f"Invalid {name}")
+    return value
+
+
 async def runs(request):
-    """The history's cards; ?live=1: only those going on (a series' page asks every few seconds)."""
+    """The history's cards; ?live=1: live only; ?paginated=1: SQL paginated slice; ?batch=a,b: matching batches."""
     coord = _coordinator(request)
     with sonarr_sync.on_coordinator(coord):
         if request.query.get("live"):
@@ -16910,6 +17047,30 @@ async def runs(request):
                 return web.json_response(await asyncio.to_thread(live_run_cards))
             cards = await asyncio.to_thread(run_cards)
             return web.json_response([c for c in cards if c.get("outcome") == "running"])
+        if request.query.get("paginated") in ("1", "true"):
+            limit = _parse_int_query(request, "limit", 20, minimum=1, maximum=200)
+            offset = _parse_int_query(request, "offset", 0, minimum=0)
+            outcome = (request.query.get("outcome") or "all").strip().lower()
+            if outcome not in state_db.RUN_OUTCOME_FILTERS:
+                raise web.HTTPBadRequest(text="Invalid outcome filter")
+            run_id = (request.query.get("run_id") or "").strip() or None
+            return web.json_response(
+                await asyncio.to_thread(
+                    _paginated_runs,
+                    coord,
+                    limit=limit,
+                    offset=offset,
+                    outcome=outcome,
+                    run_id=run_id,
+                )
+            )
+        if (raw_batch := request.query.get("batch")) is not None:
+            batches = list(dict.fromkeys(b.strip() for b in raw_batch.split(",") if b.strip()))
+            if not batches:
+                return web.json_response([])
+            if len(batches) > 200:
+                raise web.HTTPBadRequest(text="Too many batches")
+            return web.json_response(await asyncio.to_thread(_runs_by_batches, coord, batches))
         return web.Response(body=await asyncio.to_thread(_history_json, coord), content_type="application/json")
 
 

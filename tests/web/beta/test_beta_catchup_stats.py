@@ -217,8 +217,13 @@ QUEUED = {
 
 def history(page: Page, cards: list) -> list:
     """/api/runs answered with whatever cards holds when the page asks; returns the page's reads of it from now on."""
-    page.route(re.compile(r"/api/runs$"), lambda route: route.fulfill(json=cards))
-    return polled(page, "/api/runs")
+    page.route(re.compile(r"/api/runs(\?(?!live=).*)?$"), lambda route: route.fulfill(json=cards))
+    seen: list = []
+    page.on(
+        "request",
+        lambda request: seen.append(1) if re.search(r"/api/runs(\?(?!live=).*)?$", request.url) else None,
+    )
+    return seen
 
 
 def card(episode: int, outcome: str) -> dict:
