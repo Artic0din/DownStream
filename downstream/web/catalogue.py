@@ -37,7 +37,9 @@ class Shelf:
         self.artwork = artwork
         self.marker = marker
         self.published = marker() if marker else 0
+        self.observed = self.published
         self.loop = asyncio.get_running_loop()
+        self.wake = asyncio.Event()
         self.lock = asyncio.Lock()
         self.current = None
 
@@ -76,15 +78,25 @@ class Shelf:
             self.published = marker
             return data
 
+    def import_marker(self):
+        if not self.marker:
+            return 0
+        latest = self.marker()
+        if not self.current:
+            return latest
+        if latest != self.observed:
+            self.wake.set()
+        return self.published
+
     async def sync(self):
-        deadline = self.loop.time() + STARTUP_DELAY
-        observed = self.published
+        delay = STARTUP_DELAY
         while True:
-            remaining = deadline - self.loop.time()
-            if remaining > 0 and (not self.marker or self.marker() == observed):
-                await asyncio.sleep(min(0.25, remaining) if self.marker else remaining)
-                continue
-            observed = self.marker() if self.marker else 0
+            try:
+                await asyncio.wait_for(self.wake.wait(), delay)
+            except TimeoutError:
+                pass
+            self.wake.clear()
+            self.observed = self.marker() if self.marker else 0
             try:
                 await self.read(refresh=True)
                 if self.name == "tv" and len(self.artwork.sources) == 2:
@@ -93,7 +105,7 @@ class Shelf:
                 LOG.warning(
                     "Could not sync %s catalogue (%s), keeping previous snapshot", self.name, type(exc).__name__
                 )
-            deadline = self.loop.time() + SYNC_SECONDS
+            delay = SYNC_SECONDS
 
 
 SHELVES = web.AppKey("catalogue", dict)

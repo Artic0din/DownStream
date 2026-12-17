@@ -1969,8 +1969,10 @@ async def state(request):
             return [], no_credentials(e), {}, {}, {}, []
 
     coord = _coordinator(request)
-    shelves = request.app.get(catalogue.SHELVES)
-    sonarr_side = asyncio.create_task(shelves["tv"].read() if shelves else asyncio.to_thread(_tv_catalogue, coord))
+    shelves = getattr(request, "app", {}).get(catalogue.SHELVES)
+    sonarr_side = asyncio.create_task(
+        shelves["tv"].read() if shelves and shelves["tv"].source() else asyncio.to_thread(_tv_catalogue, coord)
+    )
     (
         services,
         downloader_error,
@@ -3553,7 +3555,7 @@ async def movie_list(request):
     # ended: read before Radarr is asked, so an import that ends while it answers still differs from the stream (#257)
     ended = movies.imports_ended
     try:
-        shelves = request.app.get(catalogue.SHELVES)
+        shelves = getattr(request, "app", {}).get(catalogue.SHELVES)
         snapshot = await shelves["movies"].read() if shelves else None
         if shelves:
             ended = shelves["movies"].published
@@ -17207,8 +17209,8 @@ async def runs_live(request):
                 running = bool(coord.active_runs)
                 live = await asyncio.to_thread(live_cards) if running else []
                 waiting_ids = frozenset(coord.waiting)
-                shelves = request.app.get(catalogue.SHELVES)
-                ended = shelves["movies"].published if shelves else movies.imports_ended
+                shelves = getattr(request, "app", {}).get(catalogue.SHELVES)
+                ended = shelves["movies"].import_marker() if shelves else movies.imports_ended
                 if not running and idle_key == (waiting_ids, ended):
                     data, mark = last, queue
                 else:
@@ -19024,7 +19026,7 @@ UI_ROUTES = [
     *[web.get(path, static_file) for path in STATIC],
     web.get(r"/assets/{asset:[^/]+}", dist_asset),
     web.get("/api/state", state),
-    web.get("/api/artwork/{key}", artwork.serve),
+    web.get("/artwork/{key}", artwork.serve),
     web.get("/api/services/{tag}", service_options),
     web.get(r"/api/suggest/{tmdb_id:\d+}", suggest),
     web.get("/api/ui/config", saved_config),

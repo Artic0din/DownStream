@@ -1627,7 +1627,7 @@ def test_an_import_that_ends_while_radarr_answers_leaves_api_movies_on_the_count
         web.movies.imports_ended += 1  # an import ends while /api/movies waits on Radarr
         return []
 
-    monkeypatch.setattr(web.movies, "listing", listing)
+    monkeypatch.setattr(web.radarr, "radarr_movies", listing)
 
     async def steps(web, browser, script):
         await browser.post("/api/login", headers=PAGE, json={"password": "pw-for-tests"})

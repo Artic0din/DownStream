@@ -15,7 +15,7 @@ from .files import write_atomic
 MAX_IMAGE = 8 * 1024 * 1024
 MAX_BYTES = 2 * 1024**3
 HOSTS = {"image.tmdb.org", "artworks.thetvdb.com", "www.thetvdb.com", "thetvdb.com", "assets.fanart.tv"}
-PREFIX = "/api/artwork/"
+PREFIX = "/artwork/"
 
 
 def local_url(url, sources):

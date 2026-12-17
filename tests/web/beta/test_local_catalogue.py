@@ -48,7 +48,7 @@ def test_catalogue_artwork_is_local_private_and_shared(downstream, tmp_path, pag
     shows = page.request.get(server.url + "/api/state").json()["series"]
     films = page.request.get(server.url + "/api/movies").json()["movies"]
     path = shows[0]["poster"]
-    assert path.startswith("/api/artwork/") and path == films[0]["poster"]
+    assert path.startswith("/artwork/") and path == films[0]["poster"]
     response = page.request.get(server.url + path)
     assert response.ok and response.body() == picture
     assert response.headers["content-type"].startswith("image/png")
