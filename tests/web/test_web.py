@@ -7004,6 +7004,25 @@ def test_the_page_style_and_scripts_are_served_like_the_page(tmp_path, monkeypat
             assert entry_js == f"/{manifest['index.html']['file']}"
             assert entry_css == f"/{manifest['index.html']['css'][0]}"
 
+            disk_assets = {
+                f"/assets/{p.name}": p for p in sorted((web.HERE / "dist" / "assets").iterdir()) if p.is_file()
+            }
+            served_assets = web.dist_assets()
+            assert set(served_assets) == set(disk_assets)
+            for asset_path, file_path in disk_assets.items():
+                assert re.fullmatch(r"/assets/[A-Za-z0-9_.-]+-[A-Za-z0-9_-]{8}\.(?:js|css)", asset_path), asset_path
+                assert served_assets[asset_path][0] == file_path.resolve()
+            entry_js_body = await (await client.get(entry_js)).read()
+            assert (
+                hashlib.sha256(entry_js_body).hexdigest()
+                == hashlib.sha256(disk_assets[entry_js].read_bytes()).hexdigest()
+            )
+            entry_css_raw = await (await client.get(entry_css)).read()
+            assert (
+                hashlib.sha256(entry_css_raw).hexdigest()
+                == hashlib.sha256(disk_assets[entry_css].read_bytes()).hexdigest()
+            )
+
             from yarl import URL
 
             got = {}

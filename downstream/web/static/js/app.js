@@ -457,6 +457,8 @@ async function triggerSync() {
 }
 
 export let turn = 0;
+let nextTurn = 0, mountedTurn = 0, navSeq = 0;
+const bumpTurn = () => (turn = ++nextTurn);
 let leave = () => {}, place = '', guarded = null, onReset = null;
 if (!window.navigation) {
   let index = -1;
@@ -520,9 +522,9 @@ const screens = new Map(), actions = ['actions.css'];
 const DEPS = { 'movies.css': ['series.css', 'detail.css'], 'detail.css': actions, 'downloads.css': actions,
   'catchup.css': actions, 'languages.css': actions, 'upgrades.css': actions }, stylesheets = new Map();
 const styleNames = n => n ? [...(DEPS[n] || []), n] : [];
-let staleDismissedTurn = -1;
+let staleDismissedNav = 0;
 function dismissStaleBanner(userDismissed = false) {
-  if (userDismissed) staleDismissedTurn = turn;
+  if (userDismissed) staleDismissedNav = navSeq;
   app?.querySelector('[data-stale-banner]')?.remove();
 }
 function showStaleBanner(message = 'DownStream was updated. Save any changes, then reload to load the latest files.') {
@@ -566,9 +568,9 @@ async function route(kbd = keyboard()) {
     history.replaceState(history.state, '', '#/series');
     return route(kbd);
   }
-  const [pattern, label, file, style] = found, hash = location.hash, match = hash.match(pattern), mine = ++turn;
+  const [pattern, label, file, style] = found, hash = location.hash, match = hash.match(pattern), myNav = ++navSeq, mine = bumpTurn();
   syncErr = '';
-  const badges = () => { if (mine === turn) { ask(); if (file !== 'downloads.js') checkSync(); } };
+  const badges = () => { if (myNav === navSeq) { ask(); if (file !== 'downloads.js') checkSync(); } };
   if (screens.has(file)) afterPaint().then(badges);
   else badges();
   let screen = screens.get(file), worn = style;
@@ -578,11 +580,12 @@ async function route(kbd = keyboard()) {
     screens.set(file, screen);
   } catch {
     const session = await api('/api/session').catch(e => ({ error: e.message }));
-    if (mine !== turn || shown !== 'app') return;
+    if (myNav !== navSeq || shown !== 'app') return;
     if (session.logged_in === false) return signIn();
     const mounted = place && app.querySelector('main')?.childElementCount > 0;
     if (mounted) {
-      if (staleDismissedTurn !== mine) {
+      turn = mountedTurn;
+      if (staleDismissedNav !== myNav) {
         showStaleBanner(session.error || `Can’t load ${label}. Save any changes, then reload the page.`);
       }
       if (location.hash !== place) history.replaceState(history.state, '', place);
@@ -591,12 +594,13 @@ async function route(kbd = keyboard()) {
     worn = null;
     screen = { render: root => { root.innerHTML = failed(label, `Can’t Load ${label}`, session.error || NOT_LOADED); } };
   }
-  if (mine !== turn || shown !== 'app') return;
+  if (myNav !== navSeq || shown !== 'app') return;
   dismissStaleBanner();
   leave?.();  // before show() closes dialogs
   leave = null;
   show(changed => {
-    if (mine !== turn) return;
+    if (myNav !== navSeq) return;
+    mountedTurn = turn = mine;
     place = hash;
     shell(hash);
     wear(worn);
@@ -669,10 +673,10 @@ if (app) {
 }
 addEventListener('hashchange', async () => {
   if (shown !== 'app') return;
-  const mine = ++turn, kbd = keyboard(), check = app.querySelector('dialog[open]')?.leave || guarded;
+  const myNav = ++navSeq, kbd = keyboard(), check = app.querySelector('dialog[open]')?.leave || guarded;
   if (check) {
     const ok = await check(location.hash);
-    if (mine !== turn || shown !== 'app') return;
+    if (myNav !== navSeq || shown !== 'app') return;
     if (ok === false) history.replaceState(history.state, '', place);
     if (ok === LATE || location.hash === place && leave) return;
   }
@@ -681,7 +685,8 @@ addEventListener('hashchange', async () => {
 function signIn(err = '', password = '', note) {
   shown = 'signin';
   place = '';
-  turn++;
+  navSeq++;
+  mountedTurn = bumpTurn();
   onReset?.();
   syncing = synced = syncPosting = false, syncErr = '';
   clearTimeout(syncTimer);
