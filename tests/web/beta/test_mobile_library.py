@@ -62,7 +62,7 @@ def test_mobile_service_logos(downstream, tmp_path, page, width, monkeypatch):
     page.locator(".gs-input").fill("Show 001")
     expect(page.locator(".gs-svcs .service-logo")).to_have_count(7)
     assert_logos_fit(page, ".gs-svcs")
-    expect(page.locator(".gs-copy")).to_be_visible()
+    assert page.locator(".gs-copy").evaluate("el => el.clientWidth >= 90")
     page.keyboard.press("Escape")
     page.get_by_role("navigation").get_by_role("link", name="Library").click()
     for selector in (".lib-meta", ".lib-row-logos"):
