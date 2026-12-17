@@ -67,7 +67,7 @@ def test_the_app_installs_and_its_worker_replaces_the_retired_one_caching_nothin
 
 
 def test_the_inbox_shows_what_waits_first_and_marks_read_and_clears(downstream, tmp_path, screen):
-    server = downstream(configured(tmp_path))
+    server = downstream(configured(tmp_path), sweep=False)  # a swept S01E04 would add another question to this inbox
     sync = server.web.sonarr_sync
     past = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
     sync.inbox_add(
@@ -275,7 +275,7 @@ def test_omitted_target_levels_and_numeric_quiet_hours_render_without_clearing(d
 
 
 def test_unchanged_inbox_refresh_keeps_focus_and_inflight_save_keeps_newer_edits(downstream, tmp_path, page: Page):
-    server = downstream(configured(tmp_path))
+    server = downstream(configured(tmp_path), sweep=False)  # a swept S01E04 would add another question to this inbox
     sync = server.web.sonarr_sync
     sync.inbox_add(
         "warning", "ATVP asks you something", "Enter code", action={"kind": "input", "id": "q1", "run": FAILED_RUN}

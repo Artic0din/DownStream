@@ -6,7 +6,8 @@ from beta_harness import ask_audio, configured, with_radarr
 
 @pytest.mark.parametrize("movies", [False, True])
 def test_sidebar_keeps_the_selected_label_and_badge_together_at_double_text(downstream, tmp_path, page: Page, movies):
-    server = downstream(with_radarr(tmp_path) if movies else configured(tmp_path))
+    # The hourly sweep would download the missing S01E04 and the badge would no longer be exactly one.
+    server = downstream(with_radarr(tmp_path) if movies else configured(tmp_path), sweep=False)
     server.log_in(page)
     ask_audio()
     page.set_viewport_size({"width": 700, "height": 844})
