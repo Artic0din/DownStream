@@ -54,6 +54,7 @@ from downstream.web import (
     cdm,
     cookies,
     eligibility,
+    episode_cache,
     files,
     i18n,
     jobs,
@@ -1588,6 +1589,7 @@ def series_entry(s: dict) -> dict:
     stats = s.get("statistics") or {}
     art = {i.get("coverType"): i.get("remoteUrl") for i in s.get("images") or []}
     return {
+        "episodeVersion": episode_cache.version(s),
         "id": s["id"],
         "tvdbId": s["tvdbId"],
         "tmdbId": s.get("tmdbId"),
@@ -1875,7 +1877,8 @@ def _tv_catalogue(coord):
             scheduled = {}
             schedule = {"schedule_failed": True}
         series = [{**s, "nextAiring": scheduled[s["tvdbId"]]} if s["tvdbId"] in scheduled else s for s in series]
-        others, only_there = sonarrs_of_series({s["tvdbId"] for s in series})
+        versions = {}
+        others, only_there = sonarrs_of_series({s["tvdbId"] for s in series}, versions=versions)
         if only_there:
             series = sorted(series + only_there, key=lambda s: s["title"].lower())
         art = {}
@@ -1883,7 +1886,15 @@ def _tv_catalogue(coord):
             {**row, **{field: artwork.local_url(row.get(field), art) for field in ("poster", "fanart", "clearlogo")}}
             for row in series
         ]
-        return {"series": rows, "others": others, "instances": instances_of_series(), "art": art, **schedule}
+        versions[""] = {str(row["id"]): row.pop("episodeVersion", None) for row in rows if row.get("id") is not None}
+        return {
+            "series": rows,
+            "others": others,
+            "instances": instances_of_series(),
+            "art": art,
+            "versions": versions,
+            **schedule,
+        }
 
 
 def _movie_catalogue(coord):
@@ -1940,8 +1951,25 @@ def _catalogue_context(coord):
                 lambda: movies.imports_ended,
             ),
         }
+        cache = episode_cache.Episodes(db, functools.partial(_episode_rows, sonarr_sync._sonarr_client(coord)))
+        app[episode_cache.CACHE] = cache
+
+        def update_episodes(data):
+            targets = {"": coord.sonarr_target()}
+            targets.update({name: sonarr.SonarrTarget.from_instance(inst) for name, inst in coord.sonarrs().items()})
+            library = {}
+            for name, revisions in data.get("versions", {}).items():
+                if target := targets.get(name):
+                    for sid, revision in revisions.items():
+                        library[cache.key(target, sid)] = (target, sid, revision)
+            if "versions" not in data:
+                return
+            cache.publish(library)
+
+        shelves["tv"].on_refresh = update_episodes
         app[catalogue.SHELVES] = shelves
         tasks = [asyncio.create_task(shelf.sync()) for shelf in shelves.values()]
+        tasks.append(asyncio.create_task(cache.sync()))
         try:
             yield
         finally:
@@ -9908,6 +9936,8 @@ def instances_of_series() -> dict[int, list[dict]]:
 
 def sonarrs_of_series(
     main: set[int] = frozenset(),
+    *,
+    versions: dict | None = None,
 ) -> tuple[dict[int, list[dict]], list[dict]]:
     """Every series of the other Sonarr instances, set up here or not: {tvdb: [{"name", "url", "slug", "missing", "id"}]},
     so a series' page says where it is before it is set up; and the series none of `main` (the main Sonarr's) has, as the
@@ -9924,6 +9954,8 @@ def sonarrs_of_series(
         except sonarr.SONARR_ERRORS:
             continue
         for tvdb, serie in found.items():
+            if versions is not None:
+                versions.setdefault(inst["name"], {})[str(serie["id"])] = episode_cache.version(serie)
             stats = serie.get("statistics") or {}
             out.setdefault(tvdb, []).append(
                 {
@@ -9940,6 +9972,7 @@ def sonarrs_of_series(
             )
             if tvdb not in main and tvdb not in only:
                 only[tvdb] = {**series_entry(serie), "id": None}
+                only[tvdb].pop("episodeVersion", None)
     return out, list(only.values())
 
 
@@ -10281,6 +10314,34 @@ async def sonarr_webhook(request):
     return web.json_response({"ok": True})
 
 
+def _episode_rows(client, target, series_id):
+    eps = client.episodes(target, series_id=series_id, include_subresources=["episodeFile", "images"])
+    return [
+        {
+            **{
+                k: e.get(k)
+                for k in (
+                    "id",
+                    "seasonNumber",
+                    "episodeNumber",
+                    "title",
+                    "airDateUtc",
+                    "hasFile",
+                    "episodeFileId",
+                    "monitored",
+                    "runtime",
+                )
+            },
+            "still": next(
+                (i.get("remoteUrl") for i in e.get("images") or [] if i.get("coverType") == "screenshot"),
+                None,
+            ),
+            "file": file_summary(e["episodeFile"]) if e.get("hasFile") and e.get("episodeFile") else None,
+        }
+        for e in sorted(eps, key=lambda e: (e["seasonNumber"], e["episodeNumber"]))
+    ]
+
+
 async def episodes(request):
     series_id = request.match_info["series_id"]  # that Sonarr's own series id (?sonarr=)
     coord = _coordinator(request)
@@ -10288,9 +10349,10 @@ async def episodes(request):
     target = sonarr_sync.sonarr_target(inst, coordinator=coord)
     client = sonarr_sync._sonarr_client(coord)
     try:  # each episode with its file in one answer, not the files asked apart
-        eps = await asyncio.to_thread(
-            lambda: client.episodes(target, series_id=series_id, include_subresources=["episodeFile", "images"])
-        )
+        if cache := getattr(request, "app", {}).get(episode_cache.CACHE):
+            eps = await cache.read(target, series_id)
+        else:
+            eps = await asyncio.to_thread(_episode_rows, client, target, series_id)
     except sonarr.SONARR_ERRORS as e:
         raise web.HTTPBadGateway(text=sonarr_failure(e, inst["name"] if inst else ""))
     combined = {}
@@ -10328,29 +10390,11 @@ async def episodes(request):
     return web.json_response(
         [
             {
-                **{
-                    k: e.get(k)
-                    for k in (
-                        "id",
-                        "seasonNumber",
-                        "episodeNumber",
-                        "title",
-                        "airDateUtc",
-                        "hasFile",
-                        "episodeFileId",
-                        "monitored",
-                        "runtime",
-                    )
-                },
+                **e,
                 **({"airDateUtc": utc_iso(dates[e["id"]])} if e["id"] in dates else {}),
                 **({"combined": combined[e["id"]]} if e["id"] in combined else {}),
-                "still": next(
-                    (i.get("remoteUrl") for i in e.get("images") or [] if i.get("coverType") == "screenshot"),
-                    None,
-                ),
-                "file": file_summary(e["episodeFile"]) if e.get("hasFile") and e.get("episodeFile") else None,
             }
-            for e in sorted(eps, key=lambda e: (e["seasonNumber"], e["episodeNumber"]))
+            for e in eps
         ]
     )
 

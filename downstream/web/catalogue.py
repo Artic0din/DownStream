@@ -42,6 +42,7 @@ class Shelf:
         self.wake = asyncio.Event()
         self.lock = asyncio.Lock()
         self.current = None
+        self.on_refresh: Callable[[dict], None] | None = None
 
     async def _publish(self, snapshot):
         async with self.artwork.publication_lock:
@@ -49,6 +50,14 @@ class Shelf:
                 raise web.HTTPServiceUnavailable(text="Library connection changed. Reload the page.")
             self.current = snapshot
             self.artwork.publish(self.name, snapshot["data"]["art"] if snapshot else {})
+
+    def _notify_refresh(self, data):
+        if self.on_refresh:
+            try:
+                self.on_refresh(data)
+            except Exception as exc:
+                # A secondary cache can retry on the next sync without blocking browsing.
+                LOG.warning("Could not notify %s catalogue subscriber (%s)", self.name, type(exc).__name__)
 
     async def read(self, *, refresh=False):
         source = self.source()
@@ -66,6 +75,7 @@ class Shelf:
                 saved = await asyncio.to_thread(self.db.get_cache_entry, "catalogue.v1", self.name)
                 if saved and saved["source"] == source and self.source() == source:
                     await self._publish(saved)
+                    self._notify_refresh(saved["data"])
             if self.current and not refresh:
                 return self.current["data"]
             marker = self.marker() if self.marker else 0
@@ -86,6 +96,7 @@ class Shelf:
             initial = self.current is None
             await self._publish(record)
             self.published = marker
+            self._notify_refresh(data)
             if initial and self.marker and self.marker() != marker:
                 self.wake.set()
             return data

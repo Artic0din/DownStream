@@ -1,0 +1,63 @@
+import asyncio
+from unittest.mock import Mock
+
+import pytest
+
+from downstream.web import episode_cache, sonarr
+from downstream.web.state_db import StateDB
+
+
+@pytest.fixture
+def db(tmp_path):
+    db = StateDB(tmp_path / "state.db")
+    yield db
+    db.close()
+
+
+async def test_cache_restarts_and_separates_sonarr_connections(db):
+    client = Mock()
+    client.episodes.side_effect = [[{"id": 1}], []]
+    first = sonarr.SonarrTarget("https://one", "a")
+    second = sonarr.SonarrTarget("https://two", "a")
+    cache = episode_cache.Episodes(db, client.episodes)
+    assert await asyncio.gather(cache.read(first, "3"), cache.read(first, "3")) == [[{"id": 1}]] * 2
+    db.close()
+    cache = episode_cache.Episodes(db, client.episodes)
+    assert await cache.read(first, "3") == [{"id": 1}]
+    assert await cache.read(second, "3") == []
+    assert await cache.read(second, "3") == []
+    assert client.episodes.call_count == 2
+
+
+async def test_only_new_changed_or_due_series_refresh_and_outages_keep_existing_rows(db, monkeypatch):
+    client = Mock()
+    target = sonarr.SonarrTarget("https://one", "a")
+    cache = episode_cache.Episodes(db, client.episodes)
+
+    def library(counts):
+        return {
+            cache.key(target, sid): (target, sid, episode_cache.version({"statistics": {"totalEpisodeCount": count}}))
+            for sid, count in counts.items()
+        }
+
+    cache.publish(library({"1": 1, "2": 1}))
+    client.episodes.return_value = [{"id": 1}]
+    await cache.read(target, "1")
+    await cache.read(target, "2")
+    await cache.refresh()
+    assert client.episodes.call_count == 2
+    cache.publish(library({"1": 2, "2": 1, "3": 1}))
+    client.episodes.side_effect = OSError
+    await cache.refresh()
+    assert sorted(call.args[1] for call in client.episodes.call_args_list[2:]) == ["1", "3"]
+    assert await cache.read(target, "1") == [{"id": 1}]
+    client.episodes.side_effect = None
+    client.episodes.return_value = [{"id": 1}, {"id": 2}]
+    await cache.refresh()
+    assert len(await cache.read(target, "1")) == 2
+    assert len(await cache.read(target, "3")) == 2
+    assert len(await cache.read(target, "2")) == 1
+    assert client.episodes.call_count == 6
+    monkeypatch.setattr(episode_cache, "MAX_AGE", 0)
+    await cache.refresh()
+    assert client.episodes.call_count == 9

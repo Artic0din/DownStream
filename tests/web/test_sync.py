@@ -6297,7 +6297,13 @@ def test_the_series_page_and_upgrades_know_the_other_sonarr(tmp_path, monkeypatc
     )  # in sonarr-4k, not set up here yet
     fake_sonarr.invalidate_series_cache("sonarr-4k")
     url = web.sonarr_sync.SONARRS["sonarr-4k"]["url"]
-    others, only = web.sonarrs_of_series({1, 2})
+    versions = {}
+    others, only = web.sonarrs_of_series({1, 2}, versions=versions)
+    target = web.sonarr.SonarrTarget.from_instance(web.sonarr_sync.SONARRS["sonarr-4k"])
+    assert versions == {
+        "sonarr-4k": {str(row["id"]): web.episode_cache.version(row) for row in fake_sonarr.series_list(target)}
+    }
+    assert set(versions["sonarr-4k"]) == {"77", "78"}
     assert others == {
         1: [
             {

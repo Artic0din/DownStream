@@ -35,6 +35,7 @@ Every change worth knowing, newest first. The format follows
 
 ### Added
 
+- Cached episode details locally and refreshed changed series in the background.
 - **Local Library browsing.** DownStream saved TV and movie listings and supported artwork locally so you could
   keep browsing during a Sonarr or Radarr outage while background updates retried. (#495)
 - Added **Download Profiles** to Settings so you can choose a preset or edit a saved profile directly. (#408)
