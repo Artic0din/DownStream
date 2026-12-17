@@ -2219,12 +2219,8 @@ def _worker_has_active_attempt(coord: JobCoordinator, worker_name: str) -> bool:
             owner = str(child.attempt_backend or (child.submission.backend if child.submission else "") or "").strip()
             if owner.lower() == target and (child.attempt_job_id or child.submission):
                 return True
-    runs_dir = coord.runs_dir()
     for run_id in list(coord.active_runs):
-        try:
-            card = json.loads((runs_dir / f"{run_id}.json").read_text())
-        except (OSError, ValueError):
-            continue
+        card = sonarr_sync.read_run_card(run_id, coordinator=coord)
         if isinstance(card, dict) and str(card.get("backend") or "").strip().lower() == target and card.get("job_id"):
             return True
     return False
@@ -5276,13 +5272,14 @@ def burst_failed(episode_id: int, instance: str = "") -> bool:
     """A try of this release burst failed for good (refused, an error: not "not out yet"). The burst is there to
     catch the episode the minute it is out; trying again every 30 s would only fail the same way. The sync
     tries it again later."""
-    if not sonarr_sync.RUNS_DIR.exists():
-        return False
     since = (datetime.now(timezone.utc) - timedelta(minutes=float(sonarr_sync.SETTINGS["burst_minutes"]))).isoformat()
-    card = next(
-        (c for c in cards_on_disk() if c.get("episodeId") == episode_id and c.get("instance", "") == instance),
-        None,
-    )  # its latest try
+    if cards_on_disk is _CARDS_ON_DISK_IMPL:
+        card = sonarr_sync.latest_run_for_episode(episode_id, instance)
+    else:
+        card = next(
+            (c for c in cards_on_disk() if c.get("episodeId") == episode_id and c.get("instance", "") == instance),
+            None,
+        )  # its latest try
     return bool(
         card and card.get("kind") == "burst" and card.get("outcome") == "failed" and (card.get("ended") or "") >= since
     )
@@ -8221,12 +8218,8 @@ async def stop_run(request):
     run_id = request.match_info["run_id"]
     if not RUN_ID.fullmatch(run_id):
         raise web.HTTPBadRequest(text=UNKNOWN_DOWNLOAD)
-    try:
-        path = coord.runs_dir() / f"{run_id}.json"
-        parsed = json.loads(await asyncio.to_thread(path.read_text))
-        card = parsed if isinstance(parsed, dict) else {}
-    except (OSError, ValueError):
-        card = {}
+    parsed = await asyncio.to_thread(sonarr_sync.read_run_card, run_id, coordinator=coord)
+    card = parsed if isinstance(parsed, dict) else {}
     job_id = card.get("job_id")
     if run_id not in coord.active_runs:
         raise web.HTTPConflict(text="This download has already finished. Reload the page to see its result.")
@@ -8406,7 +8399,6 @@ def stop_durable_children(
 ) -> int:
     active = sonarr_sync.current_coordinator(coordinator)
     store = active.job_store()
-    runs_dir = active.runs_dir()
     record = store.get_job(batch)
     if not record or record.state not in jobs.ACTIVE_JOB_STATES:
         return 0
@@ -8419,12 +8411,15 @@ def stop_durable_children(
                 if attempt in active_attempts:
                     continue
                 name = child.attempt_backend
-                if name is None and runs_dir.exists():
-                    disk_cards = cards_on_disk()
-                    name = next(
-                        (card.get("backend") for card in disk_cards if card.get("job_id") == attempt),
-                        None,
-                    )
+                if name is None:
+                    if cards_on_disk is _CARDS_ON_DISK_IMPL:
+                        name = sonarr_sync.find_run_backend_by_job_id(attempt, coordinator=active)
+                    else:
+                        disk_cards = cards_on_disk()
+                        name = next(
+                            (card.get("backend") for card in disk_cards if card.get("job_id") == attempt),
+                            None,
+                        )
                 cancel_stop_attempt(name, attempt)
                 finish_stopped_child(store, record, child, stopped=True, coordinator=active)
                 cancelled += 1
@@ -8687,11 +8682,7 @@ async def requeue(request):
     batch, run_id = str(body.get("batch") or ""), str(body.get("run") or "")
     if not BATCH_ID.fullmatch(batch) or not RUN_ID.fullmatch(run_id):
         raise web.HTTPBadRequest(text=UNKNOWN_JOB)
-    card = coord.runs_dir() / f"{run_id}.json"
-    try:
-        cancelled = json.loads(await asyncio.to_thread(card.read_text))
-    except (OSError, ValueError):
-        raise web.HTTPConflict(text="This episode is no longer cancelled. Reload the page to see its latest state.")
+    cancelled = await asyncio.to_thread(sonarr_sync.read_run_card, run_id, coordinator=coord)
     if (
         not isinstance(cancelled, dict)
         or cancelled.get("outcome") != "cancelled"
@@ -8724,7 +8715,7 @@ async def requeue(request):
             raise web.HTTPConflict(
                 text="This episode is no longer cancelled. Reload the page to see its latest state."
             ) from None
-    await asyncio.to_thread(card.unlink, missing_ok=True)
+    await asyncio.to_thread(sonarr_sync.delete_run_cards, [run_id], coordinator=coord, remove_sidecars=False)
     with sonarr_sync.on_coordinator(coord):
         joined = await join_job(batch, episode_id, replace, sonarr)
     if not joined:  # its job took its last episode: it starts on its own, in that job
@@ -8748,22 +8739,16 @@ def forget_runs(keep, *, coordinator: JobCoordinator | None = None) -> int:
     A card with no end that is not running was cut off by a restart: it goes like a finished one.
     """
     active = sonarr_sync.current_coordinator(coordinator)
-    runs_dir = active.runs_dir()
+    db, _ = sonarr_sync._runs_db(active)
     active_runs = active.active_runs
-    gone = 0
-    for card in runs_dir.glob("*.json"):
-        try:
-            c = json.loads(card.read_text())
-        except (OSError, ValueError):
+    to_delete: list[str] = []
+    for run_id, c in db.list_all_runs_with_ids():
+        if keep(c) or run_id in active_runs:  # keep sees a running card too
             continue
-        if not isinstance(c, dict):
-            continue
-        if keep(c) or card.stem in active_runs:  # keep sees a running card too
-            continue
-        for path in runs_dir.glob(f"{card.stem}.*"):
-            path.unlink(missing_ok=True)
-        gone += 1
-    return gone
+        to_delete.append(run_id)
+    if not to_delete:
+        return 0
+    return sonarr_sync.delete_run_cards(to_delete, coordinator=active)
 
 
 def forget_runs_and_retries(keep, coord: JobCoordinator | None = None) -> int:
@@ -8795,11 +8780,9 @@ async def answer_run(request):
     answer = str((await json_object(request)).get("response") or "").strip()
     if not answer or len(answer) > 200:
         raise web.HTTPBadRequest(text="Type the answer first")
-    card_path = coord.runs_dir() / f"{run_id}.json"
-    try:
-        card = json.loads(await asyncio.to_thread(card_path.read_text))
-    except (OSError, ValueError):
-        raise web.HTTPNotFound(text=UNKNOWN_DOWNLOAD) from None
+    card = await asyncio.to_thread(sonarr_sync.read_run_card, run_id, coordinator=coord)
+    if not isinstance(card, dict):
+        raise web.HTTPNotFound(text=UNKNOWN_DOWNLOAD)
     if run_id not in coord.active_runs or not card.get("prompt") or not card.get("job_id"):
         raise web.HTTPConflict(
             text="This download is no longer waiting for input. Reload the page to see its latest state."
@@ -8978,7 +8961,7 @@ async def clear_runs(request):
 def latest_runs() -> dict[tuple[int, str], str]:
     """Each episode's latest download attempt, (tvdbId, "S01E02") -> its id: the Schedule's way to it in Activity."""
     latest: dict[tuple[int, str], str] = {}
-    for card in run_cards() if sonarr_sync.RUNS_DIR.exists() else []:  # newest first
+    for card in run_cards():  # newest first
         if not card.get("waiting") and card.get("tvdbId") is not None:
             latest.setdefault((card["tvdbId"], card["sxxeyy"]), card["id"])
     return latest
@@ -12668,8 +12651,7 @@ async def list_leftovers(request):
     with sonarr_sync.on_coordinator(coord):
         items = await asyncio.to_thread(sonarr_sync.leftovers)
         config = read_config()
-        runs_dir = coord.runs_dir()
-        cards = await asyncio.to_thread(run_cards) if runs_dir.exists() else []
+        cards = await asyncio.to_thread(run_cards)
     downloads = coord.downloads_dir()
     sonarrs_map = coord.sonarrs()
     settings = coord.settings()
@@ -12863,8 +12845,6 @@ def last_attempts(ids: list[int], batch: str, instance: str, *, coordinator: Job
     """The cards of the episodes' last attempts in that Sonarr ("" the main one; its episode ids are its own),
     newest first: each episode's last one decides."""
     active = sonarr_sync.current_coordinator(coordinator)
-    if not active.runs_dir().exists():
-        return
     seen = set()
     with sonarr_sync.on_coordinator(active):
         disk_cards = cards_on_disk()
@@ -15697,7 +15677,7 @@ async def upgrades(request):
     inst = sonarr_named(request.query.get("sonarr", ""))
     name = (inst or {}).get("name", "")
     last = await asyncio.to_thread(read_json, upgrades_file(name), {})
-    cards = await asyncio.to_thread(run_cards) if sonarr_sync.RUNS_DIR.exists() else []
+    cards = await asyncio.to_thread(run_cards)
     # replaced since the check that found it (its own date when a service failed, else its series' on its own, else the
     # full check's): gone from the list; being replaced now: said so
     mine = [c for c in cards if c.get("instance", "") == name]  # that Sonarr's copies only
@@ -15985,8 +15965,10 @@ def _scrub_value(value, hosts: set[str]):
 def diagnostic(run_id: str) -> str:
     """One attempt, as an issue needs it: versions, the series' settings and the settings (secrets masked, as the
     page gets them), what was up, then the attempt's card and the end of its log, scrubbed of tokens and keys."""
-    card = json.loads((sonarr_sync.RUNS_DIR / f"{run_id}.json").read_text())
-    log = sonarr_sync.RUNS_DIR / f"{run_id}.log"
+    card = sonarr_sync.read_run_card(run_id)
+    if card is None:
+        raise FileNotFoundError(run_id)
+    log = sonarr_sync.current_coordinator().runs_dir() / f"{run_id}.log"
     tail = log.read_text(encoding="utf8", errors="replace").splitlines()[-300:] if log.exists() else []
     config = public_config(read_config())
     show = config["series"].get(card.get("tvdbId")) or config["series"].get(str(card.get("tvdbId"))) or {}
@@ -16064,10 +16046,14 @@ def diagnostic(run_id: str) -> str:
 
 
 async def run_diagnostic(request):
+    coord = _coordinator(request)
     run_id = request.match_info["run_id"]
-    if not RUN_ID.fullmatch(run_id) or not (sonarr_sync.RUNS_DIR / f"{run_id}.json").exists():
+    if not RUN_ID.fullmatch(run_id) or not await asyncio.to_thread(
+        sonarr_sync.run_card_exists, run_id, coordinator=coord
+    ):
         raise web.HTTPNotFound(text=UNKNOWN_DOWNLOAD)
-    text = await asyncio.to_thread(diagnostic, run_id)
+    with sonarr_sync.on_coordinator(coord):
+        text = await asyncio.to_thread(diagnostic, run_id)
     return web.Response(
         text=text,
         content_type="text/markdown",
@@ -16076,92 +16062,30 @@ async def run_diagnostic(request):
 
 
 def cards_on_disk(*, coordinator: JobCoordinator | None = None) -> list[dict]:
-    """Every card in the history, newest first. Read again only once the folder changed (each card is
-    written whole and renamed in, which changes it), and always within 2 s of a change: a coarse clock
-    may not tell two saves apart. Synchronized per coordinator with per-file inode-aware caching so
-    active downloads only re-parse the changed card instead of every historical file."""
+    """Every card in the history, newest first, cached per coordinator by SQLite revision and row rev."""
     active = sonarr_sync.current_coordinator(coordinator)
-    runs_dir = active.runs_dir()
-
-    def _store_cards(updated: tuple[int, list[dict]]) -> None:
-        active._cards_cache = updated
-        active._cards_dir = runs_dir
 
     with active._cards_lock:
+        db, runs_dir = sonarr_sync._runs_db(active)
         cached = active._cards_cache
         cached_dir = active._cards_dir
         entries = active._cards_entries
-        try:
-            stamp = runs_dir.stat().st_mtime_ns
-        except FileNotFoundError:
-            entries.clear()
-            if cached_dir == runs_dir and not cached[1]:
-                return cached[1]
-            empty: list[dict] = []
-            _store_cards((0, empty))
-            return empty
-        now_ns = time.time_ns()
         if cached[0] == 0 or cached_dir != runs_dir:
             entries.clear()
-        elif stamp == cached[0] and now_ns - stamp >= 2_000_000_000:
+            cached_token = None
+        else:
+            cached_token = cached[0] if isinstance(cached[0], state_db.CacheToken) else None
+        token, cards, changed = db.read_runs_incremental(cached_token, entries, loads=json.loads)
+        if not changed:
             return cached[1]
-
-        try:
-            with os.scandir(runs_dir) as scan:
-                dir_entries = [entry for entry in scan if entry.name.endswith(".json")]
-        except FileNotFoundError:
-            entries.clear()
-            _store_cards((0, []))
-            return []
-
-        dir_entries.sort(key=lambda e: e.name, reverse=True)
-        seen_names: set[str] = set()
-        cards: list[dict] = []
-        for entry in dir_entries:
-            name = entry.name
-            seen_names.add(name)
-            try:
-                st = entry.stat()
-                fstamp = (st.st_mtime_ns, st.st_size, st.st_ino, st.st_dev)
-            except OSError:
-                entries.pop(name, None)
-                continue
-            hit = entries.get(name)
-            if hit is not None and hit[0] == fstamp and now_ns - st.st_mtime_ns >= 2_000_000_000:
-                cards.append(hit[2])
-                continue
-            try:
-                with open(entry.path, "rb") as handle:
-                    raw = handle.read()
-            except OSError:
-                entries.pop(name, None)
-                continue
-            digest = hashlib.blake2b(raw, digest_size=16).digest()
-            if hit is not None and hit[1] == digest:
-                entries[name] = (fstamp, digest, hit[2])
-                cards.append(hit[2])
-                continue
-            try:
-                parsed = json.loads(raw.decode("utf-8"))
-            except ValueError:
-                entries.pop(name, None)
-                continue
-            if isinstance(parsed, dict):
-                entries[name] = (fstamp, digest, parsed)
-                cards.append(parsed)
-            else:
-                entries.pop(name, None)
-
-        if len(entries) > len(seen_names):
-            for stale in list(entries):
-                if stale not in seen_names:
-                    entries.pop(stale, None)
-
-        # Keep the same identity when the coarse-clock recheck found no edits.
         if len(cards) == len(cached[1]) and all(new is old for new, old in zip(cards, cached[1])):
             cards = cached[1]
-        _store_cards((stamp, cards))
+        active._cards_cache = (token, cards)
+        active._cards_dir = runs_dir
         return cards
+
+
+_CARDS_ON_DISK_IMPL = cards_on_disk
 
 
 def still_on_serve(
@@ -16173,25 +16097,43 @@ def still_on_serve(
 ) -> str | None:
     """An unconfirmed cancellation can leave an earlier download running or completed in the same folder."""
     active = sonarr_sync.current_coordinator(coordinator)
-    runs_dir = active.runs_dir()
     eng = active.engine
     latest: dict[int | str | None, dict] = {}
     targets = {i.selector for i in direct.items} if direct else set()
     title_prefix = direct.items[0].id.rsplit(":", 1)[0] + ":" if direct else ""
-    with sonarr_sync.on_coordinator(active):
-        disk_cards = cards_on_disk() if runs_dir.exists() else []
-    for c in disk_cards:  # newest first: keep the latest attempt per item
-        if direct and (c.get("childId") or "").startswith(f"{c.get('batch')}:{title_prefix}"):
-            selector = c.get("selector")
-            if selector is not None:
-                try:
-                    selector = jobs.direct_selector(selector)
-                except (jobs.DirectRequestValidationError, TypeError):
-                    continue
-            if selector in targets:
-                latest.setdefault(selector, c)
-        elif c.get("episodeId") in ids and c.get("instance", "") == instance:
-            latest.setdefault(c["episodeId"], c)
+    if cards_on_disk is _CARDS_ON_DISK_IMPL:
+        if not sonarr_sync.has_unconfirmed_runs(coordinator=active):
+            return None
+        if direct is None:
+            latest = dict(sonarr_sync.latest_runs_for_episodes(ids, instance, coordinator=active))
+        else:
+            with sonarr_sync.on_coordinator(active):
+                disk_cards = cards_on_disk()
+            for c in disk_cards:  # newest first: keep the latest attempt per item
+                if (c.get("childId") or "").startswith(f"{c.get('batch')}:{title_prefix}"):
+                    selector = c.get("selector")
+                    if selector is not None:
+                        try:
+                            selector = jobs.direct_selector(selector)
+                        except (jobs.DirectRequestValidationError, TypeError):
+                            continue
+                    if selector in targets:
+                        latest.setdefault(selector, c)
+    else:
+        with sonarr_sync.on_coordinator(active):
+            disk_cards = cards_on_disk()
+        for c in disk_cards:  # newest first: keep the latest attempt per item
+            if direct and (c.get("childId") or "").startswith(f"{c.get('batch')}:{title_prefix}"):
+                selector = c.get("selector")
+                if selector is not None:
+                    try:
+                        selector = jobs.direct_selector(selector)
+                    except (jobs.DirectRequestValidationError, TypeError):
+                        continue
+                if selector in targets:
+                    latest.setdefault(selector, c)
+            elif c.get("episodeId") in ids and c.get("instance", "") == instance:
+                latest.setdefault(c["episodeId"], c)
     for c in latest.values():
         if not (u := c.get("unconfirmed_job")):
             continue
@@ -16377,7 +16319,7 @@ def _run_summary(
         if cacheable:
             cards = _cards_with_queue(coord, disk, active)
         else:
-            cards = run_cards() if coord.runs_dir().exists() else []
+            cards = run_cards()
         health = cached.health if cached is not None else series_health(cards)
         auth, validated = {}, set()
         if services is not None:
@@ -16475,7 +16417,7 @@ def stats_of(cards: list[dict], now: datetime) -> dict:
 
 
 async def stats(_):
-    cards = await asyncio.to_thread(run_cards) if sonarr_sync.RUNS_DIR.exists() else []
+    cards = await asyncio.to_thread(run_cards)
     return web.json_response(stats_of(cards, datetime.now(timezone.utc)))
 
 
@@ -16584,10 +16526,7 @@ def _active_cards(coord: JobCoordinator):
     for run_id in sorted(coord.active_runs, reverse=True):
         card = coord.active_run_cards.get(run_id)
         if card is None:
-            try:
-                card = json.loads((coord.runs_dir() / f"{run_id}.json").read_text())
-            except (OSError, ValueError):
-                continue
+            card = sonarr_sync.read_run_card(run_id, coordinator=coord)
         if isinstance(card, dict):
             yield card
 
@@ -16725,13 +16664,9 @@ def _log_start_pos(log: Path) -> int:
 
 
 def _read_log_step(log: Path, card: Path, pos: int) -> _LogStep:
-    # Read the completion card before statting the log: a writer flushes final bytes before marking ended,
+    # Read the completion state before statting the log: a writer flushes final bytes before marking ended,
     # so seeing ended=True guarantees any final bytes are already visible in the stat/read below.
-    try:
-        parsed = json.loads(card.read_text())
-        ended = bool(parsed.get("ended")) if isinstance(parsed, dict) else False
-    except (OSError, ValueError):
-        ended = False
+    ended = sonarr_sync.run_card_ended(card.stem, runs_dir=card.parent)
     try:
         size = log.stat().st_size
     except FileNotFoundError:
@@ -17236,9 +17171,17 @@ def limit_of(request, default: int = 50) -> int:
 async def v1_downloads(request):
     coord = _coordinator(request)
     limit = limit_of(request)
-    waiting_map = coord.waiting
-    with sonarr_sync.on_coordinator(coord):
-        cards = await asyncio.to_thread(run_cards) if coord.runs_dir().exists() else list(waiting_map.values())
+
+    def _load_v1_cards() -> list[dict]:
+        with sonarr_sync.on_coordinator(coord):
+            if run_cards is _RUN_CARDS_IMPL and cards_on_disk is _CARDS_ON_DISK_IMPL:
+                queued = coord.queued_cards()
+                remaining = max(0, limit - len(queued))
+                disk = sonarr_sync.recent_run_cards(remaining, coordinator=coord) if remaining else []
+                return queued + _history_cards(disk, frozenset(coord.active_runs))
+            return run_cards()
+
+    cards = await asyncio.to_thread(_load_v1_cards)
     return web.json_response([v1_download(c) for c in cards[:limit]])
 
 

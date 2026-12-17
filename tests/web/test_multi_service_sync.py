@@ -139,7 +139,7 @@ def _stub_sync_runtime(sync, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 
 def _read_run_cards(sync) -> list[dict]:
-    return [json.loads(p.read_text()) for p in sorted(sync.RUNS_DIR.glob("*.json"))]
+    return list(reversed(sync.list_run_cards()))
 
 
 # ---- Helper unit behavior ----

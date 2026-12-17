@@ -478,9 +478,8 @@ def test_terminal_run_finishing_mid_read_never_loses_final_log_line(tmp_path, mo
     runs_dir = web.sonarr_sync.RUNS_DIR
     runs_dir.mkdir(parents=True, exist_ok=True)
     log_path = runs_dir / f"{VALID_RUN}.log"
-    card_path = runs_dir / f"{VALID_RUN}.json"
     log_path.write_bytes(b"first-line\n")
-    card_path.write_text(json.dumps({"id": VALID_RUN, "outcome": "running"}))
+    web.sonarr_sync.write_run_card(VALID_RUN, {"id": VALID_RUN, "outcome": "running"})
     active = {VALID_RUN: object()}
     monkeypatch.setattr(web.sonarr_sync.EpisodeRun, "active", active)
 
@@ -491,7 +490,10 @@ def test_terminal_run_finishing_mid_read_never_loses_final_log_line(tmp_path, mo
         finished = True
         with log_path.open("ab") as f:
             f.write(b"final-line\n")
-        card_path.write_text(json.dumps({"id": VALID_RUN, "outcome": "failed", "ended": "2026-10-05T00:05:00Z"}))
+        web.sonarr_sync.write_run_card(
+            VALID_RUN,
+            {"id": VALID_RUN, "outcome": "failed", "ended": "2026-10-05T00:05:00Z"},
+        )
         active.pop(VALID_RUN, None)
 
     if finish_point == "after_read_step":
@@ -506,21 +508,20 @@ def test_terminal_run_finishing_mid_read_never_loses_final_log_line(tmp_path, mo
 
         monkeypatch.setattr(web, "_read_log_step", hooked_step)
     else:
-        path_cls = type(card_path)
-        real_read_text = path_cls.read_text
+        real_ended = web.sonarr_sync.run_card_ended
         card_reads = 0
 
-        def hooked_read_text(self, *args, **kwargs):
+        def hooked_ended(run_id, *args, **kwargs):
             nonlocal card_reads
-            text = real_read_text(self, *args, **kwargs)
-            if self == card_path:
+            ended = real_ended(run_id, *args, **kwargs)
+            if run_id == VALID_RUN:
                 card_reads += 1
                 if card_reads == 2 and not finished:
-                    # Writer finishes between reading the card and statting the log.
+                    # Writer finishes between reading the card end state and statting the log.
                     finish_run()
-            return text
+            return ended
 
-        monkeypatch.setattr(path_cls, "read_text", hooked_read_text)
+        monkeypatch.setattr(web.sonarr_sync, "run_card_ended", hooked_ended)
 
     async def go():
         async with TestClient(TestServer(app)) as client:

@@ -985,9 +985,8 @@ def failed_downloads(coord) -> dict[int, tuple[float, str]]:
     failed = {job.id: tmdb for tmdb, job in newest.items() if job.state == "failed"}
     causes: dict[str, str] = {}
     if failed:
-        for path in sorted(coord.runs_dir().glob("*.json"), reverse=True):  # newest run first
-            card = read_json(path, {})
-            batch = card.get("batch") if isinstance(card, dict) else None
+        for card in sonarr_sync.runs_for_batches(list(failed), coordinator=coord):  # newest run first
+            batch = card.get("batch")
             if isinstance(batch, str) and batch in failed and card.get("cause"):  # a card's batch may be anything
                 causes.setdefault(batch, str(card["cause"]))
     return {

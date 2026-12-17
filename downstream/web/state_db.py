@@ -41,11 +41,14 @@ from downstream.web.files import FSYNC_UNSUPPORTED_ERRNOS, PRIVATE, fsync_direct
 
 log = logging.getLogger("downstream.web.state_db")
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 DEFAULT_BUSY_TIMEOUT_MS = 10_000
 WAL_AUTOCHECKPOINT_PAGES = 1000
 AVAILABILITY_STORE = "availability_cache"
+RUNS_STORE = "runs"
 _CACHE_KEY_CHUNK = 500
+_MAX_SQLITE_INT = (1 << 63) - 1
+_MIN_SQLITE_INT = -(1 << 63)
 
 # Network filesystems where SQLite WAL shared-memory locking is unsafe.
 NETWORK_FS_TYPES = frozenset(
@@ -128,6 +131,73 @@ def _wrap_sqlite_error(exc: sqlite3.Error, context: str) -> StateDBError:
         sqlite_errorcode=getattr(exc, "sqlite_errorcode", None),
         sqlite_errorname=getattr(exc, "sqlite_errorname", None),
     )
+
+
+def _opt_sqlite_int(value: Any) -> int | None:
+    if type(value) is int and _MIN_SQLITE_INT <= value <= _MAX_SQLITE_INT:
+        return value
+    return None
+
+
+def _run_row_from_card(run_id: str, card: Mapping[str, Any], *, rev: int = 1) -> tuple[Any, ...]:
+    ended_raw = card.get("ended")
+    outcome_raw = card.get("outcome")
+    unconfirmed = card.get("unconfirmed_job")
+    return (
+        str(run_id),
+        int(rev),
+        str(card.get("started") or ""),
+        str(ended_raw) if ended_raw else None,
+        str(outcome_raw) if outcome_raw else None,
+        str(card.get("series") or ""),
+        _opt_sqlite_int(card.get("tvdbId")),
+        str(card.get("sxxeyy") or ""),
+        _opt_sqlite_int(card.get("episodeId")),
+        str(card.get("instance") or ""),
+        str(card.get("service") or ""),
+        str(card.get("backend") or ""),
+        str(card.get("kind") or ""),
+        str(card.get("batch") or ""),
+        str(card.get("childId") or ""),
+        str(card.get("job_id") or ""),
+        1 if isinstance(unconfirmed, Mapping) and bool(unconfirmed) else 0,
+        json.dumps(dict(card), separators=(",", ":")),
+    )
+
+
+_RUN_UPSERT_SQL = """
+INSERT INTO runs(
+    id, rev, started, ended, outcome, series, tvdb_id, sxxeyy,
+    episode_id, instance, service, backend, kind, batch, child_id,
+    job_id, has_unconfirmed_job, payload_json
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(id) DO UPDATE SET
+    rev = excluded.rev,
+    started = excluded.started,
+    ended = excluded.ended,
+    outcome = excluded.outcome,
+    series = excluded.series,
+    tvdb_id = excluded.tvdb_id,
+    sxxeyy = excluded.sxxeyy,
+    episode_id = excluded.episode_id,
+    instance = excluded.instance,
+    service = excluded.service,
+    backend = excluded.backend,
+    kind = excluded.kind,
+    batch = excluded.batch,
+    child_id = excluded.child_id,
+    job_id = excluded.job_id,
+    has_unconfirmed_job = excluded.has_unconfirmed_job,
+    payload_json = excluded.payload_json
+"""
+
+_RUN_INSERT_SQL = """
+INSERT INTO runs(
+    id, rev, started, ended, outcome, series, tvdb_id, sxxeyy,
+    episode_id, instance, service, backend, kind, batch, child_id,
+    job_id, has_unconfirmed_job, payload_json
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+"""
 
 
 def _chmod_private(path: Path) -> None:
@@ -278,6 +348,7 @@ class _ConnectionPool:
         self._local = threading.local()
         self._lock = threading.Lock()
         self._connections: dict[int, tuple[weakref.ref[threading.Thread], sqlite3.Connection]] = {}
+        self._in_use: dict[int, int] = {}
         self._generation = 0
 
     def _prune_dead_locked(self) -> list[sqlite3.Connection]:
@@ -287,39 +358,79 @@ class _ConnectionPool:
             thread = thread_ref()
             if thread is None or not thread.is_alive():
                 del self._connections[tid]
+                self._in_use.pop(tid, None)
                 stale.append(conn)
         return stale
 
-    def get(self) -> sqlite3.Connection:
-        with self._lock:
-            generation = self._generation
-            stale = self._prune_dead_locked()
-        _close_connections(stale)
-
-        if getattr(self._local, "generation", None) == generation and hasattr(self._local, "conn"):
-            return self._local.conn
-
-        conn = _open_configured_connection(self._cfg)
-        current = threading.current_thread()
+    @contextmanager
+    def checkout(self) -> Iterator[sqlite3.Connection]:
+        """Borrow the calling thread's pooled connection without letting ``close_all()`` pull it mid-query."""
         tid = threading.get_ident()
-        replaced: sqlite3.Connection | None = None
-        aborted: sqlite3.Connection | None = None
-        with self._lock:
-            if self._generation != generation:
-                aborted = conn
-            else:
-                prev = self._connections.get(tid)
-                if prev is not None and prev[1] is not conn:
-                    replaced = prev[1]
-                self._connections[tid] = (weakref.ref(current), conn)
-        if aborted is not None:
-            _close_connections((aborted,))
-            raise StateDBError(f"State database {self._cfg.path} was closed while opening a connection")
-        if replaced is not None:
-            _close_connections((replaced,))
-        self._local.conn = conn
-        self._local.generation = generation
-        return conn
+        current = threading.current_thread()
+        conn: sqlite3.Connection | None = None
+        conn_generation = -1
+
+        for _ in range(5):
+            with self._lock:
+                generation = self._generation
+                stale = self._prune_dead_locked()
+                existing = self._connections.get(tid)
+                if (
+                    existing is not None
+                    and getattr(self._local, "generation", None) == generation
+                    and getattr(self._local, "conn", None) is existing[1]
+                ):
+                    conn = existing[1]
+                    conn_generation = generation
+                    self._in_use[tid] = self._in_use.get(tid, 0) + 1
+            _close_connections(stale)
+            if conn is not None:
+                break
+
+            opened = _open_configured_connection(self._cfg)
+            replaced: sqlite3.Connection | None = None
+            aborted: sqlite3.Connection | None = None
+            with self._lock:
+                if self._generation != generation:
+                    aborted = opened
+                else:
+                    prev = self._connections.get(tid)
+                    if prev is not None and prev[1] is not opened:
+                        replaced = prev[1]
+                    self._connections[tid] = (weakref.ref(current), opened)
+                    self._in_use[tid] = self._in_use.get(tid, 0) + 1
+                    conn = opened
+                    conn_generation = generation
+            if aborted is not None:
+                _close_connections((aborted,))
+                continue
+            if replaced is not None:
+                _close_connections((replaced,))
+            self._local.conn = conn
+            self._local.generation = conn_generation
+            break
+
+        if conn is None:
+            raise StateDBError(f"State database {self._cfg.path} was repeatedly closed while opening a connection")
+
+        try:
+            yield conn
+        finally:
+            to_close: sqlite3.Connection | None = None
+            with self._lock:
+                depth = self._in_use.get(tid, 0) - 1
+                if depth <= 0:
+                    self._in_use.pop(tid, None)
+                    still_pooled = self._connections.get(tid)
+                    if self._generation != conn_generation or still_pooled is None or still_pooled[1] is not conn:
+                        to_close = conn
+                else:
+                    self._in_use[tid] = depth
+            if to_close is not None:
+                if getattr(self._local, "conn", None) is to_close:
+                    self._local.conn = None
+                    self._local.generation = None
+                _close_connections((to_close,))
 
     def open_count(self) -> int:
         with self._lock:
@@ -331,7 +442,7 @@ class _ConnectionPool:
     def close_all(self) -> None:
         with self._lock:
             self._generation += 1
-            conns = [conn for _, conn in self._connections.values()]
+            conns = [conn for tid, (_, conn) in self._connections.items() if self._in_use.get(tid, 0) == 0]
             self._connections.clear()
         _close_connections(conns)
 
@@ -508,6 +619,40 @@ class StateDB:
                     )
                     """
                 )
+            if current_ver < 3:
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS runs (
+                        id TEXT PRIMARY KEY NOT NULL,
+                        rev INTEGER NOT NULL DEFAULT 1,
+                        started TEXT NOT NULL DEFAULT '',
+                        ended TEXT,
+                        outcome TEXT,
+                        series TEXT NOT NULL DEFAULT '',
+                        tvdb_id INTEGER,
+                        sxxeyy TEXT NOT NULL DEFAULT '',
+                        episode_id INTEGER,
+                        instance TEXT NOT NULL DEFAULT '',
+                        service TEXT NOT NULL DEFAULT '',
+                        backend TEXT NOT NULL DEFAULT '',
+                        kind TEXT NOT NULL DEFAULT '',
+                        batch TEXT NOT NULL DEFAULT '',
+                        child_id TEXT NOT NULL DEFAULT '',
+                        job_id TEXT NOT NULL DEFAULT '',
+                        has_unconfirmed_job INTEGER NOT NULL DEFAULT 0,
+                        payload_json TEXT NOT NULL
+                    )
+                    """
+                )
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_runs_tvdb_ep_inst ON runs(tvdb_id, sxxeyy, instance)")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_runs_batch ON runs(batch)")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_runs_episode_inst ON runs(episode_id, instance)")
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_runs_unconfirmed ON runs(has_unconfirmed_job) "
+                    "WHERE has_unconfirmed_job = 1"
+                )
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_runs_open ON runs(ended) WHERE ended IS NULL")
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_runs_job_id ON runs(job_id) WHERE job_id != ''")
             if current_ver < SCHEMA_VERSION:
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.execute("COMMIT")
@@ -521,18 +666,18 @@ class StateDB:
         if self._initialized:
             return None, ()
         try:
-            conn = self._pool.get()
-            rows = conn.execute("PRAGMA quick_check(1)").fetchall()
-            if rows != [("ok",)]:
-                raise StateDBError(
-                    f"Integrity check failed for {self.path}: {rows!r}",
-                    sqlite_errorcode=getattr(sqlite3, "SQLITE_CORRUPT", 11),
-                )
-            self._negotiate_journal_mode_locked(conn)
-            self._init_schema_locked(conn)
-            _tighten_sidecars(self.path)
-            self._initialized = True
-            return None, ()
+            with self._pool.checkout() as conn:
+                rows = conn.execute("PRAGMA quick_check(1)").fetchall()
+                if rows != [("ok",)]:
+                    raise StateDBError(
+                        f"Integrity check failed for {self.path}: {rows!r}",
+                        sqlite_errorcode=getattr(sqlite3, "SQLITE_CORRUPT", 11),
+                    )
+                self._negotiate_journal_mode_locked(conn)
+                self._init_schema_locked(conn)
+                _tighten_sidecars(self.path)
+                self._initialized = True
+                return None, ()
         except (StateDBError, sqlite3.Error) as exc:
             cause = exc.__cause__ if isinstance(exc, StateDBError) and exc.__cause__ is not None else exc
             if not (_is_corruption_error(exc) or _is_corruption_error(cause)):
@@ -541,11 +686,11 @@ class StateDB:
                 raise _wrap_sqlite_error(exc, f"Cannot initialize state database {self.path}") from exc
             quarantined = self._quarantine_corrupt_locked()
             try:
-                conn = self._pool.get()
-                self._negotiate_journal_mode_locked(conn)
-                self._init_schema_locked(conn)
-                _tighten_sidecars(self.path)
-                self._initialized = True
+                with self._pool.checkout() as conn:
+                    self._negotiate_journal_mode_locked(conn)
+                    self._init_schema_locked(conn)
+                    _tighten_sidecars(self.path)
+                    self._initialized = True
             except sqlite3.Error as recreate_exc:
                 raise _wrap_sqlite_error(
                     recreate_exc, f"Cannot recreate state database {self.path} after quarantine"
@@ -590,9 +735,9 @@ class StateDB:
     def read(self) -> Iterator[sqlite3.Connection]:
         """Execute a consistent multi-statement read snapshot inside an explicit ``BEGIN`` transaction."""
         self.ensure_ready()
-        conn = self._pool.get()
-        with self._transaction(conn, "BEGIN", "read") as tx_conn:
-            yield tx_conn
+        with self._pool.checkout() as conn:
+            with self._transaction(conn, "BEGIN", "read") as tx_conn:
+                yield tx_conn
 
     @contextmanager
     def write(self, *, on_commit: Callable[[], None] | None = None) -> Iterator[sqlite3.Connection]:
@@ -605,9 +750,9 @@ class StateDB:
             with self._write_lock:
                 quarantined, handlers = self._ensure_ready_locked()
                 if quarantined is None:
-                    conn = self._pool.get()
-                    with self._transaction(conn, "BEGIN IMMEDIATE", "write") as tx_conn:
-                        yield tx_conn
+                    with self._pool.checkout() as conn:
+                        with self._transaction(conn, "BEGIN IMMEDIATE", "write") as tx_conn:
+                            yield tx_conn
                     if on_commit is not None:
                         on_commit()
                     return
@@ -854,6 +999,425 @@ class StateDB:
     def get_availability_membership(self, store: str, tvdb_key: str) -> tuple[int, list[str]] | None:
         with self._write_lock:
             return self.get_availability_membership_locked(store, tvdb_key)
+
+    @staticmethod
+    def _decode_run_payload(
+        run_id: str,
+        raw: str,
+        *,
+        loads: Callable[[str], Any] = json.loads,
+    ) -> dict[str, Any] | None:
+        try:
+            parsed = loads(raw)
+        except (ValueError, RecursionError):
+            log.warning("Ignoring corrupt JSON payload in runs(%r)", run_id)
+            return None
+        return parsed if isinstance(parsed, dict) else None
+
+    def get_run(self, run_id: str) -> dict[str, Any] | None:
+        with self.read() as conn:
+            row = conn.execute("SELECT payload_json FROM runs WHERE id = ?", (str(run_id),)).fetchone()
+            if row is None:
+                return None
+            return self._decode_run_payload(str(run_id), row[0])
+
+    def run_exists(self, run_id: str) -> bool:
+        with self.read() as conn:
+            return conn.execute("SELECT 1 FROM runs WHERE id = ? LIMIT 1", (str(run_id),)).fetchone() is not None
+
+    def run_is_ended(self, run_id: str) -> bool:
+        with self.read() as conn:
+            row = conn.execute("SELECT ended FROM runs WHERE id = ? LIMIT 1", (str(run_id),)).fetchone()
+            return bool(row and row[0])
+
+    def upsert_run(self, run_id: str, card: Mapping[str, Any]) -> None:
+        with self.write() as conn:
+            rev = self.bump_revision(conn, RUNS_STORE)
+            conn.execute(_RUN_UPSERT_SQL, _run_row_from_card(run_id, card, rev=rev))
+
+    def upsert_runs(self, items: Sequence[tuple[str, Mapping[str, Any]]]) -> int:
+        if not items:
+            return 0
+        with self.write() as conn:
+            rev = self.bump_revision(conn, RUNS_STORE)
+            rows = [_run_row_from_card(run_id, card, rev=rev) for run_id, card in items]
+            conn.executemany(_RUN_UPSERT_SQL, rows)
+        return len(rows)
+
+    def delete_runs(self, run_ids: Sequence[str]) -> int:
+        unique_ids = list(dict.fromkeys(str(rid) for rid in run_ids if rid))
+        if not unique_ids:
+            return 0
+        deleted = 0
+        with self.write() as conn:
+            for start in range(0, len(unique_ids), _CACHE_KEY_CHUNK):
+                chunk = unique_ids[start : start + _CACHE_KEY_CHUNK]
+                placeholders = ",".join("?" for _ in chunk)
+                cur = conn.execute(f"DELETE FROM runs WHERE id IN ({placeholders})", chunk)
+                deleted += int(cur.rowcount)
+            if deleted:
+                self.bump_revision(conn, RUNS_STORE)
+        return deleted
+
+    def read_runs_incremental(
+        self,
+        cached_token: CacheToken | None,
+        cached_entries: dict[str, tuple[int, dict[str, Any]]],
+        *,
+        loads: Callable[[str], Any] = json.loads,
+    ) -> tuple[CacheToken, list[dict[str, Any]], bool]:
+        """Read all run cards newest-first inside one snapshot, parsing only changed/new rows."""
+        with self.read() as conn:
+            token = self.cache_token(conn, RUNS_STORE)
+            if cached_token is not None and token == cached_token:
+                return token, [], False
+            if (
+                cached_token is None
+                or cached_token.path != token.path
+                or cached_token.generation != token.generation
+                or token.revision < cached_token.revision
+            ):
+                cached_entries.clear()
+            revs = conn.execute("SELECT id, rev FROM runs ORDER BY id DESC").fetchall()
+            ordered_ids = [str(row[0]) for row in revs]
+            dirty_ids = [
+                str(run_id)
+                for run_id, rev in revs
+                if (hit := cached_entries.get(str(run_id))) is None or hit[0] != int(rev)
+            ]
+            if dirty_ids:
+                for start in range(0, len(dirty_ids), _CACHE_KEY_CHUNK):
+                    chunk = dirty_ids[start : start + _CACHE_KEY_CHUNK]
+                    placeholders = ",".join("?" for _ in chunk)
+                    rows = conn.execute(
+                        f"SELECT id, rev, payload_json FROM runs WHERE id IN ({placeholders})",
+                        chunk,
+                    ).fetchall()
+                    for run_id, rev, raw in rows:
+                        key = str(run_id)
+                        parsed = self._decode_run_payload(key, raw, loads=loads)
+                        if parsed is not None:
+                            cached_entries[key] = (int(rev), parsed)
+                        else:
+                            cached_entries.pop(key, None)
+            seen = set(ordered_ids)
+            if len(cached_entries) > len(seen):
+                for stale in list(cached_entries):
+                    if stale not in seen:
+                        cached_entries.pop(stale, None)
+            cards = [cached_entries[run_id][1] for run_id in ordered_ids if run_id in cached_entries]
+            return token, cards, True
+
+    def list_run_ids_desc(self) -> list[str]:
+        with self.read() as conn:
+            return [str(row[0]) for row in conn.execute("SELECT id FROM runs ORDER BY id DESC").fetchall()]
+
+    def list_all_runs_with_ids(self) -> list[tuple[str, dict[str, Any]]]:
+        results: list[tuple[str, dict[str, Any]]] = []
+        with self.read() as conn:
+            rows = conn.execute("SELECT id, payload_json FROM runs ORDER BY id DESC").fetchall()
+            for run_id, raw in rows:
+                parsed = self._decode_run_payload(str(run_id), raw)
+                if parsed is not None:
+                    results.append((str(run_id), parsed))
+        return results
+
+    def list_recent_runs(self, limit: int) -> list[dict[str, Any]]:
+        if limit <= 0:
+            return []
+        results: list[dict[str, Any]] = []
+        with self.read() as conn:
+            rows = conn.execute("SELECT id, payload_json FROM runs ORDER BY id DESC LIMIT ?", (int(limit),)).fetchall()
+            for run_id, raw in rows:
+                parsed = self._decode_run_payload(str(run_id), raw)
+                if parsed is not None:
+                    results.append(parsed)
+        return results
+
+    def list_runs_by_episode_with_ids(
+        self,
+        tvdb_id: int,
+        sxxeyy: str,
+        instance: str = "",
+        *,
+        ascending: bool = True,
+    ) -> list[tuple[str, dict[str, Any]]]:
+        bounded = _opt_sqlite_int(tvdb_id)
+        if bounded is None:
+            return []
+        order = "ASC" if ascending else "DESC"
+        results: list[tuple[str, dict[str, Any]]] = []
+        with self.read() as conn:
+            rows = conn.execute(
+                f"SELECT id, payload_json FROM runs WHERE tvdb_id = ? AND sxxeyy = ? AND instance = ? ORDER BY id {order}",
+                (bounded, str(sxxeyy), str(instance or "")),
+            ).fetchall()
+            for run_id, raw in rows:
+                parsed = self._decode_run_payload(str(run_id), raw)
+                if parsed is not None:
+                    results.append((str(run_id), parsed))
+        return results
+
+    def list_runs_by_episode(
+        self,
+        tvdb_id: int,
+        sxxeyy: str,
+        instance: str = "",
+        *,
+        ascending: bool = True,
+    ) -> list[dict[str, Any]]:
+        return [
+            card
+            for _, card in self.list_runs_by_episode_with_ids(
+                tvdb_id,
+                sxxeyy,
+                instance,
+                ascending=ascending,
+            )
+        ]
+
+    def list_runs_by_batches(self, batches: Sequence[str]) -> list[dict[str, Any]]:
+        unique_batches = list(dict.fromkeys(str(b) for b in batches if b))
+        if not unique_batches:
+            return []
+        matched: list[tuple[str, dict[str, Any]]] = []
+        with self.read() as conn:
+            for start in range(0, len(unique_batches), _CACHE_KEY_CHUNK):
+                chunk = unique_batches[start : start + _CACHE_KEY_CHUNK]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = conn.execute(
+                    f"SELECT id, payload_json FROM runs WHERE batch IN ({placeholders}) ORDER BY id DESC",
+                    chunk,
+                ).fetchall()
+                for run_id, raw in rows:
+                    parsed = self._decode_run_payload(str(run_id), raw)
+                    if parsed is not None:
+                        matched.append((str(run_id), parsed))
+        matched.sort(key=lambda item: item[0], reverse=True)
+        return [card for _, card in matched]
+
+    def list_claimed_run_jobs(self) -> list[dict[str, Any]]:
+        results: list[dict[str, Any]] = []
+        with self.read() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, payload_json FROM runs WHERE job_id != ''
+                UNION
+                SELECT id, payload_json FROM runs WHERE has_unconfirmed_job = 1
+                ORDER BY id DESC
+                """
+            ).fetchall()
+            for run_id, raw in rows:
+                parsed = self._decode_run_payload(str(run_id), raw)
+                if parsed is not None:
+                    results.append(parsed)
+        return results
+
+    def has_unconfirmed_runs(self) -> bool:
+        with self.read() as conn:
+            return conn.execute("SELECT 1 FROM runs WHERE has_unconfirmed_job = 1 LIMIT 1").fetchone() is not None
+
+    def latest_run_for_episode(self, episode_id: int, instance: str = "") -> dict[str, Any] | None:
+        bounded = _opt_sqlite_int(episode_id)
+        if bounded is None:
+            return None
+        with self.read() as conn:
+            row = conn.execute(
+                "SELECT id, payload_json FROM runs WHERE episode_id = ? AND instance = ? ORDER BY id DESC LIMIT 1",
+                (bounded, str(instance or "")),
+            ).fetchone()
+            if row is None:
+                return None
+            return self._decode_run_payload(str(row[0]), row[1])
+
+    def latest_runs_for_episodes(
+        self,
+        episode_ids: Sequence[int],
+        instance: str = "",
+    ) -> dict[int, dict[str, Any]]:
+        bounded = list(dict.fromkeys(v for eid in episode_ids if (v := _opt_sqlite_int(eid)) is not None))
+        if not bounded:
+            return {}
+        latest: dict[int, tuple[str, dict[str, Any]]] = {}
+        inst = str(instance or "")
+        with self.read() as conn:
+            for start in range(0, len(bounded), _CACHE_KEY_CHUNK):
+                chunk = bounded[start : start + _CACHE_KEY_CHUNK]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = conn.execute(
+                    f"SELECT id, episode_id, payload_json FROM runs "
+                    f"WHERE instance = ? AND episode_id IN ({placeholders}) ORDER BY id DESC",
+                    (inst, *chunk),
+                ).fetchall()
+                for run_id, ep_id, raw in rows:
+                    ep_int = int(ep_id)
+                    rid = str(run_id)
+                    prev = latest.get(ep_int)
+                    if prev is not None and prev[0] >= rid:
+                        continue
+                    parsed = self._decode_run_payload(rid, raw)
+                    if parsed is not None:
+                        latest[ep_int] = (rid, parsed)
+        return {ep_id: pair[1] for ep_id, pair in latest.items()}
+
+    def find_run_backend_by_job_id(self, job_id: str) -> str | None:
+        if not job_id:
+            return None
+        with self.read() as conn:
+            row = conn.execute(
+                "SELECT backend FROM runs WHERE job_id = ? AND job_id != '' ORDER BY id DESC LIMIT 1",
+                (str(job_id),),
+            ).fetchone()
+            return str(row[0]) if row is not None and row[0] is not None else None
+
+    def migrate_runs_dir(self, runs_dir: Path) -> bool:
+        """One-time idempotent migration from ``runs/*.json`` into ``runs`` table.
+
+        Leaves ``*.log`` and ``publish-journals/*.json`` untouched, skips single corrupt JSON files
+        (leaving them in place), and moves imported JSON files into ``runs/.migrated-json/`` after
+        commit. Finishes interrupted post-commit archives on restart.
+        """
+        archive_dir = runs_dir / ".migrated-json"
+
+        def _archive_files(paths: Sequence[Path]) -> None:
+            if not paths:
+                return
+            try:
+                archive_dir.mkdir(parents=True, exist_ok=True)
+                moved = False
+                for src in paths:
+                    try:
+                        os.replace(src, archive_dir / src.name)
+                        moved = True
+                    except FileNotFoundError:
+                        continue
+                    except OSError as exc:
+                        log.warning(
+                            "Could not archive migrated run card %s to %s: %s",
+                            src.name,
+                            archive_dir,
+                            exc,
+                        )
+                if moved:
+                    fsync_directory(archive_dir, ignore_errnos=FSYNC_UNSUPPORTED_ERRNOS)
+                    fsync_directory(runs_dir, ignore_errnos=FSYNC_UNSUPPORTED_ERRNOS)
+            except OSError as exc:
+                log.warning("Could not finish archiving migrated run cards in %s: %s", runs_dir, exc)
+
+        def _scan_json_files() -> list[Path] | None:
+            try:
+                st = os.stat(runs_dir)
+            except FileNotFoundError:
+                return None
+            except OSError as exc:
+                raise StateDBError(f"Cannot inspect legacy runs directory {runs_dir}: {exc}") from exc
+            if not stat.S_ISDIR(st.st_mode):
+                raise StateDBError(f"Legacy runs path {runs_dir} is not a directory")
+            found: list[Path] = []
+            try:
+                with os.scandir(runs_dir) as entries:
+                    for entry in entries:
+                        if entry.name.endswith(".json") and entry.is_file(follow_symlinks=False):
+                            found.append(Path(entry.path))
+            except FileNotFoundError:
+                return None
+            except OSError as exc:
+                raise StateDBError(f"Cannot scan legacy runs directory {runs_dir}: {exc}") from exc
+            found.sort(key=lambda p: p.name)
+            return found
+
+        migrated_count = self._migration_row_count(RUNS_STORE)
+        if migrated_count is not None:
+            stragglers = _scan_json_files()
+            if stragglers:
+                stems = [p.stem for p in stragglers]
+                existing_ids: set[str] = set()
+                with self.read() as conn:
+                    for start in range(0, len(stems), _CACHE_KEY_CHUNK):
+                        chunk = stems[start : start + _CACHE_KEY_CHUNK]
+                        placeholders = ",".join("?" for _ in chunk)
+                        rows = conn.execute(
+                            f"SELECT id FROM runs WHERE id IN ({placeholders})",
+                            chunk,
+                        ).fetchall()
+                        existing_ids.update(str(row[0]) for row in rows)
+                to_archive = [
+                    p
+                    for p in stragglers
+                    if migrated_count > 0 and p.stem in existing_ids and not (archive_dir / p.name).exists()
+                ]
+                to_archive_set = set(to_archive)
+                unexpected = [p for p in stragglers if p not in to_archive_set]
+                if to_archive:
+                    with self._write_lock:
+                        _archive_files(to_archive)
+                if unexpected:
+                    log.warning(
+                        "Ignoring %d legacy run JSON file(s) in %s after runs store was already migrated to %s",
+                        len(unexpected),
+                        runs_dir,
+                        self.path,
+                    )
+            return False
+
+        json_files = _scan_json_files()
+        if json_files is None:
+            now_iso = datetime.now(timezone.utc).isoformat()
+            with self.write() as conn:
+                if conn.execute("SELECT 1 FROM schema_migrations WHERE store = ?", (RUNS_STORE,)).fetchone():
+                    return False
+                conn.execute(
+                    "INSERT INTO schema_migrations(store, source_path, migrated_at, row_count) VALUES (?, ?, ?, 0)",
+                    (RUNS_STORE, str(runs_dir), now_iso),
+                )
+            return False
+
+        parsed_cards: list[tuple[str, dict[str, Any]]] = []
+        imported_paths: list[Path] = []
+        for path in json_files:
+            try:
+                raw = path.read_text(encoding="utf-8")
+            except FileNotFoundError:
+                continue
+            except UnicodeDecodeError as exc:
+                log.warning("Skipping corrupt legacy run card %s during SQLite migration: %s", path.name, exc)
+                continue
+            except OSError as exc:
+                raise StateDBError(f"Cannot read legacy run card {path}: {exc}") from exc
+            try:
+                parsed = json.loads(raw)
+            except (ValueError, RecursionError) as exc:
+                log.warning("Skipping corrupt legacy run card %s during SQLite migration: %s", path.name, exc)
+                continue
+            if not isinstance(parsed, dict):
+                log.warning("Skipping non-object legacy run card %s during SQLite migration", path.name)
+                continue
+            parsed_cards.append((path.stem, parsed))
+            imported_paths.append(path)
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self.write() as conn:
+            if conn.execute("SELECT 1 FROM schema_migrations WHERE store = ?", (RUNS_STORE,)).fetchone():
+                return False
+            inserted = 0
+            if parsed_cards:
+                rev = self.bump_revision(conn, RUNS_STORE)
+                rows_to_insert = [_run_row_from_card(run_id, card, rev=rev) for run_id, card in parsed_cards]
+                cur = conn.executemany(_RUN_INSERT_SQL, rows_to_insert)
+                inserted = int(cur.rowcount)
+                if inserted != len(rows_to_insert):
+                    raise StateDBError(
+                        f"Migration for {RUNS_STORE!r} inserted {inserted} rows, expected {len(rows_to_insert)}"
+                    )
+            conn.execute(
+                "INSERT INTO schema_migrations(store, source_path, migrated_at, row_count) VALUES (?, ?, ?, ?)",
+                (RUNS_STORE, str(runs_dir), now_iso, inserted),
+            )
+
+        if imported_paths:
+            with self._write_lock:
+                _archive_files(imported_paths)
+        return bool(parsed_cards)
 
     def migrate_store(
         self,

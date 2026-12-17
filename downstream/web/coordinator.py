@@ -49,7 +49,7 @@ from downstream.web.sonarr import HttpSonarrClient, SonarrClient, SonarrTarget
 log = logging.getLogger("downstream.web.coordinator")
 
 
-def _register_default_migrators(db: state_db.StateDB) -> None:
+def _register_default_migrators(db: state_db.StateDB, *, runs_dir: Path | None = None) -> None:
     def _migrate_availability(target: state_db.StateDB) -> None:
         try:
             target.migrate_json_dict_cache(
@@ -62,6 +62,10 @@ def _register_default_migrators(db: state_db.StateDB) -> None:
             log.warning("Skipping malformed legacy availability_cache.json: %s", exc)
 
     db.register_migrator(state_db.AVAILABILITY_STORE, _migrate_availability)
+    db.register_migrator(
+        state_db.RUNS_STORE,
+        lambda target: target.migrate_runs_dir(runs_dir if runs_dir is not None else target.path.parent / "runs"),
+    )
 
 
 RETRY_FIRST = 10**9  # Retries take negative order numbers so they run before queued manual picks.
@@ -355,8 +359,8 @@ class JobCoordinator:
         self._config_response: tuple[dict, dict, tuple, bytes] | None = None
         self._runs_response: tuple[list[dict], frozenset, list[dict], dict, bytes] | None = None
         self._cards_lock = threading.Lock()
-        self._cards_cache: tuple[int, list[dict[str, Any]]] = (0, [])
-        self._cards_entries: dict[str, tuple[tuple[int, int, int, int], bytes, dict[str, Any]]] = {}
+        self._cards_cache: tuple[state_db.CacheToken | int, list[dict[str, Any]]] = (0, [])
+        self._cards_entries: dict[str, tuple[int, dict[str, Any]]] = {}
         self._cards_dir: Path | None = None
         self._push_lock = threading.Lock()
         self._push: Push | None = None
@@ -387,6 +391,17 @@ class JobCoordinator:
 
     def state_db_path(self) -> Path:
         return self.data_path("state.db")
+
+    def runs_state_db(self, runs_dir: Path | None = None) -> tuple[state_db.StateDB, Path]:
+        """Return ``(StateDB, resolved_runs_dir)`` isolating overrides when tests patch ``RUNS_DIR`` alone."""
+        target_runs = (runs_dir if runs_dir is not None else self.runs_dir()).resolve(strict=False)
+        default_runs = (self.data_dir() / "runs").resolve(strict=False)
+        if target_runs == default_runs:
+            return self.state_db(), target_runs
+        db_root = target_runs.parent if target_runs.name == "runs" else target_runs
+        db = state_db.StateDB.for_path(db_root / "state.db")
+        _register_default_migrators(db, runs_dir=target_runs)
+        return db, target_runs
 
     def state_db(self) -> state_db.StateDB:
         """Return the ``StateDB`` for the current ``data_dir()``, tracking dynamic path changes."""
