@@ -269,7 +269,8 @@ def test_ci_only_the_publish_job_touches_the_registry_token() -> None:
         if name != "docker-publish":
             assert "GHCR_TOKEN" not in json.dumps(job), f"{name} must not read the registry token"
 
-    workflow = next(iter(ci["workflows"].values()))
+    assert "docker-publish" not in json.dumps(ci["workflows"]["nightly"])
+    workflow = ci["workflows"]["ci"]
     entries = {name: opts for job in workflow["jobs"] for name, opts in job.items()}
     publish = entries["docker-publish"]
     assert publish["context"] == "downstream-ghcr"

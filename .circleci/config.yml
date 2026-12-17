@@ -19,13 +19,17 @@ commands:
       - run:
           name: Pick the CI mode
           command: |
-            if [ "$TRIGGER_TYPE" = schedule ] || [ "$TRIGGER_TYPE" = scheduled_pipeline ]; then mode=nightly
-            elif [ -n "${CIRCLE_TAG:-}" ]; then mode=tag
-            elif [ "${CIRCLE_BRANCH:-}" = main ]; then mode=main
-            else mode=pr
-            fi
+            case "$TRIGGER_TYPE" in
+              schedule | scheduled | scheduled_pipeline) mode=nightly ;;
+              *)
+                if [ -n "${CIRCLE_TAG:-}" ]; then mode=tag
+                elif [ "${CIRCLE_BRANCH:-}" = main ] && [ "$TRIGGER_TYPE" != api ]; then mode=main
+                else mode=pr
+                fi
+                ;;
+            esac
             echo "export CI_MODE=$mode" >> "$BASH_ENV"
-            echo "CI mode: $mode"
+            echo "CI mode: $mode (trigger: $TRIGGER_TYPE)"
 
   halt-unless:
     parameters:
@@ -45,11 +49,14 @@ commands:
       groups:
         type: string
         default: --group test
+      cache:
+        type: string
+        default: test
     steps:
       - restore_cache:
           keys:
-            - toolchain-v2-{{ arch }}-{{ .Branch }}-{{ checksum "uv.lock" }}-{{ checksum "frontend/pnpm-lock.yaml" }}
-            - toolchain-v2-{{ arch }}-main-{{ checksum "uv.lock" }}-{{ checksum "frontend/pnpm-lock.yaml" }}
+            - toolchain-v3-<< parameters.cache >>-node26.14.0-{{ arch }}-{{ .Branch }}-{{ checksum "uv.lock" }}-{{ checksum "frontend/pnpm-lock.yaml" }}
+            - toolchain-v3-<< parameters.cache >>-node26.14.0-{{ arch }}-main-{{ checksum "uv.lock" }}-{{ checksum "frontend/pnpm-lock.yaml" }}
       - run:
           name: Install the pinned uv, Node and pnpm, then sync the workspace
           command: |
@@ -67,7 +74,7 @@ commands:
             uv sync --locked --python 3.13 << parameters.groups >>
             pnpm --dir frontend install --frozen-lockfile
       - save_cache:
-          key: toolchain-v2-{{ arch }}-{{ .Branch }}-{{ checksum "uv.lock" }}-{{ checksum "frontend/pnpm-lock.yaml" }}
+          key: toolchain-v3-<< parameters.cache >>-node26.14.0-{{ arch }}-{{ .Branch }}-{{ checksum "uv.lock" }}-{{ checksum "frontend/pnpm-lock.yaml" }}
           paths:
             - ~/.cache/uv
             - ~/.local/share/uv/python
@@ -98,6 +105,7 @@ jobs:
       - ci-mode
       - setup:
           groups: --group dev --group test
+          cache: dev-test
       - run:
           name: Frontend typecheck, lint, test, and build
           command: pnpm --dir frontend run check
@@ -302,8 +310,22 @@ jobs:
 
             echo "Published ${digest_ref} (${sha_tag}; promoted: ${promoted[*]})"
 
+schedule-trigger: &scheduled
+  or:
+    - equal: [schedule, << pipeline.trigger.type >>]
+    - equal: [scheduled, << pipeline.trigger.type >>]
+    - equal: [scheduled_pipeline, << pipeline.trigger.type >>]
+
 workflows:
+  nightly:
+    when: *scheduled
+    jobs:
+      - lint-and-security
+      - test-unit
+      - test-playwright:
+          requires: [lint-and-security]
   ci:
+    unless: *scheduled
     jobs:
       - lint-and-security:
           filters: &all
