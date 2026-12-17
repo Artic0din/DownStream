@@ -40,8 +40,26 @@ from beta_harness import (
 )
 
 ROOT = Path(downstream.web.__file__).resolve().parent
+REPO_ROOT = Path(__file__).resolve().parents[3]
 STATIC_JS = ROOT / "static" / "js"
+FRONTEND_SRC = REPO_ROOT / "frontend" / "src"
 WEB_PY = ROOT / "web.py"
+
+
+def _frontend_sources() -> dict[str, str]:
+    sources = {
+        p.relative_to(REPO_ROOT).as_posix(): p.read_text(encoding="utf8") for p in sorted(STATIC_JS.glob("*.js"))
+    }
+    if FRONTEND_SRC.is_dir():
+        for p in sorted(FRONTEND_SRC.rglob("*")):
+            if (
+                p.is_file()
+                and p.suffix in {".ts", ".tsx", ".js", ".jsx"}
+                and not p.name.endswith((".test.ts", ".test.tsx", ".spec.ts", ".spec.tsx"))
+            ):
+                sources[p.relative_to(REPO_ROOT).as_posix()] = p.read_text(encoding="utf8")
+    return sources
+
 
 # Machine-checked drop manifest: ONLY the #105/#13 owner-approved drops
 # (i18n, Notifications/Push/Inbox, spoiler blur, Radarr #107/#132) plus server-dropped legacy keys.
@@ -178,7 +196,7 @@ def test_drop_manifest_only_contains_approved_categories():
 
 
 def test_all_internal_api_routes_wired_or_dropped():
-    js_files = {p.name: p.read_text(encoding="utf8") for p in sorted(STATIC_JS.glob("*.js"))}
+    js_files = _frontend_sources()
     routes = _parse_internal_api_routes()
     assert len(routes) >= 94, f"Expected >= 94 internal /api/* routes, got {len(routes)}"
     orphaned = [
@@ -190,7 +208,7 @@ def test_all_internal_api_routes_wired_or_dropped():
 
 
 def test_all_public_config_and_series_settings_wired_or_dropped():
-    js_files = {p.name: p.read_text(encoding="utf8") for p in sorted(STATIC_JS.glob("*.js"))}
+    js_files = _frontend_sources()
     # Check every setting in SETTINGS_DEFAULTS
     missing_settings = [
         f"settings.{k}"

@@ -18,7 +18,35 @@ BACKUP = "tests/test_backup_secret_redaction.py"
 RUNTIME = "tests/test_unified_in_process_runtime.py"
 PACKAGING = "tests/test_container_packaging.py"
 CI = {"tests/web/test_ci_parity.py", "tests/web/test_pre_push.py"}
-BUILD = {"pyproject.toml", "uv.lock", "Dockerfile", ".dockerignore", "docker-compose.yml", ".github/workflows/ci.yml"}
+BUILD = {
+    "pyproject.toml",
+    "uv.lock",
+    "hatch_build.py",
+    "Dockerfile",
+    ".dockerignore",
+    "docker-compose.yml",
+    ".github/workflows/ci.yml",
+}
+BACKEND_SHARED_UI = {
+    "downstream/web/web.py",
+    "downstream/web/static/index.html",
+    "downstream/web/static/js/app.js",
+    "downstream/web/static/css/app.css",
+    "hatch_build.py",
+}
+FEATURE_ROUTE_FILTERS: dict[str, str | None] = {
+    "detail": "series/900001",
+    "tracks": "downloads",
+    "profile-preview": "profiles",
+    "availability": "settings/availability",
+    "automation": "settings/automation",
+    "connections": "settings/connections",
+    "maintenance": "settings/maintenance",
+    "account": "settings/account",
+    "forms": None,
+    "drag": None,
+    "setup": None,
+}
 PACKAGED = {"CHANGELOG.md", "LICENSE", "THIRD_PARTY_NOTICES.md", "README.md"}
 WHEEL_CHECKS = {"tools/ci/check_wheel_manifest.py", "tools/ci/verify_wheel_runtime.py", "tools/ci/constants.py"}
 CONTRACTS = {f"tests/services/test_{name}.py" for name in ("adapter_conventions", "auth_contracts", "search_contracts")}
@@ -135,6 +163,44 @@ def downloader_tests(file: Path) -> set[str]:
     return matches or core
 
 
+def frontend_feature_stem(path: str) -> str | None:
+    parts = Path(path).parts
+    if len(parts) >= 4 and parts[:3] == ("frontend", "src", "features"):
+        return parts[3]
+    return None
+
+
+def _is_frontend_unit_test(path: str) -> bool:
+    return path.endswith((".test.ts", ".test.tsx", ".spec.ts", ".spec.tsx"))
+
+
+def needs_full_chromium(changes: set[str]) -> bool:
+    for p in changes:
+        if p in BACKEND_SHARED_UI:
+            return True
+        if p.startswith("frontend/") and not p.endswith(".md") and not _is_frontend_unit_test(p):
+            if frontend_feature_stem(p) is None:
+                return True
+    return False
+
+
+def leaf_route_filters(changes: set[str]) -> list[str]:
+    if needs_full_chromium(changes):
+        return []
+    routes: set[str] = set()
+    for p in changes:
+        stem = frontend_feature_stem(p)
+        if not stem:
+            continue
+        if stem in FEATURE_ROUTE_FILTERS:
+            token = FEATURE_ROUTE_FILTERS[stem]
+            if token:
+                routes.add(token)
+        elif stem in SCREENS or (ROOT / BETA / f"test_beta_{stem}.py").is_file():
+            routes.add(stem)
+    return sorted(routes)
+
+
 def screen_tests(stem: str) -> set[str]:
     groups = SCREENS.get(stem, stem if (ROOT / BETA / f"test_beta_{stem}.py").is_file() else SHARED)
     return {f"{BETA}test_beta_{group}.py" for group in groups.split()}
@@ -155,6 +221,20 @@ def select_tests(changes: set[str]) -> set[str]:
             selected.update(CI)
         if path in BUILD or path.startswith(("scripts/", "tools/ci/verify_", "tools/ci/check_wheel")):
             selected.add(PACKAGING)
+        if path.startswith("frontend/"):
+            selected.update(
+                {
+                    "tests/web/test_css_hygiene.py",
+                    "tests/web/test_js_hygiene.py",
+                    "tests/web/test_dom_xss_guard.py",
+                    BETA + "test_beta_config_and_budget.py",
+                    BETA + "test_beta_csp_and_xss.py",
+                }
+            )
+            feature = frontend_feature_stem(path)
+            if feature:
+                selected.update(screen_tests(feature))
+            continue
         if path in {"conftest.py", "tests/conftest.py", "pyproject.toml", "uv.lock", "downstream/__init__.py"}:
             selected.update({RUNTIME, AUTH, BACKUP, *CI, "tests/services/test_adapter_conventions.py"})
             if file.name == "conftest.py":
@@ -243,13 +323,15 @@ def main() -> None:
         print(*sorted(tests), sep="\n")
         return
 
+    full_chromium = needs_full_chromium(changes)
     if args.github:
         image = bool(changes & (BUILD | PACKAGED)) or any(
-            p.startswith(("downstream/", "tools/ci/verify_container")) for p in changes
+            p.startswith(("downstream/", "frontend/", "tools/ci/verify_container")) for p in changes
         )
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
             print(f"image={str(image).lower()}", file=output)
             print(f"wheel={str(image or bool(changes & WHEEL_CHECKS)).lower()}", file=output)
+            print(f"full_chromium={str(full_chromium).lower()}", file=output)
     else:
         python = sorted(p for p in changes if (p.endswith(".py") or p == "tools/ci/pre-push") and (ROOT / p).is_file())
         if python:
@@ -272,6 +354,8 @@ def main() -> None:
             )
         if any(p.startswith("downstream/downloader/") for p in changes):
             run("uv", "run", "mypy", "downstream/downloader")
+        if any(p.startswith("frontend/") for p in changes) and (ROOT / "frontend" / "package.json").is_file():
+            run("pnpm", "--dir", "frontend", "run", "check")
         if tests:
             run("uv", "run", "python", "tools/ci/check_zero_residue.py")
 
@@ -283,7 +367,7 @@ def main() -> None:
     pytest = ("uv", "run", "--group", "test", "pytest", "-c", "pyproject.toml", "-q")
     if tests - browser:
         run(*pytest, "-m", "not live and not slow", *sorted(tests - browser))
-    if browser:
+    if browser and not (args.github and full_chromium):
         install = "--with-deps" if args.github else "--only-shell"
         run("uv", "run", "--group", "test", "playwright", "install", install, "chromium")
         run(
@@ -300,6 +384,20 @@ def main() -> None:
             "pythonpath=. tests/web/beta",
             *sorted(browser),
         )
+        routes = leaf_route_filters(changes)
+        if routes and (BETA + "test_beta_late_answers.py") not in browser:
+            run(
+                *pytest,
+                "-p",
+                "no:asyncio",
+                "-p",
+                "no:aiohttp",
+                "-o",
+                "pythonpath=. tests/web/beta",
+                "-k",
+                " or ".join(routes),
+                BETA + "test_beta_late_answers.py",
+            )
 
 
 if __name__ == "__main__":
