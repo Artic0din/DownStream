@@ -16,9 +16,9 @@
 .tbl .z { color: var(--label-2); }
 .tbl .barc { width: 46%; padding-inline: var(--s2); }
 .tbl th .sbar { display: none; }
-.sbar { display: flex; gap: 2px; width: max(var(--w), 3px); height: 10px; }
-.sbar i { min-width: 3px; border-radius: 3px; }
-.sbar .ok, .sw.ok { background: var(--label); } .sbar .bad, .sw.bad { background: var(--bad); } .sbar .warn, .sw.warn { background: var(--label-3); }
+.sbar { display: block; width: 100%; height: 10px; clip-path: inset(0 round 2px); }
+.sbar .ok { fill: var(--label); } .sbar .bad { fill: var(--bad); } .sbar .warn { fill: var(--label-3); }
+.sw.ok { background: var(--label); } .sw.bad { background: var(--bad); } .sw.warn { background: var(--label-3); }
 .sw { display: inline-block; width: 8px; height: 8px; margin-right: 6px; border-radius: 2px; vertical-align: 1px; }
 .hk { white-space: nowrap; }
 /* A phone: the week's bar under its date, where the width is, and the service's last three columns left out */
@@ -26,7 +26,7 @@
   .wide-col, .tbl .barc { display: none; }
   .tbl thead th { font-size: var(--t-cap); }
   .tbl :is(th, td) { padding-inline: var(--s3); } .tbl :is(th, td):not(:first-child) { padding-inline: var(--s2); }
-  .tbl th .sbar { display: flex; margin-top: 6px; }
+  .tbl th .sbar { display: block; margin-top: 6px; }
   .tbl tbody th { width: 100%; }
 }
 @container main (min-width: 820px) { .kpis { grid-template-columns: repeat(5, minmax(0, 1fr)); } .kpis .kpi:last-child:nth-child(odd) { grid-column: auto; } }

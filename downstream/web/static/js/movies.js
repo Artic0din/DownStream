@@ -23,7 +23,7 @@ const movieIds = (cards, tmdb = '') => cards
 function tile(m) {
   const hit = best(m), sub = [upgrade(hit) ? 'Upgrade available' : word(m), hit && svc(display(hit)), hit?.height && `${hit.height}p`].filter(Boolean).join(' · ');
   return `<a class="tile" href="#/movies/${m.tmdbId}">${m.poster ? `<div class="poster" aria-hidden="true">${img(m.poster)}`
-    : `<div class="poster type" style="--hue:${m.tmdbId * 47}" aria-hidden="true"><span class="k">${esc(m.year || '')}</span><span class="pt">${esc(m.title)}</span>`}
+    : `<div class="poster type" data-hue="${Math.abs((Number(m.tmdbId) || 0) * 47) % 18}" aria-hidden="true"><span class="k">${esc(m.year || '')}</span><span class="pt">${esc(m.title)}</span>`}
     ${word(m) === 'Failed' ? `<span class="flag bad">${ic('bang')}Failed</span>` : ''}</div>${m.poster ? `<div class="name ell" aria-hidden="true">${esc(m.title)}</div>` : ''}
     <span class="sr">${esc([m.title, m.year, sub].filter(Boolean).join(', '))}</span><div class="sub ell" aria-hidden="true">${esc(sub)}</div></a>`;
 }

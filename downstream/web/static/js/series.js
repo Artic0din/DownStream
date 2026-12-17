@@ -131,9 +131,9 @@ function tile(s, mine) {
   if (view === 'list') return `<a class="tile row" href="#/series/${s.tvdbId}">${mini(s)}<span class="t"><b class="ell">${esc(s.title)}</b>
     <span class="sub ell">${esc(st.flag?.[2] || sub)}</span></span>${count}</a>`;
   return `<a class="tile" href="#/series/${s.tvdbId}">${s.poster ? `<div class="poster" aria-hidden="true">${img(s.poster)}`
-    : `<div class="poster type" style="--hue:${s.tvdbId * 47}" aria-hidden="true"><span class="k">${esc(s.year || '')}</span><span class="pt">${esc(s.title)}</span>`}${count}
+    : `<div class="poster type" data-hue="${Math.abs((Number(s.tvdbId) || 0) * 47) % 18}" aria-hidden="true"><span class="k">${esc(s.year || '')}</span><span class="pt">${esc(s.title)}</span>`}${count}
     ${st.flag ? `<span class="flag ${st.flag[0]}">${ic(st.flag[1])}${st.flag[2]}</span>` : ''}
-    ${st.line == null ? '' : `<span class="line"><i style="--p:${st.line}%"></i></span>`}</div>
+    ${st.line == null ? '' : `<progress class="line" value="${Math.max(0, Math.min(100, Number(st.line) || 0))}" max="100" aria-hidden="true"></progress>`}</div>
     ${s.poster ? `<div class="name ell" aria-hidden="true">${esc(s.title)}</div>` : ''}<span class="sr">${esc(name)}</span>
     <div class="sub ell" aria-hidden="true">${esc(sub)}</div></a>`;
 }
@@ -161,7 +161,7 @@ function feature({ kind, s, c }, next) {
     : e ? `${epLine(code(e), e.title)} · ${esc(svc(S.config.series[s.tvdbId].service))}` : '';
   return `<section class="stage card feature" aria-labelledby="ft-h"><div class="in">${amb(s)}${s.fanart ? `<div class="band">${img(s.fanart)}</div>` : ''}
     <div class="copy">${status}${logo(s, 'h2', s.fanart)}${meta ? `<div class="meta">${meta}</div>` : ''}
-    ${kind === 'run' ? `<div class="bar"><i style="--p:${progress(c)}%"></i></div>` : ''}<div class="acts">
+    ${kind === 'run' ? `<progress class="bar" value="${Math.max(0, Math.min(100, progress(c)))}" max="100" aria-hidden="true"></progress>` : ''}<div class="acts">
     ${kind === 'ask' ? '<a class="btn primary" href="#/downloads">Answer</a>' : ''}
     ${kind === 'sign' ? `<a class="btn primary" href="#/services?signin=${encodeURIComponent(signs(s))}&return=${encodeURIComponent(location.hash)}">Sign In</a>` : ''}
     ${kind === 'next' && s.missing && !unmonitored(s) ? `<button class="btn" type="button" data-dl-series="${s.tvdbId}">${ic('down')}Download Missing</button>` : ''}

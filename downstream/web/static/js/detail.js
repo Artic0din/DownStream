@@ -22,8 +22,8 @@ function oops(after, message, from) {
   after.insertAdjacentHTML('afterend', `<p class="fnote bad">${ic('alert')}${esc(message)}</p>`);
   say(message, from);
 }
-const skEps = (n, pick = '') => `<div class="eps" aria-hidden="true">${Array.from({ length: n }, (_, i) => `<div class="ep">${pick}<div class="thumb sk"></div>
-  <div><i class="sk" style="width:${70 - i * 9}%"></i><i class="sk" style="width:42%"></i></div><span></span></div>`).join('')}</div>
+const skEps = (n, pick = '') => `<div class="eps" aria-hidden="true">${Array.from({ length: n }, () => `<div class="ep">${pick}<div class="thumb sk"></div>
+  <div><i class="sk sk-t"></i><i class="sk sk-s"></i></div><span></span></div>`).join('')}</div>
   <span class="sr" role="status">Loading episodes</span>`;
 const skHead = '<div class="sec" aria-hidden="true"><i class="sk"></i></div>';  // a heading still loading
 /* ---------- Its hero, and what each view shares ---------- */
@@ -145,8 +145,11 @@ const firstCards = list => { const m = new Map(); for (const c of list) if (!m.h
 function trail(e, cards, sent) {
   const c = cards.get(e.id);
   if (c?.prompt) return `<span class="status warn">${glyph('warn', 'ask')}Needs your answer</span>`;
-  if (c && running(c)) return `<span class="num">${pct(progress(c))}</span>
-    <span class="ring" style="--p:${progress(c)}" role="img" aria-label="Downloading ${pct(progress(c))}"></span>`;
+  if (c && running(c)) {
+    const p = Math.max(0, Math.min(100, progress(c)));
+    return `<span class="num">${pct(p)}</span>
+    <svg class="ring" viewBox="0 0 24 24" role="img" aria-label="Downloading ${pct(p)}"><circle class="ring-track" cx="12" cy="12" r="9.5"/><circle class="ring-fill" cx="12" cy="12" r="9.5" pathLength="100" stroke-dasharray="${p} 100"/></svg>`;
+  }
   if (c) return `<span class="status">${queued(c) ? c.paused ? 'Paused' : 'Queued' : mux(c) ? 'Muxing' : 'Finishing'}</span>`;
   return sent.has(e.id) ? '<span class="status">Queued</span>' : '';
 }

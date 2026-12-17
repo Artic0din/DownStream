@@ -10,9 +10,23 @@ from beta_harness import (
     configured,
     on_screen,
     seed_downloads,
+    wait_until,
 )
 
 SKIPPED_TRANSITION = "Transition was skipped. New ViewTransition started"
+PUSH_ENDPOINT = "https://push.example/csp-check"
+FAKE_PUSH_SCRIPT = (
+    """(() => {
+  let sub = null, perm = 'default';
+  const made = endpoint => ({ endpoint, toJSON: () => ({ endpoint, keys: { p256dh: 'k', auth: 'a' } }),
+    unsubscribe: async () => { sub = null; return true; } });
+  PushManager.prototype.getSubscription = async function () { return sub; };
+  PushManager.prototype.subscribe = async function () { return sub = made('%s'); };
+  Object.defineProperty(Notification, 'permission', { configurable: true, get: () => perm });
+  Notification.requestPermission = async () => perm = 'granted';
+})()"""
+    % PUSH_ENDPOINT
+)
 
 
 def _install_csp_collector(page: Page) -> list[str]:
@@ -43,6 +57,7 @@ def _install_csp_collector(page: Page) -> list[str]:
 
 def test_strict_csp_allows_ui_sse_terminal_ws_pwa_and_blocks_injections(downstream, tmp_path, page: Page):
     page_errors = _install_csp_collector(page)
+    page.add_init_script(FAKE_PUSH_SCRIPT)
     art_url = "http://art.test/fanart.svg"
     page.route(
         art_url,
@@ -59,21 +74,50 @@ def test_strict_csp_allows_ui_sse_terminal_ws_pwa_and_blocks_injections(downstre
             {"coverType": "poster", "remoteUrl": art_url},
         ]
     }
+    live_run = {
+        "id": "run-live-csp-1",
+        "series": "Harbor Lights",
+        "tvdbId": 900001,
+        "sxxeyy": "S01E03",
+        "title": "Episode 3",
+        "episodeId": 1003,
+        "service": "ATVP",
+        "kind": "auto",
+        "started": "2026-12-05T09:00:00+00:00",
+        "outcome": "running",
+        "step": "downloading",
+        "live": {"progress": 42, "speed": "10 MB/s", "completed_tracks": 1, "total_tracks": 2},
+    }
+    page.route(
+        re.compile(r"/api/runs/live$"),
+        lambda route: route.fulfill(
+            status=200,
+            body=f"data: {json.dumps([live_run])}\n\n",
+            content_type="text/event-stream",
+        ),
+    )
     server.log_in(page)
 
     with page.expect_response(re.compile(r"/api/runs/live$")):
         page.goto(f"{server.url}/#/series")
     expect(page.get_by_role("heading", name="Series", exact=True)).to_be_visible()
+    expect(page.locator(".feature progress.bar")).to_be_visible()
+    expect(page.locator(".poster progress.line")).to_be_visible()
     page.wait_for_function("() => navigator.serviceWorker.getRegistrations().then(r => r.length > 0)")
 
     page.goto(f"{server.url}/#/series/900001")
     expect(page.get_by_role("heading", name="Harbor Lights", exact=True)).to_be_visible()
+    expect(page.locator('[data-ep="1003"] svg.ring')).to_be_visible()
+
+    page.goto(f"{server.url}/#/downloads")
+    expect(page.get_by_role("progressbar", name="Harbor Lights S01E03")).to_be_visible()
 
     page.goto(f"{server.url}/#/downloads/log/{FAILED_RUN}")
     page.get_by_role("button", name="View Details").click()
     expect(page.locator(f"#log-{FAILED_RUN}")).to_contain_text("session expired")
 
     for route, heading in (
+        ("downloads/stats", "Stats"),
         ("settings/quality", "Quality"),
         ("services", "Services"),
         ("inbox", "Inbox"),
@@ -81,6 +125,31 @@ def test_strict_csp_allows_ui_sse_terminal_ws_pwa_and_blocks_injections(downstre
     ):
         page.goto(f"{server.url}/#/{route}")
         expect(page.get_by_role("heading", name=heading, exact=True)).to_be_visible()
+
+    # Exercise PushManager registration flow under strict CSP.
+    page.goto(f"{server.url}/#/settings/notifications")
+    expect(page.get_by_role("heading", name="Notifications", exact=True)).to_be_visible()
+    push_switch = page.get_by_role("region", name="This Device").get_by_role("switch", name="Notifications")
+    expect(push_switch).not_to_be_checked()
+    push_switch.click()
+    expect(push_switch).to_be_checked()
+    wait_until(lambda: [s["endpoint"] for s in server.web.sonarr_sync.PUSH.subscriptions()] == [PUSH_ENDPOINT])
+
+    # Exercise CSSOM drag gesture (drag.js element.style.* is allowed by style-src-attr 'none').
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.goto(f"{server.url}/#/series/900001")
+    expect(page.get_by_role("heading", name="Harbor Lights", exact=True)).to_be_visible()
+    page.get_by_role("button", name="Series Settings").click()
+    sheet = page.get_by_role("dialog", name="Harbor Lights Settings")
+    expect(sheet.locator(".grab")).to_be_visible()
+    box = sheet.locator(".grab").bounding_box()
+    assert box is not None
+    page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+    page.mouse.down()
+    page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2 + 40)
+    assert sheet.evaluate("d => d.style.translate") != ""
+    page.mouse.up()
+    page.keyboard.press("Escape")
 
     violations = page.evaluate("() => window.__cspViolations")
     assert violations == [], f"Unexpected CSP violations during normal UI navigation: {violations}"
@@ -98,6 +167,11 @@ def test_strict_csp_allows_ui_sse_terminal_ws_pwa_and_blocks_injections(downstre
             const st = document.createElement('style');
             st.textContent = 'body { outline: 1px solid red; }';
             document.body.appendChild(st);
+            const styled = document.createElement('div');
+            styled.setAttribute('style', 'color: rgb(255, 0, 123);');
+            document.body.appendChild(styled);
+            const inlineStyleApplied = getComputedStyle(styled).color === 'rgb(255, 0, 123)';
+            styled.remove();
             const img = document.createElement('img');
             img.setAttribute('onerror', 'window.__inlineHandlerBypass = true;');
             img.src = '/nonexistent-csp-probe.png';
@@ -112,6 +186,7 @@ def test_strict_csp_allows_ui_sse_terminal_ws_pwa_and_blocks_injections(downstre
                 resolve({
                     cspBypass: window.__cspBypass,
                     inlineHandlerBypass: window.__inlineHandlerBypass,
+                    inlineStyleApplied,
                     evalBypass: window.__evalBypass,
                     evalBlocked,
                 });
@@ -120,6 +195,7 @@ def test_strict_csp_allows_ui_sse_terminal_ws_pwa_and_blocks_injections(downstre
     )
     assert result["cspBypass"] is False
     assert result["inlineHandlerBypass"] is False
+    assert result["inlineStyleApplied"] is False
     assert result["evalBypass"] is False
     assert result["evalBlocked"] is True
 
@@ -128,7 +204,8 @@ def test_strict_csp_allows_ui_sse_terminal_ws_pwa_and_blocks_injections(downstre
             const dirs = new Set(window.__cspViolations.map(v => v.effectiveDirective || v.violatedDirective || ''));
             return [...dirs].some(d => d.startsWith('script-src-elem') || d === 'script-src')
                 && dirs.has('script-src-attr')
-                && dirs.has('style-src-elem');
+                && dirs.has('style-src-elem')
+                && dirs.has('style-src-attr');
         }"""
     )
 

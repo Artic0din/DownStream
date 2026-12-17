@@ -87,7 +87,7 @@ function quality(C, groups) {
   const svcRows = services.map(t => `<div class="cell"><span>${esc(svc(t))}</span>${inline(`Quality Priority for ${svc(t)}`, choices('Same as Default'),
     C.service_defaults[t]?.ladder, `data-svc="${esc(t)}"`)}</div>`).join('');
   const serRows = series.map(s => { const u = C.series[s.tvdbId], eff = ladderOf(C, u);
-    return `<div class="cell lead serrow" style="content-visibility:auto;contain-intrinsic-block-size:auto 9rem">${mini(s)}
+    return `<div class="cell lead serrow">${mini(s)}
       <div><div class="t ell">${esc(s.title)}</div>${u.ladder ? '' : `<div class="s ell">${esc(eff || 'Off')}</div>`}
       <div class="ser-ctl">${inline(`Quality Priority for ${s.title}`, choices(u.sources?.length > 1 ? 'Same as Service / Default' : `Same as ${svc(u.service)}`),
         u.ladder, `data-ser="${s.tvdbId}"`)}<label class="chk"><input class="tick sm"

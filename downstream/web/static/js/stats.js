@@ -8,8 +8,37 @@ const sec = (id, title, trail = '') => `<div class="sec"><h2 ${id && `id="${id}"
 const kpi = (v, label, cls = '') => `<div class="kpi"><div class="v num ${cls}">${v}</div><div class="l">${label}</div></div>`;
 const n = (v, cls = '') => `<td class="num ${cls} ${v ? '' : 'z'}">${v}</td>`;  // a zero recedes
 // A week's share of the busiest week, in its outcomes' colours; the table says the same in numbers
-const share = (w, most) => `<div class="sbar" aria-hidden="true" style="--w:${most ? 100 * (w.downloaded + w.failed + w.kept) / most : 0}%">${
-  [['ok', w.downloaded], ['bad', w.failed], ['warn', w.kept]].filter(([, v]) => v).map(([c, v]) => `<i class="${c}" style="flex:${v}"></i>`).join('')}</div>`;
+function share(w, most) {
+  const parts = [['ok', w.downloaded], ['bad', w.failed], ['warn', w.kept]]
+    .map(([c, v]) => [c, Number(v) || 0])
+    .filter(([, v]) => Number.isFinite(v) && v > 0);
+  const peak = Number(most) || 0;
+  if (peak <= 0 || !parts.length) return '<svg class="sbar" viewBox="0 0 200 10" preserveAspectRatio="none" aria-hidden="true"></svg>';
+  const gap = 2, minW = 3, total = parts.reduce((sum, [, v]) => sum + v, 0);
+  const barW = Math.min(200, Math.max(parts.length * minW + gap * (parts.length - 1), 200 * total / peak));
+  const avail = Math.max(parts.length * minW, barW - gap * (parts.length - 1));
+  const widths = parts.map(() => 0), fixed = parts.map(() => false);
+  for (let pass = 0; pass < parts.length; pass++) {
+    const used = widths.reduce((sum, w, idx) => sum + (fixed[idx] ? w : 0), 0);
+    const remV = parts.reduce((sum, [, v], idx) => sum + (fixed[idx] ? 0 : v), 0);
+    if (!remV) break;
+    let clamped = false;
+    for (let idx = 0; idx < parts.length; idx++) {
+      if (fixed[idx]) continue;
+      const w = Math.max(0, avail - used) * parts[idx][1] / remV;
+      if (w < minW) { widths[idx] = minW; fixed[idx] = true; clamped = true; }
+      else widths[idx] = w;
+    }
+    if (!clamped) break;
+  }
+  let x = 0;
+  const rects = parts.map(([c], idx) => {
+    const rect = `<rect class="${c}" x="${x.toFixed(1)}" y="0" width="${widths[idx].toFixed(1)}" height="10"/>`;
+    x += widths[idx] + gap;
+    return rect;
+  }).join('');
+  return `<svg class="sbar" viewBox="0 0 200 10" preserveAspectRatio="none" aria-hidden="true">${rects}</svg>`;
+}
 const key = (cls, word) => `<span class="hk"><span class="sw ${cls}" aria-hidden="true"></span>${word}</span>`;
 // A week starts on its Monday (stats_of); format its YYYY-MM-DD in UTC so local offsets never shift the date
 const monday = w => day(`${w.start}T12:00:00Z`, { timeZone: 'UTC', day: 'numeric', month: 'short' });
