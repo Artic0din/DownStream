@@ -42,6 +42,7 @@ class Shelf:
         self.wake = asyncio.Event()
         self.lock = asyncio.Lock()
         self.current = None
+        self.on_refresh: Callable[[dict], None] | None = None
 
     def _publish(self, snapshot):
         self.current = snapshot
@@ -63,6 +64,8 @@ class Shelf:
                 saved = await asyncio.to_thread(self.db.get_cache_entry, "catalogue.v1", self.name)
                 if saved and saved["source"] == source and self.source() == source:
                     self._publish(saved)
+                    if self.on_refresh:
+                        self.on_refresh(saved["data"])
             if self.current and not refresh:
                 return self.current["data"]
             marker = self.marker() if self.marker else 0
@@ -75,6 +78,8 @@ class Shelf:
             if self.source() != source:
                 raise web.HTTPServiceUnavailable(text="Library connection changed. Reload the page.")
             self._publish(record)
+            if self.on_refresh:
+                self.on_refresh(data)
             self.published = marker
             return data
 

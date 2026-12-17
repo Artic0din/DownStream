@@ -94,7 +94,7 @@ def test_state_and_cdm_details_redact_downloader_errors(tmp_path, monkeypatch):
     error = _engine_error("X-Secret-Key: example-sensitive-value")
     monkeypatch.setattr(web.sonarr_sync, "all_services", lambda: (_ for _ in ()).throw(error))
     monkeypatch.setattr(web, "sonarr_series", lambda: [])
-    monkeypatch.setattr(web, "sonarrs_of_series", lambda ids: ({}, []))
+    monkeypatch.setattr(web, "sonarrs_of_series", lambda ids, **kwargs: ({}, []))
     monkeypatch.setattr(web, "read_config", lambda *_: {})  # state reads its coordinator's
     monkeypatch.setattr(web, "public_config", lambda config: {})
     monkeypatch.setattr(web, "update_info", lambda: None)
@@ -706,7 +706,7 @@ def test_state_exposes_authentication_from_local_history_without_extra_service_r
     )
     web.sonarr_sync.set_engine(FakeEngine(config=EngineConfig(cdm={})))
     monkeypatch.setattr(web, "sonarr_series", lambda: [])
-    monkeypatch.setattr(web, "sonarrs_of_series", lambda ids: ({}, []))
+    monkeypatch.setattr(web, "sonarrs_of_series", lambda ids, **kwargs: ({}, []))
     monkeypatch.setattr(
         web,
         "run_cards",
@@ -11818,9 +11818,12 @@ def test_an_episode_brings_its_runtime_and_still(tmp_path, monkeypatch):
                 json={"password": "password1"},
                 headers={"X-DownStream": "1"},
             )
-            return await (await browser.get("/api/series/3/episodes")).json()
+            first = await (await browser.get("/api/series/3/episodes")).json()
+            assert await (await browser.get("/api/series/3/episodes")).json() == first
+            return first
 
     eps = asyncio.run(go())
+    assert len([p for p in asked if p.get("seriesId") == "3"]) == 1
     assert next(p for p in asked if p.get("seriesId") == "3")["includeSubresources"] == [
         "episodeFile",
         "images",
@@ -11971,7 +11974,7 @@ def test_a_broadcast_plan_of_the_wrong_yaml_types_is_skipped_not_a_500(tmp_path,
         "sonarr_series",
         lambda: [{"tvdbId": s["tvdbId"], "title": s["title"], "nextAiring": sonarr} for s in library],
     )
-    monkeypatch.setattr(web, "sonarrs_of_series", lambda ids: ({}, []))
+    monkeypatch.setattr(web, "sonarrs_of_series", lambda ids, **kwargs: ({}, []))
     monkeypatch.setattr(web, "update_info", lambda: None)
     monkeypatch.setattr(web, "dl_options", lambda: [])
     monkeypatch.setattr(web, "backups_info", lambda: {})
@@ -12009,7 +12012,7 @@ def test_a_finished_broadcast_schedule_clears_the_tiles_next_airing(tmp_path, mo
     monkeypatch.setattr(
         web, "sonarr_series", lambda: [{"tvdbId": 2, "title": "Finished", "nextAiring": "2099-01-01T09:30:00Z"}]
     )
-    monkeypatch.setattr(web, "sonarrs_of_series", lambda ids: ({}, []))
+    monkeypatch.setattr(web, "sonarrs_of_series", lambda ids, **kwargs: ({}, []))
     monkeypatch.setattr(web, "update_info", lambda: None)
     monkeypatch.setattr(web, "dl_options", lambda: [])
     monkeypatch.setattr(web, "backups_info", lambda: {})

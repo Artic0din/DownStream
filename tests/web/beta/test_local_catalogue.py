@@ -2,7 +2,7 @@
 
 import requests
 
-from beta_harness import FILM, with_radarr
+from beta_harness import FILM, wait_until, with_radarr
 
 
 def test_library_survives_upstream_outage(downstream, tmp_path, page, monkeypatch):
@@ -59,3 +59,35 @@ def test_catalogue_artwork_is_local_private_and_shared(downstream, tmp_path, pag
         assert anonymous.get(server.url + path).status == 401
     finally:
         anonymous.dispose()
+
+
+def test_series_sync_refreshes_only_changed_episode_lists(downstream, tmp_path, page, monkeypatch):
+    import asyncio
+
+    server = downstream(with_radarr(tmp_path), sweep=False)
+    server.log_in(page)
+    assert page.request.get(server.url + "/api/state").json()["series"]
+    calls = []
+    original = server.sonarr.answer
+
+    def answer(method, path, params, body):
+        if path == "episode" and "seriesId" in params:
+            calls.append(int(params["seriesId"]))
+        return original(method, path, params, body)
+
+    monkeypatch.setattr(server.sonarr, "answer", answer)
+
+    def episodes(sid):
+        return page.request.get(f"{server.url}/api/series/{sid}/episodes").json()
+
+    first = episodes(1)
+    second = episodes(2)
+    assert first and second and episodes(1) == first
+    assert calls == [1, 2]
+    server.sonarr.added.append(dict(server.sonarr.episodes(1)[0], id=1099, episodeNumber=99))
+    server.web.clear_sonarr_series_cache()
+    shelf = server.web.app[server.web.catalogue.SHELVES]["tv"]
+    asyncio.run_coroutine_threadsafe(shelf.read(refresh=True), shelf.loop).result(5)
+    wait_until(lambda: episodes(1)[-1]["id"] == 1099)
+    assert episodes(2) == second
+    assert calls == [1, 2, 1]
