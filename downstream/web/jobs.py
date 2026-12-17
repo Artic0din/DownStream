@@ -1231,7 +1231,7 @@ def migrate_jobs_file(db: state_db.StateDB, target: Path) -> bool:
                     )
             return False
 
-        if has_marker or db.recovered_from_corruption:
+        if has_marker or (db.recovered_from_corruption and not has_legacy):
             reason = (
                 f"state.db was quarantined to {db.quarantined_path.name}"
                 if db.recovered_from_corruption and db.quarantined_path is not None
