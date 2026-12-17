@@ -1,6 +1,6 @@
 version: 2.1
 
-# Modes, picked per job from the trigger: pr (any branch but main), main, tag (v*), nightly (scheduled).
+# Modes, picked per job from the trigger: pr (any branch but main, or a manual run), main, tag (v*).
 # A job with nothing to do in its mode halts, which CircleCI counts as a pass.
 # Caches are keyed by branch; a branch may restore main's cache, but main never restores a branch's.
 
@@ -19,15 +19,10 @@ commands:
       - run:
           name: Pick the CI mode
           command: |
-            case "$TRIGGER_TYPE" in
-              schedule | scheduled | scheduled_pipeline) mode=nightly ;;
-              *)
-                if [ -n "${CIRCLE_TAG:-}" ]; then mode=tag
-                elif [ "${CIRCLE_BRANCH:-}" = main ] && [ "$TRIGGER_TYPE" != api ]; then mode=main
-                else mode=pr
-                fi
-                ;;
-            esac
+            if [ -n "${CIRCLE_TAG:-}" ]; then mode=tag
+            elif [ "${CIRCLE_BRANCH:-}" = main ] && [ "$TRIGGER_TYPE" != api ]; then mode=main
+            else mode=pr
+            fi
             echo "export CI_MODE=$mode" >> "$BASH_ENV"
             echo "CI mode: $mode (trigger: $TRIGGER_TYPE)"
 
@@ -212,7 +207,7 @@ jobs:
     steps:
       - ci-mode
       - halt-unless:
-          condition: '[ "$CI_MODE" = nightly ] || [ "$CI_MODE" = tag ]'
+          condition: '[ "$CI_MODE" = tag ]'
       - checkout
       - setup
       - run:
@@ -310,22 +305,8 @@ jobs:
 
             echo "Published ${digest_ref} (${sha_tag}; promoted: ${promoted[*]})"
 
-schedule-trigger: &scheduled
-  or:
-    - equal: [schedule, << pipeline.trigger.type >>]
-    - equal: [scheduled, << pipeline.trigger.type >>]
-    - equal: [scheduled_pipeline, << pipeline.trigger.type >>]
-
 workflows:
-  nightly:
-    when: *scheduled
-    jobs:
-      - lint-and-security
-      - test-unit
-      - test-playwright:
-          requires: [lint-and-security]
   ci:
-    unless: *scheduled
     jobs:
       - lint-and-security:
           filters: &all

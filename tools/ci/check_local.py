@@ -1,4 +1,4 @@
-"""Lint changed files before a push, or pick and run the browser tests a PR changes. CI runs every suite nightly."""
+"""Lint changed files before a push, or pick and run the browser tests a PR changes. CI runs every suite on release tags."""
 
 from __future__ import annotations
 
