@@ -144,6 +144,18 @@ def test_run_uses_ci_python_when_the_host_prefers_another_minor(tmp_path, monkey
     ]
 
 
+def test_check_local_script_imports_ci_python_without_the_package():
+    """pre-push and CircleCI run this file as a script, so tools.ci is not on sys.path."""
+    result = subprocess.run(
+        [sys.executable, "tools/ci/check_local.py", "--list"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "ModuleNotFoundError" not in result.stderr
+
+
 def test_a_push_only_lints_the_changed_files(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["check_local.py"])
     monkeypatch.setattr(
