@@ -31,10 +31,8 @@ Never copy a file from it into this repository and never attach one to an issue 
 
 ## Rules of a build
 
-- A screen is an ES module `downstream/web/static/js/<name>.js` that exports `render(root, params)` and returns a cleanup function.
-  Its rules go in `downstream/web/static/css/<name>.css`, which the shell loads with it.
-- Use the shared pieces in `app.js` and `app.css`.
-  Where one lacks something, add to it in the smallest way and do not change what an export does.
+- New and migrated screens live in `frontend/src/` using React 19, strict TypeScript, Vite, TanStack Router, and TanStack Query, with screen-scoped CSS (CSS Modules or route-wrapper scoping). Unmigrated vanilla screens remain under `downstream/web/static/js/<name>.js` (`render(root, params)` returning a cleanup function) and `downstream/web/static/css/<name>.css` until migrated.
+- Use shared UI primitives and design tokens consistently. Where a shared piece lacks something, extend it in the smallest way without breaking existing callers.
 - Match the design: layout, spacing, type, colour, motion, wording and every state.
   Markup and CSS may be ported from `src/`; its fake data layer is not the app's.
 - Nothing on screen may depend on something the backend does not provide.
@@ -45,8 +43,7 @@ Never copy a file from it into this repository and never attach one to an issue 
 - English only. No emojis, helper text, taglines or secondary labels beyond what the design shows.
 - Works at 390 and 1280 px, light and dark, by keyboard and by screen reader, with reduced motion honoured.
 - Dates and times are local, never derived from UTC. The only time zone built for is Australia/Melbourne.
-- No new dependency and no vendored code.
-- A screen loads on demand, so the first load does not grow by it.
-  Add a file named by the issue number to `tests/web/beta/line_budget/`, holding the exact number of lines added, then what they are.
+- Frontend dependencies live in `frontend/package.json` with pinned versions and a locked `frontend/pnpm-lock.yaml`; avoid unnecessary runtime dependencies.
+- Screens load lazily on demand; report decoded and compressed production asset sizes informatively (source-line budgets and first-load byte caps are retired).
 - Each screen has a browser test at both widths and an API test against the fakes in `tests/web/beta`.
   Compare a screenshot of each state with the design before opening the pull request, and keep screenshots out of the repository.

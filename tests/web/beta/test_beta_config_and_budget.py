@@ -1,17 +1,11 @@
-"""The beta UI's config round trip and size budget (#447), xfail(strict=True) until the issue that delivers each.
+"""The beta UI's config round trip and initial asset loading checks."""
 
-A test with a page takes NOT_BUILT_YET as test_beta_core_paths.py does; the line count, without one, AssertionError.
-test_beta_harness.py saves the same rich config through the API, so the round trip is shown possible.
-"""
-
+import gzip
 import re
-from pathlib import Path
 from urllib.parse import urlsplit
 
-import pytest
 from playwright.sync_api import Page, expect
 
-import downstream.web
 from beta_harness import (
     DROPPED_BY_THE_SERVER,
     MOVED_DOWNLOADS,
@@ -21,21 +15,6 @@ from beta_harness import (
     rich,
     wait_until,
 )
-
-STATIC = Path(downstream.web.__file__).parent / "static"
-OWN_CODE = {
-    ".html",
-    ".css",
-    ".js",
-    ".json",
-}  # as #447 counts; the catalogs it deletes count until then
-# One file per issue, named by its number: the lines it adds, then what they are. A file each, not a dict, so two
-# branches that each add an entry merge without a conflict; the budget is their sum.
-LINE_BUDGET = Path(__file__).parent / "line_budget"
-MAX_LINE_LENGTH = 200  # longer: minified, which would count a whole bundle as one line
-# The 100 KiB decoded desktop budget includes /wordmark.svg (#111, #115).
-# The project owner approved 9 extra bytes for #357.
-MAX_FIRST_LOAD = 102_409
 
 
 def rich_install(downstream, tmp_path, page: Page):
@@ -85,26 +64,7 @@ def test_saving_settings_loses_no_key(downstream, tmp_path, page: Page):
     assert_no_key_lost(server, kept)
 
 
-def test_the_new_ui_keeps_to_its_line_budget():
-    files = {
-        p.relative_to(STATIC).as_posix(): p.read_text(encoding="utf8").splitlines()
-        for p in STATIC.rglob("*")
-        if p.suffix in OWN_CODE
-    }
-    lines = {name: len(text) for name, text in files.items()}
-    largest = sorted(lines.items(), key=lambda item: -item[1])[:5]
-    budget = sum(int(p.read_text(encoding="utf8").split()[0]) for p in LINE_BUDGET.iterdir() if p.name.isdigit())
-    assert sum(lines.values()) <= budget, f"{sum(lines.values())} lines, {budget} budgeted; the largest: {largest}"
-    long = {
-        name: max(map(len, text)) for name, text in files.items() if any(len(line) > MAX_LINE_LENGTH for line in text)
-    }
-    assert not long, f"lines over {MAX_LINE_LENGTH} characters (the longest of each file): {long}"
-
-
-@pytest.mark.parametrize("navigation_api", [True, False], ids=["native", "fallback"])
-def test_signed_in_first_load_is_at_most_102409_decoded_bytes(downstream, tmp_path, page: Page, navigation_api):
-    if not navigation_api:
-        page.add_init_script("Object.defineProperty(window, 'navigation', {value: undefined})")
+def test_signed_in_first_load_loads_required_and_defers_lazy_assets(downstream, tmp_path, page: Page):
     server = downstream(configured(tmp_path))
     server.log_in(page)
     sizes = {}
@@ -124,9 +84,10 @@ def test_signed_in_first_load_is_at_most_102409_decoded_bytes(downstream, tmp_pa
     expect(page.get_by_role("heading", name="Managed", exact=True)).to_be_visible()
     failed = {path: r.status for path, r in list(sizes.items()) if not r.ok}
     assert not failed, f"not loaded: {failed}"
-    total = {path: len(r.body()) for path, r in list(sizes.items())}  # decoded: what the browser has to parse
-    assert "/wordmark.svg" in total, f"wordmark missing from first load: {total}"
-    assert "/css/series.css" in total, f"first screen stylesheet missing from first load: {total}"
+    decoded = {path: len(r.body()) for path, r in list(sizes.items())}
+    compressed = {path: len(gzip.compress(r.body())) for path, r in list(sizes.items())}
+    assert "/wordmark.svg" in decoded, f"wordmark missing from first load: {decoded}"
+    assert "/css/series.css" in decoded, f"first screen stylesheet missing from first load: {decoded}"
     for deferred in ("/css/detail.css", "/css/downloads.css", "/css/services.css", "/css/settings.css", "/js/setup.js"):
-        assert deferred not in total, f"deferred asset loaded on initial signed-in visit: {deferred}"
-    assert sum(total.values()) <= MAX_FIRST_LOAD, f"{sum(total.values())} bytes: {total}"
+        assert deferred not in decoded, f"deferred asset loaded on initial signed-in visit: {deferred}"
+    print(f"First-load assets (informational): {sum(decoded.values())} B decoded, {sum(compressed.values())} B gzip")

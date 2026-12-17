@@ -60,6 +60,24 @@ def test_github_checkout_is_pinned_to_one_commit(github_jobs):
     assert re.fullmatch(r"actions/checkout@[0-9a-f]{40}", next(iter(pins)))
 
 
+def test_github_jobs_use_one_pinned_node_and_pnpm_version(github_jobs):
+    node_pins, node_versions, pnpm_pins, pnpm_versions = set(), set(), set(), set()
+    for name in ("lint-and-security", "test-unit", "test-playwright"):
+        steps = github_jobs[name]["steps"]
+        nodes = [step for step in steps if step.get("uses", "").startswith("actions/setup-node@")]
+        pnpms = [step for step in steps if step.get("uses", "").startswith("pnpm/action-setup@")]
+        assert len(nodes) == 1, f"{name} must have exactly one setup-node step"
+        assert len(pnpms) == 1, f"{name} must have exactly one pnpm/action-setup step"
+        node_pins.add(nodes[0]["uses"])
+        node_versions.add(str(nodes[0]["with"]["node-version"]))
+        pnpm_pins.add(pnpms[0]["uses"])
+        pnpm_versions.add(str(pnpms[0]["with"]["version"]))
+    assert len(node_pins) == 1 and re.fullmatch(r"actions/setup-node@[0-9a-f]{40}", next(iter(node_pins)))
+    assert len(pnpm_pins) == 1 and re.fullmatch(r"pnpm/action-setup@[0-9a-f]{40}", next(iter(pnpm_pins)))
+    assert len(node_versions) == 1 and re.fullmatch(r"\d+\.\d+\.\d+", next(iter(node_versions)))
+    assert len(pnpm_versions) == 1 and re.fullmatch(r"\d+\.\d+\.\d+", next(iter(pnpm_versions)))
+
+
 def test_ci_event_routing(github_ci, github_jobs):
     # PyYAML parses the unquoted workflow key "on" as True.
     assert github_ci[True] == {
@@ -76,12 +94,20 @@ def test_ci_event_routing(github_ci, github_jobs):
     assert "github.event_name == 'pull_request'" in affected["if"]
     assert "github.event.pull_request.base.sha" in affected["env"]["BASE"]
     assert '--base "$BASE"' in affected["run"]
-    for name in ("test-unit", "test-playwright"):
-        assert github_jobs[name]["if"] == "github.event_name == 'schedule'"
+    push_refs = (
+        "(github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')))"
+    )
+    assert github_jobs["test-unit"]["if"] == f"github.event_name == 'schedule' || {push_refs}"
+    assert github_jobs["test-playwright"]["needs"] == ["lint-and-security"]
+    assert github_jobs["test-playwright"]["if"] == (
+        f"github.event_name == 'schedule' || {push_refs} || "
+        "((github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') && needs.lint-and-security.outputs.full_chromium == 'true')"
+    )
 
     smoke = github_jobs["docker-build-and-smoke"]
     publish = github_jobs["docker-publish"]
-    assert smoke["needs"] == publish["needs"] == ["lint-and-security"]
+    assert smoke["needs"] == ["lint-and-security"]
+    assert publish["needs"] == ["lint-and-security", "test-unit", "test-playwright"]
     assert "needs.lint-and-security.outputs.image" in smoke["if"]
     assert publish["if"] == (
         "github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))"
@@ -207,6 +233,19 @@ def test_nightly_covers_both_unit_orders_process_security_and_chromium(github_jo
             {"tests/web/", "tests/downloader/core/test_hls_keys.py"},
         ),
         ("downstream/server.py", {"tests/test_unified_route_auth_matrix.py"}, {"tests/web/beta/"}),
+        (
+            "frontend/src/features/inbox/InboxPage.tsx",
+            {
+                "tests/web/test_css_hygiene.py",
+                "tests/web/test_js_hygiene.py",
+                "tests/web/test_dom_xss_guard.py",
+                "tests/web/beta/test_beta_navigation.py",
+                "tests/web/beta/test_beta_config_and_budget.py",
+                "tests/web/beta/test_beta_csp_and_xss.py",
+            },
+            {"tests/services/", "tests/downloader/", "tests/web/beta/test_beta_movies.py"},
+        ),
+        ("hatch_build.py", {"tests/test_container_packaging.py"}, {"tests/services/"}),
     ],
 )
 def test_affected_test_selection(changed, expected, excluded):
@@ -272,23 +311,50 @@ def test_ci_runs_only_affected_tests_and_skips_documentation(monkeypatch, tmp_pa
     monkeypatch.setattr(check_local, "run", lambda *args: calls.append(args))
     check_local.main()
     assert not calls
-    assert output.read_text() == "image=false\nwheel=false\n"
+    assert output.read_text() == "image=false\nwheel=false\nfull_chromium=false\n"
 
     changes.add("tools/ci/check_wheel_manifest.py")
     check_local.main()
-    assert output.read_text().endswith("image=false\nwheel=true\n")
+    assert output.read_text().endswith("image=false\nwheel=true\nfull_chromium=false\n")
     changes.clear()
     calls.clear()
 
     changes.update({"downstream/web/static/css/catchup.css", "tests/web/beta/test_beta_catchup_stats.py"})
     check_local.main()
-    assert output.read_text().endswith("image=true\nwheel=true\n")
+    assert output.read_text().endswith("image=true\nwheel=true\nfull_chromium=false\n")
     unit, install, browser = calls
     assert "tests/web/test_css_hygiene.py" in unit
     assert "playwright" in install and "chromium" in install
     assert "no:asyncio" in browser and "no:aiohttp" in browser
     assert browser.count("tests/web/beta/test_beta_catchup_stats.py") == 1
     assert all("tests/web/beta" not in command and "tests/downloader" not in command for command in calls)
+
+    changes.clear()
+    calls.clear()
+    changes.add("frontend/src/features/inbox/InboxPage.tsx")
+    check_local.main()
+    assert output.read_text().endswith("image=true\nwheel=true\nfull_chromium=false\n")
+    assert any("tests/web/beta/test_beta_late_answers.py" in cmd and "inbox" in cmd for cmd in calls)
+
+    changes.clear()
+    calls.clear()
+    changes.add("frontend/src/features/detail/DetailPage.tsx")
+    check_local.main()
+    assert output.read_text().endswith("image=true\nwheel=true\nfull_chromium=false\n")
+    assert any("tests/web/beta/test_beta_late_answers.py" in cmd and "series/900001" in cmd for cmd in calls)
+
+    changes.clear()
+    calls.clear()
+    changes.add("frontend/src/App.tsx")
+    check_local.main()
+    assert output.read_text().endswith("image=true\nwheel=true\nfull_chromium=true\n")
+    assert not any("playwright" in cmd for cmd in calls)
+
+    changes.clear()
+    calls.clear()
+    changes.add("hatch_build.py")
+    check_local.main()
+    assert output.read_text().endswith("image=true\nwheel=true\nfull_chromium=true\n")
 
 
 @pytest.mark.parametrize("missing", ["ffmpeg", "ffprobe"])

@@ -12,10 +12,22 @@ from downstream.web import web
 
 ROOT = Path(__file__).resolve().parents[2]
 JS_DIR = ROOT / "downstream" / "web" / "static" / "js"
+FRONTEND_SRC = ROOT / "frontend" / "src"
 FORBIDDEN_SINKS = re.compile(r"\b(?:document\.write|eval\s*\(|new\s+Function\s*\()")
+FRONTEND_HTML_SINKS = re.compile(r"\b(?:dangerouslySetInnerHTML|innerHTML|outerHTML|insertAdjacentHTML)\b")
 IMPORTMAP_RE = re.compile(r'<script type="importmap">(.*?)</script>', re.DOTALL)
 INLINE_SCRIPT_RE = re.compile(r"<script\b([^>]*)>(.*?)</script>", re.DOTALL | re.IGNORECASE)
 EXTERNAL_LINK_RE = re.compile(r'<a\b[^>]*\btarget="_blank"[^>]*>', re.DOTALL)
+
+
+def _frontend_script_files() -> list[Path]:
+    if not FRONTEND_SRC.is_dir():
+        return []
+    return [
+        p
+        for p in sorted(FRONTEND_SRC.rglob("*"))
+        if p.is_file() and p.suffix in {".ts", ".tsx", ".js", ".jsx"} and not p.name.endswith((".test.ts", ".test.tsx"))
+    ]
 
 
 def _parse_csp(header: str) -> dict[str, list[str]]:
@@ -36,7 +48,17 @@ def test_no_eval_or_document_write_sinks():
         for match in FORBIDDEN_SINKS.finditer(text):
             lineno = text.count("\n", 0, match.start()) + 1
             violations.append(f"{path.name}:{lineno} `{match.group(0).strip()}`")
-    assert not violations, "Avoid document.write, eval, and new Function in browser scripts: " + ", ".join(violations)
+    for path in _frontend_script_files():
+        text = path.read_text(encoding="utf8")
+        rel = path.relative_to(ROOT).as_posix()
+        for match in FORBIDDEN_SINKS.finditer(text):
+            lineno = text.count("\n", 0, match.start()) + 1
+            violations.append(f"{rel}:{lineno} `{match.group(0).strip()}`")
+        for match in FRONTEND_HTML_SINKS.finditer(text):
+            lineno = text.count("\n", 0, match.start()) + 1
+            violations.append(f"{rel}:{lineno} `{match.group(0).strip()}`")
+        assert "javascript:" not in text.lower(), f"Forbidden javascript: URI in {rel}"
+    assert not violations, "Avoid unsafe DOM/eval sinks in browser scripts: " + ", ".join(violations)
 
 
 def test_security_headers_enforce_strict_csp():
