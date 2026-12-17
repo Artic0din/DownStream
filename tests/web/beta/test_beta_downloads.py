@@ -110,12 +110,29 @@ def quiet(page: Page) -> None:
     )
 
 
+def open_sync_panel(page: Page):
+    bell = page.locator("dialog.bell-panel[open]")
+    if not bell.count():
+        page.locator("[data-bell-trigger]").click()
+        expect(bell).to_be_visible()
+    footer = bell.locator(".bell-sync-footer")
+    if footer.count():
+        footer.click()
+    expect(bell.get_by_role("heading", name="Sync and app updates")).to_be_visible()
+    bell.evaluate("d => Promise.all(d.getAnimations({ subtree: true }).map(a => a.finished))")
+    return bell
+
+
 def test_no_downloads_and_nothing_waiting(downstream, tmp_path, screen):
     quiet(screen)
     downloads(downstream, tmp_path, screen)
     expect(screen.get_by_role("heading", name="No Downloads")).to_be_visible()
-    expect(screen.get_by_role("button", name="Sync Now")).to_be_enabled()
     assert_accessible(screen)
+    bell = open_sync_panel(screen)
+    expect(bell.get_by_role("button", name="Sync now")).to_be_enabled()
+    assert_accessible(screen)
+    bell.get_by_role("button", name="Close").click()
+    expect(bell).to_have_count(0)
     screen.goto(screen.url.replace("#/downloads", "#/downloads/waiting"))
     expect(screen.get_by_role("heading", name="Nothing Waiting")).to_be_visible()
     expect(screen.get_by_role("main").get_by_role("link", name="Downloads")).to_be_visible()  # back
@@ -194,11 +211,13 @@ def test_sync_now_shows_a_sync_running_until_it_ends(downstream, tmp_path, scree
     quiet(screen)
     answer(screen, "log", {"running": True, "updated": None})
     downloads(downstream, tmp_path, screen)
-    expect(screen.get_by_role("button", name="Syncing")).to_have_attribute("aria-disabled", "true")
+    bell = open_sync_panel(screen)
+    expect(bell.get_by_role("button", name="Syncing…")).to_be_disabled()
     assert_accessible(screen)
     answer(screen, "log", {"running": False, "updated": None})  # the newest route answers first
-    expect(screen.get_by_role("button", name="Synced")).to_be_visible(timeout=10_000)
-    expect(screen.get_by_role("button", name="Sync Now")).to_be_visible(timeout=10_000)
+    expect(bell.get_by_text("Library synced.")).to_be_visible(timeout=10_000)
+    expect(bell.get_by_role("button", name="Sync now")).to_be_enabled(timeout=10_000)
+    expect(bell.get_by_text("Library synced.")).to_have_count(0, timeout=10_000)
 
 
 # ---------- What the screen does when an answer is not what it expects ----------
@@ -475,11 +494,11 @@ def test_a_retry_answered_after_downloads_was_left_stays_quiet(downstream, tmp_p
     downloads(downstream, tmp_path, page, f"#/downloads/log/{FAILED_RUN}")
     page.get_by_role("button", name="Retry Harbor Lights S01E03").click()
     page.evaluate("location.hash = '#/'")  # left before the server answers
-    page.wait_for_function("() => document.title.startsWith('Series')")
+    page.wait_for_function("() => document.title.startsWith('Home')")
     assert held, "the retry was not asked"
     held[0].fulfill(content_type="application/json", body="{}")
     page.wait_for_timeout(300)
-    assert page.evaluate("location.hash") == "#/series"  # not pulled back to Downloads
+    assert page.evaluate("location.hash") == "#/"  # not pulled back to Downloads
     page.evaluate("location.hash = '#/downloads'")
     expect(page.get_by_role("link", name=re.compile("^Harbor Lights S01E03"))).to_be_visible()
     expect(page.get_by_role("main")).not_to_contain_text("null")
@@ -496,7 +515,7 @@ def test_a_retry_refused_after_downloads_was_left_says_nothing_and_leaves_nothin
     downloads(downstream, tmp_path, page, f"#/downloads/log/{FAILED_RUN}")
     page.get_by_role("button", name="Retry Harbor Lights S01E03").click()
     page.evaluate("location.hash = '#/'")  # left before the server answers
-    page.wait_for_function("() => document.title.startsWith('Series')")
+    page.wait_for_function("() => document.title.startsWith('Home')")
 
     def refused():
         held[0].fulfill(status=502, content_type="text/plain", body="Sonarr didn’t answer")
@@ -546,9 +565,10 @@ def test_a_press_of_sync_now_sends_one_sync(downstream, tmp_path, wide):
     wide.route(re.compile(r"/api/sync$"), lambda route: posted.append(route))  # answered below
     downloads(downstream, tmp_path, wide)
     expect(wide.get_by_role("heading", name="No Downloads")).to_be_visible()
-    wide.get_by_role("button", name="Sync Now").click()
-    syncing = wide.get_by_role("button", name="Syncing")
-    expect(syncing).to_have_attribute("aria-disabled", "true")
+    bell = open_sync_panel(wide)
+    bell.get_by_role("button", name="Sync now").click()
+    syncing = bell.get_by_role("button", name="Syncing…")
+    expect(syncing).to_be_disabled()
     syncing.click(force=True)
     wide.wait_for_timeout(300)
     assert len(posted) == 1
@@ -562,7 +582,8 @@ def test_a_sync_running_shows_before_the_rest_has_loaded(downstream, tmp_path, w
     answer(wide, "log", {"running": True, "updated": None})
     wide.route(re.compile(r"/api/runs(\?.*)?$"), lambda route: None)  # never answers
     downloads(downstream, tmp_path, wide)
-    expect(wide.get_by_role("button", name="Syncing")).to_have_attribute("aria-disabled", "true")
+    bell = open_sync_panel(wide)
+    expect(bell.get_by_role("button", name="Syncing…")).to_be_disabled()
 
 
 def test_a_sync_whose_answer_was_lost_shows_it_running(downstream, tmp_path, wide):
@@ -571,8 +592,9 @@ def test_a_sync_whose_answer_was_lost_shows_it_running(downstream, tmp_path, wid
     expect(wide.get_by_role("heading", name="No Downloads")).to_be_visible()
     wide.route(re.compile(r"/api/sync$"), lambda route: route.abort())  # it started, but its answer never came back
     answer(wide, "log", {"running": True, "updated": None})
-    wide.get_by_role("button", name="Sync Now").click()
-    expect(wide.get_by_role("button", name="Syncing")).to_have_attribute("aria-disabled", "true")
+    bell = open_sync_panel(wide)
+    bell.get_by_role("button", name="Sync now").click()
+    expect(bell.get_by_role("button", name="Syncing…")).to_be_disabled()
     wide.wait_for_timeout(300)
     expect(on_screen(wide, "DownStream stopped answering")).to_have_count(0)
 
@@ -582,8 +604,9 @@ def test_a_sync_that_ends_at_once_says_so(downstream, tmp_path, wide):
     downloads(downstream, tmp_path, wide)
     expect(wide.get_by_role("heading", name="No Downloads")).to_be_visible()
     answer(wide, "sync", {"running": True})  # nothing missing: over before Downloads asks how it went
-    wide.get_by_role("button", name="Sync Now").click()
-    expect(wide.get_by_role("button", name="Synced")).to_be_visible()
+    bell = open_sync_panel(wide)
+    bell.get_by_role("button", name="Sync now").click()
+    expect(bell.get_by_text("Library synced.")).to_be_visible()
     expect(wide.locator("#live")).to_have_text("Synced")
 
 
@@ -596,14 +619,15 @@ def test_a_sync_whose_answer_was_lost_while_a_read_was_out_shows_no_error(downst
     )  # the first read stays out
     wide.route(re.compile(r"/api/sync$"), lambda route: route.abort())
     downloads(downstream, tmp_path, wide)
-    expect(wide.get_by_role("button", name="Sync Now")).to_be_visible()
-    wide.evaluate("""new MutationObserver(() => { window.erred ||= document.querySelector('main').textContent.includes('stopped answering'); })
-      .observe(document.querySelector('main'), { subtree: true, childList: true, characterData: true })""")
+    bell = open_sync_panel(wide)
+    expect(bell.get_by_role("button", name="Sync now")).to_be_visible()
+    wide.evaluate("""new MutationObserver(() => { window.erred ||= document.body.textContent.includes('stopped answering'); })
+      .observe(document.body, { subtree: true, childList: true, characterData: true })""")
     answer(wide, "log", {"running": True, "updated": None})
-    wide.get_by_role("button", name="Sync Now").click()
+    bell.get_by_role("button", name="Sync now").click()
     wide.wait_for_timeout(300)
     held[0].fulfill(content_type="application/json", body="[]")
-    expect(wide.get_by_role("button", name="Syncing")).to_be_visible()
+    expect(bell.get_by_role("button", name="Syncing…")).to_be_visible()
     assert not wide.evaluate("window.erred")
     expect(wide.locator("#live")).to_have_text("Syncing")
 
@@ -614,9 +638,11 @@ def test_a_sync_refused_after_downloads_was_left_is_not_one_that_ended(downstrea
     held = []
     wide.route(re.compile(r"/api/sync$"), lambda route: held.append(route))
     downloads(downstream, tmp_path, wide)
-    wide.get_by_role("button", name="Sync Now").click()
+    bell = open_sync_panel(wide)
+    bell.get_by_role("button", name="Sync now").click()
+    bell.get_by_role("button", name="Close").click()
     wide.evaluate("location.hash = '#/'")  # left before the server answers
-    wide.wait_for_function("() => document.title.startsWith('Series')")
+    wide.wait_for_function("() => document.title.startsWith('Home')")
 
     def refused():
         held[0].fulfill(status=502, content_type="text/plain", body="Sonarr didn’t answer")  # none started
@@ -629,9 +655,10 @@ def test_a_sync_refused_after_downloads_was_left_is_not_one_that_ended(downstrea
 
     for step in (back, refused) if back_first else (refused, back):
         step()
-    assert wide.get_by_role("button", name="Sync Now").count() == 1  # at once: Synced would give way to it after 2 s
     expect(wide.locator("#live")).not_to_have_text("Synced")
-    expect(on_screen(wide, "Sonarr didn’t answer")).to_have_count(0)  # nor is the refusal the new visit's
+    bell = open_sync_panel(wide)
+    expect(bell.get_by_text("Library synced.")).to_have_count(0)
+    expect(bell.get_by_role("button", name="Retry")).to_be_visible()
 
 
 def test_a_read_asked_before_a_sync_started_does_not_end_it(downstream, tmp_path, wide):
@@ -639,18 +666,19 @@ def test_a_read_asked_before_a_sync_started_does_not_end_it(downstream, tmp_path
     held = []
     wide.route(re.compile(r"/api/log$"), lambda route: held.append(route))  # the first read stays out
     downloads(downstream, tmp_path, wide)
-    expect(wide.get_by_role("button", name="Sync Now")).to_be_visible()
-    wide.evaluate("""new MutationObserver(() => { window.ended ||= document.querySelector('.sync .lbl .on')?.textContent === 'Synced'; })
-      .observe(document.querySelector('main'), { subtree: true, childList: true, attributes: true })""")
+    bell = open_sync_panel(wide)
+    expect(bell.get_by_role("button", name="Sync now")).to_be_visible()
+    wide.evaluate("""new MutationObserver(() => { window.ended ||= document.querySelector('dialog.bell-panel')?.textContent?.includes('Library synced.'); })
+      .observe(document.querySelector('dialog.bell-panel'), { subtree: true, childList: true, characterData: true })""")
     answer(wide, "sync", {"running": True})
     answer(wide, "log", {"running": True, "updated": None})  # what is asked from here on
-    wide.get_by_role("button", name="Sync Now").click()
+    bell.get_by_role("button", name="Sync now").click()
     wide.wait_for_timeout(300)
     held[0].fulfill(
         content_type="application/json",
         body=json.dumps({"running": False, "updated": None}),
     )  # as it was before the press
-    expect(wide.get_by_role("button", name="Syncing")).to_be_visible()
+    expect(bell.get_by_role("button", name="Syncing…")).to_be_visible()
     wide.wait_for_timeout(300)
     assert not wide.evaluate("window.ended")
     expect(wide.locator("#live")).to_have_text("Syncing")
@@ -662,13 +690,15 @@ def test_an_idle_screen_shows_a_sync_and_a_download_the_server_started(downstrea
     wide.goto(f"{server.url}/#/downloads")
     expect(wide.get_by_role("heading", name="No Downloads")).to_be_visible()
     wide.wait_for_timeout(1_000)
+    bell = open_sync_panel(wide)
     server.web.run_sync(kind="auto")  # the schedule's sync: E04, aired 3 days ago, is missing
     wide.request.post(
         f"{server.url}/api/ui/download", data={"episodeIds": [1003]}, headers=HEADERS
     )  # another client asks for E03
-    expect(wide.get_by_role("button", name="Syncing")).to_be_visible(
+    expect(bell.get_by_role("button", name="Syncing…")).to_be_visible(
         timeout=10_000
     )  # heard of through the runs it started
+    bell.get_by_role("button", name="Close").click()
     expect(wide.get_by_role("main")).to_contain_text("S01E03", timeout=10_000)
     expect(wide.get_by_role("main")).to_contain_text("S01E04", timeout=10_000)
 
