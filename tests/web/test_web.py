@@ -12623,17 +12623,32 @@ def test_upgrades_never_says_a_check_ended_without_what_it_found(tmp_path, monke
 
     importlib.reload(downstream.web.sync)
     web = importlib.reload(downstream.web.web)
-    web.upgrade_scan.update(running=True)
-    cards = web.run_cards
+    done = "2026-12-17T00:00:00+00:00"
+    web.upgrade_scan.update(running=True, stop=False)
+    web.upgrade_errors[""] = 0
+    read, cards = web.read_json, web.run_cards
+    listed = lambda: json.loads(asyncio.run(web.upgrades(SimpleNamespace(query={}))).text)
 
-    def check_ends_meanwhile():
-        web.write_atomic(web.upgrades_file(""), json.dumps({"checked": "2026-12-17T00:00:00+00:00", "items": []}))
-        web.upgrade_scan.update(running=False)
+    def check_ends_as_its_file_is_read(path, *args, **kwargs):
+        before = read(path, *args, **kwargs)
+        if path == web.upgrades_file("") and web.upgrade_scan["running"]:  # as scan_upgrades_in: written, then over
+            web.write_atomic(path, json.dumps({"checked": done, "items": []}))
+            web.upgrade_errors[""] = 1
+            web.upgrade_scan.update(running=False)
+        return before
+
+    monkeypatch.setattr(web, "read_json", check_ends_as_its_file_is_read)
+    answer = listed()
+    assert answer["scan"]["running"] or (answer["checked"], answer["errors"]) == (done, 1)
+    again = listed()  # read again: over, with what it found
+    assert (again["scan"]["running"], again["checked"], again["errors"]) == (False, done, 1)
+
+    def check_starts_meanwhile():
+        web.upgrade_scan.update(running=True)
         return cards()
 
-    monkeypatch.setattr(web, "run_cards", check_ends_meanwhile)
-    answer = json.loads(asyncio.run(web.upgrades(SimpleNamespace(query={}))).text)
-    assert answer["scan"]["running"] or answer["checked"] == "2026-12-17T00:00:00+00:00"
+    monkeypatch.setattr(web, "run_cards", check_starts_meanwhile)
+    assert listed()["scan"]["running"]  # one started while the list was read: the page keeps reading
 
 
 def test_an_upgrade_find_is_left_out_once_sonarr_has_another_file_for_its_episode(tmp_path, monkeypatch):

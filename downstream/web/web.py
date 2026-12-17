@@ -16057,6 +16057,8 @@ async def upgrades(request):
                 "scanned": tvdb in (last.get("scanned") or []) or str(tvdb) in (last.get("series_checked") or {}),
             }
         )
+    if upgrade_scan["running"]:  # and one started since is said, else the page would stop reading
+        scan = dict(upgrade_scan)
     return web.json_response(
         {
             "scan": {
