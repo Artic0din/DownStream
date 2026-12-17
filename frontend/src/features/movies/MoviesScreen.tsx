@@ -1,11 +1,5 @@
-import {
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-} from 'react';
+import { useRouter } from '@tanstack/react-router';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { HttpError } from '../../api/index';
 import { useAppRuntime, useAppState } from '../../app/index';
 import { queryKeys, type MoviesPayload } from '../../query/index';
@@ -14,12 +8,37 @@ import {
   FailedScreen,
   Icon,
   SafeImage,
+  ServiceLogos,
   Skeleton,
+  day,
+  plural,
   posterHue,
+  qualityName,
+  resolutionOf,
+  say,
 } from '../../ui/index';
+import {
+  BatchReviewDialog,
+  LibraryContextMenu,
+  LibraryHeader,
+  LibraryToolbar,
+  MOVIES_STORAGE_KEY,
+  MOVIE_STATUS_OPTIONS,
+  QuickPickerDialog,
+  SortFilterDialog,
+  buildActiveFilterChips,
+  filterAndSortLibrary,
+  parseReleaseTimestamp,
+  parseReleaseYear,
+  sortServiceTagsAlphabetically,
+  useLibraryController,
+  type BatchReviewItem,
+  type LibrarySortableItem,
+  type MovieStatusFilter,
+  type QuickPickerTarget,
+} from '../library/index';
 import { MovieDetailScreen } from './MovieDetailScreen';
 import {
-  STATUS_LABELS,
   asMoviesPayload,
   bestHit,
   displayTag,
@@ -27,6 +46,7 @@ import {
   isUpgradeHit,
   movieRunIds,
   statusWord,
+  type MovieItem,
   type TypedMoviesPayload,
 } from './movieHelpers';
 
@@ -34,23 +54,67 @@ export interface MoviesScreenProps {
   tmdb?: string;
 }
 
-interface SavedShelfState {
-  query: string;
-  status: string;
-  scroll: number;
-  href?: string;
+const VALID_MOVIE_STATUSES: readonly string[] = MOVIE_STATUS_OPTIONS.map((o) => o.value);
+
+function formatMovieDate(movie: MovieItem): string {
+  const raw = movie.digitalRelease || movie.physicalRelease || movie.inCinemas;
+  if (raw) {
+    const dateOnly = /^(\d{4})-(\d{2})-(\d{2})/.exec(raw);
+    const parsed = dateOnly
+      ? new Date(Number(dateOnly[1]), Number(dateOnly[2]) - 1, Number(dateOnly[3]))
+      : new Date(raw);
+    if (Number.isFinite(parsed.getTime())) {
+      return day(parsed, { day: 'numeric', month: 'short', year: 'numeric' });
+    }
+  }
+  return movie.year ? String(movie.year) : '—';
 }
 
-let savedShelfCache: SavedShelfState = { query: '', status: '', scroll: 0 };
+interface MovieStatusBadge {
+  readonly label: string;
+  readonly tone: 'default' | 'ok' | 'warn' | 'bad';
+  readonly rank: number;
+  readonly hasUpgrade: boolean;
+}
 
-function NoRadarrView() {
+function movieStatusSummary(movie: MovieItem): MovieStatusBadge {
+  const hit = bestHit(movie);
+  const upgrade = isUpgradeHit(hit);
+  if (movie.why && movie.status === 'missing') {
+    return { label: 'Failed', tone: 'bad', rank: 0, hasUpgrade: false };
+  }
+  if (movie.status === 'downloading') {
+    return { label: 'Downloading', tone: 'ok', rank: 2, hasUpgrade: false };
+  }
+  if (movie.status === 'imported') {
+    const height = movie.file?.height ?? null;
+    const baseRes =
+      height != null && height > 0
+        ? height >= 2160
+          ? '4K'
+          : `${String(height)}p`
+        : resolutionOf(movie.file?.video);
+    const label = baseRes || 'On disk';
+    return {
+      label: upgrade ? `${label} · Upgrade` : label,
+      tone: 'ok',
+      rank: upgrade ? 3 : 5,
+      hasUpgrade: upgrade,
+    };
+  }
+  return { label: 'Missing', tone: 'warn', rank: 1, hasUpgrade: false };
+}
+
+interface MovieLibraryRecord extends LibrarySortableItem {
+  readonly movie: MovieItem;
+  readonly badge: MovieStatusBadge;
+  readonly dateLabel: string;
+}
+
+function NoRadarrView({ hasRadarr }: { readonly hasRadarr: boolean }) {
   return (
-    <>
-      <div className="titlebar">
-        <h1 className="large" id="view-h" tabIndex={-1}>
-          Movies
-        </h1>
-      </div>
+    <div className="lib-root">
+      <LibraryHeader activeTab="movies" hasRadarr={hasRadarr} />
       <EmptyState
         icon="play"
         title="Radarr Isn’t Set Up"
@@ -60,48 +124,29 @@ function NoRadarrView() {
           </a>
         }
       />
-    </>
+    </div>
   );
 }
 
 function MoviesShelfView() {
+  const router = useRouter();
   const runtime = useAppRuntime();
-  const { svc } = useAppState();
+  const { svc, hasRadarr } = useAppState();
 
   const cachedPayload = asMoviesPayload(runtime.queryClient.getQueryData(queryKeys.movies));
   const [payload, setPayload] = useState<TypedMoviesPayload | null>(
     cachedPayload?.radarr ? cachedPayload : null,
   );
   const [loadError, setLoadError] = useState<Error | null>(null);
-  const [queryText, setQueryText] = useState(savedShelfCache.query);
-  const [statusFilter, setStatusFilter] = useState(savedShelfCache.status);
-  const [restoreGen, setRestoreGen] = useState(0);
-
+  const [pickerTmdb, setPickerTmdb] = useState<number | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
-  const bodyRef = useRef<HTMLDivElement | null>(null);
-  const searchRef = useRef<HTMLInputElement | null>(null);
-  const headingRef = useRef<HTMLHeadingElement | null>(null);
+  const listRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+
   const mountedRef = useRef(true);
   const askedRef = useRef(0);
   const seenEndedRef = useRef<number | null>(null);
   const lastEndedRef = useRef(0);
-  const initialRestorePendingRef = useRef(true);
-  const focusedHrefRef = useRef<string | null>(null);
-  const lastScrollTopRef = useRef<number>(savedShelfCache.scroll);
-  const queryRef = useRef(queryText);
-  const statusRef = useRef(statusFilter);
-  const pendingHrefRef = useRef<string | undefined>(savedShelfCache.href);
-
-  useEffect(() => {
-    queryRef.current = queryText;
-    statusRef.current = statusFilter;
-  }, [queryText, statusFilter]);
-
-  useEffect(() => {
-    return runtime.registerResetHook(() => {
-      savedShelfCache = { query: '', status: '', scroll: 0 };
-    });
-  }, [runtime]);
 
   const fetchMovies = useCallback(
     (initialSnapshot: TypedMoviesPayload | null = null) => {
@@ -134,7 +179,6 @@ function MoviesShelfView() {
               }
               return data;
             });
-            setRestoreGen((n) => n + 1);
 
             if (snapshot) {
               run(null);
@@ -185,186 +229,235 @@ function MoviesShelfView() {
     };
   }, [runtime, fetchMovies]);
 
-  // Track live scrollTop while on #/movies and snapshot shelf state before unmount.
-  useLayoutEffect(() => {
-    const sc =
-      rootRef.current?.closest<HTMLElement>('.scroll') ??
-      document.querySelector<HTMLElement>('.scroll');
-    const bodyNode = bodyRef.current;
-    const isMoviesHash = () => window.location.hash === '#/movies';
-    const onScroll = () => {
-      if (!initialRestorePendingRef.current && sc && isMoviesHash()) {
-        lastScrollTopRef.current = sc.scrollTop;
-      }
-    };
-    const onBeforeLeave = () => {
-      if (!initialRestorePendingRef.current && sc && sc.scrollTop > 0) {
-        lastScrollTopRef.current = sc.scrollTop;
-      }
-    };
-    sc?.addEventListener('scroll', onScroll, { passive: true });
-    window.addEventListener('popstate', onBeforeLeave, true);
-    window.addEventListener('hashchange', onBeforeLeave, true);
-    document.addEventListener('click', onScroll, true);
-    document.addEventListener('keydown', onScroll, true);
-    return () => {
-      sc?.removeEventListener('scroll', onScroll);
-      window.removeEventListener('popstate', onBeforeLeave, true);
-      window.removeEventListener('hashchange', onBeforeLeave, true);
-      document.removeEventListener('click', onScroll, true);
-      document.removeEventListener('keydown', onScroll, true);
-      const currentHash = typeof window !== 'undefined' ? window.location.hash : '';
-      const opened =
-        currentHash && bodyNode
-          ? Array.from(bodyNode.querySelectorAll<HTMLAnchorElement>('a')).find(
-              (a) => a.hash === currentHash,
-            ) ?? null
-          : null;
-      savedShelfCache = {
-        query: queryRef.current,
-        status: statusRef.current,
-        scroll: lastScrollTopRef.current,
-        ...(opened?.hash ? { href: opened.hash } : {}),
-      };
-    };
-  }, []);
-
   const movies = payload?.radarr ? payload.movies : null;
-  const hasMovies = movies !== null;
 
-  const shownMovies = useMemo(() => {
+  const records = useMemo<MovieLibraryRecord[]>(() => {
     if (!movies) {
       return [];
     }
-    const q = queryText.trim().toLocaleLowerCase();
-    return movies.filter(
-      (m) =>
-        m.title.toLocaleLowerCase().includes(q) &&
-        (!statusFilter || m.status === statusFilter),
-    );
-  }, [movies, queryText, statusFilter]);
+    return movies.map((m, idx) => {
+      const matchTags = sortServiceTagsAlphabetically(
+        (m.search?.matches ?? []).map((hit) => displayTag(hit)),
+        svc,
+      );
+      const badge = movieStatusSummary(m);
+      const dateLabel = formatMovieDate(m);
+      const releaseYear =
+        parseReleaseYear(m.digitalRelease) ??
+        parseReleaseYear(m.physicalRelease) ??
+        parseReleaseYear(m.inCinemas) ??
+        parseReleaseYear(m.year);
+      const releaseTimestamp = parseReleaseTimestamp([
+        m.digitalRelease,
+        m.physicalRelease,
+        m.inCinemas,
+        m.year,
+      ]);
 
-  const focusFallback = useCallback(
-    (sc: HTMLElement, body: HTMLElement, searchEl: HTMLInputElement) => {
-      const style = getComputedStyle(sc);
-      const padStart = parseFloat(style.scrollPaddingTop) || 0;
-      const padEnd = window.innerHeight - (parseFloat(style.scrollPaddingBottom) || 0);
-      let visible: HTMLElement | null = null;
-      let partial: HTMLElement | null = null;
-      const candidates: HTMLElement[] = [
-        searchEl,
-        ...body.querySelectorAll<HTMLAnchorElement>('a'),
-      ];
-      const target = candidates.find((el) => {
-        const { top, bottom } = el.getBoundingClientRect();
-        if (top < window.innerHeight && bottom > 0 && !partial) {
-          partial = el;
-        }
-        if (top >= 0 && bottom <= window.innerHeight && !visible) {
-          visible = el;
-        }
-        return visible === searchEl || (top >= padStart && bottom <= padEnd);
-      });
-      const chosen = target ?? visible ?? partial ?? searchEl;
-      chosen.focus({ preventScroll: true });
-      focusedHrefRef.current = chosen instanceof HTMLAnchorElement ? chosen.hash : null;
-    },
-    [],
+      return {
+        key: String(m.tmdbId),
+        title: m.title,
+        searchText: [m.title, m.year != null ? String(m.year) : '']
+          .join(' ')
+          .toLocaleLowerCase(),
+        services: matchTags,
+        releaseYear,
+        releaseTimestamp,
+        addedOrder: idx,
+        statusRank: badge.rank,
+        matchesStatus: (statusKey: string) => {
+          const st = statusKey as MovieStatusFilter;
+          if (!st) {
+            return true;
+          }
+          if (st === 'upgrades') {
+            return badge.hasUpgrade;
+          }
+          return m.status === st;
+        },
+        movie: m,
+        badge,
+        dateLabel,
+      };
+    });
+  }, [movies, svc]);
+
+  const recordByKey = useMemo(
+    () => new Map<string, MovieLibraryRecord>(records.map((r) => [r.key, r])),
+    [records],
   );
 
-  // Initial scroll and keyboard focus restore on mount (isolated from restoreGen so background refreshes never cancel it).
-  useEffect(() => {
-    if (!hasMovies || !initialRestorePendingRef.current) {
-      return;
-    }
-    let cancelled = false;
-    queueMicrotask(() => {
-      if (cancelled || !mountedRef.current || !rootRef.current || !bodyRef.current) {
-        return;
-      }
-      initialRestorePendingRef.current = false;
-      const sc =
-        rootRef.current.closest<HTMLElement>('.scroll') ??
-        document.querySelector<HTMLElement>('.scroll');
-      const headingEl = headingRef.current;
-      const searchEl = searchRef.current;
-      if (sc && savedShelfCache.scroll > 0) {
-        sc.scrollTop = savedShelfCache.scroll;
-        lastScrollTopRef.current = sc.scrollTop;
-      } else {
-        lastScrollTopRef.current = sc?.scrollTop ?? 0;
-      }
-      const href = pendingHrefRef.current;
-      if (href) {
-        const link =
-          Array.from(bodyRef.current.querySelectorAll<HTMLAnchorElement>('a')).find(
-            (a) => a.hash === href,
-          ) ?? null;
-        if (link) {
-          link.focus({ preventScroll: false });
-          focusedHrefRef.current = link.hash;
-          return;
-        }
-        if (sc && searchEl) {
-          focusFallback(sc, bodyRef.current, searchEl);
-        }
-        return;
-      }
-      const headingScrolledAway =
-        headingEl !== null && headingEl.getBoundingClientRect().bottom <= 0;
-      if (headingScrolledAway && sc && searchEl) {
-        focusFallback(sc, bodyRef.current, searchEl);
-        return;
-      }
-      if (headingEl && !rootRef.current.contains(document.activeElement)) {
-        headingEl.focus({ preventScroll: true });
-      }
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [hasMovies, focusFallback]);
+  const serviceOptions = useMemo(() => {
+    const tags = records.flatMap((r) => r.services);
+    return sortServiceTagsAlphabetically(tags, svc).map((tag) => ({
+      value: tag,
+      label: svc(tag),
+    }));
+  }, [records, svc]);
 
-  // Subsequent refresh while already on the shelf: if a focused movie link disappeared, keep focus on the shelf without moving scroll.
-  useEffect(() => {
-    if (!movies || initialRestorePendingRef.current || !rootRef.current || !bodyRef.current) {
-      return;
+  const getTitleByKey = useCallback(
+    (key: string) => recordByKey.get(key)?.title,
+    [recordByKey],
+  );
+
+  const openDetailsByKey = useCallback(
+    (key: string) => {
+      void router.navigate({ to: `/movies/${key}`, viewTransition: true });
+    },
+    [router],
+  );
+
+  const openPickerByKey = useCallback((key: string) => {
+    const id = Number(key);
+    if (Number.isFinite(id)) {
+      setPickerTmdb(id);
     }
-    const prevHref = focusedHrefRef.current;
-    if (!prevHref) {
-      return;
+  }, []);
+
+  const controller = useLibraryController({
+    kind: 'movies',
+    routePath: '/movies',
+    storageKey: MOVIES_STORAGE_KEY,
+    validStatuses: VALID_MOVIE_STATUSES,
+    ready: movies !== null,
+    itemCount: records.length,
+    rootRef,
+    listRef,
+    searchInputRef,
+    getTitleByKey,
+    onOpenDetails: openDetailsByKey,
+    onOpenQuickPicker: openPickerByKey,
+  });
+
+  const effectiveService = useMemo(
+    () =>
+      controller.service && serviceOptions.some((o) => o.value === controller.service)
+        ? controller.service
+        : '',
+    [controller.service, serviceOptions],
+  );
+
+  const criteria = useMemo(
+    () => ({
+      q: controller.query,
+      service: effectiveService,
+      status: controller.status,
+      dateBucket: controller.dateBucket,
+      sort: controller.sort,
+    }),
+    [controller.query, effectiveService, controller.status, controller.dateBucket, controller.sort],
+  );
+
+  const visibleRecords = useMemo(
+    () => filterAndSortLibrary(records, criteria),
+    [records, criteria],
+  );
+
+  const activeChips = useMemo(
+    () =>
+      buildActiveFilterChips(criteria, {
+        statusOptions: MOVIE_STATUS_OPTIONS,
+        resolveServiceName: svc,
+      }),
+    [criteria, svc],
+  );
+
+  const batchItems = useMemo<BatchReviewItem[]>(() => {
+    const out: BatchReviewItem[] = [];
+    for (const key of controller.selectedIds) {
+      const rec = recordByKey.get(key);
+      if (!rec) {
+        continue;
+      }
+      const hit = bestHit(rec.movie);
+      const downloading = rec.movie.status === 'downloading';
+      const actionable = Boolean(hit) && !downloading;
+      const qual = hit
+        ? qualityName(hit.quality) || (hit.height ? `${String(hit.height)}p` : '')
+        : '';
+      const targetSummary = downloading
+        ? 'Already downloading'
+        : hit
+          ? [svc(displayTag(hit)), qual].filter(Boolean).join(' · ')
+          : 'Check availability first';
+
+      out.push({
+        key: rec.key,
+        title: rec.title,
+        currentStatus: statusWord(rec.movie),
+        targetSummary,
+        actionable,
+      });
     }
-    const activeEl = document.activeElement;
-    if (activeEl instanceof HTMLAnchorElement && bodyRef.current.contains(activeEl)) {
-      return;
+    return out;
+  }, [controller.selectedIds, recordByKey, svc]);
+
+  const handleQueueBatch = useCallback(
+    async (items: readonly BatchReviewItem[]) => {
+      let queuedCount = 0;
+      for (const item of items) {
+        const rec = recordByKey.get(item.key);
+        if (!rec) {
+          continue;
+        }
+        const hit = bestHit(rec.movie);
+        if (!hit || rec.movie.status === 'downloading') {
+          continue;
+        }
+        const imported = rec.movie.status === 'imported';
+        const body: Record<string, unknown> = {
+          service: hit.service,
+          title: hit.title,
+          ...(hit.catalog ? { catalog: hit.catalog } : {}),
+          ...(hit.decision?.stamp !== undefined ? { profile_stamp: hit.decision.stamp } : {}),
+          ...(hit.decision?.movieFileId !== undefined
+            ? { movieFileId: hit.decision.movieFileId }
+            : {}),
+          ...(isUpgradeHit(hit) ? { profile_upgrade: true } : {}),
+          ...(imported ? { replace: true } : {}),
+        };
+        await runtime.http.request(`/api/movies/${String(rec.movie.tmdbId)}/download`, {
+          method: 'POST',
+          body,
+        });
+        queuedCount += 1;
+      }
+      controller.clearSelection();
+      fetchMovies(null);
+      say(
+        queuedCount > 0
+          ? `Queued ${plural(queuedCount, 'movie', 'movies')}`
+          : 'No movies queued',
+      );
+    },
+    [recordByKey, runtime, controller, fetchMovies],
+  );
+
+  const pickerTarget = useMemo<QuickPickerTarget | null>(() => {
+    if (pickerTmdb === null) {
+      return null;
     }
-    const stillThere =
-      Array.from(bodyRef.current.querySelectorAll<HTMLAnchorElement>('a')).find(
-        (a) => a.hash === prevHref,
-      ) ?? null;
-    if (stillThere) {
-      stillThere.focus({ preventScroll: true });
-      focusedHrefRef.current = stillThere.hash;
-      return;
+    const rec = recordByKey.get(String(pickerTmdb));
+    if (!rec) {
+      return null;
     }
-    const sc =
-      rootRef.current.closest<HTMLElement>('.scroll') ??
-      document.querySelector<HTMLElement>('.scroll');
-    const searchEl = searchRef.current;
-    if (sc && searchEl) {
-      focusFallback(sc, bodyRef.current, searchEl);
-    }
-  }, [movies, restoreGen, shownMovies, focusFallback]);
+    return {
+      kind: 'movie',
+      movie: rec.movie,
+    };
+  }, [pickerTmdb, recordByKey]);
+
+  const showSelectionControls = controller.selecting || controller.selectedIds.size > 0;
 
   if (payload && !payload.radarr) {
-    return <NoRadarrView />;
+    return <NoRadarrView hasRadarr={hasRadarr} />;
   }
 
   if (!payload && loadError) {
     const status = loadError instanceof HttpError ? loadError.status : 0;
     return (
       <FailedScreen
-        label="Movies"
+        label="Library"
         title={status === 502 ? 'Can’t Reach Radarr' : 'Can’t Load Movies'}
         message={loadError.message}
         onRetry={() => {
@@ -374,75 +467,60 @@ function MoviesShelfView() {
     );
   }
 
-  const trimmedQuery = queryText.trim();
+  const trimmedQuery = controller.query.trim();
 
   return (
-    <div
-      ref={rootRef}
-      onFocusCapture={(event) => {
-        const target = event.target;
-        if (target instanceof HTMLAnchorElement && bodyRef.current?.contains(target)) {
-          focusedHrefRef.current = target.hash;
-        } else {
-          focusedHrefRef.current = null;
-        }
-      }}
-    >
-      <div className="titlebar">
-        <h1 ref={headingRef} className="large" id="view-h" tabIndex={-1}>
-          Movies
-        </h1>
-      </div>
-      <div className="fbar">
-        <form
-          className="search"
-          role="search"
-          onSubmit={(event) => {
-            event.preventDefault();
-          }}
-        >
-          <Icon name="search" />
-          <input
-            ref={searchRef}
-            type="search"
-            aria-label="Search Movies"
-            placeholder="Search"
-            autoComplete="off"
-            spellCheck={false}
-            value={queryText}
-            onChange={(event) => {
-              setQueryText(event.target.value);
-            }}
-          />
-        </form>
-        <select
-          className="btn sm"
-          data-f=""
-          aria-label="Show"
-          value={statusFilter}
-          onChange={(event) => {
-            setStatusFilter(event.target.value);
-          }}
-        >
-          <option value="">All</option>
-          {Object.entries(STATUS_LABELS).map(([k, label]) => (
-            <option key={k} value={k}>
-              {label}
-            </option>
-          ))}
-        </select>
-      </div>
+    <div className="lib-root" ref={rootRef}>
+      <LibraryHeader activeTab="movies" hasRadarr={hasRadarr} />
 
-      <div ref={bodyRef} data-body="">
+      <LibraryToolbar
+        filterPlaceholder="Filter Movies"
+        filterAriaLabel="Filter Movies"
+        query={controller.query}
+        onQueryChange={controller.setQuery}
+        searchInputRef={searchInputRef}
+        activeFilterCount={activeChips.length}
+        onOpenSortFilter={() => {
+          controller.setSortFilterOpen(true);
+        }}
+        view={controller.view}
+        onViewChange={controller.switchView}
+        selecting={controller.selecting}
+        selectedCount={controller.selectedIds.size}
+        onToggleSelecting={controller.toggleSelecting}
+        onClearSelection={controller.clearSelection}
+        onOpenBatchReview={() => {
+          controller.setBatchReviewOpen(true);
+        }}
+        chips={activeChips}
+        onRemoveChip={(field) => {
+          if (field === 'service') {
+            controller.setService('');
+          } else if (field === 'status') {
+            controller.setStatus('');
+          } else if (field === 'dateBucket') {
+            controller.setDateBucket('');
+          } else {
+            controller.setSort('title-asc');
+          }
+        }}
+        onResetFilters={controller.resetFilters}
+        totalCount={visibleRecords.length}
+        topVisibleIndex={controller.topVisibleIndex}
+        showBackToTop={controller.showBackToTop}
+        onBackToTop={controller.scrollToTop}
+      />
+
+      <div ref={listRef} data-body="">
         {!movies ? (
-          <Skeleton rows={3} />
+          <Skeleton rows={4} />
         ) : movies.length === 0 ? (
           <EmptyState
             icon="play"
             title="No Movies in Radarr"
             text="Add a movie in Radarr and it appears here."
           />
-        ) : shownMovies.length === 0 ? (
+        ) : visibleRecords.length === 0 ? (
           <EmptyState
             icon="search"
             title={trimmedQuery ? `No Results for “${trimmedQuery}”` : 'No Matching Movies'}
@@ -451,71 +529,254 @@ function MoviesShelfView() {
                 className="btn"
                 type="button"
                 data-clear=""
-                onClick={() => {
-                  setQueryText('');
-                  setStatusFilter('');
-                  searchRef.current?.focus();
-                }}
+                onClick={controller.clearAllFiltersAndQuery}
               >
-                Clear
+                Clear filters
               </button>
             }
           />
-        ) : (
-          <div className="grid">
-            {shownMovies.map((m) => {
-              const hit = bestHit(m);
-              const w = statusWord(m);
-              const sub = [
-                isUpgradeHit(hit) ? 'Upgrade available' : w,
-                hit ? svc(displayTag(hit)) : '',
-                hit?.height ? `${String(hit.height)}p` : '',
-              ]
-                .filter(Boolean)
-                .join(' · ');
-              const srName = [m.title, m.year ? String(m.year) : '', sub]
-                .filter(Boolean)
-                .join(', ');
+        ) : controller.view === 'grid' ? (
+          <div className="lib-grid">
+            {visibleRecords.map((rec) => {
+              const selected = controller.selectedIds.has(rec.key);
+              const href = `#/movies/${rec.key}`;
+              const to = `/movies/${rec.key}`;
 
               return (
-                <a className="tile" href={`#/movies/${String(m.tmdbId)}`} key={m.tmdbId}>
-                  {m.poster ? (
-                    <div className="poster" aria-hidden="true">
-                      <SafeImage src={m.poster} alt="" />
-                      {w === 'Failed' ? (
-                        <span className="flag bad">
-                          <Icon name="bang" />
-                          Failed
+                <article
+                  key={rec.key}
+                  data-item-key={rec.key}
+                  className={selected ? 'lib-tile selected' : 'lib-tile'}
+                  onContextMenu={(event) => {
+                    controller.handleItemContextMenu(event, rec.key, rec.title);
+                  }}
+                >
+                  <a
+                    className="lib-open"
+                    href={href}
+                    onClick={(event) => {
+                      event.preventDefault();
+                      controller.handleOpenTitleAnchor(rec.key);
+                      void router.navigate({ to, viewTransition: true });
+                    }}
+                  >
+                    <span
+                      className={rec.movie.poster ? 'lib-poster' : 'lib-poster faux'}
+                      data-hue={rec.movie.poster ? undefined : posterHue(rec.movie.tmdbId)}
+                      aria-hidden="true"
+                    >
+                      {rec.movie.poster ? (
+                        <SafeImage src={rec.movie.poster} alt="" />
+                      ) : (
+                        <span className="lib-poster-initials">
+                          {rec.title
+                            .split(/\s+/)
+                            .slice(0, 2)
+                            .map((w) => w[0] ?? '')
+                            .join('')
+                            .toUpperCase()}
                         </span>
-                      ) : null}
-                    </div>
-                  ) : (
-                    <div className="poster type" data-hue={posterHue(m.tmdbId)} aria-hidden="true">
-                      <span className="k">{m.year ?? ''}</span>
-                      <span className="pt">{m.title}</span>
-                      {w === 'Failed' ? (
-                        <span className="flag bad">
-                          <Icon name="bang" />
-                          Failed
-                        </span>
-                      ) : null}
-                    </div>
-                  )}
-                  {m.poster ? (
-                    <div className="name ell" aria-hidden="true">
-                      {m.title}
-                    </div>
-                  ) : null}
-                  <span className="sr">{srName}</span>
-                  <div className="sub ell" aria-hidden="true">
-                    {sub}
+                      )}
+                    </span>
+                    <b className="lib-tile-title">{rec.title}</b>
+                    {rec.dateLabel !== '—' ? (
+                      <small className="lib-tile-sub">{rec.dateLabel}</small>
+                    ) : null}
+                  </a>
+
+                  <div className="lib-meta">
+                    <span className={`lib-status-pill ${rec.badge.tone}`}>
+                      {rec.badge.tone === 'ok' ? <Icon name="check" /> : null}
+                      <span>{rec.badge.label}</span>
+                    </span>
+                    {rec.services.length > 0 ? (
+                      <ServiceLogos tags={rec.services} resolveServiceName={svc} />
+                    ) : null}
                   </div>
-                </a>
+
+                  <footer className="lib-tile-foot">
+                    {showSelectionControls ? (
+                      <button
+                        type="button"
+                        className={selected ? 'lib-pick active' : 'lib-pick'}
+                        aria-pressed={selected}
+                        aria-label={`${selected ? 'Deselect' : 'Select'} ${rec.title}`}
+                        onClick={() => {
+                          controller.toggleSelected(rec.key);
+                        }}
+                      >
+                        {selected ? <Icon name="check" /> : <span className="lib-pick-ring" />}
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      className="lib-choose-btn"
+                      aria-label={`Download options for ${rec.title}`}
+                      onClick={() => {
+                        setPickerTmdb(rec.movie.tmdbId);
+                      }}
+                    >
+                      <Icon name="down" />
+                      <span>Choose</span>
+                    </button>
+                  </footer>
+                </article>
+              );
+            })}
+          </div>
+        ) : (
+          <div className="lib-list">
+            <div className="lib-row head" aria-hidden="true">
+              <span>Title</span>
+              <span>Release Date</span>
+              <span>On disk</span>
+              <span>Services</span>
+              <span>Actions</span>
+            </div>
+            {visibleRecords.map((rec) => {
+              const selected = controller.selectedIds.has(rec.key);
+              const href = `#/movies/${rec.key}`;
+              const to = `/movies/${rec.key}`;
+
+              return (
+                <div
+                  key={rec.key}
+                  data-item-key={rec.key}
+                  className={selected ? 'lib-row selected' : 'lib-row'}
+                  onContextMenu={(event) => {
+                    controller.handleItemContextMenu(event, rec.key, rec.title);
+                  }}
+                >
+                  <a
+                    className="lib-open lib-row-info"
+                    href={href}
+                    onClick={(event) => {
+                      event.preventDefault();
+                      controller.handleOpenTitleAnchor(rec.key);
+                      void router.navigate({ to, viewTransition: true });
+                    }}
+                  >
+                    <span
+                      className={rec.movie.poster ? 'lib-row-poster' : 'lib-row-poster faux'}
+                      data-hue={rec.movie.poster ? undefined : posterHue(rec.movie.tmdbId)}
+                      aria-hidden="true"
+                    >
+                      {rec.movie.poster ? (
+                        <SafeImage src={rec.movie.poster} alt="" />
+                      ) : (
+                        <span>{rec.title.slice(0, 2).toUpperCase()}</span>
+                      )}
+                    </span>
+                    <span className="lib-row-copy">
+                      <span className="lib-row-title">{rec.title}</span>
+                      {rec.movie.year ? (
+                        <small className="lib-row-sub num">{String(rec.movie.year)}</small>
+                      ) : null}
+                    </span>
+                  </a>
+
+                  <span className="lib-row-date num">{rec.dateLabel}</span>
+
+                  <span className="lib-row-qual">
+                    <span className={`lib-status-pill ${rec.badge.tone}`}>{rec.badge.label}</span>
+                  </span>
+
+                  <span className="lib-row-logos">
+                    {rec.services.length > 0 ? (
+                      <ServiceLogos tags={rec.services} resolveServiceName={svc} />
+                    ) : (
+                      <small className="lib-muted">—</small>
+                    )}
+                  </span>
+
+                  <div className="lib-row-actions">
+                    {showSelectionControls ? (
+                      <button
+                        type="button"
+                        className={selected ? 'lib-pick active' : 'lib-pick'}
+                        aria-pressed={selected}
+                        aria-label={`${selected ? 'Deselect' : 'Select'} ${rec.title}`}
+                        onClick={() => {
+                          controller.toggleSelected(rec.key);
+                        }}
+                      >
+                        {selected ? <Icon name="check" /> : <span className="lib-pick-ring" />}
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      className="lib-row-dl"
+                      aria-label={`Download options for ${rec.title}`}
+                      title={`Download options for ${rec.title}`}
+                      onClick={() => {
+                        setPickerTmdb(rec.movie.tmdbId);
+                      }}
+                    >
+                      <Icon name="down" />
+                    </button>
+                  </div>
+                </div>
               );
             })}
           </div>
         )}
       </div>
+
+      <SortFilterDialog
+        open={controller.sortFilterOpen}
+        onClose={() => {
+          controller.setSortFilterOpen(false);
+        }}
+        service={effectiveService}
+        onServiceChange={controller.setService}
+        serviceOptions={serviceOptions}
+        status={controller.status}
+        onStatusChange={controller.setStatus}
+        statusOptions={MOVIE_STATUS_OPTIONS}
+        statusLabel="On disk"
+        dateBucket={controller.dateBucket}
+        onDateBucketChange={controller.setDateBucket}
+        sort={controller.sort}
+        onSortChange={controller.setSort}
+        filteredCount={visibleRecords.length}
+        onReset={controller.resetFilters}
+      />
+
+      <QuickPickerDialog
+        target={pickerTarget}
+        onClose={() => {
+          setPickerTmdb(null);
+        }}
+        onMoviesChanged={() => {
+          fetchMovies(null);
+        }}
+        onNavigateDetail={(to, key) => {
+          controller.handleOpenTitleAnchor(key);
+          void router.navigate({ to, viewTransition: true });
+        }}
+      />
+
+      <BatchReviewDialog
+        open={controller.batchReviewOpen}
+        items={batchItems}
+        onRemove={controller.removeSelected}
+        onClearAll={controller.clearSelection}
+        onClose={() => {
+          controller.setBatchReviewOpen(false);
+        }}
+        onQueueDownloads={handleQueueBatch}
+      />
+
+      <LibraryContextMenu
+        menu={controller.contextMenu}
+        onClose={controller.closeContextMenu}
+        onOpenDetails={(key) => {
+          controller.handleOpenTitleAnchor(key);
+          openDetailsByKey(key);
+        }}
+        onDownloadOptions={openPickerByKey}
+        onToggleSelect={controller.toggleSelected}
+      />
     </div>
   );
 }
