@@ -1,5 +1,5 @@
 import { afterPaint, esc, ic, glyph, empty, failed, field, skeleton, api, busy, confirmed, live, activation, say, sheet, LATE, S as library, state, svc, day, time, when, img,
-  epLine, goRow, badge, needing, checkSync, onSync, syncErr, isSyncing, redraw, session } from 'app';
+  epLine, goRow, badge, needing, checkSync, onSync, syncErr, isSyncing, redraw, registerResetHook, session } from 'app';
 import { createTerminalController } from '../../../../frontend/src/api/terminal.ts';
 import { collectOpts, explicitEmptyFields, explicitEmptySpecs, fmtOpts, parseOpts, syncExplicitEmpty } from './options.js';
 const PAGE_SIZE = 20, MAX_LOG_LINES = 2000, MAX_TAIL_CHARS = 32768;
@@ -417,6 +417,28 @@ function closeLog() {
   terminal?.close();
   resetLogBuffer(false);
 }
+
+registerResetHook(() => {
+  Object.assign(S, {
+    runs: null,
+    approvals: [],
+    leftovers: [],
+    questions: 0,
+    live: [],
+    filter: 'all',
+    limit: PAGE_SIZE,
+    pausedAll: false,
+    details: '',
+    err: {},
+  });
+  asking = rerun = null;
+  optsSeq++;
+  params = {};
+  seriesByTvdb = activeEpKeys = failures = undefined;
+  closeLog();
+  terminal?.dispose();
+  terminal = null;
+});
 
 /* ---------- The server ---------- */
 let asking = null, rerun = null;

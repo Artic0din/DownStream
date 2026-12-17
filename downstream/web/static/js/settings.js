@@ -1,4 +1,4 @@
-import { afterPaint, LATE, cache, api, busy, confirmed, day, esc, failed, field, glyph, goRow, guard, ic, language, nav, paint, save, say, sheet, skeleton, unmark, values,
+import { afterPaint, LATE, cache, api, busy, confirmed, day, esc, failed, field, glyph, goRow, guard, ic, language, nav, paint, registerResetHook, save, say, sheet, skeleton, unmark, values,
   when } from 'app';
 import { chosen, connected, copy, untouched, withPassword } from './forms.js';
 const KEYS = ['sonarr_api_key', 'radarr_api_key', 'downloader_api_key', 'tmdb_api_key'];
@@ -75,6 +75,14 @@ const split = (d, form, at) => d && { ...d, fields: Object.fromEntries(Object.en
 const held = d => !!d && Object.keys({ ...d.fields, ...d.routes }).length > 0;
 const pending = () => { const d = shown ? shown() : draft; return held(d) ? d : null; };
 let saveOrder = 0, lastRadarrSave = 0;
+const resetSettingsState = () => {
+  cache.settings = draft = shown = leaving = null;  // a save of the prompt's lost to signing in again holds no place back
+  era++;
+  saveOrder = lastRadarrSave = 0;
+  if (prompt?.s.open) prompt.s.close();
+  prompt = null;
+};
+registerResetHook(resetSettingsState);
 async function saveSettings(before, changes, extra) {
   const mine = era, order = ++saveOrder;
   const config = await save(before, changes, undefined, extra);
@@ -128,12 +136,7 @@ guard(async to => {
   if (prompt?.token === token) prompt = null;
   if (choice) draft = shown = null;
   return !!choice;
-}, () => {
-  cache.settings = draft = shown = leaving = null;  // a save of the prompt's lost to signing in again holds no place back
-  era++;
-  if (prompt?.s.open) prompt.s.close();
-  prompt = null;
-});
+}, resetSettingsState);
 function refuse(form, message, name) {
   const el = name && form.querySelector(`.fcell [name="${name}"][id]`), note = id => `<p class="fnote bad" id="${id}">${ic('alert')}${esc(message)}</p>`;
   if (!el) return form.querySelector('.savebar').insertAdjacentHTML('beforebegin', note('settings-err'));

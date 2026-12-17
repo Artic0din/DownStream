@@ -10,8 +10,9 @@ describe('frontend scaffold', () => {
     expect(defaults?.retry).toBe(false);
   });
 
-  it('creates a hash-based TanStack Router instance', () => {
+  it('creates a hash-based TanStack Router instance with throttled intent preloads', () => {
     const router = createAppRouter();
     expect(router.options.defaultPreload).toBe('intent');
+    expect(router.options.defaultPreloadStaleTime).toBeGreaterThan(0);
   });
 });

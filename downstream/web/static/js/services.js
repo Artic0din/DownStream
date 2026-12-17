@@ -1,4 +1,4 @@
-import { afterPaint, cache, S as library, activation, LATE, api, busy, confirmed, day, empty, esc, failed, field, glyph, goRow, ic, paint, say, sheet, signIns, skeleton, when } from 'app';
+import { afterPaint, beginServiceSignIn, cache, S as library, activation, LATE, api, busy, confirmed, day, empty, esc, failed, field, glyph, goRow, ic, paint, say, sheet, signIns, skeleton, when } from 'app';
 import { copy } from './forms.js';
 const STAGES = { search: 'Search', list: 'Listing', tracks: 'Tracks' };  // servicecheck.py STAGES
 const ENDED = ['authenticated', 'timed_out', 'cancelled', 'error'];  // backend.py TERMINAL_AUTHENTICATION_STATES
@@ -169,33 +169,39 @@ export function render(root, { query = '' } = {}) {
       d.querySelector('[data-copy]')?.addEventListener('click', () => copy(m.code).catch(() => getSelection().selectAllChildren(code)));
     };
     signing = t;
+    const releaseSignIn = beginServiceSignIn(t);
     draw(at);
     try {
       await api(url, {});
     } catch (e) {
+      releaseSignIn();
       signing = '';
       draw(at);
       return oops(e);
     }
-    while (!end && alive && !quit) {
-      const n = sent, now = await api('/api/busy').catch(() => null);
-      if (!alive || quit) break;
-      if (now) {  // a poll that failed is asked again
-        const setup = now.authentication_setups.find(s => s.service === tag && (s.backend || '') === backend),
-          approval = now.approvals.find(a => a.service === tag && !a.run);
-        const asked = setup?.prompt || approval?.message || '';
-        if (!setup || ENDED.includes(setup.state)) end = setup || {};  // said once, so heard even by a poll that crossed an answer
-        else if (n === sent && asked !== shown && (asked || d)) {  // what such a poll asks may be the question just answered
-          shown = asked;
-          ask(setup.prompt, approval?.message);
+    try {
+      while (!end && alive && !quit) {
+        const n = sent, now = await api('/api/busy').catch(() => null);
+        if (!alive || quit) break;
+        if (now) {  // a poll that failed is asked again
+          const setup = now.authentication_setups.find(s => s.service === tag && (s.backend || '') === backend),
+            approval = now.approvals.find(a => a.service === tag && !a.run);
+          const asked = setup?.prompt || approval?.message || '';
+          if (!setup || ENDED.includes(setup.state)) end = setup || {};  // said once, so heard even by a poll that crossed an answer
+          else if (n === sent && asked !== shown && (asked || d)) {  // what such a poll asks may be the question just answered
+            shown = asked;
+            ask(setup.prompt, approval?.message);
+          }
+          if (end || n === sent) moved();
         }
-        if (end || n === sent) moved();
+        if (!end) await new Promise(go => { wake = go; setTimeout(go, 1000); });
       }
-      if (!end) await new Promise(go => { wake = go; setTimeout(go, 1000); });
+    } finally {
+      releaseSignIn();
+      moved();
+      d?.removeEventListener('close', closed);
+      signing = '';
     }
-    moved();
-    d?.removeEventListener('close', closed);
-    signing = '';
     if (!alive) return void api(url, {}, 'DELETE').catch(() => {});  // left: it ends with the screen
     if (quit) {
       const refused = await api(url, {}, 'DELETE').then(() => null, e => e);

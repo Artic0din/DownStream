@@ -37,6 +37,8 @@ export interface LiveControllerOptions {
   createEventSource?: (url: string) => EventSourceLike;
   getDocument?: () => DocumentVisibilityLike | null;
   now?: () => number;
+  fetchCounts?: () => Promise<CountsPayload>;
+  canProbeBusy?: () => boolean;
   onRuns?: LiveListener;
   onCounts?: CountsListener;
 }
@@ -141,8 +143,11 @@ export function createLiveController(options: LiveControllerOptions): LiveContro
       return asking;
     }
     const gen = session.getGeneration();
-    const requestPromise = session.http
-      .request('/api/counts', { validate: parseCountsPayload })
+    const requestPromise = (
+      options.fetchCounts
+        ? options.fetchCounts()
+        : session.http.request('/api/counts', { validate: parseCountsPayload })
+    )
       .then(
         (answer) => {
           if (asking === requestPromise && session.isCurrent(gen) && isAuthenticated()) {
@@ -234,9 +239,12 @@ export function createLiveController(options: LiveControllerOptions): LiveContro
           return;
         }
         // Probe /api/busy so an expired session transitions to sign-in instead of reconnecting forever.
-        void session.http
-          .request('/api/busy', { validate: parseBusyPayload })
-          .then(reconnect, reconnect);
+        // During active service sign-in, probe /api/counts instead so we never consume a one-shot auth result.
+        const probeBusy = options.canProbeBusy ? options.canProbeBusy() : true;
+        const probe = probeBusy
+          ? session.http.request('/api/busy', { validate: parseBusyPayload })
+          : session.http.request('/api/counts', { validate: parseCountsPayload });
+        void probe.then(reconnect, reconnect);
       }, delay);
     };
   }

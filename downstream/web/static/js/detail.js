@@ -1,5 +1,5 @@
-import { S, cache, api, busy, confirmed, day, empty, epLine, esc, failed, field, glyph, ic, img, LATE, paint, redraw, save, say, sheet, skeleton, state, svc,
-  turn, unmark, values, when } from 'app';
+import { S, cache, api, busy, confirmed, day, empty, epLine, esc, failed, field, glyph, ic, img, LATE, paint, redraw, registerResetHook, save, say, setSetupDraft, sheet, skeleton, state, svc,
+  takeSetupDraft, turn, unmark, values, when } from 'app';
 import { untouched } from './forms.js';
 import { ask } from './profile-preview.js';
 import { aired, amb, code, episodesOf, fill, held, home, ladderOf, liveRuns, loadFailed, logo, mux, nextEp, orderName, pages, pct, plural, progress,
@@ -214,6 +214,7 @@ function noLadder(s, u) {
   return !!u.skip_upgrades || !pages(u).some(p => ladderOf(S.config, { ...p, ...own }));
 }
 let recheck = 0;  // a series saved from set-up after a check: its Detail checks it once, as now numbered
+registerResetHook(() => { recheck = 0; settingsSeq++; });
 const saved = (button, tvdb, edits, words, to, check = false, base = S.config) => busy(button, 'Saving', async () => {
   unoops(button.parentElement);
   const config = await save(base, `series:${tvdb}`, edits).catch(e => e);
@@ -937,15 +938,13 @@ function setUp(root, s, u) {
   const st = { service: u?.service || S.network_services[s.tvdbId] || '', title: u?.title || s.title, sources: initSources,
     priority: [...(u?.service_priority || [])], results: null, probe: null, numbering: '', map: '', avail: null,
     refreshSvc: '', svcQueue: [], rowErr: {}, prioPending: false, prioDirty: false, srcDirty: false };
-  const kept = `ds:setup:${s.tvdbId}`;  // the form as it was when Sign In left for Services, which returns here
-  try {
-    const b = JSON.parse(sessionStorage.getItem(kept));
-    if (typeof b?.service === 'string' && typeof b.title === 'string') st.service = b.service, st.title = b.title;
-    if (Array.isArray(b?.sources)) st.sources = b.sources;
-    if (Array.isArray(b?.priority)) st.priority = b.priority;
-    if (b?.srcDirty) st.srcDirty = true;
-    sessionStorage.removeItem(kept);
-  } catch {}
+  const b = takeSetupDraft(s.tvdbId);  // the form as it was when Sign In left for Services, which returns here
+  if (b) {
+    if (typeof b.service === 'string' && typeof b.title === 'string') st.service = b.service, st.title = b.title;
+    if (Array.isArray(b.sources)) st.sources = b.sources;
+    if (Array.isArray(b.priority)) st.priority = b.priority;
+    if (b.srcDirty) st.srcDirty = true;
+  }
   const where = home(s), checkable = () => !!(st.title.trim() || st.results?.length);
   // A search or a check is of the form as it was: once the form changes its answer is not waited for, and its button is as it was
   let drop = () => {};
@@ -1133,9 +1132,9 @@ function setUp(root, s, u) {
   };
   root.addEventListener('click', e => {
     const t = e.target.closest('button');
-    if (e.target.closest('[data-signin]')) try {
-      sessionStorage.setItem(kept, JSON.stringify({ service: st.service, title: st.title, sources: st.sources, priority: st.priority, srcDirty: st.srcDirty }));
-    } catch {}
+    if (e.target.closest('[data-signin]')) {
+      setSetupDraft(s.tvdbId, { service: st.service, title: st.title, sources: st.sources, priority: st.priority, srcDirty: st.srcDirty });
+    }
     if (t?.matches('[data-pick]')) {
       const list = [...S.services].sort((a, b) => svc(a).localeCompare(svc(b))).map(tag => `<button class="cell" type="button"
         aria-pressed="${tag === st.service}" data-close value="${esc(tag)}"><span>${esc(svc(tag))}</span><span class="trail">${tag === st.service

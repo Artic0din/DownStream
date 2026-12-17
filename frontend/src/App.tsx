@@ -1,4 +1,4 @@
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { QueryClientProvider } from '@tanstack/react-query';
 import {
   Outlet,
   RouterProvider,
@@ -8,21 +8,9 @@ import {
   createRouter,
 } from '@tanstack/react-router';
 import { StrictMode, useState } from 'react';
+import { ROUTER_PRELOAD_STALE_TIME_MS, createAppQueryClient } from './query/client';
 
-export function createAppQueryClient(): QueryClient {
-  return new QueryClient({
-    defaultOptions: {
-      queries: {
-        staleTime: 0,
-        refetchOnMount: 'always',
-        retry: false,
-      },
-      mutations: {
-        retry: false,
-      },
-    },
-  });
-}
+export { createAppQueryClient };
 
 const rootRoute = createRootRoute({
   component: function RootShell() {
@@ -48,6 +36,7 @@ export function createAppRouter() {
     routeTree,
     history: createHashHistory(),
     defaultPreload: 'intent',
+    defaultPreloadStaleTime: ROUTER_PRELOAD_STALE_TIME_MS,
   });
 }
 

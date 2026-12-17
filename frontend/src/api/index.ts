@@ -37,6 +37,7 @@ export {
   createSessionController,
   type EnterSignInOptions,
   type PushSubscriptionLike,
+  type ReconcileSessionOptions,
   type SessionController,
   type SessionControllerOptions,
   type SessionSnapshot,

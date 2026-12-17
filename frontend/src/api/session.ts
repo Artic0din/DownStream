@@ -42,12 +42,17 @@ export interface EnterSignInOptions {
   reason?: unknown;
 }
 
+export interface ReconcileSessionOptions {
+  detectIdentityChange?: boolean;
+}
+
 export interface SessionController extends SessionScope {
   readonly http: HttpClient;
   getSnapshot(): SessionSnapshot;
   isCurrent(generation: number): boolean;
   subscribe(listener: (snapshot: SessionSnapshot) => void): () => void;
   loadSession(): Promise<SessionPayload | null>;
+  reconcileSession(payload: SessionPayload, options?: ReconcileSessionOptions): boolean;
   login(password: string): Promise<boolean>;
   signOut(): Promise<SignOutResult>;
   enterApp(session?: SessionPayload | null): void;
@@ -201,6 +206,49 @@ export function createSessionController(
     });
   }
 
+  function reconcileSession(
+    payload: SessionPayload,
+    reconcileOptions: ReconcileSessionOptions = {},
+  ): boolean {
+    if (!payload.configured) {
+      enterSetup(payload);
+      return true;
+    }
+    if (!payload.logged_in) {
+      enterSignIn({
+        session: payload,
+        configError: Boolean(payload.config_error),
+        expired: snapshot.status === 'app',
+        note: null,
+      });
+      return true;
+    }
+    if (snapshot.status !== 'app') {
+      enterApp(payload);
+      return true;
+    }
+    const previous = snapshot.session;
+    const prevProxy = previous?.proxy_user ?? null;
+    const nextProxy = payload.proxy_user ?? null;
+    const proxyChanged = previous !== null && prevProxy !== nextProxy;
+    const identityChanged = Boolean(
+      reconcileOptions.detectIdentityChange &&
+        previous !== null &&
+        ((previous.expires ?? null) !== (payload.expires ?? null) ||
+          (previous.password_changed ?? null) !== (payload.password_changed ?? null)),
+    );
+    if (proxyChanged || identityChanged) {
+      enterApp(payload);
+      return true;
+    }
+    snapshot = {
+      ...snapshot,
+      session: payload,
+      proxyUser: nextProxy,
+    };
+    return false;
+  }
+
   async function loadSession(): Promise<SessionPayload | null> {
     const startGen = generation;
     const myCheck = ++checkSeq;
@@ -319,6 +367,7 @@ export function createSessionController(
       };
     },
     loadSession,
+    reconcileSession,
     login,
     signOut,
     enterApp,

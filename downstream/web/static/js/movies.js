@@ -1,5 +1,5 @@
 // Radarr's movies (#132): the shelf, and one movie: the services that have it, best first, and its download (#273). Params: tmdb, for one movie.
-import { S, cache, api, banner, busy, day, empty, esc, failed, ic, img, language, LATE, live, paint, say, skeleton, state, svc, turn, values, when } from 'app';
+import { S, cache, api, banner, busy, day, empty, esc, failed, ic, img, language, LATE, live, paint, registerResetHook, say, skeleton, state, svc, turn, values, when } from 'app';
 import { fullFile, qualityName, serviceLogo, serviceLogos } from './availability.js';
 
 import { decisionView } from './profile-preview.js';
@@ -173,6 +173,7 @@ function movie(root, m, u = m.setup) {  // u: the preferences shown, what was ty
   });
 }
 let asked = 0, seen = null, last = 0;  // seen: the imports ended as /api/movies answered; last: as the stream has them
+registerResetHook(() => { asked = 0; seen = null; last = 0; });
 function open(root, tmdb, again, mine = turn, keep = again) {  // mine: the screen's turn, not the one its Save or Download ends in; keep: what is typed
   const now = mine === turn ? ++asked : -1;
   return Promise.all([api('/api/movies'), S ? Promise.resolve() : state().catch(() => {})]).then(([a]) => {
