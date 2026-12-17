@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import {
+  Outlet,
   RouterProvider,
   createHashHistory,
   createRootRoute,
@@ -28,6 +29,7 @@ const rootRoute = createRootRoute({
     return (
       <main>
         <h1>DownStream</h1>
+        <Outlet />
       </main>
     );
   },

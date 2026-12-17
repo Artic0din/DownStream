@@ -55,7 +55,7 @@ def _frontend_sources() -> dict[str, str]:
             if (
                 p.is_file()
                 and p.suffix in {".ts", ".tsx", ".js", ".jsx"}
-                and not p.name.endswith((".test.ts", ".test.tsx"))
+                and not p.name.endswith((".test.ts", ".test.tsx", ".spec.ts", ".spec.tsx"))
             ):
                 sources[p.relative_to(REPO_ROOT).as_posix()] = p.read_text(encoding="utf8")
     return sources

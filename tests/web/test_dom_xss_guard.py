@@ -26,7 +26,11 @@ def _frontend_script_files() -> list[Path]:
     return [
         p
         for p in sorted(FRONTEND_SRC.rglob("*"))
-        if p.is_file() and p.suffix in {".ts", ".tsx", ".js", ".jsx"} and not p.name.endswith((".test.ts", ".test.tsx"))
+        if (
+            p.is_file()
+            and p.suffix in {".ts", ".tsx", ".js", ".jsx"}
+            and not p.name.endswith((".test.ts", ".test.tsx", ".spec.ts", ".spec.tsx"))
+        )
     ]
 
 

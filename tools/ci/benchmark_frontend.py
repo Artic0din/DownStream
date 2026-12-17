@@ -213,6 +213,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runs", type=int, default=5, help="number of runs for median calculation (default: 5)")
     args = parser.parse_args()
+    if args.runs < 1:
+        parser.error("--runs must be at least 1")
     with contextlib.redirect_stdout(sys.stderr):
         result = run_benchmark(args.runs)
     print(json.dumps(result, indent=2))
