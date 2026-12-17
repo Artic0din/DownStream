@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, type ReactNode } from 'react';
 import { SafeImage } from './SafeImage';
 
 export type ServiceNameResolver = (tag: string) => string;
@@ -813,5 +813,202 @@ export function AvailabilityLine({
         );
       })}
     </span>
+  );
+}
+
+export type ServiceOfferActionKind = 'download' | 'upgrade' | 'replace';
+export type ServiceOfferVariant = 'cards' | 'list';
+
+export interface DiskPillsInfo {
+  readonly video: string;
+  readonly audio: string;
+  readonly size: string;
+  readonly summary: string;
+}
+
+export function formatDiskPills(file: EpisodeFileInfo | null | undefined): DiskPillsInfo {
+  if (!file) {
+    return { video: '', audio: '', size: '', summary: '' };
+  }
+  const range =
+    file.track?.range && file.track.range !== 'SDR' ? qualityName(file.track.range) : '';
+  const baseVideo = file.height ? `${String(file.height)}p` : qualityName(file.video);
+  const video = [baseVideo, range].filter(Boolean).join(' ');
+  const audio = qualityName([file.audio, file.channels].filter(Boolean).join(' '));
+  const size =
+    typeof file.size === 'number' && Number.isFinite(file.size) && file.size > 0
+      ? file.size >= 1e9
+        ? `${(file.size / 1e9).toFixed(1)} GB`
+        : `${String(Math.max(1, Math.round(file.size / 1e6)))} MB`
+      : '';
+  const summary = [video, audio].filter(Boolean).join(' · ');
+  return { video, audio, size, summary };
+}
+
+export function qualitySummaryFromSample(
+  sample: QualitySample | null | undefined,
+  fallbackResolution = '',
+): string {
+  const text = qualityText(sample);
+  return text || fallbackResolution;
+}
+
+export function offerActionLabel(kind: ServiceOfferActionKind): string {
+  switch (kind) {
+    case 'upgrade':
+      return 'Upgrade';
+    case 'replace':
+      return 'Replace';
+    case 'download':
+      return 'Download';
+  }
+}
+
+export function buildSignInHref(tag: string, returnHash?: string): string {
+  const currentHash =
+    returnHash ??
+    (typeof window !== 'undefined' && window.location.hash ? window.location.hash : '#/series');
+  const params = new URLSearchParams({
+    signin: tag,
+    return: currentHash,
+  });
+  return `#/services?${params.toString()}`;
+}
+
+export interface ServiceOfferItem {
+  readonly key: string;
+  readonly tag: string;
+  readonly displayTag?: string;
+  readonly serviceName?: string;
+  readonly facts?: readonly string[];
+  readonly secondaryLine?: string | null;
+  readonly extraContent?: ReactNode;
+  readonly errorText?: string | null;
+  readonly needsSignIn?: boolean;
+  readonly signInHref?: string;
+  readonly onSignIn?: () => void;
+  readonly actionKind?: ServiceOfferActionKind;
+  readonly actionLabel?: string;
+  readonly actionDisabled?: boolean;
+  readonly actionBusy?: boolean;
+  readonly actionAriaLabel?: string;
+  readonly onAction?: () => void;
+}
+
+export interface ServiceOfferRowProps {
+  readonly item: ServiceOfferItem;
+  readonly variant: ServiceOfferVariant;
+  readonly resolveServiceName?: ServiceNameResolver;
+}
+
+export function ServiceOfferRow({
+  item,
+  variant,
+  resolveServiceName = identityServiceName,
+}: ServiceOfferRowProps) {
+  const logoTag = item.displayTag || item.tag;
+  const displayName = item.serviceName || resolveServiceName(logoTag);
+  const factsLine = (item.facts ?? []).filter(Boolean).join(' · ');
+  const kind = item.actionKind ?? 'download';
+  const label = item.actionLabel ?? offerActionLabel(kind);
+
+  const handleSignIn = () => {
+    if (item.onSignIn) {
+      item.onSignIn();
+      return;
+    }
+    const targetHref = item.signInHref ?? buildSignInHref(item.tag);
+    if (typeof window !== 'undefined') {
+      window.location.hash = targetHref.startsWith('#') ? targetHref.slice(1) : targetHref;
+    }
+  };
+
+  return (
+    <div
+      className={variant === 'cards' ? 'opt24 opt24-card' : 'opt24 opt24-row'}
+      role="listitem"
+      data-service={item.tag}
+    >
+      <ServiceLogo tag={logoTag} resolveServiceName={resolveServiceName} />
+      <div className="opt24-body">
+        <strong className="opt24-name">{displayName}</strong>
+        {item.needsSignIn ? (
+          <small className="opt24-facts">
+            {factsLine || 'Sign in to check availability'}
+          </small>
+        ) : (
+          <>
+            {factsLine ? <small className="opt24-facts">{factsLine}</small> : null}
+            {item.secondaryLine ? (
+              <small className="opt24-secondary">{item.secondaryLine}</small>
+            ) : null}
+          </>
+        )}
+        {item.errorText ? <small className="opt24-error">{item.errorText}</small> : null}
+        {item.extraContent ? <div className="opt24-extra">{item.extraContent}</div> : null}
+      </div>
+      {item.needsSignIn ? (
+        <button
+          className="btn sm warn-pill"
+          type="button"
+          data-signin={item.tag}
+          aria-label={`Sign in to ${displayName}`}
+          onClick={handleSignIn}
+        >
+          Sign in
+        </button>
+      ) : (
+        <button
+          className="btn sm primary opt24-cta"
+          type="button"
+          data-offer-action={item.tag}
+          aria-label={
+            item.actionBusy
+              ? `${label}ing`
+              : (item.actionAriaLabel ?? `${label} from ${displayName}`)
+          }
+          aria-busy={item.actionBusy ? 'true' : undefined}
+          disabled={Boolean(item.actionDisabled) || Boolean(item.actionBusy)}
+          onClick={() => {
+            item.onAction?.();
+          }}
+        >
+          {item.actionBusy ? <span className="spin" /> : label}
+        </button>
+      )}
+    </div>
+  );
+}
+
+export interface ServiceOfferListProps {
+  readonly items: readonly ServiceOfferItem[];
+  readonly variant?: ServiceOfferVariant;
+  readonly resolveServiceName?: ServiceNameResolver;
+  readonly emptyMessage?: string;
+}
+
+export function ServiceOfferList({
+  items,
+  variant = 'cards',
+  resolveServiceName = identityServiceName,
+  emptyMessage,
+}: ServiceOfferListProps) {
+  if (!items.length) {
+    return emptyMessage ? <p className="opt24-empty">{emptyMessage}</p> : null;
+  }
+  return (
+    <div
+      className={variant === 'cards' ? 'panel24 panel24-cards' : 'panel24 panel24-list'}
+      role="list"
+    >
+      {items.map((item) => (
+        <ServiceOfferRow
+          key={item.key}
+          item={item}
+          variant={variant}
+          resolveServiceName={resolveServiceName}
+        />
+      ))}
+    </div>
   );
 }

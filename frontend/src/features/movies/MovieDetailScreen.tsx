@@ -1,7 +1,8 @@
 import {
-  Fragment,
   useCallback,
   useEffect,
+  useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type SyntheticEvent,
@@ -10,25 +11,32 @@ import { HttpError } from '../../api/index';
 import { useAppRuntime, useAppState, useNavigation } from '../../app/index';
 import { queryKeys, type MoviesPayload } from '../../query/index';
 import {
+  ServiceOfferList,
+  buildSignInHref,
+  formatDiskPills,
+  offerActionLabel,
+  type ServiceOfferActionKind,
+  type ServiceOfferItem,
+} from '../../ui/AvailabilityParts';
+import {
   Banner,
   DecisionView,
   EmptyState,
   FailedScreen,
   Icon,
   SafeImage,
-  ServiceLogo,
-  ServiceLogos,
   Skeleton,
   day,
-  fullFile,
+  posterHue,
   qualityName,
   say,
+  seat,
+  unseatFrom,
   when,
 } from '../../ui/index';
 import { asAppState } from '../series/seriesHelpers';
 import {
   asMoviesPayload,
-  bestHit,
   displayTag,
   endedMarker,
   isUpgradeHit,
@@ -42,6 +50,48 @@ import {
 
 export interface MovieDetailScreenProps {
   tmdb: string;
+}
+
+interface PendingMovieAction {
+  readonly key: string;
+  readonly hit: MovieSearchMatch;
+  readonly kind: ServiceOfferActionKind;
+}
+
+const AUTH_FAILURE_RE = /sign\s*in|auth|cookie|login|expired|credential/i;
+
+function titleInitials(title: string): string {
+  const words = title.trim().split(/\s+/).filter(Boolean);
+  return words
+    .slice(0, 2)
+    .map((word) => word[0]?.toUpperCase() ?? '')
+    .join('');
+}
+
+function preferredReleaseDate(movie: MovieItem): string | null {
+  return movie.digitalRelease || movie.physicalRelease || movie.inCinemas || null;
+}
+
+function openDialog(dialog: HTMLDialogElement): void {
+  if (dialog.open) {
+    return;
+  }
+  if (typeof dialog.showModal === 'function') {
+    dialog.showModal();
+  } else {
+    dialog.setAttribute('open', '');
+  }
+}
+
+function closeDialog(dialog: HTMLDialogElement): void {
+  if (!dialog.open) {
+    return;
+  }
+  if (typeof dialog.close === 'function') {
+    dialog.close();
+  } else {
+    dialog.removeAttribute('open');
+  }
 }
 
 function NoRadarrDetailView() {
@@ -91,8 +141,10 @@ export function MovieDetailScreen({ tmdb }: MovieDetailScreenProps) {
     where: 'hero' | 'found' | 'setup';
     message: string;
   } | null>(null);
+  const [pendingAction, setPendingAction] = useState<PendingMovieAction | null>(null);
 
   const formRef = useRef<HTMLFormElement | null>(null);
+  const previewDialogRef = useRef<HTMLDialogElement | null>(null);
   const mountedRef = useRef(true);
   const askedRef = useRef(0);
   const seenEndedRef = useRef<number | null>(null);
@@ -107,6 +159,45 @@ export function MovieDetailScreen({ tmdb }: MovieDetailScreenProps) {
       setActiveTitleLabel(movie.title);
     }
   }, [movie?.title, setActiveTitleLabel]);
+
+  const closePreview = () => {
+    setPendingAction(null);
+  };
+
+  useLayoutEffect(() => {
+    const dialog = previewDialogRef.current;
+    if (!dialog) {
+      return undefined;
+    }
+    if (!pendingAction) {
+      unseatFrom(dialog);
+      closeDialog(dialog);
+      seat();
+      return undefined;
+    }
+    const returnFocus =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    openDialog(dialog);
+    seat();
+    const onCancel = (event: Event) => {
+      event.preventDefault();
+      setPendingAction(null);
+    };
+    dialog.addEventListener('cancel', onCancel);
+    return () => {
+      dialog.removeEventListener('cancel', onCancel);
+      unseatFrom(dialog);
+      closeDialog(dialog);
+      seat();
+      if (returnFocus?.isConnected) {
+        queueMicrotask(() => {
+          if (returnFocus.isConnected) {
+            returnFocus.focus({ preventScroll: true });
+          }
+        });
+      }
+    };
+  }, [pendingAction]);
 
   const loadMovie = useCallback(
     (initialKeepDraft: boolean) => {
@@ -192,6 +283,9 @@ export function MovieDetailScreen({ tmdb }: MovieDetailScreenProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tmdb, runtime, loadMovie]);
 
+  const imported = movie?.status === 'imported';
+  const diskPills = useMemo(() => formatDiskPills(movie?.file), [movie?.file]);
+
   if (!radarrConfigured) {
     return <NoRadarrDetailView />;
   }
@@ -235,10 +329,7 @@ export function MovieDetailScreen({ tmdb }: MovieDetailScreenProps) {
     );
   }
 
-  const imported = movie.status === 'imported';
-  const top = bestHit(movie);
   const retry = movie.status !== 'downloading' && Boolean(movie.waiting);
-  const disk = fullFile(movie.file);
   const ladders: Array<[string, string]> = [
     ['', 'Default'],
     ['off', 'Off'],
@@ -315,7 +406,7 @@ export function MovieDetailScreen({ tmdb }: MovieDetailScreenProps) {
   const handleSearch = () => {
     runAction(
       'search',
-      'hero',
+      'found',
       `/api/movies/${String(movie.tmdbId)}/search`,
       {},
       'POST',
@@ -342,103 +433,178 @@ export function MovieDetailScreen({ tmdb }: MovieDetailScreenProps) {
     );
   };
 
-  const metaParts = [
-    movie.year ? String(movie.year) : '',
-    !(imported && disk) ? statusWord(movie) : '',
-  ].filter(Boolean);
+  const handleBackClick = (event: SyntheticEvent<HTMLAnchorElement>) => {
+    event.preventDefault();
+    goBackTo('/movies');
+  };
 
   const search = movie.search;
-  const verb = imported ? 'Redownload' : 'Download';
   const recommended = search
     ? imported
       ? suggestionHit(search)
       : search.matches.find((h) => Boolean(h.ladder_fit))
     : undefined;
 
-  const searchButton = search ? (
-    <button
-      className="icon-btn"
-      type="button"
-      data-search=""
-      aria-label={busyAction === 'search' ? 'Searching' : 'Search Again'}
-      title="Search Again"
-      aria-busy={busyAction === 'search' ? 'true' : undefined}
-      onClick={handleSearch}
-    >
-      {busyAction === 'search' ? <span className="spin" /> : <Icon name="search" />}
-    </button>
-  ) : (
-    <button
-      className="btn primary"
-      type="button"
-      data-search=""
-      aria-busy={busyAction === 'search' ? 'true' : undefined}
-      aria-label={busyAction === 'search' ? 'Searching' : undefined}
-      onClick={handleSearch}
-    >
-      {busyAction === 'search' ? (
-        <span className="spin" />
-      ) : (
-        <>
-          <Icon name="search" />
-          Search Services
-        </>
-      )}
-    </button>
+  const returnHash = `#/movies/${String(movie.tmdbId)}`;
+
+  const authFailures = (search?.failures ?? []).filter(
+    (f) =>
+      Boolean(state?.authentication?.[f.service]?.needs_user_action) ||
+      AUTH_FAILURE_RE.test(f.reason),
+  );
+  const nonAuthFailures = (search?.failures ?? []).filter(
+    (f) =>
+      !state?.authentication?.[f.service]?.needs_user_action && !AUTH_FAILURE_RE.test(f.reason),
   );
 
-  const isLong = Array.from(movie.title).length > 24;
+  const seenOfferServices = new Set<string>();
+  const offerItems: ServiceOfferItem[] = [];
 
-  const handleBackClick = (event: SyntheticEvent<HTMLAnchorElement>) => {
-    event.preventDefault();
-    goBackTo('/movies');
-  };
+  for (const [i, h] of (search?.matches ?? []).entries()) {
+    const tag = displayTag(h);
+    seenOfferServices.add(h.service);
+    const kind: ServiceOfferActionKind = !imported
+      ? 'download'
+      : isUpgradeHit(h)
+        ? 'upgrade'
+        : 'replace';
+    const needsSignIn = Boolean(state?.authentication?.[h.service]?.needs_user_action);
+    const qualityFact = h.quality
+      ? qualityName(h.quality)
+      : h.height
+        ? `${String(h.height)}p`
+        : '';
+    const secondaryLine = [
+      spokenLine('Audio', h.audio),
+      spokenLine('Subtitles', h.subtitles),
+    ]
+      .filter(Boolean)
+      .join(' · ');
+    const actionKey = `get-${String(i)}`;
+    const rowBusy = busyAction === actionKey;
+    const disabled =
+      movie.status === 'downloading' || Boolean(movie.waiting) || !h.ladder_fit;
+
+    const extraContent = h.track_error ? null : h.decision ? (
+      <DecisionView
+        decision={h.decision}
+        recommended={h === recommended}
+        resolveServiceName={svc}
+      />
+    ) : h.step_label ? (
+      <span className="qpill">
+        {`Step ${String(h.ladder_step ?? '')}: ${qualityName(h.step_label)}`}
+      </span>
+    ) : null;
+
+    offerItems.push({
+      key: `${tag}-${String(i)}`,
+      tag: h.service,
+      displayTag: tag,
+      facts: qualityFact ? [qualityFact] : [],
+      secondaryLine: secondaryLine || null,
+      errorText: h.track_error ?? null,
+      extraContent,
+      needsSignIn,
+      signInHref: buildSignInHref(h.service, returnHash),
+      actionKind: kind,
+      actionDisabled: disabled,
+      actionBusy: rowBusy,
+      actionAriaLabel: `${offerActionLabel(kind)} from ${svc(tag)}`,
+      onAction: () => {
+        setPendingAction({ key: actionKey, hit: h, kind });
+      },
+    });
+  }
+
+  for (const [idx, failure] of authFailures.entries()) {
+    if (seenOfferServices.has(failure.service)) {
+      continue;
+    }
+    seenOfferServices.add(failure.service);
+    offerItems.push({
+      key: `auth-${failure.service}-${String(idx)}`,
+      tag: failure.service,
+      facts: [failure.reason || 'Sign in to check availability'],
+      needsSignIn: true,
+      signInHref: buildSignInHref(failure.service, returnHash),
+    });
+  }
+
+  const bestDate = preferredReleaseDate(movie);
+  const subtitle = bestDate
+    ? `Release Date · ${day(bestDate, { timeZone: 'UTC', dateStyle: 'medium' })}`
+    : movie.year
+      ? String(movie.year)
+      : '';
+
+  const previewTargetQuality = pendingAction
+    ? qualityName(
+        pendingAction.hit.quality ??
+          (pendingAction.hit.height ? `${String(pendingAction.hit.height)}p` : ''),
+      )
+    : '';
+  const previewServiceName = pendingAction ? svc(displayTag(pendingAction.hit)) : '';
+  const previewDiffLine = pendingAction
+    ? imported
+      ? `Replace ${diskPills.summary || 'file on disk'} with ${previewTargetQuality || previewServiceName}`
+      : `Download ${previewTargetQuality || previewServiceName}`
+    : '';
 
   return (
-    <>
-      <div className="navrow wide-only">
+    <div className="detail-page">
+      <div className="detail-nav">
         <a className="back" href="#/movies" onClick={handleBackClick}>
           <Icon name="back" />
-          Movies
+          Back to Movies
         </a>
       </div>
 
-      <section className="stage hero" aria-labelledby="view-h">
-        <div className="in">
-          {movie.fanart ? (
-            <div className="art">
-              <SafeImage src={movie.fanart} alt="" />
+      <section className="detail-head" aria-labelledby="view-h">
+        <div className="detail-poster">
+          {movie.poster ? (
+            <SafeImage src={movie.poster} alt={`${movie.title} poster`} />
+          ) : (
+            <div
+              className="detail-poster-faux"
+              data-hue={posterHue(movie.tmdbId)}
+              aria-hidden="true"
+            >
+              {titleInitials(movie.title)}
             </div>
-          ) : null}
-          <a
-            className="icon-btn glass backbtn narrow-only"
-            href="#/movies"
-            aria-label="Back to Movies"
-            onClick={handleBackClick}
-          >
-            <Icon name="back" />
-          </a>
-          <div className="copy">
-            <h1 className="logo" id="view-h" tabIndex={-1}>
-              <span className={isLong ? 'tt long' : 'tt'}>{movie.title}</span>
-            </h1>
-            <div className="meta">
-              {metaParts.map((part, idx) => (
-                <Fragment key={idx}>
-                  {idx > 0 ? <span aria-hidden="true">·</span> : null}
-                  {part}
-                </Fragment>
-              ))}
-            </div>
-            {movie.overview ? <p className="over clamp3">{movie.overview}</p> : null}
-            <div className="acts">
+          )}
+        </div>
+        <div className="detail-head-body">
+          <h1 id="view-h" tabIndex={-1}>
+            {movie.title}
+          </h1>
+          {subtitle ? <p className="detail-meta">{subtitle}</p> : null}
+          <div className="detail-pills">
+            {imported ? (
+              <>
+                <span className="detail-pill good">On disk</span>
+                {diskPills.video ? <span className="detail-pill">{diskPills.video}</span> : null}
+                {diskPills.audio ? <span className="detail-pill">{diskPills.audio}</span> : null}
+                {diskPills.size ? <span className="detail-pill">{diskPills.size}</span> : null}
+              </>
+            ) : movie.status === 'downloading' ? (
+              <span className="detail-pill">Downloading</span>
+            ) : (
+              <span className={movie.why ? 'detail-pill bad' : 'detail-pill warn'}>
+                {statusWord(movie)}
+              </span>
+            )}
+          </div>
+          {movie.status === 'downloading' || retry ? (
+            <div className="detail-head-actions">
               {movie.status === 'downloading' ? (
-                <a className="btn" href="#/downloads">
+                <a className="btn sm" href="#/downloads">
                   Open Downloads
                 </a>
-              ) : retry ? (
+              ) : null}
+              {retry ? (
                 <button
-                  className="btn primary"
+                  className="btn sm primary"
                   type="button"
                   data-dl=""
                   aria-busy={busyAction === 'dl-hero' ? 'true' : undefined}
@@ -456,42 +622,10 @@ export function MovieDetailScreen({ tmdb }: MovieDetailScreenProps) {
                     </>
                   )}
                 </button>
-              ) : top ? (
-                <>
-                  <button
-                    className="btn primary"
-                    type="button"
-                    data-dl=""
-                    aria-busy={busyAction === 'dl-hero' ? 'true' : undefined}
-                    aria-label={busyAction === 'dl-hero' ? 'Downloading' : undefined}
-                    onClick={() => {
-                      triggerDownload('dl-hero', 'hero', top);
-                    }}
-                  >
-                    {busyAction === 'dl-hero' ? (
-                      <span className="spin" />
-                    ) : (
-                      <>
-                        <Icon name="down" />
-                        {isUpgradeHit(top)
-                          ? 'Upgrade'
-                          : imported
-                            ? 'Redownload Best'
-                            : 'Download Best'}
-                      </>
-                    )}
-                  </button>
-                  {searchButton}
-                </>
-              ) : (
-                searchButton
-              )}
-              <ServiceLogos
-                tags={(search?.matches ?? []).map(displayTag)}
-                resolveServiceName={svc}
-              />
+              ) : null}
             </div>
-          </div>
+          ) : null}
+          {movie.overview ? <p className="detail-overview clamp3">{movie.overview}</p> : null}
         </div>
       </section>
 
@@ -511,70 +645,30 @@ export function MovieDetailScreen({ tmdb }: MovieDetailScreenProps) {
         />
       ) : null}
 
-      {disk ? (
-        <p className="sec qmeta">
-          <strong>On disk</strong>
-          {` · ${disk}`}
-        </p>
-      ) : null}
+      <section data-found="" aria-labelledby="mv-found">
+        <div className="sec">
+          <h2 id="mv-found">Available On</h2>
+          <button
+            className="btn sm"
+            type="button"
+            data-search=""
+            aria-busy={busyAction === 'search' ? 'true' : undefined}
+            aria-label={busyAction === 'search' ? 'Checking' : undefined}
+            onClick={handleSearch}
+          >
+            {busyAction === 'search' ? (
+              <span className="spin" />
+            ) : search ? (
+              'Check Again'
+            ) : (
+              'Search Services'
+            )}
+          </button>
+        </div>
 
-      {search ? (
-        <section data-found="" aria-labelledby="mv-found">
-          <div className="sec">
-            <h2 id="mv-found">Available On</h2>
-          </div>
-          {search.matches.length > 0 ? (
-            <div className="group" role="list">
-              {search.matches.map((h, i) => {
-                const tag = displayTag(h);
-                const label = isUpgradeHit(h) ? 'Upgrade' : verb;
-                const audioLine = spokenLine('Audio', h.audio);
-                const subsLine = spokenLine('Subtitles', h.subtitles);
-                const rowBusy = busyAction === `get-${String(i)}`;
-                const disabled =
-                  movie.status === 'downloading' || Boolean(movie.waiting) || !h.ladder_fit;
-
-                return (
-                  <div className="cell lead" role="listitem" key={`${tag}-${String(i)}`}>
-                    <ServiceLogo tag={tag} resolveServiceName={svc} />
-                    <div>
-                      <div className="t">{svc(tag)}</div>
-                      {h.quality ? <div className="s">{qualityName(h.quality)}</div> : null}
-                      {h.track_error ? (
-                        <div className="s bad">{h.track_error}</div>
-                      ) : h.decision ? (
-                        <DecisionView
-                          decision={h.decision}
-                          recommended={h === recommended}
-                          resolveServiceName={svc}
-                        />
-                      ) : h.step_label ? (
-                        <div className="s">
-                          <span className="qpill">
-                            {`Step ${String(h.ladder_step ?? '')}: ${qualityName(h.step_label)}`}
-                          </span>
-                        </div>
-                      ) : null}
-                      {audioLine ? <div className="s">{audioLine}</div> : null}
-                      {subsLine ? <div className="s">{subsLine}</div> : null}
-                    </div>
-                    <button
-                      className="btn sm"
-                      type="button"
-                      data-get={i}
-                      aria-label={rowBusy ? 'Downloading' : `${label} from ${svc(tag)}`}
-                      aria-busy={rowBusy ? 'true' : undefined}
-                      disabled={disabled}
-                      onClick={() => {
-                        triggerDownload(`get-${String(i)}`, 'found', h);
-                      }}
-                    >
-                      {rowBusy ? <span className="spin" /> : label}
-                    </button>
-                  </div>
-                );
-              })}
-            </div>
+        {search ? (
+          offerItems.length > 0 ? (
+            <ServiceOfferList items={offerItems} variant="cards" resolveServiceName={svc} />
           ) : search.searched.length > 0 ? (
             <EmptyState icon="search" title="Not Found on Configured Services" />
           ) : (
@@ -587,28 +681,47 @@ export function MovieDetailScreen({ tmdb }: MovieDetailScreenProps) {
                 </a>
               }
             />
-          )}
-          {errorSlot?.where === 'found' ? (
-            <p className="fnote bad" data-err="" role="alert">
-              <Icon name="alert" />
-              {errorSlot.message}
-            </p>
-          ) : null}
-          {search.searched.length > 0 ? (
-            <p className="fnote">
-              {`Searched ${String(search.searched.length)} service${
-                search.searched.length === 1 ? '' : 's'
-              } · ${when(search.searched_at * 1000)}`}
-            </p>
-          ) : null}
-          {search.failures.map((f, idx) => (
-            <p className="fnote bad" key={`${f.service}-${String(idx)}`}>
-              <Icon name="alert" />
-              <span>{`${svc(f.service)}: ${f.reason}`}</span>
-            </p>
-          ))}
-        </section>
-      ) : null}
+          )
+        ) : (
+          <EmptyState
+            icon="search"
+            title="Not Checked Yet"
+            text="Check your connected services to see available versions."
+            action={
+              <button
+                className="btn primary"
+                type="button"
+                aria-busy={busyAction === 'search' ? 'true' : undefined}
+                onClick={handleSearch}
+              >
+                {busyAction === 'search' ? <span className="spin" /> : 'Search Services'}
+              </button>
+            }
+          />
+        )}
+
+        {errorSlot?.where === 'found' ? (
+          <p className="fnote bad" data-err="" role="alert">
+            <Icon name="alert" />
+            {errorSlot.message}
+          </p>
+        ) : null}
+
+        {search && search.searched.length > 0 ? (
+          <p className="fnote">
+            {`Searched ${String(search.searched.length)} service${
+              search.searched.length === 1 ? '' : 's'
+            } · ${when(search.searched_at * 1000)}`}
+          </p>
+        ) : null}
+
+        {nonAuthFailures.map((f, idx) => (
+          <p className="fnote bad" key={`${f.service}-${String(idx)}`}>
+            <Icon name="alert" />
+            <span>{`${svc(f.service)}: ${f.reason}`}</span>
+          </p>
+        ))}
+      </section>
 
       <section aria-labelledby="mv-dates">
         <div className="sec">
@@ -617,13 +730,13 @@ export function MovieDetailScreen({ tmdb }: MovieDetailScreenProps) {
         <div className="group">
           {(
             [
-              ['Theatrical', movie.inCinemas],
               ['Digital', movie.digitalRelease],
               ['Physical', movie.physicalRelease],
+              ['Theatrical', movie.inCinemas],
             ] as const
           ).map(([label, dateStr]) => (
             <div className="cell" key={label}>
-              <span>{label}</span>{' '}
+              <span>{label}</span>
               <span className="trail num">
                 {dateStr ? day(dateStr, { timeZone: 'UTC', dateStyle: 'medium' }) : 'Unknown'}
               </span>
@@ -674,6 +787,59 @@ export function MovieDetailScreen({ tmdb }: MovieDetailScreenProps) {
           </p>
         ) : null}
       </form>
-    </>
+
+      <dialog
+        ref={previewDialogRef}
+        className="detail-dialog"
+        aria-labelledby="mv-preview-title"
+        onClick={(event) => {
+          if (event.target === previewDialogRef.current) {
+            closePreview();
+          }
+        }}
+      >
+        {pendingAction ? (
+          <>
+            <header>
+              <div>
+                <h2 id="mv-preview-title">
+                  {`${offerActionLabel(pendingAction.kind)} preview`}
+                </h2>
+                <span className="detail-dialog-sub">{previewServiceName}</span>
+              </div>
+              <button className="btn sm" type="button" onClick={closePreview}>
+                Close
+              </button>
+            </header>
+            <div className="detail-dialog-body">
+              <strong>{movie.title}</strong>
+              <p>{previewDiffLine}</p>
+              {pendingAction.hit.decision?.comparison?.reason ? (
+                <small className="detail-dialog-sub">
+                  {pendingAction.hit.decision.comparison.reason}
+                </small>
+              ) : null}
+            </div>
+            <div className="detail-dialog-footer">
+              <button className="btn sm" type="button" onClick={closePreview}>
+                Cancel
+              </button>
+              <button
+                className="btn sm primary"
+                type="button"
+                data-confirm-download=""
+                onClick={() => {
+                  const chosen = pendingAction;
+                  closePreview();
+                  triggerDownload(chosen.key, 'found', chosen.hit);
+                }}
+              >
+                {offerActionLabel(pendingAction.kind)}
+              </button>
+            </div>
+          </>
+        ) : null}
+      </dialog>
+    </div>
   );
 }
