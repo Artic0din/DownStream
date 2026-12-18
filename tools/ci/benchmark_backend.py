@@ -179,34 +179,44 @@ READS = {
 }
 
 
-def collect(client, server, dataset, runs, cells, paths):
+def _read(client, server, dataset, path, valid):
     """Time through receipt of the whole HTTP body. Validation and JSON decoding follow the timer."""
+    start = perf_counter_ns()
+    response = client.get(server.url + "/api/" + path, max_redirects=0, timeout=10000)
+    try:
+        body = response.body()
+        duration = _elapsed(start)
+        if response.status != 200 or not valid(json.loads(body), dataset):
+            raise ValueError(f"Incorrect fixture response for {path} (HTTP {response.status})")
+        details = json.loads(response.headers["x-benchmark"])
+        process_peak = details.pop("process_peak_rss_bytes")
+        return process_peak, {
+            "outcome": "ok",
+            "http_ms": duration,
+            "decoded_bytes": len(body),
+            "external_calls": sum(details["upstream"].values()),
+            "engine_calls": sum(details["engine"].values()),
+            **details,
+        }
+    finally:
+        response.dispose()
+
+
+def collect(client, server, dataset, runs, cells, paths):
     process_peak = None
     selected = [(path, READS[path]) for path in paths]
     for index in range(runs + 1):
         for path, valid in selected:
-            if index:
-                cell = cells.setdefault("warm/api/" + path, {"budget_ms": 30, "samples": []})
-            start = perf_counter_ns()
-            response = client.get(server.url + "/api/" + path, max_redirects=0, timeout=10000)
+            cell = cells.setdefault("warm/api/" + path, {"budget_ms": 30, "samples": []})
             try:
-                body = response.body()
-                duration = _elapsed(start)
-                if response.status != 200 or not valid(json.loads(body), dataset):
-                    raise ValueError(f"Incorrect fixture response for {path} (HTTP {response.status})")
-                details = json.loads(response.headers["x-benchmark"])
-                process_peak = details.pop("process_peak_rss_bytes")
+                process_peak, sample = _read(client, server, dataset, path, valid)
+            except Exception as exc:
+                failure = {"outcome": type(exc).__name__}
                 if index:
-                    cell["samples"].append(
-                        {
-                            "outcome": "ok",
-                            "http_ms": duration,
-                            "decoded_bytes": len(body),
-                            "external_calls": sum(details["upstream"].values()),
-                            "engine_calls": sum(details["engine"].values()),
-                            **details,
-                        }
-                    )
-            finally:
-                response.dispose()
+                    cell["samples"].append(failure)
+                else:
+                    cell["warmup_failure"] = failure
+                raise
+            if index:
+                cell["samples"].append(sample)
     return process_peak

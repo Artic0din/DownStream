@@ -67,6 +67,39 @@ def test_selected_reads_include_only_the_requested_warmups_and_samples():
     assert all("process_peak_rss_bytes" not in row and "peak_rss_bytes" not in row for row in samples)
 
 
+@pytest.mark.parametrize("warmup", [True, False])
+@pytest.mark.parametrize("failure, error", [("timeout", TimeoutError), ("http", ValueError), ("content", ValueError)])
+def test_failed_api_read_is_retained_without_counting_warmup_or_leaking_details(warmup, failure, error):
+    from tools.ci.benchmark_backend import collect
+
+    replies = iter([failure] if warmup else ["ok", "ok", failure])
+    disposed = []
+
+    def get(url, **kwargs):
+        reply = next(replies)
+        if reply == "timeout":
+            raise TimeoutError("private diagnostic text")
+        return SimpleNamespace(
+            status=503 if reply == "http" else 200,
+            body=lambda: b'{"unread":0}' if reply == "content" else b'{"unread":1}',
+            headers={"x-benchmark": json.dumps({"upstream": {}, "engine": {}, "process_peak_rss_bytes": 17})},
+            dispose=lambda: disposed.append(reply),
+        )
+
+    cells = {}
+    with pytest.raises(error):
+        collect(SimpleNamespace(get=get), SimpleNamespace(url="http://localhost"), {"inbox": 2}, 2, cells, ["counts"])
+    cell = cells["warm/api/counts"]
+    if warmup:
+        assert cell["samples"] == []
+        assert cell["warmup_failure"] == {"outcome": error.__name__}
+    else:
+        good, failed = cell["samples"]
+        assert good["outcome"] == "ok"
+        assert failed == {"outcome": error.__name__}
+    assert disposed == ([] if warmup else ["ok", "ok"]) + ([] if failure == "timeout" else [failure])
+
+
 def test_unsupported_unix_counters_remain_unavailable(monkeypatch):
     from tools.ci import benchmark_backend, benchmark_frontend
 
