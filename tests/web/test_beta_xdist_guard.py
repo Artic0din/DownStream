@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import importlib.util
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -97,6 +99,23 @@ def test_beta_only_cli_args_under_xdist_are_allowed():
     guard.guard_mixed_beta_xdist_args(_config(numprocesses=2, args=["tests/web/beta/test_beta_harness.py"]))
 
 
+def test_mixed_cli_args_without_xdist_are_allowed():
+    guard.guard_mixed_beta_xdist_args(
+        _config(args=["tests/web/beta/test_beta_harness.py", "tests/web/test_catalogue.py"])
+    )
+
+
+def test_mixed_cli_args_on_xdist_worker_are_ignored():
+    # Workers rely on collection_modifyitems; configure-time args guard is controller-only.
+    guard.guard_mixed_beta_xdist_args(
+        _config(
+            numprocesses=2,
+            worker=True,
+            args=["tests/web/beta/test_beta_harness.py", "tests/web/test_catalogue.py"],
+        )
+    )
+
+
 def test_beta_only_under_xdist_is_allowed():
     items = [_Item(HERE / "test_beta_navigation.py"), _Item(HERE / "test_beta_movies.py")]
     guard.guard_mixed_beta_xdist(_config(numprocesses=2), items)
@@ -111,3 +130,35 @@ def test_mixed_without_xdist_sorts_beta_last():
 
 def test_usage_error_names_positional_beta_path():
     assert '-o "pythonpath=. tests/web/beta" tests/web/beta)' in guard.MIXED_XDIST_MESSAGE
+
+
+def test_beta_conftest_rejects_mixed_xdist_invocation():
+    """Wire through tests/web/beta/conftest.py, not only the imported guard helpers."""
+    out = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-n",
+            "2",
+            "-q",
+            "-p",
+            "no:cacheprovider",
+            "-p",
+            "no:asyncio",
+            "-p",
+            "no:aiohttp",
+            "-o",
+            "pythonpath=. tests/web/beta",
+            "--collect-only",
+            "tests/web/beta/test_beta_harness.py::test_a_held_sweep_is_the_sync_the_server_runs",
+            "tests/web/test_beta_xdist_guard.py::test_beta_only_under_xdist_is_allowed",
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    combined = out.stdout + out.stderr
+    assert out.returncode != 0, combined[-2000:]
+    assert "own pytest process" in combined
