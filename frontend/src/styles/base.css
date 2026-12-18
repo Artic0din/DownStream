@@ -231,6 +231,8 @@ textarea.field { min-height: 120px; padding: 10px var(--s3); resize: vertical; f
 .amb::after { content: ""; position: absolute; inset: 0; background: linear-gradient(to bottom, transparent 55%, var(--bg)); }
 .band { position: relative; z-index: -1; }
 .band img, .thumb img, .poster img, .gs-thumb img { display: block; width: 100%; }
+.band img, .thumb img { aspect-ratio: auto 16 / 9; }
+.poster img, .mini img, .gs-thumb img { aspect-ratio: auto 2 / 3; }
 .band img { mask-image: linear-gradient(#000 50%, transparent); }
 .stage .copy { position: relative; padding: 0 var(--s4) var(--s4); margin-top: -36px; text-shadow: 0 1px 14px oklch(0 0 0 / 0.6); }
 .stage .copy > * + * { margin-top: var(--s2); }

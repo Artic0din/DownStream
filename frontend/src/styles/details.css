@@ -49,6 +49,7 @@
 
 .detail-poster img,
 .m31-poster img {
+  aspect-ratio: auto 2 / 3;
   display: block;
   width: 100%;
 }

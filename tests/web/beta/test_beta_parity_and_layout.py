@@ -243,8 +243,8 @@ def _answer(page: Page, path: str, body, status: int = 200) -> None:
 
 def _seed_art_svg(page: Page) -> str:
     svg = (
-        '<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="720">'
-        '<rect width="1280" height="720" fill="#1d3557"/></svg>'
+        '<svg xmlns="http://www.w3.org/2000/svg" width="960" height="720">'
+        '<rect width="960" height="720" fill="#1d3557"/></svg>'
     )
     url = "/services/fanart.png"
     page.route("**" + url, lambda route: route.fulfill(body=svg, content_type="image/svg+xml"))
@@ -300,6 +300,9 @@ def test_hero_banners_full_bleed_no_veil_no_split_slab(downstream, tmp_path, scr
     _assert_accessible_settled(page)
     page.get_by_role("button", name="List view").click()
     _assert_artwork_fits(page, ".lib-row-poster")
+    row_poster = page.locator(".lib-row-poster img").first
+    expect(row_poster).to_have_attribute("width", "960")
+    expect(row_poster).to_have_attribute("height", "720")
     _assert_accessible_settled(page)
 
     page.goto(f"{server.url}/#/series/900001")
@@ -307,6 +310,22 @@ def test_hero_banners_full_bleed_no_veil_no_split_slab(downstream, tmp_path, scr
     expect(page.locator(".detail-head .veil")).to_have_count(0)
     _assert_artwork_fits(page, ".detail-head .detail-poster")
     _assert_accessible_settled(page)
+
+    page.goto(f"{server.url}/#/downloads/catchup")
+    _assert_artwork_fits(page, ".sc-art")
+
+
+def test_failed_poster_keeps_its_frame(downstream, tmp_path, screen: Page):
+    server = downstream(configured(tmp_path))
+    _with_fanart(server, "/services/missing-artwork.png")
+    server.log_in(screen)
+    with screen.expect_response("**/services/missing-artwork.png") as missing:
+        screen.goto(f"{server.url}/#/series/900001")
+    assert missing.value.status == 404
+    poster = screen.locator(".detail-poster")
+    expect(poster).to_have_text("HL")
+    rect = poster.bounding_box()
+    assert rect["height"] == pytest.approx(rect["width"] * 1.5, abs=0.5)
 
 
 @pytest.mark.parametrize("motion", ["reduce", "no-preference"])

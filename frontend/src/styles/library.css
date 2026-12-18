@@ -120,6 +120,16 @@
   height: auto;
 }
 
+.home-hero-bg img {
+  aspect-ratio: auto 16 / 9;
+}
+
+.home-upcoming-poster img,
+.lib-row-poster img:not([width]),
+.lib-poster img:not([width]) {
+  aspect-ratio: auto 2 / 3;
+}
+
 .home-hero-scrim {
   position: absolute;
   inset: 0;
@@ -713,10 +723,6 @@
     scale: none;
     opacity: 0.8;
   }
-}
-
-.lib-poster img:not([width]) {
-  aspect-ratio: auto 2 / 3;
 }
 
 .lib-poster.faux {
