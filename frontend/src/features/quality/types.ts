@@ -1,4 +1,5 @@
 import type { ConfigSnapshot } from '../../api/index';
+import { codecName } from '../../ui/codecs';
 import { plural } from '../../ui/index';
 
 export interface QualityScreenProps {
@@ -124,12 +125,7 @@ export interface TemplatesPayload {
 
 export const CODECS: ReadonlyArray<readonly [string, string]> = [
   ['', 'Any Codec'],
-  ['AVC', 'H.264'],
-  ['HEVC', 'H.265'],
-  ['AV1', 'AV1'],
-  ['VP9', 'VP9'],
-  ['VP8', 'VP8'],
-  ['VC1', 'VC-1'],
+  ...['AVC', 'HEVC', 'AV1', 'VP9', 'VP8', 'VC1'].map((id) => [id, codecName(id)] as const),
 ];
 
 export const RANGES: ReadonlyArray<readonly [string, string]> = [

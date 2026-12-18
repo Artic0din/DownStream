@@ -2773,7 +2773,7 @@ def test_series_and_episodes_separate_service_samples_from_disk_and_omit_negativ
 
     page.goto(f"{server.url}/#/series/900001/episodes")
     expect(page.locator('[data-sq="1"] .qpill')).to_have_text(
-        ["2160p", "H.265", "Dolby Vision", "Dolby Digital+", "5.1", "ATMOS"]
+        ["2160p", "H.265", "Dolby Vision", "Dolby Digital+", "5.1", "Atmos"]
     )
     expect(page.locator('[data-sq="2"]')).to_be_empty()
     # Only episode 1 has been checked. A season sample does not verify episode 3.
@@ -2901,7 +2901,7 @@ def test_episodes_screen_preserves_selection_when_quality_arrives_and_skips_fail
         }
     )
     expect(page.locator('[data-sq="1"] .qpill')).to_have_text(
-        ["2160p", "H.265", "Dolby Vision", "Dolby Digital+", "5.1", "ATMOS"]
+        ["2160p", "H.265", "Dolby Vision", "Dolby Digital+", "5.1", "Atmos"]
     )
     expect(page.locator('[data-ep="1001"]').get_by_role("img", name="Disney+")).to_be_visible()
     expect(page.locator('[data-ep="1002"] .qavail')).to_have_count(0)

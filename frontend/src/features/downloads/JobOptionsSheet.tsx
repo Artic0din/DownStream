@@ -7,9 +7,9 @@ import {
   fmtOpts,
   mergeOpts,
   parseOpts,
-  type DlOptionSpec,
+  type OptionSpec,
   type ExplicitEmptyEntry,
-} from './downloadsModel';
+} from '../options/explicitEmpty';
 
 export interface RetryPayload {
   episodeIds: number[];
@@ -24,7 +24,7 @@ export interface JobOptionsSheetProps {
   retry: RetryPayload | null;
   initialOptions: Record<string, unknown>;
   initialServiceOptions: Record<string, unknown>;
-  eeSpecs: readonly DlOptionSpec[];
+  eeSpecs: readonly OptionSpec[];
   onClose: () => void;
   onSave: (payload: {
     service: string;

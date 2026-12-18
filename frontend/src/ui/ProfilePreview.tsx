@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import type { ServiceNameResolver } from './AvailabilityParts';
+import { codecName, codecRuleName } from './codecs';
 import { Sheet } from './Sheet';
 
 export interface ProfileTrackVideo {
@@ -107,7 +108,7 @@ function formatTracks(part: ProfilePart | undefined): string {
   const { video: v, audio: a, other_audio: extra, subtitles: s } = part;
   const videoText = [
     v.height ? `${String(v.height)}p` : '',
-    v.codec ?? '',
+    codecName(v.codec),
     v.range === 'HDR10P' ? 'HDR10+' : (v.range ?? ''),
     v.bitrate ? `${String(v.bitrate)} kbps` : '',
   ]
@@ -115,7 +116,7 @@ function formatTracks(part: ProfilePart | undefined): string {
     .join(' ');
   const audioText = [
     a.language ?? '',
-    a.codec ?? '',
+    codecName(a.codec),
     a.channels ?? '',
     a.atmos ? 'Atmos' : '',
     a.bitrate ? `${String(a.bitrate)} kbps` : '',
@@ -125,7 +126,7 @@ function formatTracks(part: ProfilePart | undefined): string {
     .join(' ');
   const extraAudioText =
     extra
-      ?.map((t) => [t.language, t.codec, t.channels].filter(Boolean).join(' '))
+      ?.map((t) => [t.language, codecName(t.codec), t.channels].filter(Boolean).join(' '))
       .filter(Boolean)
       .join(', ') ?? '';
   const subtitlesText = s?.length
@@ -170,14 +171,14 @@ export function DecisionView({
         </div>
       ))}
       {decision.unknown.length > 0 ? (
-        <div className="s">Unknown · {decision.unknown.join(', ')}</div>
+        <div className="s">Unknown · {decision.unknown.map(codecRuleName).join(', ')}</div>
       ) : null}
       <details>
         <summary>Score breakdown</summary>
         {decision.contributions.length > 0
           ? decision.contributions.map((contrib, index) => (
               <div className="s" key={`${contrib.name}-${String(index)}`}>
-                {contrib.name} {formatSigned(contrib.points)}
+                {codecRuleName(contrib.name)} {formatSigned(contrib.points)}
               </div>
             ))
           : 'No matches'}
@@ -187,7 +188,7 @@ export function DecisionView({
           <div className="t">On disk · {formatPoints(comparison.current)}</div>
           <div className="s">{currentSummary}</div>
           {comparison.current.unknown.length > 0 ? (
-            <div className="s">Unknown · {comparison.current.unknown.join(', ')}</div>
+            <div className="s">Unknown · {comparison.current.unknown.map(codecRuleName).join(', ')}</div>
           ) : null}
           <div className="s">
             {comparison.gain == null ? '' : `${formatSigned(comparison.gain)} · `}

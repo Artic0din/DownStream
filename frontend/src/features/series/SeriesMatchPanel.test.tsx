@@ -156,9 +156,9 @@ describe('ServiceOfferList and formatDiskPills', () => {
       }),
     ).toEqual({
       video: '2160p Dolby Vision',
-      audio: 'ATMOS',
+      audio: 'Atmos',
       size: '18.6 GB',
-      summary: '2160p Dolby Vision · ATMOS',
+      summary: '2160p Dolby Vision · Atmos',
     });
   });
 

@@ -7,6 +7,7 @@ import type {
   SeriesSourceConfig,
   UpgradeCandidate,
 } from '../../ui/index';
+import type { OptionSpec } from '../options/explicitEmpty';
 
 export interface SonarrExtraInstance {
   name: string;
@@ -108,12 +109,6 @@ export interface QualityLadderEntry {
   [key: string]: unknown;
 }
 
-export interface ExplicitEmptySpec {
-  flag: string;
-  kind?: string;
-  explicit_empty?: boolean;
-}
-
 export interface AppSettingsConfig {
   timezone?: string;
   quality_ladder?: string;
@@ -172,7 +167,7 @@ export interface AppStateData {
   health: Record<string, SeriesHealthEntry | undefined>;
   sonarrs_of: Record<string, SonarrSeriesEntry[] | undefined>;
   network_services: Record<string, string | undefined>;
-  dl_options?: ExplicitEmptySpec[];
+  dl_options?: OptionSpec[];
   downloader_error?: string;
 }
 
