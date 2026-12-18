@@ -28,6 +28,7 @@ from requests import Response, Session
 from requests.adapters import HTTPAdapter
 from requests.cookies import create_cookie
 
+from downstream.services._common.availability import record_episode_access
 from downstream.services._common.payloads import (
     JsonObject,
     PayloadValidator,
@@ -1090,6 +1091,28 @@ class AMZN(Service):
             tv.actor_token, tv.actor_expires_at = actor_token, actor_expires_at
             return actor_token
 
+    @staticmethod
+    def _record_episode_action(title: Title_T, action: JsonObject, details: JsonObject, *, unique: bool) -> None:
+        if not isinstance(title, Episode):
+            return
+        cues = details.get("entitlementCues")
+        entitlement = cues.get("entitlementType") if isinstance(cues, dict) else None
+        preview = any(
+            marker in str(action.get(field, "")).casefold()
+            for field in ("type", "label", "title")
+            for marker in ("trailer", "preview")
+        )
+        record_episode_access(
+            title,
+            details,
+            action,
+            granted=unique
+            and not preview
+            and not details.get("promotedAcquisitionGroup")
+            and (not cues or entitlement == "Entitled"),
+            denied=entitlement == "Unentitled",
+        )
+
     def _living_room_playback_envelope(self, title: Title_T, *, actor_token: str) -> str | None:
         tv = self._tv_session
         if tv is None:
@@ -1114,12 +1137,11 @@ class AMZN(Service):
         self._validate_tv_response(
             response, "living-room details request", rejection_statuses=TV_BEARER_REJECTION_STATUSES
         )
-        actions = require_list(
-            require_object(
-                require_object(response.json(), "living-room response").get("resource"), "living-room resource"
-            ).get("actions"),
-            "living-room actions",
+        resource = require_object(
+            require_object(response.json(), "living-room response").get("resource"), "living-room resource"
         )
+        actions = require_list(resource.get("actions"), "living-room actions")
+        offers: list[tuple[JsonObject, str]] = []
         for raw_action in actions:
             action = require_object(raw_action, "living-room action")
             if any(
@@ -1135,8 +1157,12 @@ class AMZN(Service):
                 continue
             envelope = experience.get("playbackEnvelope")
             if isinstance(envelope, str) and envelope:
-                return envelope
-        return None
+                offers.append((action, envelope))
+        if not offers:
+            return None
+        action, envelope = offers[0]
+        self._record_episode_action(title, action, resource, unique=len(offers) == 1)
+        return envelope
 
     def _playback_envelope(self, title: Title_T) -> str:
         request_id = "".join(secrets.choice(string.ascii_uppercase + string.digits) for _ in range(20))
@@ -1169,11 +1195,12 @@ class AMZN(Service):
             metadata = require_object(action.get("playbackExperienceMetadata", {}), "playback experience")
             envelope = metadata.get("playbackEnvelope")
             if isinstance(envelope, str) and envelope:
+                self._record_episode_action(title, action, enrichment, unique=len(actions) == 1)
                 return envelope
 
         cues = enrichment.get("entitlementCues")
-        message = "the account is not entitled to this title"
         acquisition = enrichment.get("promotedAcquisitionGroup")
+        message = "the account is not entitled to this title"
         label = acquisition.get("label") if isinstance(acquisition, dict) else None
         if isinstance(label, str) and label.startswith("Subscribe to "):
             brand = label.removeprefix("Subscribe to ").strip()
@@ -1464,6 +1491,10 @@ class AMZN(Service):
         if manifest is None:
             raise ValueError("Amazon returned no DASH manifest")
         manifest_url = self._https_url(manifest.get("url"), "manifest")
+        # _playback_urls requires a handoff for web or the Main playlist for TV.
+        if isinstance(title, Episode):
+            full_title = title.data.get("availability") == {"access": "granted"}
+            record_episode_access(title, playback, playback_urls, granted=full_title and bool(envelope.strip()))
         playback_family = "living_room" if session_handoff_token is None else "web"
         dash = (
             self._living_room_manifest(manifest_url)

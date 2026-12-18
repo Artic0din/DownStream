@@ -1959,10 +1959,15 @@ def test_tracks_use_optional_dai_auth_embedded_english_and_ad_filter(
     monkeypatch.setattr(ten_module, "HLS", FakeHLS)
     service = make_service(session=session)
     service.access_token = "unit-test-access"
-    title = SimpleNamespace(data={"playbackApiEndpoint": playback_url})
+    from service_helpers import episode_access
 
+    title = service._episode_from_data(
+        {"id": "episode-1", "tvShow": "Example", "episode": 1, "season": 1, "playbackApiEndpoint": playback_url}
+    )
+    assert episode_access(service, title) == "needs_confirmation"
     tracks = service.get_tracks(title)
 
+    assert episode_access(service, title) == ("eligible" if dai_auth else "needs_confirmation")
     assert tracks is expected_tracks
     assert session.calls[0][2]["headers"] == {"Authorization": "Bearer unit-test-access"}
     assert "Authorization" not in session.calls[1][2]["headers"]

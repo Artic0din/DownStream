@@ -474,3 +474,17 @@ class TestCookieHelpers:
     @pytest.mark.parametrize("good", ["season-1", "2488267", "2496193091620D", "paired_device.1"])
     def test_path_segment_accepts_safe_identifiers(self, good: str) -> None:
         assert PayloadValidator("Example").path_segment(good, "video ID") == good
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ({"access": "granted"}, {}),
+        ({"paid": False}, {}),
+        ({"access": "denied"}, {"availability": {"access": "denied"}}),
+        ({"paid": True}, {"availability": {"paid": True}}),
+        ({"access": "unknown"}, {"availability": {"access": "unknown"}}),
+    ],
+)
+def test_catalogue_artwork_cannot_grant_episode_access(raw, expected):
+    assert with_artwork({"availability": raw}) == expected

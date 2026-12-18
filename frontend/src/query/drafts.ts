@@ -6,9 +6,18 @@ export const SESSION_IDENTITY_KEY = 'ds:session:id';
 export interface SetupDraft {
   service: string;
   title: string;
-  sources?: unknown[];
-  priority?: string[];
-  srcDirty?: boolean;
+  catalog?: string;
+  url?: string;
+  numbering?: {
+    season_map: string;
+    episode_map: string;
+    season_offset: string;
+    season_offset_from: string;
+    episode_offset: string;
+    programmes: boolean;
+    programme_map: string;
+    season_pages: string;
+  };
 }
 
 export interface SetupDraftStore {
@@ -22,34 +31,17 @@ function normalizeTvdbKey(tvdb: string | number): string {
   return String(tvdb);
 }
 
-function cloneDraft(draft: SetupDraft): SetupDraft {
-  const cloned: SetupDraft = {
-    service: draft.service,
-    title: draft.title,
-  };
-  if (draft.sources !== undefined) {
-    cloned.sources = structuredClone(draft.sources);
-  }
-  if (draft.priority !== undefined) {
-    cloned.priority = [...draft.priority];
-  }
-  if (draft.srcDirty !== undefined) {
-    cloned.srcDirty = draft.srcDirty;
-  }
-  return cloned;
-}
-
 export function createSetupDraftStore(): SetupDraftStore {
   const drafts = new Map<string, SetupDraft>();
 
   return {
     getSetupDraft(tvdb: string | number): SetupDraft | null {
       const found = drafts.get(normalizeTvdbKey(tvdb));
-      return found ? cloneDraft(found) : null;
+      return found ? structuredClone(found) : null;
     },
 
     setSetupDraft(tvdb: string | number, draft: SetupDraft): void {
-      drafts.set(normalizeTvdbKey(tvdb), cloneDraft(draft));
+      drafts.set(normalizeTvdbKey(tvdb), structuredClone(draft));
     },
 
     takeSetupDraft(tvdb: string | number): SetupDraft | null {
@@ -59,7 +51,7 @@ export function createSetupDraftStore(): SetupDraftStore {
         return null;
       }
       drafts.delete(key);
-      return cloneDraft(found);
+      return structuredClone(found);
     },
 
     clearSetupDrafts(): void {

@@ -12,6 +12,7 @@ from playwright.sync_api import Page, Route, expect
 
 from beta_harness import (
     NOW,
+    SERIES,
     SONARR_KEY,
     SONARR_URL,
     assert_accessible,
@@ -23,6 +24,10 @@ from beta_harness import (
     wait_until,
     with_files,
 )
+from downstream.web.sources import listing_id
+
+APPLE = {"service": "ATVP", "title": SERIES[0][3]}
+DISNEY = {"service": "DSNP", "title": "harbor-lights"}
 
 SLOW = 5_000  # a running check is read again every 1.5 s
 BETTER = "Upgrade to 1080p"
@@ -89,6 +94,16 @@ def test_a_series_checks_for_upgrades_and_opens_them(downstream, tmp_path, scree
     assert sorted(upgrades.evaluate_all("inputs => inputs.map(i => i.value)")) == ["1001", "1002"]
 
 
+def apple_upgrades():
+    return {
+        "episodeIds": [1001, 1002],
+        "replace": True,
+        "episodeFileIds": {"1001": 1501, "1002": 1502},
+        "service": "ATVP",
+        "listing_id": listing_id(APPLE),
+    }
+
+
 def test_episodes_download_a_mixed_selection_each_the_right_way(downstream, tmp_path, screen):
     server = opened(
         downstream,
@@ -119,14 +134,7 @@ def test_episodes_download_a_mixed_selection_each_the_right_way(downstream, tmp_
     confirm.get_by_role("button", name="Download").click()
     expect(screen.locator("#live")).to_have_text("3 episodes queued")
     # the missing one beside nothing; the upgrades replacing their files, each the file its find was for (#535)
-    assert asked == [
-        {"episodeIds": [1003]},
-        {
-            "episodeIds": [1001, 1002],
-            "replace": True,
-            "episodeFileIds": {"1001": 1501, "1002": 1502},
-        },
-    ]
+    assert asked == [{"episodeIds": [1003]}, apple_upgrades()]
     expect(screen.get_by_role("checkbox", name=re.compile("S01E0[123]"))).to_have_count(0)  # queued: no longer to pick
     wait_until(lambda: jobs_for(server, "S01E03"), 15)
 
@@ -152,7 +160,7 @@ def test_upgrades_alone_are_confirmed_before_their_files_are_replaced(downstream
     upgrade.click()
     page.get_by_role("alertdialog").get_by_role("button", name="Upgrade").click()
     expect(page.locator("#live")).to_have_text("2 episodes queued")
-    assert asked == [{"episodeIds": [1001, 1002], "replace": True, "episodeFileIds": {"1001": 1501, "1002": 1502}}]
+    assert asked == [apple_upgrades()]
 
 
 def test_a_running_check_of_the_series_shows_and_stops(downstream, tmp_path, screen):
@@ -193,16 +201,24 @@ def test_checked_with_none_found_shows_nothing(downstream, tmp_path, screen):
     assert_accessible(screen)
 
 
-def test_a_series_with_no_ladder_or_upgrades_off_offers_no_check(downstream, tmp_path, screen):
-    opened(downstream, tmp_path, screen, config=configured(tmp_path))  # no ladder anywhere
-    expect(screen.get_by_role("button", name="Check for Upgrades")).to_have_count(0)
+@pytest.mark.parametrize("override", [False, True])
+def test_without_a_ladder_higher_resolution_still_needs_approval(downstream, tmp_path, screen, override):
+    config = configured(tmp_path)
+    if override:
+        config["settings"]["quality_ladder"] = "Archival"
+        config["series"][900001]["ladder"] = "off"
+    server = opened(downstream, tmp_path, screen, config=config)
+    screen.get_by_role("button", name="Check for Upgrades").click()
+    expect(screen.get_by_role("link", name="2 Upgrades")).to_be_visible(timeout=SLOW)
+    expect(screen.locator('[data-episode-row="1001"]')).to_contain_text(BETTER)
+    assert not server.downloader.jobs
+    screen.wait_for_function(SETTLED)
     assert_accessible(screen)
+
+
+def test_a_series_with_upgrades_off_offers_no_check(downstream, tmp_path, screen):
     config = upgradable(tmp_path)
     config["series"][900001]["skip_upgrades"] = True
-    opened(downstream, tmp_path, screen, config=config)
-    expect(screen.get_by_role("button", name="Check for Upgrades")).to_have_count(0)
-    config = upgradable(tmp_path)
-    config["series"][900001]["ladder"] = "off"  # off for the series, over Settings' 1080p
     opened(downstream, tmp_path, screen, config=config)
     expect(screen.get_by_role("button", name="Check for Upgrades")).to_have_count(0)
 
@@ -283,6 +299,20 @@ def test_a_full_check_with_nothing_to_better_counts_as_checked(downstream, tmp_p
     expect(page.get_by_role("button", name="Check for Upgrades")).to_have_count(0)
 
 
+def open_with_disney_offer(downstream, tmp_path, page, height):
+    config = configured(tmp_path)
+    config["series"][900001].update(
+        sources=[APPLE, DISNEY], service_priority=["ATVP", "DSNP"], upgrade_by_service_priority=True
+    )
+
+    def tracks(server):
+        server.downloader.tracks_payload_by_source["DSNP", DISNEY["title"], "S01E01"] = {
+            "video": [{"height": height, "codec": "HEVC", "range": "DV"}]
+        }
+
+    return opened(downstream, tmp_path, page, config=config, before=tracks)
+
+
 def test_season_upgrade_confirms_the_exact_file_and_service_then_shows_queued(downstream, tmp_path, screen):
     items = [
         {
@@ -291,6 +321,7 @@ def test_season_upgrade_confirms_the_exact_file_and_service_then_shows_queued(do
             "file": "720p AVC SDR",
             "better": "2160p HEVC DV",
             "service": "DSNP",
+            "listing_id": listing_id(DISNEY),
         },
         {
             "episodeId": 1002,
@@ -299,6 +330,7 @@ def test_season_upgrade_confirms_the_exact_file_and_service_then_shows_queued(do
             "better": "1080p AVC SDR",
             "current_service": "DSNP",
             "service": "ATVP",
+            "listing_id": listing_id(APPLE),
             "upgrade_reason": "service",
         },
     ]
@@ -307,7 +339,7 @@ def test_season_upgrade_confirms_the_exact_file_and_service_then_shows_queued(do
     screen.route(
         "**/api/ui/download", lambda route: (calls.append(route.request.post_data_json), route.fulfill(json={}))
     )
-    opened(downstream, tmp_path, screen)
+    open_with_disney_offer(downstream, tmp_path, screen, 2160)
     for n, (tag, label, confirmation) in enumerate(
         (
             ("DSNP", "Upgrade to 2160p", "Upgrade to 2160p on Disney+"),
@@ -339,6 +371,7 @@ def test_season_upgrade_confirms_the_exact_file_and_service_then_shows_queued(do
             "episodeFileIds": {str(ep_id): 1500 + n},
             "replace": True,
             "service": tag,
+            "listing_id": listing_id(DISNEY if tag == "DSNP" else APPLE),
         }
     screen.wait_for_function(SETTLED)
     assert_accessible(screen)
@@ -351,9 +384,10 @@ def test_same_resolution_upgrade_names_the_improvement(downstream, tmp_path, pag
         "file": "720p AVC SDR",
         "better": "720p HEVC DV",
         "service": "DSNP",
+        "listing_id": listing_id(DISNEY),
     }
     page.route("**/api/upgrades?tvdb=900001", lambda route: route.fulfill(json={"items": [item], "scanned": True}))
-    opened(downstream, tmp_path, page)
+    open_with_disney_offer(downstream, tmp_path, page, 720)
     row = page.locator('[data-episode-row="1001"]')
     expect(row).to_contain_text("Upgrade to Dolby Vision")
     row.locator('[data-ep-pick="1001"]').click()

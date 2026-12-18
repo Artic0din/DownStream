@@ -11,7 +11,6 @@ import {
   type UpgradeCandidate,
 } from '../../ui/index';
 import type {
-  AppConfigSnapshot,
   AppStateData,
   ExplicitEmptySpec,
   MergedRunCard,
@@ -52,20 +51,6 @@ export function code(e: { seasonNumber: number; episodeNumber: number }): string
 
 export function pct(p: number | null | undefined): string {
   return `${String(Math.floor(p || 0))}%`;
-}
-
-export function ladderOf(config: AppConfigSnapshot, u: SeriesConfigEntry = {}): string {
-  const sources = u.sources?.length ? u.sources : [u];
-  const serviceDefaults = config.service_defaults ?? {};
-  const name =
-    u.ladder ||
-    sources
-      .map((x) => x.ladder || (x.service ? serviceDefaults[x.service]?.ladder : undefined))
-      .find(Boolean) ||
-    config.settings?.quality_ladder ||
-    '';
-  const ladders = config.quality_ladders ?? [];
-  return name !== 'off' && ladders.some((l) => l.name === name) ? name : '';
 }
 
 export function pages(u: SeriesConfigEntry | undefined): SeriesConfigEntry[] {
@@ -283,12 +268,18 @@ function hasNum(o: Record<string, unknown> | undefined): boolean {
   });
 }
 
+export function isManaged(
+  config: { managed?: boolean; service?: string; sources?: readonly unknown[] } | undefined,
+): boolean {
+  return config?.managed ?? Boolean(config?.service || config?.sources?.length);
+}
+
 export function held(
   state: AppStateData | undefined,
   s: SeriesItem,
   u: SeriesConfigEntry | undefined = state?.config.series?.[String(s.tvdbId)],
 ): boolean {
-  if (!u?.sonarr_order || (s.order || 'official') === u.sonarr_order) {
+  if (!isManaged(u) || !u?.sonarr_order || (s.order || 'official') === u.sonarr_order) {
     return false;
   }
   return hasNum(u) || (u.sources ?? []).some((src) => hasNum(src));
@@ -305,7 +296,7 @@ export function orderName(s: SeriesItem, t: string | undefined): string {
   const key = t ?? 'official';
   const named = s.orders?.[key];
   if (named) {
-    return `${proper(named.replace(/\s+order$/i, ''))} order`;
+    return `${proper(named.trim().replace(/\s+order$/i, ''))} order`;
   }
   return key === 'official' ? 'aired order' : `${key} order`;
 }
@@ -367,9 +358,9 @@ export function listed(titles: readonly ProbeTitleEntry[] | undefined): string {
 export function effectiveOrder<T extends { service: string }>(
   state: AppStateData | undefined,
   list: readonly T[],
-  prio: readonly string[] = [],
+  prio?: readonly string[],
 ): T[] {
-  const order = prio.length ? prio : state?.config.settings?.service_priority ?? [];
+  const order = prio ?? state?.config.settings?.service_priority ?? [];
   const rank = (tag: string) => {
     const idx = order.indexOf(tag);
     return idx >= 0 ? idx : order.length;
@@ -412,6 +403,21 @@ export function sonarrPageUrl(state: AppStateData | undefined, s: SeriesItem): s
   return `${url.replace(/\/+$/, '')}/series/${encodeURIComponent(s.titleSlug)}`;
 }
 
+export function upgradeBatches(ids: readonly number[], upgrades: ReadonlyMap<number, UpgradeCandidate>) {
+  const groups = new Map<string, { ids: number[]; service: string; listingId?: string; upgrade: boolean }>();
+  for (const id of ids) {
+    const item = upgrades.get(id);
+    const upgrade = Boolean(item?.decision);
+    const service = upgrade ? '' : item?.service ?? '';
+    const listingId = upgrade ? undefined : item?.listing_id;
+    const key = upgrade ? 'profile' : 'service:' + (listingId ?? service);
+    const group = groups.get(key);
+    if (group) group.ids.push(id);
+    else groups.set(key, { ids: [id], service, ...(listingId ? { listingId } : {}), upgrade });
+  }
+  return [...groups.values()];
+}
+
 export function sameUpgrade(
   a: UpgradeCandidate | null | undefined,
   b: UpgradeCandidate | null | undefined,
@@ -419,6 +425,7 @@ export function sameUpgrade(
   return (
     !b?.running &&
     a?.service === b?.service &&
+    a?.listing_id === b?.listing_id &&
     a?.better === b?.better &&
     a?.episodeFileId === b?.episodeFileId
   );
@@ -431,22 +438,6 @@ export function upgradeLabel(
   svc: ServiceNameResolver,
 ): string {
   return upgradeDescription(up, svc, u.season_pages?.[String(e.seasonNumber)]?.service || u.service || '');
-}
-
-export function noLadder(state: AppStateData | undefined, s: SeriesItem, u: SeriesConfigEntry): boolean {
-  if (!state) {
-    return true;
-  }
-  const { sonarr } = home(state, s);
-  const extra = sonarr ? state.config.settings?.sonarrs?.find((x) => x.name === sonarr) : undefined;
-  if (extra && !extra.quality_ladder) {
-    return true;
-  }
-  const own: Partial<SeriesConfigEntry> =
-    extra?.quality_ladder && extra.quality_ladder !== 'series'
-      ? { ladder: extra.quality_ladder }
-      : {};
-  return Boolean(u.skip_upgrades) || !pages(u).some((p) => ladderOf(state.config, { ...p, ...own }));
 }
 
 export function missingQualSeasons(

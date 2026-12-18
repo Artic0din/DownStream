@@ -20,6 +20,7 @@ import click
 from langcodes import Language
 from requests import HTTPError, Response
 
+from downstream.services._common.availability import record_episode_access
 from downstream.services._common.payloads import (
     JsonObject,
     PayloadValidator,
@@ -936,16 +937,14 @@ class HMAX(Service):
         )
         raise_for_status(response, "playback request")
         playback = require_object(response.json(), "playback response")
-        main_video = next(
-            (
-                require_object(item, "playback video")
-                for item in require_list(playback.get("videos"), "playback videos")
-                if require_object(item, "playback video").get("type") == "main"
-            ),
-            None,
-        )
-        if not main_video:
+        main_videos = [
+            video
+            for item in require_list(playback.get("videos"), "playback videos")
+            if (video := require_object(item, "playback video")).get("type") == "main"
+        ]
+        if not main_videos:
             raise ValueError("HBO Max returned no main playback video")
+        main_video = main_videos[0]
 
         audio = require_object(main_video.get("defaultAudioSelection"), "default audio selection")
         title.language = Language.get(require_string(audio.get("language"), "default audio language"))
@@ -962,6 +961,13 @@ class HMAX(Service):
         # The primary manifest, because HBO Max's fallback manifest caps streams at 720p AVC.
         manifest = require_object(playback.get("manifest"), "playback manifest")
         manifest_url = self.https_url(manifest.get("url"), "manifest")
+        # Playback is scoped to the requested edit. A trailer or an unrelated edit cannot qualify.
+        record_episode_access(
+            title,
+            playback,
+            main_video,
+            granted=len(main_videos) == 1 and ("editId" not in main_video or main_video["editId"] == edit_id),
+        )
 
         tracks = load_manifest_tracks(
             DASH, manifest_url, session=self.session, service="HBO Max", language=title.language

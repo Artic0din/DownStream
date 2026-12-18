@@ -24,6 +24,8 @@ from beta_harness import (
     SONARR_URL,
     assert_accessible,
     configured,
+    edit_listing,
+    searchable_services,
     jobs_for,
     on_screen,
     rich,
@@ -200,22 +202,19 @@ def ep(season: int, number: int, airs: str, has_file: bool = False, **more) -> d
 SETTLED = "() => document.getAnimations().every(a => a.effect.getTiming().iterations === Infinity)"
 
 
-def open_match(page: Page, manual: bool = False):
+def start_and_edit(page: Page, server):
+    searchable_services(server)
+    page.get_by_role("button", name="Start Managing").click()
+    return edit_listing(page)
+
+
+def switch_listing(page: Page, service: str):
     dialog = page.locator("dialog.match-panel[open]")
-    if "/setup" in page.url:
-        expect(dialog).to_be_visible()
-    elif dialog.count() == 0:
-        page.locator("[data-open-match]").click()
-        expect(dialog).to_be_visible()
-    if manual and dialog.get_by_label("Service", exact=True).count() == 0:
-        dialog.locator("[data-match-manual]").click()
-    return dialog
-
-
-def picked(page: Page, service: str) -> None:
-    """Choose a service in the Episode matching side panel."""
-    dialog = open_match(page, manual=True)
-    dialog.get_by_label("Service", exact=True).select_option(label=service)
+    dialog.get_by_role("button", name="Close").click()
+    discard = dialog.get_by_role("button", name="Discard")
+    if discard.count():
+        discard.click()
+    return edit_listing(page, service)
 
 
 def save_match(page: Page) -> None:
@@ -338,40 +337,37 @@ def test_a_series_whose_episodes_fail_to_load_tries_again(downstream, tmp_path, 
 
 def test_stop_managing_asks_first(downstream, tmp_path, screen):
     server = opened(downstream, tmp_path, screen, "/900001")
-    dialog = open_match(screen)
-    dialog.locator("[data-match-stop]").click()
-    expect(dialog).to_contain_text("Stop Managing Harbor Lights?")
+    screen.get_by_role("button", name="Stop Managing").click()
+    dialog = screen.get_by_role("alertdialog", name="Stop Managing Harbor Lights?")
     dialog.get_by_role("button", name="Cancel").click()
-    expect(dialog.locator("[data-match-review]")).to_be_visible()
+    expect(screen.get_by_role("button", name="Stop Managing")).to_be_visible()
     assert 900001 in server.config()["series"]
 
 
 def test_set_up_shows_each_refusal_where_it_happened(downstream, tmp_path, screen):
     server = opened(downstream, tmp_path, screen, "/900002")
     expect(heading(screen, "The Long Field")).to_be_visible()
-    dialog = open_match(screen, manual=True)
+    dialog = start_and_edit(screen, server)
     refusal = "Apple TV+ didn't answer"
     replace(screen, "series/search", 502, refusal)
-    picked(screen, "Apple TV+")
     dialog.locator("[data-match-search]").click()
     expect(dialog.get_by_role("alert")).to_contain_text(refusal)
     screen.unroute(re.compile(r"/api/series/search$"))
     screen.wait_for_function(SETTLED)
     assert_accessible(screen)
-    dialog.get_by_label("Title or URL", exact=True).fill("https://tv.apple.com/show/no-such-series")
+    dialog.get_by_label("Listing URL or ID", exact=True).fill("https://tv.apple.com/show/no-such-series")
     expect(dialog.get_by_role("alert")).to_have_count(0)  # typing takes it back
     with screen.expect_response(re.compile(r"/api/probe$")) as checked:
         dialog.locator("[data-match-check]").click()
     assert not checked.value.ok
     expect(dialog.get_by_role("alert")).to_contain_text(checked.value.text())
-    assert 900002 not in server.config()["series"]
+    assert not server.config()["series"][900002].get("sources")
 
 
 def test_set_up_results_are_picked_from_the_keyboard(downstream, tmp_path, screen):
-    opened(downstream, tmp_path, screen, "/900002")
-    dialog = open_match(screen, manual=True)
-    picked(screen, "Apple TV+")
-    dialog.get_by_label("Title or URL", exact=True).fill("h")  # the fake finds both series
+    server = opened(downstream, tmp_path, screen, "/900002")
+    dialog = start_and_edit(screen, server)
+    dialog.get_by_label("Listing URL or ID", exact=True).fill("h")  # the fake finds both series
     dialog.locator("[data-match-search]").click()
     results = dialog.locator(".m31-result-btn")
     expect(results).to_have_count(2)
@@ -380,13 +376,13 @@ def test_set_up_results_are_picked_from_the_keyboard(downstream, tmp_path, scree
     screen.keyboard.press("Enter")
     expect(results.nth(1)).to_be_focused()  # focus stays on the one picked
     expect(results.nth(1)).to_have_attribute("aria-pressed", "true")
-    expect(dialog.get_by_label("Title or URL", exact=True)).to_have_value(SERIES[1][3])
+    expect(dialog.get_by_label("Listing URL or ID", exact=True)).to_have_value(SERIES[1][3])
 
 
 def test_a_save_refused_is_shown_under_save(downstream, tmp_path, screen):
     server = opened(downstream, tmp_path, screen, "/900001/setup")
-    dialog = open_match(screen, manual=True)
-    dialog.get_by_label("Title or URL", exact=True).fill(PASTED_TITLE)
+    dialog = edit_listing(screen)
+    dialog.get_by_label("Listing URL or ID", exact=True).fill(PASTED_TITLE)
     dialog.locator("[data-match-check]").click()
     expect(dialog.locator(".m31-good")).to_be_visible()
     unit = server.config()["series"][900001]
@@ -496,13 +492,13 @@ def test_a_series_only_in_another_sonarr_opens_checks_and_downloads_there(downst
         page.get_by_role("alertdialog").get_by_role("button", name="Replace").click()
     assert sent.value.post_data_json["sonarr"] == "sonarr-4k"
     page.goto(f"{server.url}/#/series/900001/setup")
-    dialog = open_match(page)
+    dialog = edit_listing(page)
     with page.expect_request(re.compile(r"/api/probe$")) as check:
         dialog.locator("[data-match-check]").click()
     assert check.value.post_data_json["sonarr"] == "sonarr-4k"
 
 
-def test_accepting_numbering_saves_the_episode_order_it_was_checked_against(downstream, tmp_path, page):
+def test_editing_a_listing_does_not_silently_lift_a_numbering_hold(downstream, tmp_path, page):
     config = configured(tmp_path)  # numbered for Sonarr's DVD order; Sonarr numbers it in the aired order now
     config["series"][900002] = {
         "service": "ATVP",
@@ -512,12 +508,17 @@ def test_accepting_numbering_saves_the_episode_order_it_was_checked_against(down
         "since": (NOW - timedelta(days=60)).isoformat(),
     }
     server = opened(downstream, tmp_path, page, "/900002/setup", config)
-    dialog = open_match(page)
+    dialog = edit_listing(page)
     dialog.locator("[data-match-check]").click()
     expect(dialog.locator(".m31-good")).to_be_visible()
     dialog.locator("[data-match-suggest]").click()
     save_match(page)
-    wait_until(lambda: server.config()["series"][900002]["season_map"] == {1: 2})
+    wait_until(lambda: server.config()["series"][900002].get("sources"))
+    assert server.config()["series"][900002]["sources"][0]["season_map"] == {1: 2}
+    assert server.web.sonarr_sync.order_changed(server.config()["series"][900002], server.sonarr.series(2))
+    page.get_by_role("button", name="Check numbering").click()
+    page.get_by_role("alertdialog").get_by_role("button", name="Keep and resume").click()
+    expect(page.locator("[data-match-banner]")).to_have_count(0)
     assert server.web.sonarr_sync.order_changed(server.config()["series"][900002], server.sonarr.series(2)) == ""
 
 
@@ -596,29 +597,30 @@ def test_numbering_a_check_suggests_is_chosen_before_saving(downstream, tmp_path
     server = opened(downstream, tmp_path, page, "/900002/setup", config)
     saves = []
     page.on("request", lambda r: r.url.endswith("/api/ui/config") and r.method != "GET" and saves.append(r))
-    dialog = open_match(page)
+    dialog = edit_listing(page)
     dialog.locator("[data-match-check]").click()
     expect(dialog.locator(".m31-good")).to_be_visible()
-    s1 = dialog.get_by_label("Season 1 mapping")
-    s1.select_option("")
+    s1 = dialog.get_by_label("Season map")
+    s1.fill("1: 3\n1: 4")
     dialog.locator("[data-match-review]").click()
-    expect(dialog.get_by_role("alert")).to_contain_text("Map the season before continuing.")
+    expect(dialog.get_by_role("alert")).to_contain_text("Enter one distinct mapping per line.")
     page.wait_for_timeout(300)
-    assert not saves  # blocked until a season mapping is chosen
+    assert not saves  # duplicates must not overwrite a previous mapping
+    s1.fill("")
     dialog.locator("[data-match-suggest]").click()
-    expect(s1).to_have_value("2")
-    expect(dialog).to_contain_text("S01E01 → S02E01")
+    expect(s1).to_have_value("1: 2")
+    expect(dialog).to_contain_text("S1 → S2")
     save_match(page)
-    wait_until(lambda: server.config()["series"][900002].get("season_map") == {1: 2})
+    wait_until(lambda: server.config()["series"][900002].get("sources"))
+    assert server.config()["series"][900002]["sources"][0]["season_map"] == {1: 2}
 
 
 def test_a_result_picked_after_a_check_drops_that_check(downstream, tmp_path, page):
-    opened(downstream, tmp_path, page, "/900002")
+    server = opened(downstream, tmp_path, page, "/900002")
     errors = []
     page.on("pageerror", lambda e: errors.append(e))
-    dialog = open_match(page, manual=True)
-    picked(page, "Apple TV+")
-    dialog.get_by_label("Title or URL", exact=True).fill("h")  # the fake finds both series
+    dialog = start_and_edit(page, server)
+    dialog.get_by_label("Listing URL or ID", exact=True).fill("h")  # the fake finds both series
     dialog.locator("[data-match-search]").click()
     results = dialog.locator(".m31-result-btn")
     expect(results).to_have_count(2)
@@ -644,23 +646,26 @@ def test_editing_numbering_keeps_the_seasons_a_check_leaves_alone(downstream, tm
         "season_map": {3: 4},
     }
     server = opened(downstream, tmp_path, page, "/900002/setup", config)
-    dialog = open_match(page)
+    dialog = edit_listing(page)
     dialog.locator("[data-match-check]").click()
     expect(dialog.locator(".m31-good")).to_be_visible()
     dialog.locator("[data-match-suggest]").click()
-    expect(dialog.get_by_label("Season 1 mapping")).to_have_value("2")
+    expect(dialog.get_by_label("Season map")).to_have_value("1: 2\n3: 4")
     save_match(page)
-    wait_until(lambda: server.config()["series"][900002].get("season_map") == {1: 2, 3: 4})
+    wait_until(lambda: server.config()["series"][900002].get("sources"))
+    assert server.config()["series"][900002]["sources"][0]["season_map"] == {1: 2, 3: 4}
 
 
 def test_a_service_changed_while_a_search_is_out_is_searched_for(downstream, tmp_path, page):
-    opened(downstream, tmp_path, page, "/900002")
+    config = configured(tmp_path)
+    config["service_defaults"] = {"DSNP": {"service_options": {"--region": "us"}}}
+    server = opened(downstream, tmp_path, page, "/900002", config)
     searches = held(page, r"series/search")
-    dialog = open_match(page, manual=True)
-    picked(page, "Apple TV+")
+    dialog = start_and_edit(page, server)
+    dialog.get_by_label("Listing URL or ID").fill("The Long Field")
     dialog.locator("[data-match-search]").click()
     until(page, lambda: searches)
-    picked(page, "Disney+")
+    dialog = switch_listing(page, "Disney+")
     with page.expect_request(re.compile(r"/api/series/search$")) as again:
         dialog.locator("[data-match-search]").click()
     assert again.value.post_data_json["show"]["service"] == "DSNP"
@@ -668,7 +673,10 @@ def test_a_service_changed_while_a_search_is_out_is_searched_for(downstream, tmp
 
 
 def test_a_worker_waiting_on_sign_in_leaves_set_up_here_open(downstream, tmp_path, page):
-    server = signed_in(downstream, tmp_path, page)
+    config = configured(tmp_path)
+    config["series"][900002] = {"managed": True}
+    server = signed_in(downstream, tmp_path, page, config)
+    searchable_services(server)
     state = page.request.get(f"{server.url}/api/state").json()
     state["authentication"]["ATVP"] = {**state["authentication"].get("ATVP", {}), "needs_user_action": False}
     state["authentication"]["ATVP@gpu"] = {
@@ -679,21 +687,23 @@ def test_a_worker_waiting_on_sign_in_leaves_set_up_here_open(downstream, tmp_pat
     }
     page.route(re.compile(r"/api/state$"), lambda route: route.fulfill(json=state))
     page.goto(f"{server.url}/#/series/900002")
-    dialog = open_match(page, manual=True)
-    picked(page, "Apple TV+")
+    dialog = edit_listing(page)
     expect(dialog.locator('[data-match-signin="ATVP"]')).to_have_count(0)  # the worker signs in on its machine
+    dialog.get_by_label("Listing URL or ID").fill("The Long Field")
     dialog.locator("[data-match-search]").click()
     expect(dialog.locator(".m31-result-btn")).not_to_have_count(0)
 
 
 def test_set_up_guides_each_step_with_one_action_and_signs_in_on_the_way(downstream, tmp_path, page):
-    server = signed_in(downstream, tmp_path, page)
+    config = configured(tmp_path)
+    config["series"][900002] = {"managed": True}
+    server = signed_in(downstream, tmp_path, page, config)
+    searchable_services(server)
     state = page.request.get(f"{server.url}/api/state").json()
     state["authentication"]["ATVP"] = {**state["authentication"].get("ATVP", {}), "needs_user_action": True}
     page.route(re.compile(r"/api/state$"), lambda route: route.fulfill(json=state))
     page.goto(f"{server.url}/#/series/900002")
-    dialog = open_match(page, manual=True)
-    picked(page, "Apple TV+")
+    dialog = edit_listing(page)
     sign_in = dialog.locator('[data-match-signin="ATVP"]')
     expect(sign_in).to_be_visible()
     expect(dialog.locator("[data-match-search]")).to_be_disabled()
@@ -704,31 +714,32 @@ def test_set_up_guides_each_step_with_one_action_and_signs_in_on_the_way(downstr
     state["authentication"]["ATVP"]["needs_user_action"] = False  # signed in, as the server then says
     sheet.get_by_role("button", name="Send").click()
     expect(page).to_have_url(re.compile(r"#/series/900002/setup$"), timeout=5_000)
-    dialog = open_match(page, manual=True)
-    expect(dialog.get_by_label("Service", exact=True)).to_have_value("ATVP")  # as it was left
-    dialog.get_by_label("Title or URL", exact=True).fill(SERIES[1][3])
+    dialog = page.locator("dialog.match-panel[open]")
+    expect(dialog.get_by_role("heading", name=re.compile("Apple TV"))).to_be_visible()
+    dialog.get_by_label("Listing URL or ID", exact=True).fill(SERIES[1][3])
     dialog.locator("[data-match-check]").click()
     expect(dialog.locator(".m31-good")).to_be_visible()
     dialog.locator("[data-match-suggest]").click()
-    expect(dialog).to_contain_text("S01E01 → S02E01")
+    expect(dialog).to_contain_text("S1 → S2")
     save_match(page)
-    wait_until(lambda: server.config()["series"].get(900002, {}).get("season_map") == {1: 2})
+    wait_until(lambda: server.config()["series"][900002].get("sources"))
+    assert server.config()["series"][900002]["sources"][0]["season_map"] == {1: 2}
 
 
 def test_an_answer_to_a_form_edited_since_is_dropped(downstream, tmp_path, page):
     server = signed_in(downstream, tmp_path, page)
     checks, searches = held(page, "probe"), held(page, r"series/search")
     page.goto(f"{server.url}/#/series/900001/setup")
-    dialog = open_match(page, manual=True)
+    dialog = edit_listing(page)
     dialog.locator("[data-match-check]").click()  # the page as saved
-    dialog.get_by_label("Title or URL", exact=True).fill(PASTED_TITLE)  # then another page
+    dialog.get_by_label("Listing URL or ID", exact=True).fill(PASTED_TITLE)  # then another page
     until(page, lambda: checks)
     checks[0].fulfill(response=checks[0].fetch())
     expect(dialog.locator("[data-match-check]:not([aria-busy])")).to_be_visible()
     expect(dialog.locator(".m31-good")).to_have_count(0)  # stale check answer dropped
-    dialog.get_by_label("Title or URL", exact=True).fill("h")
+    dialog.get_by_label("Listing URL or ID", exact=True).fill("h")
     dialog.locator("[data-match-search]").click()
-    dialog.get_by_label("Title or URL", exact=True).fill("harbor")
+    dialog.get_by_label("Listing URL or ID", exact=True).fill("harbor")
     until(page, lambda: searches)
     searches[0].fulfill(response=searches[0].fetch())
     expect(dialog.locator("[data-match-search]:not([aria-busy])")).to_be_visible()
@@ -739,13 +750,13 @@ def test_a_form_changed_while_it_is_checked_or_searched_can_be_asked_about_again
     server = signed_in(downstream, tmp_path, page)
     checks, searches = held(page, "probe"), held(page, r"series/search")
     page.goto(f"{server.url}/#/series/900001/setup")
-    dialog = open_match(page, manual=True)
+    dialog = edit_listing(page)
     dialog.locator("[data-match-check]").click()
     until(page, lambda: checks)
-    dialog.get_by_label("Title or URL", exact=True).fill("harbor")  # the check not yet answered
+    dialog.get_by_label("Listing URL or ID", exact=True).fill("harbor")  # the check not yet answered
     dialog.locator("[data-match-search]").click()
     until(page, lambda: searches)  # asked: the check given up does not hold it back
-    dialog.get_by_label("Title or URL", exact=True).fill(PASTED_TITLE)  # nor the search given up, the next check
+    dialog.get_by_label("Listing URL or ID", exact=True).fill(PASTED_TITLE)  # nor the search given up, the next check
     dialog.locator("[data-match-check]").click()
     expect(dialog.locator(".m31-good")).to_be_visible()
     for route in (*checks, *searches):
@@ -873,14 +884,14 @@ def test_search_and_check_take_turns(downstream, tmp_path, page):
     server = signed_in(downstream, tmp_path, page)
     checks, searches = held(page, "probe"), held(page, r"series/search")
     page.goto(f"{server.url}/#/series/900001/setup")
-    dialog = open_match(page, manual=True)
+    dialog = edit_listing(page)
     dialog.locator("[data-match-check]").click()
     expect(dialog.locator("[data-match-search]")).to_be_disabled()
     expect(dialog.locator("[data-match-search]")).not_to_have_attribute("aria-busy", "true")  # not while it checks
     until(page, lambda: checks)
     checks[0].fulfill(response=checks[0].fetch())
     expect(dialog.locator(".m31-good")).to_be_visible()
-    dialog.get_by_label("Title or URL", exact=True).fill(PASTED_TITLE)
+    dialog.get_by_label("Listing URL or ID", exact=True).fill(PASTED_TITLE)
     dialog.locator("[data-match-search]").click()
     expect(dialog.locator("[data-match-check]")).to_be_disabled()
     expect(dialog.locator("[data-match-check]")).not_to_have_attribute(
@@ -890,9 +901,27 @@ def test_search_and_check_take_turns(downstream, tmp_path, page):
     searches[0].fulfill(response=searches[0].fetch())
 
 
+def retry_series(downstream, tmp_path, page):
+    server = signed_in(downstream, tmp_path, page)
+    # The last attempt mapped S01E04 to S02E04. Both must actually be listed.
+    server.downloader.titles_by_source[("ATVP", SERIES[0][3])] = [
+        {
+            "type": "episode",
+            "season": season,
+            "number": number,
+            "name": f"Episode {number}",
+            "series_title": SERIES[0][2],
+            "availability": {"access": "granted"},
+        }
+        for season, number in [(1, 1), (1, 2), (1, 3), (1, 4), (2, 4)]
+    ]
+    page.goto(f"{server.url}/#/series/900001")
+    return server
+
+
 def test_retry_repeats_the_numbering_of_the_attempt_it_retries(downstream, tmp_path, page):
     ran(tmp_path, "failed", 3, numbering={"season_map": {"1": 2}})  # the last attempt was given the service's numbering
-    server = opened(downstream, tmp_path, page, "/900001")
+    server = retry_series(downstream, tmp_path, page)
     expect(on_screen(page, "Last 3 Downloads Failed")).to_be_visible()
     head, banner = (
         page.locator(".detail-head").bounding_box(),
@@ -905,7 +934,7 @@ def test_retry_repeats_the_numbering_of_the_attempt_it_retries(downstream, tmp_p
 
 def test_retrying_every_missing_episode_retries_each_as_it_was_asked(downstream, tmp_path, page):
     ran(tmp_path, "failed", 3, numbering={"season_map": {"1": 2}})  # S01E04's own numbering; S01E03 was never tried
-    server = opened(downstream, tmp_path, page, "/900001")
+    server = retry_series(downstream, tmp_path, page)
     with page.expect_request(re.compile(r"/api/ui/download$")) as asked:
         page.locator("[data-retry-all]").click()
     assert asked.value.post_data_json["episodeIds"] == [1003, 1004]  # one request, not one per episode (#108)
@@ -970,32 +999,32 @@ def test_what_the_server_sends_is_drawn_as_text(downstream, tmp_path, page):
     expect(page.locator('[data-episode-row="1005"]')).to_contain_text("S01E05")
     expect(page.locator(".pwned")).to_have_count(0)
     page.goto(f"{server.url}/#/series/900001/setup")
-    dialog = open_match(page)
+    dialog = edit_listing(page)
     dialog.locator("[data-match-check]").click()
     expect(dialog.locator(".m31-good")).to_be_visible()
     expect(page.locator(".pwned")).to_have_count(0)
 
 
-def test_a_new_page_or_service_keeps_no_numbering_or_release_of_the_old_one(downstream, tmp_path, page):
+def test_new_listing_has_its_own_numbering_and_keeps_series_overrides(downstream, tmp_path, page):
     config = configured(tmp_path)
     config["series"][900001].update(
         season_map={1: 3}, release_day=-1, release_time="21:00", release_zone="Europe/Paris"
     )
     server = opened(downstream, tmp_path, page, "/900001/setup", config)
-    dialog = open_match(page, manual=True)
-    picked(page, "Disney+")
-    dialog.get_by_label("Title or URL", exact=True).fill(PASTED_TITLE)
+    dialog = edit_listing(page)
+    dialog.get_by_label("Listing URL or ID", exact=True).fill(PASTED_TITLE)
     with page.expect_request(
         re.compile(r"/api/probe$")
     ) as check:  # checked as it will be saved: a map it needs is then suggested
         dialog.locator("[data-match-check]").click()
     assert check.value.post_data_json["show"]["season_map"] == {}
     expect(dialog.locator(".m31-good")).to_have_text("Season 1 · 4 episodes")
-    dialog.locator("[data-match-suggest]").click()
     save_match(page)
-    wait_until(lambda: server.config()["series"][900001]["service"] == "DSNP")
+    wait_until(lambda: server.config()["series"][900001].get("sources"))
     saved = server.config()["series"][900001]
-    assert not {"season_map", "sonarr_order", "release_day", "release_time", "release_zone"} & saved.keys(), saved
+    assert not saved["sources"][0].get("season_map")
+    assert saved["sources"][0]["title"] == PASTED_TITLE
+    assert (saved["release_day"], saved["release_time"], saved["release_zone"]) == (-1, "21:00", "Europe/Paris")
 
 
 def test_accepting_numbering_keeps_the_order_of_episode_numbering_it_did_not_show(downstream, tmp_path, page):
@@ -1011,12 +1040,13 @@ def test_accepting_numbering_keeps_the_order_of_episode_numbering_it_did_not_sho
         "since": (NOW - timedelta(days=60)).isoformat(),
     }
     server = opened(downstream, tmp_path, page, "/900002/setup", config)
-    dialog = open_match(page)
+    dialog = edit_listing(page)
     dialog.locator("[data-match-check]").click()
     expect(dialog.locator(".m31-good")).to_be_visible()
     dialog.locator("[data-match-suggest]").click()
     save_match(page)
-    wait_until(lambda: server.config()["series"][900002]["season_map"] == {1: 2})
+    wait_until(lambda: server.config()["series"][900002].get("sources"))
+    assert server.config()["series"][900002]["sources"][0]["season_map"] == {1: 2}
     assert server.config()["series"][900002]["sonarr_order"] == "dvd"
     assert server.web.sonarr_sync.order_changed(
         server.config()["series"][900002], server.sonarr.series(2)
@@ -1170,6 +1200,7 @@ def test_a_save_that_ends_after_leaving_does_not_bring_its_screen_back(downstrea
     server = signed_in(downstream, tmp_path, page)
     saves = held(page, "ui/config")
     page.goto(f"{server.url}/#/series/900001/setup")
+    edit_listing(page)
     save_match(page)
     until(page, lambda: saves)
     page.goto(f"{server.url}/#/series")
@@ -1274,7 +1305,7 @@ def test_a_check_that_finds_no_episodes_says_so(downstream, tmp_path, page):
         ),
     )
     page.goto(f"{server.url}/#/series/900001/setup")
-    dialog = open_match(page)
+    dialog = edit_listing(page)
     dialog.locator("[data-match-check]").click()
     expect(dialog.locator(".m31-good")).to_have_text("No episodes found")
     expect(dialog.locator("[data-match-review]")).to_be_visible()
@@ -1285,8 +1316,8 @@ def test_the_service_sheet_says_why_downloader_lists_none(downstream, tmp_path, 
     down = "Downloader didn't answer: connection refused"
     changed(page, "state", lambda state: {**state, "services": [], "downloader_error": down})
     page.goto(f"{server.url}/#/series/900002")
-    dialog = open_match(page, manual=True)
-    expect(dialog.get_by_role("alert")).to_contain_text(down)
+    available = page.get_by_role("region", name="Available Services")
+    expect(available.get_by_role("alert")).to_contain_text(down)
     page.wait_for_function(SETTLED)
     assert_accessible(page)
 
@@ -1381,7 +1412,7 @@ def test_series_settings_keep_edits_when_changing_sections(downstream, tmp_path,
     for section, label in (
         ("Release Schedule", "Release Time"),
         ("Broadcast Schedule", "First Episode Date"),
-        ("Episode Numbering", "Season Offset"),
+        ("Episode Numbering", "Parts per Episode"),
         ("Naming", "File Name Pattern"),
         ("Service Overrides", "Service Options (--flag value)"),
     ):
@@ -1512,9 +1543,7 @@ def test_editing_one_service_option_keeps_the_other_flags_intact(downstream, tmp
         pytest.param("Audio & Subtitles", "Accepted Audio Languages", "x-" * 1500, "fr", id="long-server-error"),
         ("Audio & Subtitles", "Preferred Audio Language", "all", "fr"),
         ("Audio & Subtitles", "Accepted Subtitles", "best", "en"),
-        ("Episode Numbering", "Episode Map (S01E01: S01E02)", "S01E01: bad", "S01E01: S01E02"),
         ("Service Overrides", "Service Options (--flag value)", "missing-dashes", "--region us"),
-        ("Episode Numbering", "Episode Map (S01E01: S01E02)", "missing-separator", "S01E01: S01E02"),
     ],
 )
 def test_series_settings_reveal_the_field_to_correct(downstream, tmp_path, screen, section, label, invalid, correction):
@@ -1817,7 +1846,7 @@ def test_series_settings_keeps_edits_and_save_in_reach_after_a_server_failure(do
         times=2,
     )
     with screen.expect_response("**/api/ui/config") as failed:
-        sheet.get_by_label("Fallback Title / URL").press("Enter")
+        sheet.get_by_label("Fallback Profiles").press("Enter")
     assert failed.value.status == 502
 
     alert = sheet.get_by_role("alert")
@@ -2194,9 +2223,8 @@ def test_tomorrow_is_tomorrow_across_the_new_year(downstream, tmp_path, page):
 
 def test_set_up_checks_without_saving_and_the_series_is_checked_once_managed(downstream, tmp_path, page):
     server = opened(downstream, tmp_path, page, "/900002")
-    dialog = open_match(page, manual=True)
-    picked(page, "Apple TV+")
-    dialog.get_by_label("Title or URL", exact=True).fill(SERIES[1][3])
+    dialog = start_and_edit(page, server)
+    dialog.get_by_label("Listing URL or ID", exact=True).fill(SERIES[1][3])
     dialog.locator("[data-match-check]").click()
     expect(dialog.locator(".m31-good")).to_be_visible()
     dialog.locator("[data-match-suggest]").click()
@@ -2209,15 +2237,16 @@ def test_set_up_checks_without_saving_and_the_series_is_checked_once_managed(dow
 
 
 def test_an_error_goes_once_the_form_changes_or_its_action_succeeds(downstream, tmp_path, page):
-    server = opened(downstream, tmp_path, page, "/900002")
-    dialog = open_match(page, manual=True)
-    picked(page, "Apple TV+")
-    dialog.get_by_label("Title or URL", exact=True).fill("https://tv.apple.com/show/no-such-series")
+    config = configured(tmp_path)
+    config["service_defaults"] = {"DSNP": {"service_options": {"--region": "us"}}}
+    server = opened(downstream, tmp_path, page, "/900002", config)
+    dialog = start_and_edit(page, server)
+    dialog.get_by_label("Listing URL or ID", exact=True).fill("https://tv.apple.com/show/no-such-series")
     with page.expect_response(re.compile(r"/api/probe$")) as checked:
         dialog.locator("[data-match-check]").click()
     refusal = checked.value.text()
     expect(dialog.get_by_role("alert")).to_contain_text(refusal)
-    picked(page, "Disney+")
+    dialog = switch_listing(page, "Disney+")
     expect(dialog.get_by_role("alert")).to_have_count(0)  # a refusal of the other service
     page.goto(f"{server.url}/#/series/900001")
     replace(page, "ui/download", 400, DOWN)
@@ -2335,13 +2364,59 @@ def test_a_check_counts_each_season_of_a_page_of_its_own(downstream, tmp_path, p
     expect(page.locator("[data-listing]")).to_have_text("Service listing · Seasons 1–2 · 2 episodes")
 
 
-def test_the_service_sheet_is_a_list_of_buttons_the_chosen_one_pressed(downstream, tmp_path, page):
+@pytest.mark.parametrize(
+    ("title", "action"), [("The Long Field", "Start Managing"), ("Harbor Lights", "Stop Managing")]
+)
+def test_library_opens_the_same_available_services_section(downstream, tmp_path, screen, title, action):
+    opened(downstream, tmp_path, screen)
+    screen.get_by_role("button", name=f"Choose download options for {title}").click()
+    picker = screen.get_by_role("dialog", name=title)
+    picker.get_by_role("link", name="Available Services").click()
+    services = screen.get_by_role("region", name="Available Services")
+    expect(services.get_by_role("heading", name="Available Services")).to_be_in_viewport()
+    expect(screen.get_by_role("button", name=action, exact=True)).to_have_count(1)
+    expect(services.get_by_role("button", name=action)).to_be_visible()
+    expect(screen.get_by_role("dialog")).to_have_count(0)
+    expect(on_screen(screen, re.compile("Set up service|Series setup", re.I))).to_have_count(0)
+
+
+@pytest.mark.parametrize("bad", ["S01E01: bad", "missing-separator", "S01E01: S02E01\nS01E01: S02E02"])
+def test_listing_editor_reveals_invalid_episode_mapping(downstream, tmp_path, screen, bad):
+    server = opened(downstream, tmp_path, screen, "/900001/setup")
+    panel = edit_listing(screen)
+    field = panel.get_by_role("textbox", name="Episode map", exact=True)
+    field.fill(bad)
+    panel.get_by_role("button", name="Review changes").click()
+    expect(field).to_be_focused()
+    expect(field).to_have_attribute("aria-invalid", "true")
+    expect(field).to_have_accessible_description(panel.get_by_role("alert").inner_text())
+    expect(field).to_be_in_viewport()
+    assert not server.config()["series"][900001].get("sources")
+    field.fill("S01E01: S01E02")
+    expect(panel.get_by_role("alert")).to_have_count(0)
+    save_match(screen)
+    wait_until(lambda: server.config()["series"][900001].get("sources"))
+    assert server.config()["series"][900001]["sources"][0]["episode_map"] == {"S01E01": "S01E02"}
+
+
+def test_unmanaged_episode_points_to_available_services(downstream, tmp_path, page):
+    opened(downstream, tmp_path, page, "/900002/episodes/2003")
+    page.get_by_role("link", name="Available Services").click()
+    available = page.get_by_role("region", name="Available Services")
+    expect(available.get_by_role("heading", name="Available Services")).to_be_in_viewport()
+    expect(available.get_by_role("button", name="Start Managing")).to_be_visible()
+    expect(page.get_by_role("dialog")).to_have_count(0)
+
+
+def test_legacy_setup_link_opens_available_services_without_a_service_picker(downstream, tmp_path, page):
     opened(downstream, tmp_path, page, "/900001/setup")
-    dialog = open_match(page, manual=True)
-    service = dialog.get_by_label("Service", exact=True)
-    expect(service).to_have_value("ATVP")
-    expect(service.locator("option", has_text="Apple TV+")).to_have_count(1)
-    expect(service.locator("option", has_text="Disney+")).to_have_count(1)
+    available = page.get_by_role("region", name="Available Services")
+    expect(available.get_by_role("heading", name="Available Services")).to_be_in_viewport()
+    expect(page.get_by_role("dialog")).to_have_count(0)
+    dialog = edit_listing(page)
+    expect(dialog.get_by_label("Listing URL or ID")).to_have_value(SERIES[0][3])
+    expect(dialog.get_by_role("combobox", name="Service", exact=True)).to_have_count(0)
+    expect(dialog.get_by_text("Fallback service")).to_have_count(0)
 
 
 def test_loading_keeps_the_shape_of_what_loads(downstream, tmp_path, page):
@@ -2364,17 +2439,21 @@ def test_loading_keeps_the_shape_of_what_loads(downstream, tmp_path, page):
 
 def test_detail_and_set_up_read_as_the_design(downstream, tmp_path, screen):
     server = opened(downstream, tmp_path, screen, "/900002")
-    expect(screen.locator("[data-open-match]")).to_have_text("Set up service")
-    dialog = open_match(screen, manual=True)
-    expect(dialog.locator("[data-match-check]")).to_be_disabled()  # nothing to check until a service is chosen
-    picked(screen, "Apple TV+")
-    expect(dialog.get_by_label("Title or URL", exact=True)).to_have_value("The Long Field")
-    expect(dialog.locator("[data-match-check]")).to_be_enabled()
-    screen.goto(f"{server.url}/#/series/900001")
+    start = screen.get_by_role("button", name="Start Managing")
+    expect(start).to_have_count(1)
+    expect(on_screen(screen, "Set up service")).to_have_count(0)
+    expect(on_screen(screen, "Series setup")).to_have_count(0)
+    start.click()
+    expect(screen.get_by_role("button", name="Stop Managing")).to_be_visible()
+    assert not server.config()["series"][900002].get("service")
+    screen.goto(f"{server.url}/#/series/900002/setup")
+    expect(screen.get_by_role("heading", name="Available Services")).to_be_in_viewport()
+    expect(screen.get_by_role("dialog")).to_have_count(0)
+    screen.get_by_role("button", name="Stop Managing").click()
+    screen.get_by_role("alertdialog").get_by_role("button", name="Stop Managing").click()
+    expect(start).to_be_visible()
+    assert server.config()["series"][900002]["managed"] is False
     expect(screen.get_by_role("link", name="TV Shows")).to_be_visible()
-    screen.goto(f"{server.url}/#/series/900001/setup")
-    expect(screen.locator("dialog.match-panel[open]")).to_be_visible()
-    expect(screen.locator("dialog.match-panel[open] [data-match-close]")).to_be_visible()
 
 
 def test_more_opens_an_overview_cut_short(downstream, tmp_path, screen):
@@ -2679,12 +2758,14 @@ def test_series_and_episodes_separate_service_samples_from_disk_and_omit_negativ
     dialog = page.locator("dialog.detail-dialog[open]")
     expect(dialog).to_be_visible()
     expect(dialog).to_contain_text("On disk · 720p")
-    expect(dialog).to_contain_text("2160p")
+    expect(dialog).to_contain_text("1080p")
+    expect(dialog).not_to_contain_text("2160p")
     expect(dialog).not_to_contain_text("Not on")
     dialog.get_by_role("button", name="Replace").click()
     expect(dialog).to_contain_text("Replace preview")
     expect(dialog).to_contain_text("720p")
-    expect(dialog).to_contain_text("2160p")
+    expect(dialog).to_contain_text("1080p")
+    expect(dialog).not_to_contain_text("2160p")
     dialog.get_by_role("button", name="Close").click()
     expect(dialog).to_be_hidden()
     page.wait_for_function(SETTLED)
@@ -2695,14 +2776,18 @@ def test_series_and_episodes_separate_service_samples_from_disk_and_omit_negativ
         ["2160p", "H.265", "Dolby Vision", "Dolby Digital+", "5.1", "ATMOS"]
     )
     expect(page.locator('[data-sq="2"]')).to_be_empty()
-    expect(page.locator('[data-ep="1003"] .qavail')).to_have_text("2160p")
+    # Only episode 1 has been checked. A season sample does not verify episode 3.
+    third = page.locator('[data-ep="1003"] .qavail')
+    expect(third.get_by_role("img", name="Apple TV+")).to_be_visible()
+    expect(third).not_to_contain_text("2160p")
     expect(page.locator('[data-ep="1021"] .qavail')).to_have_count(0)
     page.locator('.tick[data-kind="disk"][value="1001"]').check()
     page.get_by_role("toolbar", name="Selection").get_by_role("button", name="Replace 1 Episode").click()
     ep_confirm = page.get_by_role("alertdialog", name="Replace 1 Episode?")
     expect(ep_confirm).to_contain_text("Replaces the file on disk of S01E01 Episode 1.")
     expect(ep_confirm).to_contain_text("On disk: 720p · H.264 · 1.2 GB")
-    expect(ep_confirm).to_contain_text("Apple TV+ 2160p (season sample)")
+    expect(ep_confirm).to_contain_text("Apple TV+ 1080p")
+    expect(ep_confirm).not_to_contain_text("season sample")
     ep_confirm.get_by_role("button", name="Cancel").click()
     expect(page.get_by_role("alertdialog")).to_have_count(0)
     page.wait_for_function(SETTLED)
@@ -2721,26 +2806,29 @@ def test_check_episodes_preserves_cached_qualities_then_updates_with_fresh_probe
         },
         qualities={"1": {"video": "720p AVC SDR", "audio": "AAC 2.0"}},
     )
+    page.goto(f"{server.url}/#/series/900001/episodes")
+    expect(page.locator('[data-sq="1"] .qpill').first).to_have_text("720p")
     q_routes = held(page, "probe/qualities")
     page.goto(f"{server.url}/#/series/900001")
     page.locator('[data-ep-pick="1003"]').click()
     dialog = page.locator("dialog.detail-dialog[open]")
-    expect(dialog).to_contain_text("720p")
+    expect(dialog).to_contain_text("Available · Apple TV+ · 1080p")
     dialog.get_by_role("button", name="Close").click()
 
     stan = {"service": "STAN", "status": "found", "seasons": {"1": {"episode_numbers": [1]}}}
-    replace(page, r"series/900001/availability(\?.*)?", body=json.dumps({"services": [stan]}))
+    replace(page, r"series/900001/availability(\?cached=1)?", body=json.dumps({"services": [stan]}))
     with (
         page.expect_response(re.compile(r"/api/probe$")),
         page.expect_response(re.compile(r"/api/series/900001/availability$")),
     ):
         page.locator("[data-check]").click()
     until(page, lambda: bool(q_routes))
-    # Existing quality stays visible while refreshed quality is in flight.
+    # The episode check remains independent of the season sample being refreshed.
     page.locator('[data-ep-pick="1003"]').click()
-    expect(dialog).to_contain_text("720p")
-    q_routes.pop(0).continue_()
-    expect(dialog).to_contain_text("1080p")
+    expect(dialog).to_contain_text("Available · Apple TV+ · 1080p")
+    with page.expect_response(re.compile(r"/api/probe/qualities$")):
+        q_routes.pop(0).continue_()
+    expect(dialog).to_contain_text("Available · Apple TV+ · 1080p")
     dialog.get_by_role("button", name="Close").click()
     page.goto(f"{server.url}/#/series/900001/episodes")
     expect(page.locator('.ep-sec-head img[src="/services/STAN.png"]')).to_have_count(1)
@@ -2879,6 +2967,26 @@ def test_service_logos_follow_episode_ids_and_exact_coverage_across_series_views
         ]
     }
     replace(screen, r"series/900001/availability\?cached=1", body=json.dumps(found))
+
+    def episode_offers(route: Route):
+        from urllib.parse import parse_qs, urlsplit
+
+        episode = parse_qs(urlsplit(route.request.url).query)["episode"][0]
+        offers = {
+            "1001": [("ATVP", "1080p"), ("NF", "1080p"), ("BINGE", "720p")],
+            "1003": [("ATVP", "1080p"), ("DSNP", "2160p"), ("STAN", "720p")],
+        }.get(episode, [])
+        result = {
+            "state": "Available" if offers else "Unavailable",
+            "offers": [
+                {"service": tag, "listing_id": tag, "catalog": "", "code": "S01E0" + episode[-1], "video": resolution}
+                for tag, resolution in offers
+            ],
+            "failures": [],
+        }
+        route.fulfill(json={"episode": result})
+
+    screen.route(re.compile(r"/api/series/900001/availability\?episode="), episode_offers)
     actions = []
     screen.on("request", lambda r: actions.append(r.url) if r.method == "POST" or "refresh=" in r.url else None)
     screen.goto(f"{server.url}/#/series/900001")
@@ -2899,6 +3007,7 @@ def test_service_logos_follow_episode_ids_and_exact_coverage_across_series_views
     dialog.get_by_role("button", name="Close").click()
 
     screen.locator('[data-ep-pick="1002"]').click()
+    expect(dialog).to_contain_text("Unavailable")
     for bad_tag in ("CONFLICT", "BAD", "ERROR", "HIDDEN"):
         expect(dialog.locator(f'img[src="/services/{bad_tag}.png"]')).to_have_count(0)
     dialog.get_by_role("button", name="Close").click()
@@ -2924,8 +3033,8 @@ def test_cached_series_setup_keeps_edits_when_state_refresh_fails(downstream, tm
     held: list[Route] = []
     page.route("**/api/state", lambda route: held.append(route), times=1)
     page.evaluate("() => { location.hash = '#/series/900001/setup'; }")
-    dialog = open_match(page, manual=True)
-    series_input = dialog.get_by_label("Title or URL", exact=True)
+    dialog = edit_listing(page)
+    series_input = dialog.get_by_label("Listing URL or ID", exact=True)
     expect(series_input).to_be_visible()
     series_input.fill("custom-locator-123")
     wait_until(lambda: bool(held))
@@ -2960,8 +3069,8 @@ def test_matching_does_not_repeat_order(downstream, tmp_path, page):
     server = signed_in(downstream, tmp_path, page)
     changed(page, "state", airing(None, orders={"official": "Aired Order"}))
     page.goto(f"{server.url}/#/series/900001")
-    dialog = open_match(page)
-    expect(dialog).to_contain_text("Aired order")
+    dialog = edit_listing(page)
+    expect(dialog).to_contain_text("Sonarr · aired order")
     expect(dialog).not_to_contain_text(re.compile("order order", re.I))
 
 

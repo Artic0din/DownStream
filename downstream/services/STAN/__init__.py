@@ -30,6 +30,7 @@ from downstream.downloader.core.service import Service
 from downstream.downloader.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from downstream.downloader.core.tracks import Chapter, Chapters, Tracks, Video
 
+from downstream.services._common.availability import record_episode_access
 from downstream.services._common.payloads import (
     JsonObject,
     PayloadValidator,
@@ -259,6 +260,9 @@ class STAN(Service):
             or self._image_url(program, STILL_IMAGE_KEYS if isinstance(title, Episode) else POSTER_IMAGE_KEYS),
             series_cover_url=prior.get("series_cover_url"),
         )
+        if prior.get("availability"):
+            # Replacing the programme metadata must not erase a listing veto.
+            record_episode_access(title, prior, granted=False)
         try:
             try:
                 tracks = self.get_tracks_for_variants(title, self._get_tracks_variant)
@@ -397,7 +401,16 @@ class STAN(Service):
             lease.close()
             raise ValueError("Stan session changed during the stream allocation")
         try:
-            return self._load_tracks(title, payload.get("media"))
+            media = payload.get("media")
+            if isinstance(title, Episode) and isinstance(media, dict):
+                # The lease belongs to this programme and the current account generation.
+                record_episode_access(
+                    title,
+                    payload,
+                    media,
+                    granted=str(title.data.get("id")) == str(title.id) and title.data.get("programType") == "episode",
+                )
+            return self._load_tracks(title, media)
         except Exception:
             cleanup.detach()
             with self._auth.lock:

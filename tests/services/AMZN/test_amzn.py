@@ -1546,7 +1546,8 @@ def test_unusable_playback_default_audio_sets_no_title_language(playback_urls: d
     assert len(tracks.audio) == 2
 
 
-def test_living_room_multi_audio_uses_main_playlist_default_audio_language() -> None:
+@pytest.mark.parametrize(("action_count", "expected"), [(1, "eligible"), (2, "needs_confirmation")])
+def test_living_room_multi_audio_uses_main_playlist_default_audio_language(action_count, expected) -> None:
     access_response = FakeResponse({"access_token": "tv-access", "expires_in": 3600})
     profile_response = FakeResponse({"resource": {"profiles": [{"profileId": "primary", "isDefaultProfile": True}]}})
     actor_response = FakeResponse(
@@ -1560,6 +1561,7 @@ def test_living_room_multi_audio_uses_main_playlist_default_audio_language() -> 
                         "type": "Playback",
                         "metadata": {"playbackExperienceMetadata": {"playbackEnvelope": "living-room-envelope"}},
                     }
+                    for _ in range(action_count)
                 ]
             }
         }
@@ -1613,12 +1615,16 @@ def test_living_room_multi_audio_uses_main_playlist_default_audio_language() -> 
         }
     )
     service._tv_http = service.session
-    title = SimpleNamespace(id="amzn1.dv.gti.episode-1234", language=None, data={})
+    from service_helpers import episode_access
+
+    [title] = make_service(FakeResponse(series_payload())).get_titles()
+    assert episode_access(service, title) == "needs_confirmation"
     manifest = DASH.from_text(_av_mpd("en-US", "ja-JP"), "https://media.example.test/main.mpd")
 
     with patch("downstream.services.AMZN.DASH.from_url", return_value=manifest):
         tracks = service.get_tracks(title)
 
+    assert episode_access(service, title) == expected
     assert title.language == Language.get("ja-JP")
     _assert_orig_selects(title, tracks, Language.get("ja-JP"))
     assert {str(track.language): track.is_original_lang for track in tracks.audio}["en-US"] is False
@@ -2484,3 +2490,47 @@ def test_concurrent_living_room_playback_calls_coalesce_actor_token_renewal() ->
     assert errors == []
     assert pb_session.token_calls == 1
     assert results == [{"ok": "Bearer pb-actor-1"}, {"ok": "Bearer pb-actor-1"}]
+
+
+@pytest.mark.parametrize(
+    ("cues", "actions", "expected"),
+    [
+        (None, [{}], "eligible"),
+        (None, [{}, {}], "needs_confirmation"),
+        ({"entitlementType": "Unentitled"}, [{}], "denied"),
+        ({"focusMessage": "Rent or buy"}, [{}], "needs_confirmation"),
+        (None, [{"label": "Watch trailer"}], "needs_confirmation"),
+        (None, [{"type": "PREVIEW"}], "needs_confirmation"),
+    ],
+)
+def test_episode_access_uses_the_episode_envelope_and_vod_session(cues, actions, expected):
+    from service_helpers import episode_access
+
+    metadata = {
+        "enrichments": {
+            "amzn1.dv.gti.episode-1234": {
+                "playbackActions": [
+                    {**action, "playbackExperienceMetadata": {"playbackEnvelope": "full-title-envelope"}}
+                    for action in actions
+                ]
+            }
+        }
+    }
+    if cues:
+        metadata["enrichments"]["amzn1.dv.gti.episode-1234"]["entitlementCues"] = cues
+    urls = {
+        "defaultAudioTrackId": "en",
+        "audioTracks": [{"audioTrackId": "en", "languageCode": "en_US"}],
+        "urlSets": [{"cdn": "Akamai", "url": "https://media.example.test/manifest.mpd"}],
+        "urlMetadata": {"streamingProtocol": "DASH"},
+    }
+    playback = {
+        "sessionization": {"sessionHandoffToken": "session-token"},
+        "vodPlaybackUrls": {"result": {"playbackUrls": urls}},
+    }
+    service = make_service(FakeResponse(series_payload()), FakeResponse(metadata), FakeResponse(playback))
+    [title] = service.get_titles()
+    assert episode_access(service, title) == "needs_confirmation"
+    with patch("downstream.services.AMZN.DASH.from_url", return_value=SimpleNamespace(to_tracks=lambda **_: Tracks())):
+        service.get_tracks(title)
+    assert episode_access(service, title) == expected

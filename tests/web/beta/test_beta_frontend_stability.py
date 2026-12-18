@@ -10,6 +10,7 @@ import pytest
 from playwright.sync_api import Page, Route, expect
 
 from beta_harness import (
+    edit_listing,
     FAILED_RUN,
     FILM,
     configured,
@@ -319,7 +320,7 @@ def test_non_sxx_episode_keys_do_not_throw_in_detail_and_setup(downstream, tmp_p
     assert not errors, f"Uncaught pageerror on non-Sxx keys in detail: {errors}"
 
     page.goto(f"{server.url}/#/series/900001/setup")
-    panel = page.get_by_role("dialog", name="Episode matching")
+    panel = edit_listing(page)
     expect(panel).to_be_visible()
     panel.get_by_role("button", name="Check match", exact=True).click()
     expect(panel.locator(".m31-good")).to_contain_text("3 episodes")

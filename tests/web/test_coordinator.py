@@ -951,7 +951,22 @@ def test_two_isolated_apps_admit_execute_pause_resume_stop_and_delete_independen
         release: threading.Event | None = None,
         on_cancel: threading.Event | None = None,
     ) -> FakeEngine:
-        eng = FakeEngine(services=[{"tag": tag, "options": []}])
+        title = "show-a" if tag == "ATVP" else "show-b"
+        eng = FakeEngine(
+            services=[{"tag": tag, "options": []}],
+            titles={
+                (tag, title): [
+                    {"type": "episode", "season": 1, "number": n, "availability": {"access": "granted"}}
+                    for n in (1, 2, 3)
+                ]
+            },
+            tracks={
+                (tag, title): {
+                    "video": [{"height": 1080, "codec": "AVC", "range": "SDR"}],
+                    "audio": [{"language": "en"}],
+                }
+            },
+        )
         jobs_state: dict[str, dict] = {}
         counter = [0]
 

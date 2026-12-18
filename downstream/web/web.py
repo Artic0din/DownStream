@@ -1075,16 +1075,9 @@ def real_series(show: dict, before: dict | None, was: dict) -> None:
     Sonarr's saved name by the name the browser gives it (renamed), for the options the series adds for its copies."""
     prev_primary = before
     if isinstance((before or {}).get("sources"), list):
-        p_svc = str(show.get("service") or "").strip()
-        p_ttl = str(show.get("title") or "").strip()
+        primary_key = sources.listing_key(show)
         prev_primary = next(
-            (
-                s
-                for s in before["sources"]
-                if isinstance(s, dict)
-                and str(s.get("service") or "").strip() == p_svc
-                and str(s.get("title") or "").strip() == p_ttl
-            ),
+            (s for s in before["sources"] if isinstance(s, dict) and sources.listing_key(s) == primary_key),
             before,
         )
     for level in OPTION_LEVELS:
@@ -1115,7 +1108,7 @@ def real_series(show: dict, before: dict | None, was: dict) -> None:
                 and before["fallback"].get("title")
             ):
                 prev_sources.append(before["fallback"])
-        by_pair = {(str(s.get("service") or "").strip(), str(s.get("title") or "").strip()): s for s in prev_sources}
+        by_listing = {sources.listing_key(s): s for s in prev_sources}
         by_service_counts = collections.Counter(str(s.get("service") or "").strip() for s in prev_sources)
         by_service = {
             str(s.get("service") or "").strip(): s
@@ -1126,8 +1119,7 @@ def real_series(show: dict, before: dict | None, was: dict) -> None:
             if not isinstance(src, dict):
                 continue
             svc = str(src.get("service") or "").strip()
-            ttl = str(src.get("title") or "").strip()
-            prev_src = by_pair.get((svc, ttl)) or by_service.get(svc)
+            prev_src = by_listing.get(sources.listing_key(src)) or by_service.get(svc)
             for level in OPTION_LEVELS:
                 if level in src and isinstance(src.get(level), dict):
                     src[level] = real_options(
@@ -2421,7 +2413,10 @@ async def save_config(request):
         request, coord
     )  # waited on first: a save from another tab meanwhile is read below
 
+    refresh_managed = False
+
     def _apply_save() -> dict:
+        nonlocal refresh_managed
         with (
             coord.config_store.lock
         ):  # read, merged, checked and written at once: nothing saved in between is written over
@@ -2464,6 +2459,10 @@ async def save_config(request):
                     saved.get("release_time") or day < 0
                 ):  # the day after means nothing without a time, as checked
                     saved["release_day"] = day
+            refresh_managed = any(
+                sources.managed(value) and value != previous["series"].get(key)
+                for key, value in config["series"].items()
+            )
             write_config(config)
             hooks = follow_sonarr_hooks(previous["settings"].get("sonarrs") or [], config["settings"]["sonarrs"], coord)
             with sonarr_sync.held_lock:  # a release held for its episode order: a save may have fixed its numbering
@@ -2476,7 +2475,10 @@ async def save_config(request):
         return public_config(read_config())
 
     with sonarr_sync.on_coordinator(coord):
-        return web.json_response(await asyncio.to_thread(_apply_save))
+        saved = await asyncio.to_thread(_apply_save)
+    if refresh_managed:
+        coord.managed_refresh.set()
+    return web.json_response(saved)
 
 
 def checked_config(body: dict, previous: dict, known: dict | None) -> dict:
@@ -2515,14 +2517,17 @@ def checked_config(body: dict, previous: dict, known: dict | None) -> dict:
                 checked_sources,
                 key=lambda s: sources.priority_rank(
                     s["service"],
-                    {"service_priority": series_prio},
+                    show,
                     {"settings": settings},
                 ),
             )
             primary = ordered[0]
             if (service, title) != (primary["service"], primary["title"]):
                 service, title = primary["service"], primary["title"]
-        service_specs = check_service(service, known, str(key))
+        if "managed" in show and not isinstance(show["managed"], bool):
+            raise web.HTTPBadRequest(text=f"Managed must be true or false for {key}")
+        unlinked = "managed" in show and not service and not title
+        service_specs = None if unlinked else check_service(service, known, str(key))
         if title.startswith("-"):
             raise web.HTTPBadRequest(text=f"The URL of {key} cannot start with '-'")
         series[int(key)] = {
@@ -2531,6 +2536,12 @@ def checked_config(body: dict, previous: dict, known: dict | None) -> dict:
             "options": check_options(show.get("options") or {}, dl_specs, str(key)),
             "service_options": check_options(show.get("service_options") or {}, service_specs, str(key), free=True),
         }
+        if "managed" in show:
+            series[int(key)]["managed"] = show["managed"]
+        if checked_sources:
+            series[int(key)]["service_options"] = primary.get("service_options", {})
+        if excluded := check_service_priority(show.get("excluded_services"), str(key)):
+            series[int(key)]["excluded_services"] = excluded
         series[int(key)].update(check_numbering(show, str(key)))
         if any(series[int(key)].get(k) for k in sonarr_sync.FALLBACK_NUMBERING) or any(
             s.get(k) for s in checked_sources for k in sources.SOURCE_NUMBERING_KEYS
@@ -2626,7 +2637,7 @@ def checked_config(body: dict, previous: dict, known: dict | None) -> dict:
             series[int(key)]["season_pages"] = pages
         if checked_sources:
             series[int(key)]["sources"] = checked_sources
-        if series_prio:
+        if show.get("service_priority") is not None:
             series[int(key)]["service_priority"] = series_prio
         if "upgrade_by_service_priority" in show and show["upgrade_by_service_priority"] is not None:
             if not isinstance(show["upgrade_by_service_priority"], bool):
@@ -2704,10 +2715,10 @@ def checked_config(body: dict, previous: dict, known: dict | None) -> dict:
 
 
 def newly_set_up(series: dict, was: dict) -> set[int]:
-    """The series given a service and a page at this Save, and not left out of Upgrades (by mj23au)."""
+    """Newly managed series that should receive an initial upgrade check."""
 
     def ready(show):
-        return bool(show and show.get("service") and show.get("title"))
+        return sources.managed(show) and bool(show.get("managed") or show.get("sources") or show.get("title"))
 
     return {
         int(k)
@@ -2810,11 +2821,11 @@ def check_sources(
     ladders: list[dict],
     key: str,
 ) -> list[dict]:
-    """Validate a series' multi-service ``sources`` list, deduplicating by (service, title)."""
+    """Validate and deduplicate each listing within a catalog."""
     if not isinstance(given, list):
         raise web.HTTPBadRequest(text=f"The sources of {key} must be a list")
     out: list[dict] = []
-    seen: set[tuple[str, str]] = set()
+    seen: set[tuple[str, str, str]] = set()
     for entry in given:
         if not isinstance(entry, dict):
             raise web.HTTPBadRequest(text=f"Each source of {key} must be a mapping")
@@ -2849,7 +2860,12 @@ def check_sources(
         if bad := [p for p in profiles if not cookies.NAME.fullmatch(p)]:
             raise web.HTTPBadRequest(text=f"The fallback profiles of {where}: {bad[0]!r} is not a profile name")
         src_ladder = check_ladder_name(entry.get("ladder"), ladders, where)
-        pair = (svc, ttl)
+        if "--catalog" in svc_opts:
+            try:
+                sources.catalog_service_options(svc, svc_opts["--catalog"])
+            except ValueError as exc:
+                raise web.HTTPBadRequest(text=str(exc)) from None
+        pair = sources.listing_key({"service": svc, "title": ttl, "service_options": svc_opts})
         if pair in seen:
             continue
         seen.add(pair)
@@ -3693,6 +3709,8 @@ def profile_episode(
     matches = []
     for candidate in ranked:
         if decision := candidate.get("decision"):
+            if show.get("_selection"):
+                decision["listing_id"] = sources.listing_id(candidate["show"])
             if file is not None:
                 ladder = candidate["ladder"]
                 decision["ladder"] = ladder["name"]
@@ -3740,6 +3758,9 @@ def profile_episodes(
             show = config["series"].get(tvdb) or config["series"].get(str(tvdb))
             if not show:
                 continue
+            show = sonarr_sync.selection_for_series(show, tvdb, coord)
+            if listing_id := (extra or {}).get("listing_id"):
+                show = {**show, "_listing_id": listing_id}
             if draft:
                 show = {**show, "ladder": draft["name"], "season_ladders": {}}
             if not sonarr_sync.episode_profiles(show, config, ep["seasonNumber"]):
@@ -3768,6 +3789,15 @@ def profile_episodes(
                 report["matches"] = eligible
             results.append(report)
         return results
+
+
+def _listing_override(body: dict, service: str, extra: dict | None) -> dict | None:
+    if "listing_id" not in body:
+        return extra
+    key = body["listing_id"]
+    if not service or not isinstance(key, str) or not re.fullmatch(r"[a-f0-9]{64}", key):
+        raise web.HTTPBadRequest(text="Choose a valid listing and service")
+    return {**(extra or {}), "listing_id": key}
 
 
 async def profile_preview(request: web.Request) -> web.Response:
@@ -3814,6 +3844,7 @@ async def profile_preview(request: web.Request) -> web.Response:
             "options": check_options(real_options(body["options"], {}), options.dl_specs(), "preview"),
             "bypass_ladder": body.get("bypass_ladder") is True,
         }
+    extra = _listing_override(body, service, extra)
     result = await _run_ui_sync(
         profile_episodes,
         coord,
@@ -4328,7 +4359,17 @@ def _availability_service_signatures(
         )
         raw_auth = auth_status.get(tag)
         auth_info = raw_auth if isinstance(raw_auth, Mapping) else {}
+        listings = [
+            {k: s[k] for k in sources.SOURCE_OWN_KEYS if k in s and k != "ladder"}
+            for s in sources.series_sources(show)
+            if s["service"] == tag
+        ]
         svc_payload = {
+            "listings": hashlib.sha256(
+                json.dumps(_plain_json(listings), sort_keys=True, default=str).encode()
+            ).hexdigest()
+            if listings
+            else "",
             "tag": tag,
             "title": str(src.get("title") or "") if src is not None else "",
             "options_hash": opt_hash,
@@ -4530,7 +4571,52 @@ async def series_availability(request):
         cache=cache,
         preview_priority=preview_priority,
     )
+    if "episode" in request.query:
+        episode_id = _parse_positive_int_id(request.query["episode"], "episode ID")
+        inst = sonarr_named(request.query.get("sonarr", ""), coordinator=coord)
+        result["episode"] = await _run_ui_sync(
+            _check_episode, coord, tvdb, episode_id, config, result["services"], inst
+        )
     return web.json_response(result)
+
+
+def _check_episode(coord, tvdb, episode_id, config, rows, inst):
+    with sonarr_sync.on_coordinator(coord):
+        try:
+            episodes = sonarr_sync.chosen_episodes([episode_id], inst=inst)
+        except sonarr.SONARR_ERRORS as exc:
+            raise web.HTTPBadGateway(text=sonarr_failure(exc)) from None
+        ep = next((e for e in episodes if e["id"] == episode_id and e["series"]["tvdbId"] == tvdb), None)
+        if not ep:
+            raise web.HTTPNotFound(text="Episode not found in this series")
+        if inst:
+            config = sonarr_sync.instance_config(inst, config)
+        show = sources.selection_show(config["series"].get(tvdb) or {}, rows)
+        ranked, errors, _, complete = sonarr_sync._probe_and_rank_episode_sources(
+            show, ep, config, coord.downloads_dir(), coordinator=coord, manual=True
+        )
+        offers = [
+            {
+                "service": c["service"],
+                "listing_id": sources.listing_id(c["show"]),
+                "catalog": sources.listing_key(c["show"])[1],
+                "video": quality.track_label(c["track"]),
+                "code": c["service_sxxeyy"],
+            }
+            for c in ranked
+        ]
+        failures = [{"service": p["service"], "reason": no_credentials(err)} for p, _, err in errors]
+        for row in rows:
+            if row.get("excluded") or row["service"] in {c["service"] for c in offers}:
+                continue
+            if row.get("match") == "needs_confirmation":
+                failures.append({"service": row["service"], "reason": "Needs Confirmation"})
+            elif row.get("status") in ("error", "needs_auth"):
+                complete = False
+                failures.append({"service": row["service"], "reason": "Check incomplete"})
+        reasons = [f["reason"] for f in failures if f["reason"] not in ("Payment required", "Access denied")]
+        state = "Available" if offers else "Check incomplete" if not complete else next(iter(reasons), "Unavailable")
+        return {"state": state, "offers": offers, "failures": failures}
 
 
 async def _tv_services(coord: JobCoordinator, config: Mapping, request=None) -> dict:
@@ -4662,12 +4748,12 @@ async def _refresh_series(
 
     if cached_only:
         is_cache_hit = True
-        attached = {(src["service"], src["title"]) for src in attached_sources}
+        attached = {sources.listing_key(src) for src in attached_sources}
         compatible_rows = [
             row
             for tag, group in (plan.kept_rows | plan.cached_rows_for_delta).items()
             for row in group
-            if not plan.force_tracks_by_service.get(tag) or (tag, row.get("url")) in attached
+            if not plan.force_tracks_by_service.get(tag) or sources.listing_key(row) in attached
         ]
         hit = {**(cached_entry or {}), "services": compatible_rows}
     elif plan.to_probe:
@@ -4714,6 +4800,7 @@ async def _refresh_series(
             cached_checked=str(cached_entry.get("checked") or "") if cached_entry is not None else None,
             force_tracks=False,
             force_tracks_by_service=plan.force_tracks_by_service,
+            discover=bool(show.get("managed") or (sources.managed(show) and (policy or force_refresh))),
             quality_ttl=policy.ttl if policy else timedelta(days=AVAILABILITY_QUALITY_TTL_DAYS),
             now=plan_now,
         )
@@ -4901,16 +4988,77 @@ async def _start_recheck(coord, library, settings, mode=None):
     return await coord.rechecks[library].start(policy, functools.partial(_run_recheck, coord, library), mode=mode)
 
 
-async def watch_rechecks(coord: JobCoordinator):
+async def _discover_due(coord: JobCoordinator, serie: dict, show: dict):
+    """Retry missing identities once per due series. Known listings are checked per episode by sync."""
+    with sonarr_sync.on_coordinator(coord):
+        config = await asyncio.to_thread(_read_config_readonly)
+        context = await _tv_services(coord, config)
+        entry = await asyncio.to_thread(_read_availability_entry, coord, str(serie["tvdbId"]))
+        known = {
+            row["service"]
+            for row in (entry or {}).get("services", ())
+            if row.get("match") == "confident"
+            and row.get("status") in ("found", "empty")
+            and not availability.probe_failed(row)
+        }
+        tags = [
+            s["tag"]
+            for s in availability.configured_services(**context)
+            if s["tag"] not in known and s["tag"] not in (show.get("excluded_services") or ())
+        ]
+        if tags:
+            await _refresh_series(
+                coord, serie, show, context, time.time_ns(), requested_services=tags, force_refresh=True
+            )
+
+
+async def _refresh_managed(coord: JobCoordinator):
+    """Refresh managed series independently of optional whole-library checks."""
+    with sonarr_sync.on_coordinator(coord):
+        config = await asyncio.to_thread(_read_config_readonly)
+        managed = {int(k): v for k, v in config["series"].items() if sources.managed(v)}
+        if not managed or not _library_connected("tv", await asyncio.to_thread(coord.settings)):
+            return
+        entries, _ = await asyncio.to_thread(_tv_library, coord)
+        context = await _tv_services(coord, config)
+        for serie in recheck.Policy().titles("tv", entries):
+            tvdb = serie["tvdbId"]
+            if tvdb not in managed:
+                continue
+            result = await _refresh_series(
+                coord, serie, managed[tvdb], context, time.time_ns(), policy=recheck.Policy(days=1)
+            )
+            if result:
+                update, _ = result
+                await asyncio.to_thread(_merge_availability_cache, coord, str(tvdb), **update)
+
+
+async def _watch_managed_refresh(coord: JobCoordinator):
+    delay = 60  # Let the initial library read finish unless a management request wakes us.
     while True:
-        for library in recheck.LIBRARIES:
-            try:
-                settings = await asyncio.to_thread(coord.settings)
-                if _library_connected(library, settings):
-                    await _start_recheck(coord, library, settings)
-            except (OSError, ValueError, ConfigCorruptError) as exc:
-                print(f"Could not schedule {library} rechecks: {type(exc).__name__}", flush=True)
-        await asyncio.sleep(60)
+        with suppress(TimeoutError):
+            async with asyncio.timeout(delay):
+                await coord.managed_refresh.wait()
+        coord.managed_refresh.clear()  # A save during this scan requests one more pass.
+        try:
+            await _refresh_managed(coord)
+        except Exception as exc:
+            print(f"Could not refresh managed series: {type(exc).__name__}", flush=True)
+        delay = 3600
+
+
+async def watch_rechecks(coord: JobCoordinator):
+    async with asyncio.TaskGroup() as tasks:
+        tasks.create_task(_watch_managed_refresh(coord))
+        while True:
+            for library in recheck.LIBRARIES:
+                try:
+                    settings = await asyncio.to_thread(coord.settings)
+                    if _library_connected(library, settings):
+                        await _start_recheck(coord, library, settings)
+                except Exception as exc:
+                    print(f"Could not schedule {library} rechecks: {type(exc).__name__}", flush=True)
+            await asyncio.sleep(60)
 
 
 async def recheck_status(request):
@@ -5010,7 +5158,7 @@ async def series_tracks(request):
         raise web.HTTPNotFound(text=f"Series {tvdb} is not managed by DownStream")
     if inst:
         config = sonarr_sync.instance_config(inst, config)
-    show = config["series"][tvdb]
+    show = await asyncio.to_thread(sonarr_sync.selection_for_series, config["series"][tvdb], tvdb, coord)
 
     configured_tags = tracks.configured_service_tags(show, config)
     if target_service and target_service not in configured_tags:
@@ -5071,7 +5219,11 @@ async def series_tracks(request):
             if cached_sources:
                 lookup_title = owner_src.get("title") if owner_src is not None else page.get("title")
                 src_found = sources.lookup_source_entry(
-                    cached_sources, svc_tag, lookup_title, unique_services=unique_tags
+                    cached_sources,
+                    svc_tag,
+                    lookup_title,
+                    unique_services=unique_tags,
+                    catalog=sources.listing_key(owner_src or page)[1],
                 )
                 if src_found is None and owner_src is not None and owner_src.get("service") != svc_tag:
                     src_found = sources.lookup_source_entry(
@@ -5079,6 +5231,7 @@ async def series_tracks(request):
                         str(owner_src.get("service") or ""),
                         owner_src.get("title"),
                         unique_services=unique_tags,
+                        catalog=sources.listing_key(owner_src)[1],
                     )
                 if isinstance(src_found, Mapping):
                     svc_available = {str(k): v for k, v in (src_found.get("available") or {}).items()}
@@ -5202,7 +5355,7 @@ async def series_tracks(request):
                 }
                 continue
 
-            shared = sonarr_sync.series_ladder_of(sonarr_sync.season_page(show, season), config)
+            shared = sonarr_sync.series_ladder_of(show, config, season)
             page = sonarr_sync.profile_page(page, shared, config)
             normalized = tracks.build_season_tracks(
                 parts,
@@ -5559,10 +5712,7 @@ def due_in(now: datetime, inst: dict | None) -> list[int]:
         if show and inst and sonarr_sync.off_in(inst, show):
             continue  # that library switched off for the series
         slot = (
-            show
-            and show.get("service")
-            and sonarr_sync.release_time(show)
-            and sonarr_sync.release_slot(show, ep, **cal_kw)
+            sources.managed(show) and sonarr_sync.release_time(show) and sonarr_sync.release_slot(show, ep, **cal_kw)
         )  # no time: no burst
         burst_for = timedelta(minutes=float(sonarr_sync.SETTINGS["burst_minutes"]))
         if (
@@ -5604,7 +5754,7 @@ def precheck(now: datetime) -> list[str]:
     if not (config["notifications"].get("events") or {}).get("precheck", True):
         return []
     series = config["series"]
-    if not any(s.get("service") and s.get("title") for s in series.values()):
+    if not any(sources.managed(s) for s in series.values()):
         return []
     done = {
         k: v for k, v in read_json(PRECHECKED_FILE, {}).items() if now - datetime.fromisoformat(v) < timedelta(days=14)
@@ -5614,7 +5764,13 @@ def precheck(now: datetime) -> list[str]:
     ] = {}  # per series and season: a season on a page of its own is checked there
     for ep in calendar_episodes(config, now - timedelta(days=1), now + PRECHECK_AHEAD):
         show = series.get(ep["series"]["tvdbId"])
-        if not show or not show.get("service") or not show.get("title") or ep.get("hasFile") or str(ep["id"]) in done:
+        if (
+            not sources.managed(show)
+            or not show.get("service")
+            or not show.get("title")
+            or ep.get("hasFile")
+            or str(ep["id"]) in done
+        ):
             continue
         at = first_try(
             show,
@@ -9293,7 +9449,7 @@ def describe_episode(
         "hasFile": ep.get("hasFile"),
         **({"finale": ep["finaleType"]} if ep.get("finaleType") else {}),  # season, series or midseason, as TVDB has it
     }
-    if not show or not show.get("service") or not (show.get("title") or show.get("programmes")):
+    if not sources.managed(show):
         # Sonarr's calendar: shown too, so the series can be added to Downloader from there.
         return {**base, "managed": False} if all_series else None
     show = sonarr_sync.season_page(show, ep["seasonNumber"])  # a season on a page of its own downloads from there
@@ -9303,13 +9459,15 @@ def describe_episode(
     return {
         **base,
         "managed": True,
-        "service": show["service"],
+        "service": show.get("service") or "",
         "serviceEpisode": service_sxxeyy,
         "waitingImport": folder.exists(),
         "firstTry": first_try(show, ep, aired, now),
         "release": (slot := sonarr_sync.release_slot(show, ep))
         and slot.isoformat(),  # past or not: the Schedule's order
-        "command": sonarr_sync.downloader_command(show, config, service_sxxeyy, folder) if service_sxxeyy else None,
+        "command": sonarr_sync.downloader_command(show, config, service_sxxeyy, folder)
+        if service_sxxeyy and show.get("service")
+        else None,
         "run": (runs or {}).get((base["tvdbId"], base["sxxeyy"])),  # its latest attempt, to see in Activity
     }
 
@@ -11424,7 +11582,9 @@ def _merge_multi_source_probe(
     unique_tags = sources.unique_service_tags(ordered)
     for src in ordered:
         tag = src["service"]
-        entry = sources.lookup_source_entry(per_source, tag, src["title"], unique_services=unique_tags)
+        entry = sources.lookup_source_entry(
+            per_source, tag, src["title"], unique_services=unique_tags, catalog=sources.listing_key(src)[1]
+        )
         if not isinstance(entry, Mapping) or entry.get("error"):
             continue
         ok_parts.append(entry)
@@ -11498,7 +11658,7 @@ def _probe_series(
 
     for src in ordered:
         tag = src["service"]
-        skey = sources.source_key(tag, src["title"], unique_services=unique_tags)
+        skey = sources.source_key(tag, src["title"], unique_services=unique_tags, catalog=sources.listing_key(src)[1])
         try:
             part = _probe_single_source(src, series_id, title, False, **inst_kw)
         except (EngineError, requests.RequestException, ValueError) as e:
@@ -12140,16 +12300,19 @@ def _update_multi_service_list_source(
     """Refresh only ``single_show`` inside an existing combined multi-source service listing."""
     coord = sonarr_sync.current_coordinator()
     ordered = sources.ordered_sources(saved_show, cfg)
-    svc = str(single_show.get("service") or "").strip()
-    ttl = str(single_show.get("title") or "").strip()
     matched_src = next(
-        (s for s in ordered if s.get("service") == svc and str(s.get("title") or "").strip() == ttl),
+        (s for s in ordered if sources.listing_key(s) == sources.listing_key(single_show)),
         None,
     )
     if matched_src is None or listing_numbering(single_show) != listing_numbering(matched_src):
         return
     unique_tags = sources.unique_service_tags(ordered)
-    skey = sources.source_key(matched_src["service"], matched_src["title"], unique_services=unique_tags)
+    skey = sources.source_key(
+        matched_src["service"],
+        matched_src["title"],
+        unique_services=unique_tags,
+        catalog=sources.listing_key(matched_src)[1],
+    )
     started = int(found.get("_probe_started") or 0)
     db, store, legacy_path = _service_lists_target(coord)
     key = str(tvdb)
@@ -12254,6 +12417,7 @@ def _sources_signature(show: Mapping, config: Mapping | None = None) -> str:
             {
                 "service": src["service"],
                 "title": str(src["title"]),
+                "catalog": sources.listing_key(src)[1],
                 "numbering": {
                     k: _plain_json(src[k]) for k in (*sonarr_sync.FALLBACK_NUMBERING, "season_pages") if src.get(k)
                 },
@@ -12347,7 +12511,9 @@ def _season_qualities_multi(
     for src in ordered:
         tag = src["service"]
         pair = (tag, str(src["title"]))
-        src_found = sources.lookup_source_entry(per_source_found, tag, src["title"], unique_services=unique_tags)
+        src_found = sources.lookup_source_entry(
+            per_source_found, tag, src["title"], unique_services=unique_tags, catalog=sources.listing_key(src)[1]
+        )
         if not src_found or src_found.get("error"):
             continue
         src_available = {str(k): v for k, v in (src_found.get("available") or {}).items()}
@@ -12370,7 +12536,7 @@ def _season_qualities_multi(
     asked, failed = 0, 0
     gap = SERVICE_LIST_PAUSE if pause is None else pause
     for season in sorted(all_seasons):
-        series_ladder = sonarr_sync.series_ladder_of(sonarr_sync.season_page(show, season), config)
+        series_ladder = sonarr_sync.series_ladder_of(show, config, season)
         season_candidates: list[dict] = []
         for src in ordered:
             tag = src["service"]
@@ -13561,6 +13727,10 @@ def cdm_refusal(
         config = read_config()
     shows: dict = {}
     for tvdb, raw_show in config["series"].items():
+        if not sources.managed(raw_show):
+            continue
+        if active.series_availability:
+            raw_show = sonarr_sync.selection_for_series(raw_show, tvdb, active)
         if sonarr_sync.is_multi_source(raw_show):
             shows[tvdb] = raw_show
         else:
@@ -14548,6 +14718,7 @@ async def _submit_download(coord: JobCoordinator, body: dict):
             ),
             **({"bypass_ladder": True} if bypass_ladder else {}),
         }
+    extra = _listing_override(body, target_service, extra)
     store = await asyncio.to_thread(coord.job_store)
     await asyncio.to_thread(coord.ensure_migrated, store)
     previous = await asyncio.to_thread(store.get_job, batch) if batch else None
@@ -14907,7 +15078,7 @@ def missing_of_managed(
     coord = sonarr_sync.current_coordinator(coordinator)
     config = sonarr_sync.read_file(coord) if coordinator is not None else sonarr_sync.read_file()
     now = now or datetime.now(timezone.utc)
-    managed = {int(k) for k, v in (config.get("series") or {}).items() if v.get("service") and v.get("title")}
+    managed = {int(k) for k, v in (config.get("series") or {}).items() if sources.managed(v)}
     client = sonarr_sync._sonarr_client(coord)
     target = sonarr_sync.sonarr_target(inst, coordinator=coord)
     inst_kw = {"inst": inst} if inst is not None else {}
@@ -14996,11 +15167,7 @@ def upgrade_candidates(
     release group than the series' downloads carry: (series, show, ladder, episode, track, step). track["ours"] is that
     group, track["group"] the file's other one. only: just those series (tvdb ids); the others' files aren't asked of Sonarr."""
     other_groups = bool(sonarr_sync.SETTINGS.get("upgrade_other_groups"))
-    shows = {
-        int(k): v
-        for k, v in (config.get("series") or {}).items()
-        if (v.get("service") and v.get("title")) or sonarr_sync.is_multi_source(v)
-    }
+    shows = {int(k): v for k, v in (config.get("series") or {}).items() if sources.managed(v)}
     client = sonarr_sync._sonarr_client()
     target = sonarr_sync.sonarr_target(inst)
     work: list[tuple] = []
@@ -15009,6 +15176,9 @@ def upgrade_candidates(
             continue
         show = shows.get(tvdb)
         if not show or show.get("skip_upgrades"):
+            continue
+        show = sonarr_sync.selection_for_series(show, tvdb, sonarr_sync.current_coordinator())
+        if show.get("_selection") and not show.get("sources"):
             continue
         multi = sonarr_sync.is_multi_source(show)
         if multi:
@@ -15019,7 +15189,7 @@ def upgrade_candidates(
                 _shared_season_ladder(attached, n, config) is not None or sonarr_sync.episode_profiles(show, config, n)
                 for n in season_nums
             )
-            if not has_ladder and not show.get("season_ladders"):
+            if not has_ladder and not show.get("season_ladders") and not show.get("_selection"):
                 continue
             prio_upgrade_on = sources.upgrade_by_service_priority_enabled(show, config)
         else:
@@ -15046,11 +15216,17 @@ def upgrade_candidates(
                 continue
             file = files[e["episodeFileId"]]
             effective = sonarr_sync.season_page(show, e["seasonNumber"])
-            active = sonarr_sync.series_ladder_of(effective, config)
+            active = sonarr_sync.series_ladder_of(show, config, e["seasonNumber"])
             if policies := sonarr_sync.episode_profiles(show, config, e["seasonNumber"]):
                 if enabled := next((p for p in policies if p["profile"].get("upgrades")), None):
                     track = ladder_track(file.get("mediaInfo") or {})
                     work.append((serie, show, enabled, {**e, "episodeFile": file}, track, None))
+                continue
+            if show.get("_selection"):
+                track = ladder_track(file.get("mediaInfo") or {})
+                if quality.eq_height(track):
+                    step = quality.step_of(active, track) if active else None
+                    work.append((serie, show, active or {}, {**e, "episodeFile": file}, track, step))
                 continue
             if multi:
                 if effective.get("ladder") == "off":
@@ -15181,7 +15357,13 @@ def _upgrade_number_for_source(
     if not same_listing(hit, multi_show, config=config) or hit.get("v") != SERVICE_LIST_FORMAT:
         return own
     unique_tags = sources.unique_service_tags(sources.series_sources(multi_show))
-    src_hit = sources.lookup_source_entry(hit.get("sources"), src["service"], src["title"], unique_services=unique_tags)
+    src_hit = sources.lookup_source_entry(
+        hit.get("sources"),
+        src["service"],
+        src["title"],
+        unique_services=unique_tags,
+        catalog=sources.listing_key(src)[1],
+    )
     if not isinstance(src_hit, Mapping) or src_hit.get("error"):
         return own
     if hit.get("matching") != SERVICE_LIST_MATCHING:
@@ -15248,6 +15430,51 @@ def full_check_date(last: dict) -> str | None:
     return None if checked in (last.get("series_checked") or {}).values() else checked
 
 
+def _selection_upgrade(serie, show, ladder, ep, track, step, config):
+    coord = sonarr_sync.current_coordinator()
+    ranked, _, _, complete = sonarr_sync._probe_and_rank_episode_sources(
+        show, {**ep, "series": serie}, config, coord.downloads_dir(), coordinator=coord
+    )
+    pages = [sonarr_sync.season_page(s, ep["seasonNumber"]) for s in sources.series_sources(show)]
+    current = sonarr_sync.file_source_service(ep["episodeFile"], [p["service"] for p in pages])
+    for candidate in ranked:
+        video, service = candidate["track"], candidate["service"]
+        if ladder:
+            better, previous = candidate["step"], step
+        else:
+            current_rank = quality.eq_height(track), quality.track_hdr_rank(track)
+            proposed = quality.eq_height(video), quality.track_hdr_rank(video)
+            if proposed < current_rank:
+                continue
+            better, previous = 1, 2 if proposed > current_rank else 1
+        upgrade, reason = sources.should_upgrade_candidate(
+            current_step=previous,
+            current_service=current,
+            candidate_step=better,
+            candidate_service=service,
+            show=show,
+            config=config,
+        )
+        if upgrade:
+            item = upgrade_item(
+                serie,
+                ladder or {"name": ""},
+                ep,
+                track,
+                previous,
+                (better, video),
+                service=service,
+                current_service=current,
+                upgrade_reason=reason,
+            )
+            if item:
+                item["listing_id"] = sources.listing_id(candidate["show"])
+                if not ladder:
+                    item["fileStep"] = item["betterStep"] = None
+            return item, complete
+    return None, complete
+
+
 def scan_upgrades_in(inst: dict | None, name: str, only: set | None = None) -> bool:
     """an answer younger than upgrade_recheck_days is reused for the same file; the rest is asked
     per series, UPGRADE_BATCH episodes in one list-tracks (each answer names its season and number). False when
@@ -15278,13 +15505,28 @@ def scan_upgrades_in(inst: dict | None, name: str, only: set | None = None) -> b
         numbers = {}
         for w in work:
             e = w[3]
+            if w[1].get("_selection") and "profile" not in w[2]:
+                if upgrade_scan["stop"]:
+                    break
+                upgrade_scan["series"] = w[0]["title"]
+                item, complete = _selection_upgrade(*w, config)
+                if item:
+                    found.append(item)
+                if not complete:
+                    failed.add(e["id"])
+                    elsewhere.add(e["id"])
+                    upgrade_scan["errors"] += 1
+                upgrade_scan["done"] += 1
+                if UPGRADE_PAUSE:
+                    time.sleep(UPGRADE_PAUSE)
+                continue
             if "profile" in w[2]:
                 if upgrade_scan["stop"]:
                     break
                 serie, show, ladder, _, track, _ = w
                 upgrade_scan["series"] = serie["title"]
                 stamp = sonarr_sync.ladder_stamp(ladder, show, config)
-                fingerprint = profile_fingerprint(show, config)
+                fingerprint = profile_fingerprint(shows.get(serie["tvdbId"], show), config)
                 file_stamp = stream_profiles.disk(ladder, e["episodeFile"])["stamp"]
                 hit = seen.get(str(e["id"]))
                 if (
@@ -19294,7 +19536,21 @@ register_background_loops(COORDINATOR, overwrite=True)
 
 def _build_app_lifecycle(coordinator: JobCoordinator) -> tuple[list, list]:
     async def rechecks(_app):
+        loop = asyncio.get_running_loop()
+
+        def discover_due(serie, show):
+            future = asyncio.run_coroutine_threadsafe(_discover_due(coordinator, serie, show), loop)
+            try:
+                future.result(timeout=60)
+            except (TimeoutError, OSError, ValueError, ConfigCorruptError, EngineError, web.HTTPException) as exc:
+                future.cancel()
+                print(f"Could not refresh due series: {type(exc).__name__}", flush=True)
+
+        coordinator.series_availability = functools.partial(_read_availability_entry, coordinator)
+        coordinator.discover_due = discover_due
         yield
+        coordinator.discover_due = None
+        coordinator.series_availability = None
         await asyncio.gather(*(runner.stop() for runner in coordinator.rechecks.values()))
 
     start_loops, stop_loops_ctx = coordinator.background_lifecycle()

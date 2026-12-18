@@ -42,22 +42,40 @@ describe('session-scoped Setup drafts and storage identity', () => {
     const input = {
       service: 'ATVP',
       title: 'Harbor Lights',
-      sources: [{ service: 'ATVP', title: 'harbor-lights' }],
-      priority: ['ATVP', 'DSNP'],
-      srcDirty: true,
+      url: 'harbor-lights',
+      catalog: 'itunes',
+      numbering: {
+        season_map: '1: 2',
+        episode_map: '',
+        season_offset: '0',
+        season_offset_from: '1',
+        episode_offset: '0',
+        programmes: false,
+        programme_map: '',
+        season_pages: '',
+      },
     };
     store.setSetupDraft(900001, input);
 
     // Mutating the original object must not mutate stored draft.
     input.title = 'Mutated Outside';
-    input.priority.push('STAN');
+    input.numbering.season_map = '';
 
     expect(store.getSetupDraft('900001')).toEqual({
       service: 'ATVP',
       title: 'Harbor Lights',
-      sources: [{ service: 'ATVP', title: 'harbor-lights' }],
-      priority: ['ATVP', 'DSNP'],
-      srcDirty: true,
+      url: 'harbor-lights',
+      catalog: 'itunes',
+      numbering: {
+        season_map: '1: 2',
+        episode_map: '',
+        season_offset: '0',
+        season_offset_from: '1',
+        episode_offset: '0',
+        programmes: false,
+        programme_map: '',
+        season_pages: '',
+      },
     });
 
     // Zero writes to sessionStorage or localStorage.
@@ -115,7 +133,10 @@ describe('session-scoped Setup drafts and storage identity', () => {
     expect(storage.getItem('unrelated:key')).toBe('keep-me');
 
     // Same-session reload preserves ds:series:state.
-    storage.setItem('ds:series:state', JSON.stringify({ filter: 'miss', view: 'list', scroll: 120 }));
+    storage.setItem(
+      'ds:series:state',
+      JSON.stringify({ filter: 'miss', view: 'list', scroll: 120 }),
+    );
     expect(verifySessionStorageIdentity(sessionA, storage)).toBe(true);
     expect(storage.getItem('ds:series:state')).toContain('"filter":"miss"');
 
@@ -136,9 +157,9 @@ describe('session-scoped Setup drafts and storage identity', () => {
 
     // Logged-out session clears every ds:* key.
     storage.setItem('ds:series:state', JSON.stringify({ q: 'stale' }));
-    expect(
-      verifySessionStorageIdentity({ configured: true, logged_in: false }, storage),
-    ).toBe(false);
+    expect(verifySessionStorageIdentity({ configured: true, logged_in: false }, storage)).toBe(
+      false,
+    );
     expect(storage.getItem('ds:series:state')).toBeNull();
     expect(storage.getItem(SESSION_IDENTITY_KEY)).toBeNull();
 

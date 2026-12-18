@@ -29,6 +29,7 @@ from downstream.downloader.core.service import Service
 from downstream.downloader.core.titles import Episode, Series, Title_T, Titles_T
 from downstream.downloader.core.tracks import Audio, Chapters, Tracks, Video
 
+from downstream.services._common.availability import record_episode_access
 from downstream.services._common.payloads import (
     JsonObject,
     PayloadValidator,
@@ -595,15 +596,16 @@ class HAYU(Service):
         )
         try:
             token = self.mpx_token()
-            manifest_url, release_pid = self._playback_smil(media_url, token)
+            manifest_url, release_pid, locked = self._playback_smil(media_url, token)
         except _PlaybackAuthRejectedError:
             if self._mpx_auth_method != "pairing":
                 raise
             self._auth_lifecycle.session_rejected("pairing")
-            manifest_url, release_pid = self._retry_playback_with_cookies(media_url)
+            manifest_url, release_pid, locked = self._retry_playback_with_cookies(media_url)
         except RequestException:
             raise ValueError("Hayu playback request failed") from None
         self._complete_cookie_playback_recovery()
+        record_episode_access(title, granted=locked)
         # The parser needs a fallback for unlabelled video; "unk" preserves the absence of evidence.
         tracks = load_manifest_tracks(
             DASH, manifest_url, session=self.session, service="Hayu", language=title.language or "unk"
@@ -649,7 +651,7 @@ class HAYU(Service):
             )
         return tracks
 
-    def _playback_smil(self, media_url: str, token: str) -> tuple[str, str]:
+    def _playback_smil(self, media_url: str, token: str) -> tuple[str, str, bool]:
         try:
             response = self.session.get(self.mpx_template("release_url", media_url=media_url, auth_token=token))
             response.raise_for_status()
@@ -659,7 +661,8 @@ class HAYU(Service):
         smil = self._read_smil(response.content)
         lock = self._concurrency_lock(smil)
         try:
-            return self._smil_playback(smil)
+            manifest_url, release_pid = self._smil_playback(smil)
+            return manifest_url, release_pid, lock is not None
         finally:
             # The lock blocks the next SMIL request (Concurrency Restriction); the MPD and
             # licence requests still succeed after it is released.
@@ -797,7 +800,7 @@ class HAYU(Service):
         if result and result[0]:
             log.warning(result[0])
 
-    def _retry_playback_with_cookies(self, media_url: str) -> tuple[str, str]:
+    def _retry_playback_with_cookies(self, media_url: str) -> tuple[str, str, bool]:
         self._mpx_token = None
         self._mpx_exp = 0.0
         self._mpx_auth_method = None

@@ -3515,3 +3515,16 @@ def test_authorize_paired_device_rejects_non_finite_and_bool_expiry(bad_expire: 
             "https://api.example/device/auth?platform=androidtv",
             {"did": "paired-device", "key": "pairing-key"},
         )
+
+
+@pytest.mark.parametrize("locked", [False, True])
+def test_episode_access_requires_a_complete_playback_lock(monkeypatch, locked):
+    from service_helpers import episode_access
+
+    body = locked_smil(smil_payload()) if locked else smil_payload()
+    service, _, manifest, _ = locked_playback(monkeypatch, body, {"unlockResponse": {}})
+    title = service.episode_title(season_item(number=1), "Below Deck", None)
+    assert episode_access(service, title) == "needs_confirmation"
+    with patch("downstream.services.HAYU.DASH.from_url", return_value=manifest):
+        service.get_tracks(title)
+    assert episode_access(service, title) == ("eligible" if locked else "needs_confirmation")

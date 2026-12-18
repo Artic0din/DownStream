@@ -24,6 +24,7 @@ from downstream.downloader.core.search_result import SearchResult
 from downstream.downloader.core.service import Service
 from downstream.downloader.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from downstream.downloader.core.tracks import Chapters, Tracks
+from downstream.services._common.availability import record_episode_access
 from downstream.services._common.brightcove import parse_brightcove_cue_points
 from downstream.services._common.payloads import (
     JsonObject,
@@ -615,6 +616,8 @@ class SEVEN(Service):
         else:
             raise ValueError("7plus returned no DASH or HLS source")
 
+        # The authenticated playback response already passed the reference_id check above.
+        record_episode_access(title, playback, media, granted=playback_params["videoType"] == "vod")
         if isinstance(title.data, dict):
             title.data["cue_points"] = media.get("cue_points")
             title.data["duration_ms"] = media.get("duration")
