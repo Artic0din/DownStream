@@ -72,9 +72,7 @@ def test_offline_library(data_dir, scale, monkeypatch):
                 "PlayReady",
             }
             assert [(s["id"], s["title"]) for s in shows[:2]] == [(1, "Harbor Lights"), (2, "The Long Field")]
-            assert (
-                server.data / "runs" / f"{beta_harness.FAILED_RUN}.log"
-            ).read_bytes() == beta_harness.FAILED_LOG.encode()
+            assert (server.data / "runs" / f"{server.failed_run}.log").read_bytes() == beta_harness.FAILED_LOG.encode()
             for show in (shows[0], shows[-1]):
                 episodes = page.request.get(f"{server.url}/api/series/{show['id']}/episodes").json()
                 assert len(episodes) == 20 and episodes[0]["file"]["height"] == 720
@@ -99,13 +97,15 @@ def test_offline_library(data_dir, scale, monkeypatch):
         cleanup()
 
 
-def test_fingerprint_ignores_clock_origin_and_temporary_directory(data_dir, monkeypatch):
-    first, stop = start_offline_server(data_dir / "first")
+def test_fingerprint_ignores_clock_origin_and_temporary_directory(data_dir):
+    origin = beta_harness.SEEDED
+    earlier = origin - timedelta(minutes=5)
+    first, stop = start_offline_server(data_dir / "first", seeded_at=origin)
     stop()
-    monkeypatch.setattr(beta_harness, "SEEDED", beta_harness.SEEDED - timedelta(minutes=5))
-    second, stop = start_offline_server(data_dir / "second")
+    second, stop = start_offline_server(data_dir / "second", seeded_at=earlier)
     try:
-        assert first.failed_run != second.failed_run
+        assert first.failed_run == beta_harness.FAILED_RUN
+        assert second.failed_run == f"{earlier:%Y%m%d-%H%M%S}-000000-900001-S01E03"
         assert first.fingerprint == second.fingerprint
     finally:
         stop()

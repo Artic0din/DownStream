@@ -56,13 +56,11 @@ def _empty_directory(tmp_path: Path, scale: int) -> Path:
 
 
 def start_offline_server(
-    tmp_path: Path, scale: int = 1, *, profile: bool = False
+    tmp_path: Path, scale: int = 1, *, profile: bool = False, seeded_at: datetime | None = None
 ) -> tuple[OfflineServer, Callable[[], None]]:
     """Use a separate interpreter so imports, request fakes, jobs and configuration cannot leak between runs."""
     data = _empty_directory(tmp_path, scale)
-    # The route inventory may already have expanded the time-dependent FAILED_RUN.
-    beta = sys.modules.get("beta_harness") or sys.modules.get("tests.web.beta.beta_harness")
-    seeded = beta.SEEDED.isoformat() if beta else ""
+    seeded = seeded_at.isoformat() if seeded_at is not None else ""
     child = subprocess.Popen(  # nosec B603
         [sys.executable, "-m", "tools.ci.benchmark_fixture", str(scale), seeded, str(int(profile))],
         cwd=ROOT,
