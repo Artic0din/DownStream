@@ -65,8 +65,7 @@ def start_offline_server(tmp_path: Path):
     for name in beta_conftest.SETTINGS_ENV:
         os.environ.pop(name, None)
 
-    tmdb = beta_harness.FakeTMDB()
-    sonarr = beta_harness.FakeSonarr(tmp_path / "downloads", tmdb)
+    sonarr = beta_harness.FakeSonarr(tmp_path / "downloads")
     downloader = beta_harness.FakeDownloader(tmp_path)
     orig_request = requests.Session.request
     requests.Session.request = sonarr.request  # type: ignore[method-assign]
@@ -86,7 +85,7 @@ def start_offline_server(tmp_path: Path):
     }
     web.write_config({**cfg, "auth": auth})
     url, stop = beta_conftest.serve(web.app)
-    server = beta_conftest.Server(url, tmp_path, web, sonarr, tmdb, downloader)
+    server = beta_conftest.Server(url, tmp_path, web, sonarr, downloader)
 
     def cleanup() -> None:
         try:
