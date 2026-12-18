@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useAppRuntime, useAppState, useLiveRuns } from '../../app/index';
-import type { StateConfig } from '../../query/index';
+import { isManaged } from '../series/seriesHelpers';
+import type { SeriesConfigEntry } from '../series/types';
 import {
   DecisionView,
   EmptyState,
@@ -61,15 +62,6 @@ interface SeriesEntry {
   clearlogo?: string | null;
 }
 
-interface SeriesConfigLike {
-  service?: string;
-  ladder?: string;
-  skip_upgrades?: boolean;
-  sources?: SeriesConfigLike[];
-  season_ladders?: Record<string, string | undefined>;
-  season_pages?: Record<string, { url?: string; service?: string } | undefined>;
-}
-
 interface ProfileReviewPending {
   body: DownloadPreviewBody;
   reports: ProfileReport[];
@@ -78,49 +70,6 @@ interface ProfileReviewPending {
 
 function asSeriesEntries(raw: unknown): SeriesEntry[] {
   return Array.isArray(raw) ? (raw as SeriesEntry[]) : [];
-}
-
-function ladderOf(C: StateConfig | undefined, u: SeriesConfigLike = {}): string {
-  if (!C) {
-    return '';
-  }
-  const ladders = Array.isArray(C.quality_ladders) ? C.quality_ladders : [];
-  const svcDefaults =
-    (C['service_defaults'] as Record<string, { ladder?: string } | undefined> | undefined) ?? {};
-  const defaultLadder =
-    typeof C.settings?.['quality_ladder'] === 'string' ? C.settings['quality_ladder'] : '';
-  const sources = u.sources?.length ? u.sources : [u];
-  const n =
-    u.ladder ||
-    sources
-      .map((x) => x.ladder || (x.service ? svcDefaults[x.service]?.ladder : ''))
-      .find(Boolean) ||
-    defaultLadder ||
-    '';
-  return n !== 'off' &&
-    ladders.some(
-      (l) => Boolean(l && typeof l === 'object' && (l as { name?: string }).name === n),
-    )
-    ? n
-    : '';
-}
-
-function pagesOf(u: SeriesConfigLike): SeriesConfigLike[] {
-  const base: SeriesConfigLike[] = [
-    ...(u.sources?.length ? u.sources.map((x) => ({ ...u, ...x })) : [u]),
-    ...Object.values(u.season_ladders ?? {})
-      .filter((ladder): ladder is string => Boolean(ladder) && ladder !== 'off')
-      .map((ladder) => ({ ...u, ladder })),
-  ];
-  return base.flatMap((r) => [
-    r,
-    ...Object.values(r.season_pages ?? {})
-      .filter((p): p is { url?: string; service?: string } => Boolean(p?.url))
-      .map((p): SeriesConfigLike => {
-        const nextSvc = p.service || r.service;
-        return nextSvc ? { ...r, service: nextSvc } : { ...r };
-      }),
-  ]);
 }
 
 export function UpgradesScreen() {
@@ -290,30 +239,11 @@ export function UpgradesScreen() {
   }, [seriesList]);
 
   const skippedSeries = useMemo(() => {
-    const config = appState?.config;
-    const seriesMap = config?.series;
-    if (!config || !seriesMap) {
-      return [];
-    }
-    const result: Array<{ series: SeriesEntry; why: string }> = [];
-    for (const s of seriesList) {
-      if (s.id == null) {
-        continue;
-      }
-      const u = seriesMap[String(s.tvdbId)] as SeriesConfigLike | undefined;
-      if (!u?.service) {
-        continue;
-      }
-      const why = u.skip_upgrades
-        ? 'Upgrades Off'
-        : !pagesOf(u).some((p) => Boolean(ladderOf(config, p)))
-          ? 'No Quality Priority'
-          : '';
-      if (why) {
-        result.push({ series: s, why });
-      }
-    }
-    return result;
+    const seriesMap = appState?.config?.series;
+    return seriesList.filter((series) => {
+      const config = seriesMap?.[String(series.tvdbId)] as SeriesConfigEntry | undefined;
+      return series.id != null && isManaged(config) && config?.skip_upgrades;
+    });
   }, [appState?.config, seriesList]);
 
   const hasProfileLadder = useMemo(() => {
@@ -914,7 +844,7 @@ export function UpgradesScreen() {
               </h2>
             </div>
             <div className="group">
-              {skippedSeries.map(({ series: s, why }) => (
+              {skippedSeries.map((s) => (
                 <a className="cell lead go" href="#/settings/quality" key={s.tvdbId}>
                   <span
                     className={`thumb mini${s.poster ? '' : ' none'}`}
@@ -924,7 +854,7 @@ export function UpgradesScreen() {
                   </span>
                   <div>
                     <div className="t ell">{s.title}</div>
-                    <div className="s">{why}</div>
+                    <div className="s">Upgrades Off</div>
                   </div>
                   <Icon name="chev" className="chev" />
                 </a>

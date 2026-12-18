@@ -205,7 +205,7 @@ def test_checked_with_none_found_shows_nothing(downstream, tmp_path, screen):
 def test_without_a_ladder_higher_resolution_still_needs_approval(downstream, tmp_path, screen, override):
     config = configured(tmp_path)
     if override:
-        config["settings"]["quality_ladder"] = "1080p"
+        config["settings"]["quality_ladder"] = "Archival"
         config["series"][900001]["ladder"] = "off"
     server = opened(downstream, tmp_path, screen, config=config)
     screen.get_by_role("button", name="Check for Upgrades").click()

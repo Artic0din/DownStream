@@ -985,7 +985,10 @@ export function SeriesOverviewView({
       Boolean(upgradesSeries) &&
       !upgradesSeries?.scanned &&
       (!upgradesAll?.checked || (u.since ?? '') > upgradesAll.checked);
-    if (neverChecked) {
+    const libraryReady = !where.sonarr || state.config.settings?.sonarrs?.some(
+      (instance) => instance.name === where.sonarr && instance.quality_ladder,
+    );
+    if (neverChecked && !u.skip_upgrades && libraryReady) {
       return (
         <button
           className="btn sm"

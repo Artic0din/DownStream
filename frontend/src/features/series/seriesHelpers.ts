@@ -11,7 +11,6 @@ import {
   type UpgradeCandidate,
 } from '../../ui/index';
 import type {
-  AppConfigSnapshot,
   AppStateData,
   ExplicitEmptySpec,
   MergedRunCard,
@@ -52,20 +51,6 @@ export function code(e: { seasonNumber: number; episodeNumber: number }): string
 
 export function pct(p: number | null | undefined): string {
   return `${String(Math.floor(p || 0))}%`;
-}
-
-export function ladderOf(config: AppConfigSnapshot, u: SeriesConfigEntry = {}): string {
-  const sources = u.sources?.length ? u.sources : [u];
-  const serviceDefaults = config.service_defaults ?? {};
-  const name =
-    u.ladder ||
-    sources
-      .map((x) => x.ladder || (x.service ? serviceDefaults[x.service]?.ladder : undefined))
-      .find(Boolean) ||
-    config.settings?.quality_ladder ||
-    '';
-  const ladders = config.quality_ladders ?? [];
-  return name !== 'off' && ladders.some((l) => l.name === name) ? name : '';
 }
 
 export function pages(u: SeriesConfigEntry | undefined): SeriesConfigEntry[] {
@@ -453,22 +438,6 @@ export function upgradeLabel(
   svc: ServiceNameResolver,
 ): string {
   return upgradeDescription(up, svc, u.season_pages?.[String(e.seasonNumber)]?.service || u.service || '');
-}
-
-export function noLadder(state: AppStateData | undefined, s: SeriesItem, u: SeriesConfigEntry): boolean {
-  if (!state) {
-    return true;
-  }
-  const { sonarr } = home(state, s);
-  const extra = sonarr ? state.config.settings?.sonarrs?.find((x) => x.name === sonarr) : undefined;
-  if (extra && !extra.quality_ladder) {
-    return true;
-  }
-  const own: Partial<SeriesConfigEntry> =
-    extra?.quality_ladder && extra.quality_ladder !== 'series'
-      ? { ladder: extra.quality_ladder }
-      : {};
-  return Boolean(u.skip_upgrades) || !pages(u).some((p) => ladderOf(state.config, { ...p, ...own }));
 }
 
 export function missingQualSeasons(

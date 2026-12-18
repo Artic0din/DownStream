@@ -9,8 +9,7 @@ from downstream.web.sources import listing_id
 def second_listing(server, service):
     """A distinct Harbor Lights listing with explicit access to the episodes under review."""
     server.downloader.titles_by_source[service, "harbor"] = [
-        {"type": "episode", "season": 1, "number": n, "availability": {"access": "granted"}}
-        for n in (1, 2, 3)
+        {"type": "episode", "season": 1, "number": n, "availability": {"access": "granted"}} for n in (1, 2, 3)
     ]
 
 
@@ -257,6 +256,7 @@ def test_manual_episode_source_survives_revalidation(downstream, tmp_path, page,
     ]
     server = downstream(cfg)
     second_listing(server, second)
+    saved = server.config()["series"][900001]
     started = []
     start = server.downloader._start_job
 
@@ -288,6 +288,7 @@ def test_manual_episode_source_survives_revalidation(downstream, tmp_path, page,
     job = jobs_for(server, "S01E03")[0]
     assert job["service"] == second and started == [(second, "harbor")]
     assert server.downloader.job_options[job["job_id"]]["vbitrate"] == rate
+    assert server.config()["series"][900001] == saved
 
 
 def test_manual_redownload_explains_unknown_disk_without_claiming_an_upgrade(downstream, tmp_path, page):

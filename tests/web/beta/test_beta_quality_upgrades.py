@@ -506,7 +506,10 @@ def test_upgrades_asks_before_replacing_and_sends_the_files_it_listed(downstream
     page.get_by_role("button", name="Download").click()
     confirm.get_by_role("button", name="Upgrade").click()
     expect(page.locator("#live")).to_have_text("2 episodes queued", timeout=15_000)
-    assert asked == [replacement(1001, 1501, SERIES[0][3]), replacement(2001, 2501, SERIES[1][3])]  # the files listed when it asked
+    assert asked == [
+        replacement(1001, 1501, SERIES[0][3]),
+        replacement(2001, 2501, SERIES[1][3]),
+    ]  # the files listed when it asked
 
 
 def test_upgrades_and_quality_that_fail_to_load_try_again(downstream, tmp_path, page):
