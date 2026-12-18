@@ -70,6 +70,7 @@ def test_cli_separates_excluded_request_errors_from_valid_visits(browser_cli, mo
 
     def collect(args, folder, report):
         good = {"outcome": "ok", "visible_ms": 20, "overflow_px": 0, "failed_requests": 1, **CONNECTED}
+        good.update(resource_entries=4, untimed_requests=3, boundary_requests=2, known_transfer_bytes=500)
         report["cells"]["cold/movies"] = {
             "samples": [
                 good,
@@ -85,6 +86,12 @@ def test_cli_separates_excluded_request_errors_from_valid_visits(browser_cli, mo
     monkeypatch.setattr(runner, "benchmark", collect)
     assert runner.main() == 1
     summary = json.loads(capsys.readouterr().out.split(" ", 1)[1])
+    assert summary["resource_entries"] == 4
+    assert summary["untimed_requests"] == 3
+    assert summary["boundary_requests"] == 2
+    assert summary["known_transfer_bytes"] == 500
+    assert summary["transfer_bytes"] is None
+    assert summary["incomplete_network_attempts"] == 1
     assert summary["failed_requests"] == 1
     assert summary["excluded_failed_requests"] == 9
     assert summary["excluded_request_counts_missing"] == 1
