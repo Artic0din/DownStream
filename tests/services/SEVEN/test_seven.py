@@ -1555,7 +1555,11 @@ def test_get_tracks_validates_playback_and_prefers_dash(monkeypatch: pytest.Monk
 
     monkeypatch.setattr("downstream.services.SEVEN.DASH.from_url", fake_from_url)
 
+    from service_helpers import episode_access
+
+    assert episode_access(service, title) == "needs_confirmation"
     assert service.get_tracks(title) is expected_tracks
+    assert episode_access(service, title) == "eligible"
     manifest_query = parse_qs(urlsplit(str(parsed["url"])).query, keep_blank_values=True)
     assert manifest_query == {"ticket": ["opaque"]}
     assert parsed["session"] is service.session

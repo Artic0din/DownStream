@@ -2484,3 +2484,31 @@ def test_concurrent_living_room_playback_calls_coalesce_actor_token_renewal() ->
     assert errors == []
     assert pb_session.token_calls == 1
     assert results == [{"ok": "Bearer pb-actor-1"}, {"ok": "Bearer pb-actor-1"}]
+
+
+def test_episode_access_uses_the_episode_envelope_and_vod_session():
+    from service_helpers import episode_access
+
+    metadata = {
+        "enrichments": {
+            "amzn1.dv.gti.episode-1234": {
+                "playbackActions": [{"playbackExperienceMetadata": {"playbackEnvelope": "full-title-envelope"}}]
+            }
+        }
+    }
+    urls = {
+        "defaultAudioTrackId": "en",
+        "audioTracks": [{"audioTrackId": "en", "languageCode": "en_US"}],
+        "urlSets": [{"cdn": "Akamai", "url": "https://media.example.test/manifest.mpd"}],
+        "urlMetadata": {"streamingProtocol": "DASH"},
+    }
+    playback = {
+        "sessionization": {"sessionHandoffToken": "session-token"},
+        "vodPlaybackUrls": {"result": {"playbackUrls": urls}},
+    }
+    service = make_service(FakeResponse(series_payload()), FakeResponse(metadata), FakeResponse(playback))
+    [title] = service.get_titles()
+    assert episode_access(service, title) == "needs_confirmation"
+    with patch("downstream.services.AMZN.DASH.from_url", return_value=SimpleNamespace(to_tracks=lambda **_: Tracks())):
+        service.get_tracks(title)
+    assert episode_access(service, title) == "eligible"

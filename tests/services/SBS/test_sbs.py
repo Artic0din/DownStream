@@ -717,7 +717,11 @@ def test_get_tracks_uses_direct_hls_and_adds_provider_captions(monkeypatch: pyte
 
     monkeypatch.setattr("downstream.services.SBS.HLS.from_url", fake_from_url)
 
+    from service_helpers import episode_access
+
+    assert episode_access(service, title) == "needs_confirmation"
     tracks = service.get_tracks(title)
+    assert episode_access(service, title) == "eligible"
 
     assert tracks is manifest_tracks
     assert str(parsed.pop("language")) == "unk"

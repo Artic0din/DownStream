@@ -852,7 +852,17 @@ def test_get_tracks_uses_main_playback_and_keeps_license_with_track() -> None:
         "Authorization": "Bearer private-session-value",
         "x-wbd-session-state": "current-state",
     }
-    title = SimpleNamespace(data={"edit_id": "edit-1"}, language=Language.get("en"))
+    from service_helpers import episode_access
+
+    title = service._episode(
+        {
+            "id": "episode-1",
+            "attributes": {"seasonNumber": 1, "episodeNumber": 1},
+            "relationships": {"edit": {"data": {"id": "edit-1"}}},
+        },
+        "Example",
+    )
+    assert episode_access(service, title) == "needs_confirmation"
     video = Video(url="https://cdn.example.test/video.mp4", language="en", id_="video-1")
     tracks = Tracks(video)
     manifest = SimpleNamespace(to_tracks=lambda **_: tracks)
@@ -862,6 +872,7 @@ def test_get_tracks_uses_main_playback_and_keeps_license_with_track() -> None:
 
     assert result is tracks
     assert title.language == Language.get("en-AU")
+    assert episode_access(service, title) == "eligible"
     assert title.data["annotations"] == playback["videos"][0]["annotations"]
     assert video.data["hmax_license_url"] == "https://default.any-apac.prd.api.discomax.com/widevine"
     from_url.assert_called_once_with(url="https://cdn.example.test/primary.mpd", session=session)

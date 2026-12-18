@@ -3472,3 +3472,45 @@ def test_held_account_headers_are_isolated_per_thread() -> None:
     assert returned.headers.get("media-user-token") == "user"
     other_request = next(request for request in adapter.sent if (request.url or "").split("?", 1)[0] == other)
     assert "media-user-token" not in other_request.headers
+
+
+@pytest.mark.parametrize("catalog", ["subscription", "itunes"])
+async def test_embedded_episode_access_uses_the_exact_catalog_playable(monkeypatch, catalog):
+    from downstream.downloader.core.api import service_launch
+    from downstream.downloader.core.engine import EmbeddedEngine
+    from downstream.web import sources
+
+    service = service_with(shared_catalog_session(purchase_first=catalog == "subscription"))
+    service.catalog = catalog
+    monkeypatch.setattr(service_launch, "launch_served", lambda *args: SimpleNamespace(service=service))
+    monkeypatch.setattr(HLS, "from_url", lambda **kwargs: SimpleNamespace(to_tracks=lambda **_: Tracks()))
+    engine = EmbeddedEngine()
+    try:
+        listing = await engine.catalogue.list_titles("ATVP", service.title_id)
+        assert sources.episode_access(listing.titles[:1]) == "needs_confirmation"
+        result = await engine.catalogue.list_tracks("ATVP", service.title_id, wanted="S01E01")
+    finally:
+        await engine.close()
+    [part] = result.episodes
+    assert part["title"]["id"] == listing.titles[0]["id"]
+    assert sources.episode_access([listing.titles[0], part]) == "eligible"
+    assert part["title"]["availability"] == {"access": "granted"}
+    assert "playables" not in part["title"]
+    assert "owned.m3u8" not in json.dumps(part["title"])
+
+
+@pytest.mark.parametrize(
+    "change", [{"isPlayable": False}, {"entitlementReason": "Unknown"}, {"entitlementReason": "Rental"}]
+)
+def test_episode_access_rejects_ambiguous_or_unplayable_apple_offers(change):
+    from service_helpers import episode_access
+
+    session = shared_catalog_session(purchase_first=False)
+    service = service_with(session)
+    service.catalog = "subscription"
+    title = service.get_titles()[0]
+    response = session.responses["GET", f"https://tv.apple.com/api/uts/v3/playables/{title.id}"]
+    response.json()["data"]["playables"][0].update(change)
+    with patch("downstream.services.ATVP.load_manifest_tracks", return_value=Tracks()):
+        service.get_tracks(title)
+    assert episode_access(service, title) != "eligible"

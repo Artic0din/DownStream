@@ -357,3 +357,56 @@ def test_programme_with_no_series_url_must_also_verify_access(tmp_path, monkeypa
     monkeypatch.setattr(sync, "list_tracks", lambda *a: [_track_part()])
     ranked, errors, _, _ = sync._probe_and_rank_episode_sources(show, _episode(101, 1, 1), {}, tmp_path)
     assert not ranked and "Needs Confirmation" in str(errors[0][2])
+
+
+@pytest.mark.parametrize(
+    ("evidence", "expected"),
+    [
+        ([{"access": "unknown"}, {"access": "granted"}], "eligible"),
+        ([{"access": "granted"}, {"access": "unknown"}, {"access": "denied"}], "denied"),
+        ([{"access": "unknown"}, {"paid": True}], "payment_required"),
+        ([{"paid": True}, {"access": "denied"}], "denied"),
+        ([{"paid": True}, {"access": "granted"}], "payment_required"),
+    ],
+)
+def test_episode_access_decisions_are_order_independent(evidence, expected):
+    rows = [{"availability": item} for item in evidence]
+    assert sources.episode_access(rows) == sources.episode_access(reversed(rows)) == expected
+
+
+def test_unknown_listing_rechecks_the_corrected_episode_and_requires_its_own_grant(tmp_path, monkeypatch):
+    from test_multi_service_sync import _episode, _reload, _stub_sync_runtime, _track_part
+
+    sync, _ = _reload(tmp_path, monkeypatch)
+    _stub_sync_runtime(sync, tmp_path, monkeypatch)
+    saved = {"service": "DSNP", "title": "original", "episode_offset": 1}
+    show = sources.selection_show(saved, [])
+    listed = {**episode(1, 2, access="unknown"), "id": "episode-2"}
+    monkeypatch.setattr(sync, "_listed_episode", lambda *a: [listed])
+    part = _track_part(season=1, number=2)
+    part["title"].update(id="episode-2", availability={"access": "granted"})
+    monkeypatch.setattr(sync, "list_tracks", lambda *a: [part])
+
+    def probe():
+        return sync._probe_and_rank_episode_sources(show, _episode(101, 1, 1), {}, tmp_path)[:2]
+
+    ranked, errors = probe()
+    assert not errors and [row["service_sxxeyy"] for row in ranked] == ["S01E02"]
+    part["title"]["id"] = "other"
+    assert not probe()[0]
+    part["title"]["id"] = "episode-2"
+    part["availability"] = {"access": "denied"}
+    ranked, errors = probe()
+    assert not ranked and str(errors[0][2]) == "Access denied"
+    assert saved == {"service": "DSNP", "title": "original", "episode_offset": 1}
+
+
+def test_no_entitlement_can_be_shared_across_parts():
+    from downstream.web import sync
+
+    first = {**episode(1), "id": "first", "part": 1}
+    last = {**episode(1), "id": "last", "part": 2}
+    parts = [{"title": dict(first, availability={"access": "granted"})}, {"title": last}]
+    page = {"_selection": True}
+    assert "Needs Confirmation" in sync._episode_rejection(page, {}, {}, "S01E01", [first, last], parts)
+    assert "Needs Confirmation" in sync._episode_rejection(page, {}, {}, "S01E01", [first, last], parts[:1])
