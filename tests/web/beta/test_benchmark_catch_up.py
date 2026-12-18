@@ -72,11 +72,14 @@ def test_wrong_artwork_and_unusable_controls_do_not_qualify(library, catch_up):
             (".scard", "el.style.transform = 'translateY(-200%)'"),
             (journey.selector, "el.textContent += ' extra'"),
             ("#cu-days", "el.disabled = true"),
+            ("#cu-days", "el.inert = true"),
+            ("#cu-days", "el.style.pointerEvents = 'none'"),
             ("#cu-days", "el.style.visibility = 'hidden'"),
             ("[data-expand]", "el.style.visibility = 'hidden'"),
             (".scard:nth-child(2)", "el.dataset.tvdb = el.nextElementSibling.dataset.tvdb"),
             ("[data-expand]", "el.disabled = true"),
             (".sc-art img", "el.style.visibility = 'hidden'"),
+            (".sc-art img", "el.style.transform = 'translateY(-200%)'"),
             (".sc-art img", "el.src = document.querySelectorAll('.sc-art img')[1].src"),
         ):
             assert page.evaluate(journey.ready_js())
@@ -87,7 +90,7 @@ def test_wrong_artwork_and_unusable_controls_do_not_qualify(library, catch_up):
                 original.replaceWith(el);
                 {change};
             }}""")
-            assert not page.evaluate(journey.ready_js()), selector
+            assert not page.evaluate(journey.ready_js()), (selector, change)
             element.evaluate("el => el.replaceWith(window.saved)")
 
 
