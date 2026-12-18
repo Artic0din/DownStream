@@ -616,7 +616,10 @@ class HttpSonarrClient:
             timeout=WRITE_TIMEOUT,
             on_response=self._on_response,
         )
-        return rows[0] if isinstance(rows, list) and len(rows) == 1 else {}
+        row = _arr_http.confirmed_monitoring(rows, series_id, monitored, lambda: self.series(target, series_id))
+        if row is None:
+            raise SonarrProtocolError("Sonarr did not confirm the series monitoring change")
+        return row
 
     def monitor_episode(self, target: SonarrTarget, episode_id: int, monitored: bool) -> dict[str, Any]:
         rows = _call(
@@ -627,12 +630,9 @@ class HttpSonarrClient:
             timeout=WRITE_TIMEOUT,
             on_response=self._on_response,
         )
-        row = rows[0] if isinstance(rows, list) and len(rows) == 1 else None
-        if not isinstance(row, dict) or row.get("id") != episode_id or row.get("monitored") is not monitored:
-            # A successful PUT can have no representation. Verify once without replaying the write.
-            row = self.episode(target, episode_id)
-            if not isinstance(row, dict) or row.get("id") != episode_id or row.get("monitored") is not monitored:
-                raise SonarrProtocolError("Sonarr did not confirm the episode monitoring change")
+        row = _arr_http.confirmed_monitoring(rows, episode_id, monitored, lambda: self.episode(target, episode_id))
+        if row is None:
+            raise SonarrProtocolError("Sonarr did not confirm the episode monitoring change")
         return row
 
     def episode_files(self, target: SonarrTarget, series_id: int) -> list[dict[str, Any]]:

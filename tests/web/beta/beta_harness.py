@@ -206,6 +206,7 @@ class FakeSonarr:
         self.imports: list[dict] = []
         self.stored: dict[str, bytes] = {}  # what reached the offsite WebDAV folder, by file name
         self.monitored: dict[int, bool] = {}
+        self.series_edits: list[dict] = []
         self.files: dict[int, int] = {}  # episode id -> the file an import gave it
         self.added: list[dict] = []  # episodes a test adds to the series' own, as airing_this_week does
         self.changed: dict[int, dict] = {}  # series id -> fields a test sets on it (seasonType, monitored: Sonarr 5's)
@@ -359,7 +360,7 @@ class FakeSonarr:
             found = [self.series(sid) for sid, *_ in SERIES]
             return [s for s in found if s["tvdbId"] == int(params["tvdbId"])] if "tvdbId" in params else found
         if path == "series/editor" and method == "PUT":
-            assert set(body) == {"seriesIds", "monitored"}
+            self.series_edits.append(body)
             for sid in body["seriesIds"]:
                 self.changed.setdefault(sid, {})["monitored"] = body["monitored"]
             return [self.series(sid) for sid in body["seriesIds"]]

@@ -877,6 +877,7 @@ def test_monitoring_is_persisted_per_title_and_an_episode_is_independent(downstr
         screen.reload()
         expect(off).to_be_visible()
     assert not server.sonarr.radarr[0]["monitored"] and server.sonarr.radarr[1]["monitored"]
+    assert server.sonarr.series_edits == [{"seriesIds": [1], "monitored": False}]
     assert not server.sonarr.series(1)["monitored"]
     assert server.sonarr.monitored == {1001: False}
 
@@ -931,3 +932,23 @@ def test_failed_monitor_change_keeps_the_eye_and_a_conflict_refreshes_radarr(dow
     assert response.value.status == 409
     expect(screen.get_by_role("button", name="Unmonitored", exact=True)).to_be_visible()
     assert not server.sonarr.radarr[0]["monitored"]
+
+
+def test_movie_quick_picker_replaces_the_file_shown_on_the_shelf(downstream, tmp_path, screen):
+    server = downstream(with_radarr(tmp_path))
+    server.sonarr.radarr = [{**FILM, "hasFile": True, "movieFile": {"id": 57}}]
+    server.log_in(screen)
+    screen.goto(server.url)
+    open_movies(screen)
+    screen.get_by_role("button", name="Choose download options for The Long Harbor").click()
+    picker = screen.get_by_role("dialog", name="The Long Harbor")
+    picker.get_by_role("button", name="Check availability").click()
+    with screen.expect_response("**/api/movies/700001/download") as queued:
+        picker.locator(".lib-offer").filter(has_text="Disney+").get_by_role("button", name="Replace").click()
+    assert queued.value.request.post_data_json == {
+        "service": "DSNP",
+        "title": FILM_PAGES["DSNP"],
+        "replace": True,
+        "movieFileId": 57,
+    }
+    assert queued.value.ok
