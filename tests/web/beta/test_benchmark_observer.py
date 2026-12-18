@@ -213,6 +213,29 @@ def test_navigation_counts_changes_on_both_sides_of_document_replacement(tab, si
     assert sample["offline_events"] == sample["online_events"] == 2
 
 
+@pytest.mark.parametrize("outcome", ["ok", "offline", "connectivity-changed"])
+def test_only_interrupted_visits_count_failures_before_the_trigger(tab, outcome):
+    def activate():
+        assert tab.evaluate("fetch('/failed?before').then(r => r.status)") == 503
+        tab.evaluate("() => new Promise(requestAnimationFrame)")
+        click(tab)
+        assert tab.evaluate("fetch('/failed?after').then(r => r.status)") == 503
+        if outcome != "ok":
+            tab.context.set_offline(True)
+            tab.wait_for_function("!navigator.onLine")
+            if outcome == "connectivity-changed":
+                tab.context.set_offline(False)
+                tab.wait_for_function("navigator.onLine")
+        tab.evaluate("window.ready = true")
+
+    accepted, sample = attempt(tab, activate, ready="() => window.ready === true")
+    assert accepted == (outcome == "ok")
+    assert sample["outcome"] == outcome
+    assert sample["failed_requests"] == (1 if accepted else 2)
+    if accepted:
+        assert sample["requests"] == 1
+
+
 @pytest.mark.parametrize("failure", ["timeout", "browser"])
 def test_interruption_retains_failed_reads_and_available_progress(tab, failure):
     def activate():
