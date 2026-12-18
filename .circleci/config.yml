@@ -285,13 +285,10 @@ jobs:
               create_args+=(--tag "${image}:latest")
               promoted+=("${image}:latest")
             else
+              # Not latest: a tag takes longer to test, so main may have published a newer one by now.
               version="${CIRCLE_TAG#v}"
               create_args+=(--tag "${image}:${version}")
               promoted+=("${image}:${version}")
-              if [[ "${version}" != *-* ]]; then
-                create_args+=(--tag "${image}:latest")
-                promoted+=("${image}:latest")
-              fi
             fi
 
             docker buildx imagetools create "${create_args[@]}" "${digest_ref}"
@@ -323,7 +320,8 @@ workflows:
       - docker-publish:
           requires: [lint-and-security, test-unit, test-playwright]
           context: downstream-ghcr
-          serial-group: << pipeline.project.slug >>/ghcr-publish
+          # A group for main and one for each tag. CircleCI drops a job whose group has a newer pipeline's job running.
+          serial-group: << pipeline.project.slug >>/<< pipeline.git.tag >>/ghcr-publish
           filters:
             branches:
               only: main

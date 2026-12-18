@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-The current release is 1.6.0. Security fixes land on the default branch and ship in the next release. Older releases are not supported.
+Only the [latest release](https://github.com/threadalus/DownStream/releases/latest) is supported. Security fixes land on `main` and ship in the next release.
 
 ## Reporting a vulnerability
 

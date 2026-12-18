@@ -1,6 +1,6 @@
 # DownStream
 
-![Version](https://img.shields.io/badge/version-1.6.0-blue)
+![Version](https://img.shields.io/badge/version-2.0.0-blue)
 
 Unified streaming archival downloader, built-in service adapters, web UI, and Sonarr automation application.
 
@@ -34,6 +34,13 @@ Unified streaming archival downloader, built-in service adapters, web UI, and So
 DownStream publishes a single `linux/amd64` container image at `ghcr.io/threadalus/downstream` with all 14 built-in adapters and pinned media tools included. Private config (`/config/downstream.yaml`), CDMs (`WVDs/`, `PRDs/`), and `Cookies/` are mounted externally at `/config`.
 
 See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for Docker Compose setup, the environment variable migration table, non-root `PUID:PGID` configuration, and rollback instructions.
+
+## Documentation
+
+- [API.md](API.md): control DownStream from a script or another app
+- [Releases](https://github.com/threadalus/DownStream/releases) and [CHANGELOG.md](CHANGELOG.md): what changed
+- [CONTRIBUTING.md](CONTRIBUTING.md): report a problem or change the code
+- [SECURITY.md](SECURITY.md): report a vulnerability privately
 
 ## Licence
 

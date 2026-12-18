@@ -78,7 +78,7 @@ The image defaults to `USER 1000:1000` and supports arbitrary numeric `user: "${
 
 ## Updating & Pinning by Digest
 
-Every push to `main` builds a `linux/amd64` image, runs layer/secret checks and a `--user 1026:100 --read-only` live smoke test, pushes `ghcr.io/threadalus/downstream:sha-<full-commit>`, and promotes that exact manifest digest (`--prefer-index=false`) to `:latest` (and semver `>= v1.0.0` tags on release pushes).
+Every push to `main` builds a `linux/amd64` image, runs layer/secret checks and a `--user 1026:100 --read-only` live smoke test, pushes `ghcr.io/threadalus/downstream:sha-<full-commit>`, and promotes that exact manifest digest (`--prefer-index=false`) to `:latest`. A release tag (semver `>= v1.0.0`) publishes its version the same way and leaves `:latest` alone.
 
 For production NAS deployments, pin the exact immutable registry digest printed by CI (commit-SHA tags can move if a commit is rebuilt against an updated base image):
 

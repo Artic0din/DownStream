@@ -1,0 +1,42 @@
+name: Feature request
+description: Suggest an improvement to DownStream
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Describe the problem before the solution, one request per issue.
+
+        Some choices are settled in [docs/adr](https://github.com/threadalus/DownStream/tree/main/docs/adr). To reopen one, say what has changed since.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What you are trying to do and what stops you today, with an example.
+    validations:
+      required: true
+  - type: textarea
+    id: proposed-behaviour
+    attributes:
+      label: Proposed behaviour
+      description: What DownStream would do, from the point of view of the person using it.
+    validations:
+      required: true
+  - type: textarea
+    id: current-workaround
+    attributes:
+      label: Current workaround
+      description: What you do instead today, or "none".
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+  - type: checkboxes
+    id: confirmations
+    attributes:
+      label: Confirmations
+      options:
+        - label: I searched open and closed issues and this is not already requested.
+          required: true
