@@ -6,7 +6,15 @@ import math
 from statistics import median
 
 MINIMUM_SAMPLES = 30
-GAPS = ("pending_requests", "transport_failures", "untimed_requests", "boundary_requests", "unknown_transfer_entries")
+GAPS = (
+    "pending_requests",
+    "transport_failures",
+    "untimed_requests",
+    "boundary_requests",
+    "unknown_transfer_entries",
+    "worker_requests",
+    "failed_worker_requests",
+)
 COVERAGE = ("resource_entries", "matched_entries", "completed_requests", "open_streams", "known_transfer_bytes", *GAPS)
 NETWORK = (*COVERAGE, "cached_entries", "transfer_bytes")
 OPTIONAL = {"long_tasks", "dropped_frames", "input_blocks", "output_blocks", *NETWORK}
@@ -17,7 +25,7 @@ def _count(value):
 
 
 def transfer_total(row):
-    """Return bytes for completed transfers only when the two observations reconcile."""
+    """Return bytes only when page timing covers all completed transfers."""
     if not all(_count(row.get(key)) for key in (*COVERAGE, "requests", "failed_requests", "duplicate_requests")):
         return None
     if any(row[key] for key in GAPS):
@@ -95,6 +103,9 @@ def summarize(samples, metric="visible_ms", *, api=False):
             counts = [r["failed_requests"] for r in excluded if _duration(r.get("failed_requests"))]
             summary["excluded_failed_requests"] = sum(counts)
             summary["excluded_request_counts_missing"] = len(excluded) - len(counts)
+            failures = [r["failed_worker_requests"] for r in excluded if _count(r.get("failed_worker_requests"))]
+            summary["excluded_failed_worker_requests"] = sum(failures) if failures or not excluded else None
+            summary["excluded_worker_request_counts_missing"] = len(excluded) - len(failures)
     return summary
 
 
@@ -247,7 +258,11 @@ def scorecard(before, after):
         ):
             result["verdict"] = "invalid"
         if result["verdict"] != "invalid":
-            if any(details[key][-1]["worst"] for key in ("failed_requests", "external_calls") if key in details):
+            if any(
+                details[key][-1]["worst"]
+                for key in ("failed_requests", "failed_worker_requests", "external_calls")
+                if key in details
+            ):
                 result["verdict"] = "fail"
             elif api and details["slowest_execute_ms"][-1]["worst"] >= 10:
                 result["verdict"] = "fail"

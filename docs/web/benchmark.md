@@ -60,6 +60,14 @@ Read `incomplete_network_attempts` alongside each interaction's latency. The col
 - `resource_entries` counts browser timing entries through frame confirmation, including navigation. `matched_entries` counts entries paired with completed requests by URL and multiplicity. The observer discards the URLs before returning a sample. A decoded image reused without a request or timing entry adds neither.
 - `known_transfer_bytes` sums reported sizes, including estimated headers. `cached_entries` counts explicit browser cache reports. Missing sizes and unexplained zeros count as `unknown_transfer_entries`. Unsupported diagnostics are null. Only `transfer_bytes` represents a reconciled total for completed transfers. It excludes live streams.
 
+### Service worker traffic
+
+Use a dedicated browser context for each measured page. `worker_requests` counts requests that the browser reports only through the context and attributes to a service worker from the page's origin. The observer uses the same start window as page requests. It counts a request seen on the page only in the page counters. For example, Chromium reports the registration script through the context, while WebKit reports it on the page.
+
+`failed_worker_requests` counts HTTP and transport errors once per worker request. A worker error makes collection exit with an error and fails the current comparison. An error in a baseline prevents a pass.
+
+Page timing supplies no size for these extra requests. Any such request leaves `transfer_bytes` unknown, even when all page transfers match. The page subtotal remains in `known_transfer_bytes`. If several tabs share the worker's origin, the browser cannot identify which tab started the request. Both worker counts are then unknown. Missing counts in older reports also prevent a pass.
+
 ## Investigate an interrupted browser attempt
 
 Use `attempt_start_ms` and `attempt_end_ms` to locate an attempt within the supervisor run. These offsets include driver overhead. Use `visible_ms` and `visible_upper_ms` to bound the wait for the first usable frame.
@@ -70,7 +78,7 @@ Check `online_start`, `online_end`, `offline_events` and `online_events` togethe
 
 Full navigations use a temporary blank page in the same browser context to observe connection changes while one document replaces another. The runner brings the measured page to the front before navigation and closes the blank page at the end of the attempt. In-page actions use the measured document alone. Use an explicit `browser.new_context()` when calling the observer directly.
 
-The CLI and scorecard report `failed_requests` for ordinary visits. For excluded visits, `excluded_failed_requests` counts observed failures and `excluded_request_counts_missing` counts visits with no request evidence. On an interrupted visit, including one that reconnects and finishes, the failure count covers the entire observation. It can include requests before the trigger that fall outside the timed request count. Pending requests can still fail after observation stops.
+The CLI and scorecard count failures in excluded visits separately. `excluded_failed_requests` and `excluded_failed_worker_requests` count observed page and worker failures. `excluded_request_counts_missing` and `excluded_worker_request_counts_missing` count visits without the corresponding failure evidence. On an interrupted visit, including one that reconnects and finishes, the failure count covers the entire observation. It can include requests before the trigger that fall outside the timed request count. Pending requests can still fail after observation stops.
 
 Keep outage and recovery probes separate. The comparator excludes disconnected attempts, connection changes and older browser samples without connection evidence. Collect both sides with the same observer.
 
