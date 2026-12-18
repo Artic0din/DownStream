@@ -103,11 +103,8 @@ def test_terminal_log_defers_ws_caps_lines_and_preserves_selection(downstream, t
     server = downstream(configured(tmp_path))
     server.log_in(page)
     page.goto(f"{server.url}/#/downloads/log/{FAILED_RUN}")
-    expect(page.get_by_role("button", name="View Details")).to_be_visible()
-    page.wait_for_timeout(200)
-    assert not ws_urls, f"WS should not connect while log panel is hidden: {ws_urls}"
+    expect(page.get_by_role("heading", name="History")).to_be_visible()
 
-    page.get_by_role("button", name="View Details").click()
     log = page.get_by_role("log")
     expect(log).to_contain_text("line-2200 payload")
     assert len(ws_urls) == 1
@@ -176,7 +173,6 @@ def test_terminal_log_caps_huge_single_line_without_newlines(downstream, tmp_pat
     server = downstream(configured(tmp_path))
     server.log_in(page)
     page.goto(f"{server.url}/#/downloads/log/{FAILED_RUN}")
-    page.get_by_role("button", name="View Details").click()
     log = page.get_by_role("log")
     expect(log).to_contain_text("TAIL_END")
     length = log.evaluate("e => e.textContent.length")
@@ -556,7 +552,8 @@ def test_stale_async_modals_and_timers_do_not_leak_after_route_leave(downstream,
     page.goto(f"{server.url}/#/downloads/catchup")
     page.locator("[data-expand]").first.click()
     page.get_by_role("checkbox", name=re.compile("Episode 3")).check()
-    page.get_by_role("button", name="Download").click()
+    page.locator("[data-get]").click()
+    page.get_by_role("dialog", name="Review selection").get_by_role("button", name="Queue 1").click()
     expect(page.locator("#live")).to_have_text("1 episode queued")
     page.evaluate("location.hash = '#/downloads/stats'")
     expect(page.get_by_role("heading", name="Stats", level=1)).to_be_visible()
@@ -698,6 +695,7 @@ def test_downloads_encodes_special_ids_in_action_urls(downstream, tmp_path, page
     assert any("run%231%3Fa%3Db/input" in u for u in seen_urls), f"Unencoded input URL: {seen_urls}"
 
     page.get_by_role("button", name="Stop Harbor Lights S01E05").click()
+    page.get_by_role("button", name="Cancel job", exact=True).click()
     wait_until(lambda: any("/stop" in u for u in seen_urls))
     assert any("run%231%3Fa%3Db/stop" in u for u in seen_urls), f"Unencoded stop URL: {seen_urls}"
 

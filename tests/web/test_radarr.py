@@ -345,3 +345,17 @@ async def test_the_automatic_sync_runs_the_movie_sync_only_with_radarr_and_the_s
     with pytest.raises(_Stop):
         await web.run_automatic_syncs()
     assert len(ran) == rounds
+
+
+@responses.activate
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_movie_monitor_reads_back_an_empty_editor_response(confirmed):
+    responses.put(f"{URL}/api/v3/movie/editor", status=204)
+    movie = {"id": 7, "monitored": confirmed}
+    responses.get(f"{URL}/api/v3/movie/7", json=movie)
+    if confirmed:
+        assert radarr.monitor_movie(URL, KEY, {"id": 7}, True) == movie
+    else:
+        with pytest.raises(radarr.RadarrProtocolError):
+            radarr.monitor_movie(URL, KEY, {"id": 7}, True)
+    assert [call.request.method for call in responses.calls] == ["PUT", "GET"]

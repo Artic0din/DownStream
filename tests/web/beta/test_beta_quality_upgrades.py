@@ -75,14 +75,14 @@ def test_upgrades_check_then_download_replacing_the_file(downstream, tmp_path, s
     expect(on_screen(screen, "Upgrade to 1080p")).to_have_count(2)
     expect(on_screen(screen, re.compile(r"^Checked "))).to_be_visible()
     expect(on_screen(screen, "2 Episodes · 1080p")).to_be_visible()
-    expect(screen.get_by_role("button", name="Download")).to_be_disabled()
+    expect(screen.locator("[data-get]")).to_be_disabled()
     pick(screen, "Episode 1").check()
     expect(on_screen(screen, "1 Selected")).to_be_visible()
     screen.wait_for_function(SETTLED)
     assert_accessible(screen)
-    screen.get_by_role("button", name="Download").click()
+    screen.locator("[data-get]").click()
     with screen.expect_request(re.compile(r"/api/ui/download$")) as sent:
-        screen.get_by_role("alertdialog").get_by_role("button", name="Upgrade").click()
+        screen.get_by_role("dialog", name="Review selection").get_by_role("button", name=re.compile("^Queue ")).click()
     assert sent.value.post_data_json["replace"] is True  # a download that replaces the file, not one beside it
     wait_until(lambda: jobs_for(server, "S01E01"), 15)
     expect(pick(screen, "Episode 1")).to_have_count(0)  # queued: no longer to pick
@@ -316,8 +316,8 @@ def test_downloading_every_tick_keeps_focus_on_the_screen(downstream, tmp_path, 
     checked(server, page)
     page.reload()
     page.get_by_role("button", name="Select All of Harbor Lights").click()
-    page.get_by_role("button", name="Download").click()
-    page.get_by_role("alertdialog").get_by_role("button", name="Upgrade").click()
+    page.locator("[data-get]").click()
+    page.get_by_role("dialog", name="Review selection").get_by_role("button", name=re.compile("^Queue ")).click()
     wait_until(lambda: jobs_for(server, "S01E01") or jobs_for(server, "S01E02"), 15)
     expect(page.get_by_role("heading", name="Upgrades", level=1)).to_be_focused()
 
@@ -433,8 +433,8 @@ def test_a_download_refused_part_way_says_what_was_queued(downstream, tmp_path, 
     page.goto(f"{server.url}/#/downloads/upgrades")
     pick(page, "Episode 1").check()
     page.get_by_role("checkbox", name=re.compile(r"^The Long Field Episode 1\b")).check()
-    page.get_by_role("button", name="Download").click()
-    page.get_by_role("alertdialog").get_by_role("button", name="Upgrade").click()
+    page.locator("[data-get]").click()
+    page.get_by_role("dialog", name="Review selection").get_by_role("button", name=re.compile("^Queue ")).click()
     expect(on_screen(page, "Not Queued")).to_be_visible()
     expect(on_screen(page, FULL)).to_be_visible()
     expect(page.locator("#live")).to_have_text(f"1 episode queued. {FULL}")
@@ -463,8 +463,8 @@ def test_each_series_sends_its_finds_files_and_a_file_changed_since_is_said(down
     page.goto(f"{server.url}/#/downloads/upgrades")
     pick(page, "Episode 1").check()
     page.get_by_role("checkbox", name=re.compile(r"^The Long Field Episode 1\b")).check()
-    page.get_by_role("button", name="Download").click()
-    page.get_by_role("alertdialog").get_by_role("button", name="Upgrade").click()
+    page.locator("[data-get]").click()
+    page.get_by_role("dialog", name="Review selection").get_by_role("button", name=re.compile("^Queue ")).click()
     expect(on_screen(page, CHANGED)).to_be_visible()
     expect(page.locator("#live")).to_have_text(f"1 episode queued. {CHANGED}")
     assert asked == [replacement(1001, 1501, SERIES[0][3]), replacement(2001, 2501, SERIES[1][3])]  # each series' own
@@ -482,18 +482,18 @@ def test_upgrades_asks_before_replacing_and_sends_the_files_it_listed(downstream
     page.goto(f"{server.url}/#/downloads/upgrades")
     pick(page, "Episode 1").check()
     page.get_by_role("checkbox", name=re.compile(r"^The Long Field Episode 1\b")).check()
-    page.get_by_role("button", name="Download").click()
-    confirm = page.get_by_role("alertdialog", name="Upgrade 2 Episodes?")
-    expect(confirm).to_contain_text(
-        "Upgrades the file on disk of Harbor Lights S01E01 Episode 1, The Long Field S01E01 Episode 1."
-    )
-    confirm.get_by_role("button", name="Cancel").click()
+    page.locator("[data-get]").click()
+    confirm = page.get_by_role("dialog", name="Review selection")
+    expect(confirm).to_contain_text("Harbor Lights")
+    expect(confirm).to_contain_text("The Long Field")
+    expect(confirm.get_by_text("S01E01", exact=False)).to_have_count(2)
+    confirm.get_by_role("button", name="Back").click()
     expect(confirm).to_have_count(0)
     page.wait_for_timeout(300)
     assert not asked  # cancelled: no file replaced
     expect(pick(page, "Episode 1")).to_be_checked()  # still picked, to send once confirmed
-    page.get_by_role("button", name="Download").click()
-    confirm.get_by_role("button", name="Upgrade").click()
+    page.locator("[data-get]").click()
+    confirm.get_by_role("button", name="Queue 2").click()
     expect(page.locator("#live")).to_have_text("2 episodes queued", timeout=15_000)
     assert asked == [
         replacement(1001, 1501, SERIES[0][3]),
@@ -521,6 +521,30 @@ def test_upgrades_and_quality_that_fail_to_load_try_again(downstream, tmp_path, 
     assert_accessible(page)
 
 
+def test_upgrade_review_skips_a_file_changed_before_queueing(downstream, tmp_path, screen):
+    server = downstream(upgradable(tmp_path))
+    server.log_in(screen)
+    checked(server, screen)
+    current = upgrades(server, screen)
+    asked = []
+    screen.route(re.compile("/api/upgrades$"), lambda route: route.fulfill(json=current))
+    screen.route(
+        re.compile("/api/ui/download$"),
+        lambda route: (asked.append(route.request.post_data_json), route.fulfill(json={})),
+    )
+    screen.goto(f"{server.url}/#/downloads/upgrades")
+    screen.get_by_role("button", name="Select eligible").click()
+    screen.get_by_role("button", name="Review 2").click()
+    dialog = screen.get_by_role("dialog", name="Review selection")
+    expect(dialog).to_contain_text("S01E02")
+    assert not asked
+    next(i for i in current["items"] if i["episodeId"] == 1001)["episodeFileId"] = 8000
+    dialog.get_by_role("button", name="Queue 2").click()
+    expect(on_screen(screen, re.compile("1 queued · 1 skipped"))).to_be_visible()
+    expect(pick(screen, "Episode 1")).not_to_be_checked()
+    assert asked == [replacement(1002, 1502, SERIES[0][3])]
+
+
 def test_movie_search_offers_a_replacement_in_upgrades_until_import(downstream, tmp_path, screen):
     config = with_radarr(tmp_path)
     config["settings"]["movie_quality_ladder"] = "off"
@@ -540,12 +564,12 @@ def test_movie_search_offers_a_replacement_in_upgrades_until_import(downstream, 
     card.get_by_role("checkbox").check()
     screen.wait_for_function(SETTLED)
     assert_accessible(screen)
-    screen.get_by_role("button", name="Download").click()
-    confirm = screen.get_by_role("alertdialog", name="Upgrade 1 Movie?")
+    screen.get_by_role("button", name="Review 1").click()
+    confirm = screen.get_by_role("dialog", name="Review selection")
     expect(confirm).to_contain_text("The Long Harbor")
     assert not server.downloader.jobs
     with screen.expect_request(f"**/api/movies/{FILM['tmdbId']}/download") as sent:
-        confirm.get_by_role("button", name="Upgrade").click()
+        confirm.get_by_role("button", name="Queue 1").click()
     assert sent.value.post_data_json == {
         "service": "ATVP",
         "title": FILM_PAGES["ATVP"],
@@ -585,12 +609,12 @@ def test_mixed_upgrades_with_equal_ids_queue_independently(downstream, tmp_path,
     page.route(
         "**/api/movies/1001/download", lambda route: route.fulfill(status=409, body=FULL, content_type="text/plain")
     )
-    page.get_by_role("button", name="Download").click()
-    confirm = page.get_by_role("alertdialog", name="Upgrade 2 Items?")
+    page.get_by_role("button", name="Review 2").click()
+    confirm = page.get_by_role("dialog", name="Review selection")
     expect(confirm).to_contain_text("The Long Harbor")
-    expect(confirm).to_contain_text("Harbor Lights S01E01")
+    expect(confirm.locator(".board-row").filter(has_text="Harbor Lights")).to_contain_text("S01E01")
     with page.expect_request("**/api/ui/download") as sent:
-        confirm.get_by_role("button", name="Upgrade").click()
+        confirm.get_by_role("button", name="Queue 2").click()
     assert sent.value.post_data_json == replacement(1001, 1501, SERIES[0][3])
     expect(on_screen(page, "Not Queued")).to_be_visible()
     expect(on_screen(page, FULL)).to_be_visible()

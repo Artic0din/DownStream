@@ -1,3 +1,5 @@
+import { MonitorButton } from '../../ui/journeys/MonitorButton';
+import { TrackReview, episodeTrackOptions, type Tracks } from '../../ui/journeys/TrackReview';
 import {
   useCallback,
   useEffect,
@@ -126,7 +128,7 @@ export function SeriesOverviewView({
   onConfigUpdated,
 }: SeriesOverviewViewProps) {
   const runtime = useAppRuntime();
-  const { svc } = useAppState();
+  const { svc, refetch } = useAppState();
   const { setActiveTitleLabel, goBackTo, saveReturnAnchor, consumeReturnAnchor } =
     useNavigation();
   const navigate = useNavigate();
@@ -232,9 +234,10 @@ export function SeriesOverviewView({
   }
 
   const epUrl = episodesPath(series, u);
-  const fetchEpisodes = useCallback(() => {
+  const fetchEpisodes = useCallback((refresh = false) => {
     const mine = ++episodesSeqRef.current;
-    void runtime.http.request<SeriesEpisode[]>(epUrl).then(
+    const url = refresh ? epUrl + (epUrl.includes('?') ? '&' : '?') + 'refresh=1' : epUrl;
+    void runtime.http.request<SeriesEpisode[]>(url).then(
       (answer) => {
         if (!mountedRef.current || mine !== episodesSeqRef.current) {
           return;
@@ -838,29 +841,28 @@ export function SeriesOverviewView({
       });
   };
 
-  const handleConfirmQuickPicker = async () => {
+  const handleConfirmQuickPicker = async (tracks: Tracks) => {
     if (!quickPicker?.preview) {
       return;
     }
     const { episode, preview } = quickPicker;
     const isReplace = episode.hasFile;
-    if (preview.upgrade) {
-      const latestEp = epMap.get(episode.id);
-      const latestUp = qtRef.current.listing.episodes.get(episode.id)?.upgrade ?? null;
-      if (
-        !sameUpgrade(preview.upgrade, latestUp) ||
-        Boolean(getEpisodeTrailNode(episode, cardMap, sentIds)) ||
-        !latestEp?.hasFile ||
-        latestEp.episodeFileId !== episode.episodeFileId
-      ) {
-        closeQuickPicker();
-        say(`${code(episode)} changed. Review it again before replacing it.`, rootRef.current);
-        return;
-      }
+    const latestEp = epMap.get(episode.id);
+    const latestUp = qtRef.current.listing.episodes.get(episode.id)?.upgrade ?? null;
+    if (!latestEp || latestEp.hasFile !== isReplace ||
+      (latestEp.episodeFileId ?? null) !== preview.fileId ||
+      getEpisodeTrailNode(episode, cardMap, sentIds) || latestUp?.running ||
+      (preview.upgrade && !sameUpgrade(preview.upgrade, latestUp))) {
+      closeQuickPicker();
+      const message = `${code(episode)} changed. Review it again before replacing it.`;
+      setInlineError(message);
+      say(message, rootRef.current);
+      return;
     }
     const fid = preview.upgrade?.episodeFileId || episode.episodeFileId;
     const opts: AskDownloadOptions = {
       ...(isReplace ? { replace: true } : { retry: Boolean(health) }),
+      ...episodeTrackOptions(tracks),
       service: preview.tag, listingId: preview.listingId,
       ...(preview.upgrade?.decision ? { upgrade: true } : {}),
       ...(isReplace && fid ? { files: () => ({ [String(episode.id)]: fid }) } : {}),
@@ -986,6 +988,8 @@ export function SeriesOverviewView({
           <Icon name="back" />
           TV Shows
         </a>
+        <MonitorButton key={series.tvdbId} url={`/api/series/${String(series.tvdbId)}/monitored`} id={series.id}
+          monitored={series.monitored} refresh={() => { void refetch(); }} />
       </div>
 
       <section className="detail-head series-head" aria-labelledby="view-h">
@@ -1110,6 +1114,11 @@ export function SeriesOverviewView({
         <p className="fnote bad d24-mb-12" role="alert">
           <Icon name="alert" />
           {inlineError}
+          <button type="button" className="btn sm" onClick={() => {
+            setInlineError('');
+            fetchEpisodes(true);
+            void loadUpgrades();
+          }}>Review again</button>
         </p>
       ) : null}
 
@@ -1505,51 +1514,17 @@ export function SeriesOverviewView({
       >
         {quickPicker ? (
           quickPicker.preview ? (
-            <>
-              <header>
-                <div>
-                  <h2 id="quick-picker-title">
-                    {`${offerActionLabel(quickPicker.preview.kind)} preview`}
-                  </h2>
-                  <span className="detail-dialog-sub">{quickPicker.preview.serviceName}</span>
-                </div>
-                <button className="btn sm" type="button" onClick={closeQuickPicker}>
-                  Close
-                </button>
-              </header>
-              <div className="detail-dialog-body">
-                <strong>{series.title}</strong>
-                <span>{`${code(quickPicker.episode)} · ${quickPicker.episode.title}`}</span>
-                <p>
-                  {quickPicker.preview.upgrade
-                    ? upgradeDescription(quickPicker.preview.upgrade, svc, u?.service ?? '')
-                    : quickPicker.episode.hasFile
-                      ? `Replace ${quickPickerDisk?.summary || 'file on disk'} with ${quickPicker.preview.targetQuality}`
-                      : `Download ${quickPicker.preview.targetQuality}`}
-                </p>
-              </div>
-              <div className="detail-dialog-footer">
-                <button
-                  className="btn sm"
-                  type="button"
-                  onClick={() => {
-                    setQuickPicker((prev) => (prev ? { ...prev, preview: null } : prev));
-                  }}
-                >
-                  Back
-                </button>
-                <button
-                  className="btn sm primary"
-                  type="button"
-                  data-quick-confirm=""
-                  onClick={() => {
-                    void handleConfirmQuickPicker();
-                  }}
-                >
-                  {offerActionLabel(quickPicker.preview.kind)}
-                </button>
-              </div>
-            </>
+            <TrackReview title={code(quickPicker.episode)} titleId="quick-picker-title"
+              service={`${quickPicker.preview.serviceName} · ${quickPicker.preview.targetQuality}`}
+              choices={quickPicker.preview} action={offerActionLabel(quickPicker.preview.kind)}
+              confirmAttr="data-quick-confirm"
+              review={<p>{quickPicker.preview.upgrade
+                ? upgradeDescription(quickPicker.preview.upgrade, svc, u?.service ?? '')
+                : quickPicker.episode.hasFile
+                  ? `Replace ${quickPickerDisk?.summary || 'file on disk'} with ${quickPicker.preview.targetQuality}`
+                  : `Download ${quickPicker.preview.targetQuality}`}</p>}
+              onBack={() => { setQuickPicker({ ...quickPicker, preview: null }); }} onClose={closeQuickPicker}
+              onQueue={(tracks) => { void handleConfirmQuickPicker(tracks); }} />
           ) : (
             <>
               <header>

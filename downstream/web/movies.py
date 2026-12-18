@@ -976,6 +976,7 @@ def movie_request(
     engine: SyncEngine,
     *,
     catalog: str | None = None,
+    tracks: dict[str, str] | None = None,
 ) -> jobs.NormalizedJobRequest:
     """The film's direct job: one item with no selector, so Downloader is sent no `wanted`. Its options:
     downstream.yaml's dl:, the defaults, the service's and its own, the movie language settings, then its quality ladder
@@ -986,6 +987,15 @@ def movie_request(
     own.update(sources.catalog_service_options(service, catalog))
     show["service_options"] = own
     params = movie_params(show, config, engine)
+    if tracks:
+        if audio := tracks.get("audio"):
+            params.update(a_lang=[audio], no_audio=False)
+        if sub := tracks.get("subtitles"):
+            params["no_subs"] = sub == "off"
+            if sub == "off":
+                params.pop("s_lang", None)
+            else:
+                params["s_lang"] = [sub]
     if ladder := movie_ladder(entry, config):
         asked = {
             **params,
@@ -994,10 +1004,10 @@ def movie_request(
             "title_id": title_id,
             "wanted": None,
         }
-        tracks = sonarr_sync.list_tracks(show, config, asked, ladder, engine)
-        if not tracks:
+        listed = sonarr_sync.list_tracks(show, config, asked, ladder, engine)
+        if not listed:
             raise ValueError(f"No tracks listed on {service} to check against quality ladder {ladder['name']}")
-        sonarr_sync.apply_ladder_tracks(show, asked, ladder, tracks)
+        sonarr_sync.apply_ladder_tracks(show, asked, ladder, listed)
         params = asked
     elif not any(params.get(k) for k in ("quality", "vcodec", "range")):
         asked = {
@@ -1008,8 +1018,8 @@ def movie_request(
             "wanted": None,
         }
         with contextlib.suppress(EngineError):
-            if (tracks := sonarr_sync.list_tracks(show, config, asked, ANY_VIDEO, engine)) and (
-                chosen := quality.best_video_track(tracks)
+            if (listed := sonarr_sync.list_tracks(show, config, asked, ANY_VIDEO, engine)) and (
+                chosen := quality.best_video_track(listed)
             ):
                 if height := int(chosen.get("height") or 0) or quality.eq_height(chosen):
                     params["quality"] = [height]
@@ -1881,7 +1891,9 @@ def listing(url: str, key: str, coord, *, library: list[dict] | None = None) -> 
             search = last_search(own, entry, config, m)
             out.append(
                 {
+                    "id": m.get("id"),
                     "tmdbId": m["tmdbId"],
+                    "movieFileId": (m.get("movieFile") or {}).get("id") if m.get("hasFile") else None,
                     "title": str(m.get("title") or ""),
                     "year": m.get("year") or None,
                     "inCinemas": _release_date(m.get("inCinemas")),
@@ -1986,6 +1998,7 @@ def download_now(
     profile_stamp: str = "",
     reviewed_file: int | None = None,
     profile_upgrade: bool = False,
+    tracks: dict[str, str] | None = None,
 ) -> None:
     """The movie downloaded now, asked for by hand: from the service picked, else from the best match on its ladder.
     What waits for it is handed to Radarr instead. `replace=True` allows redownloading a movie already on disk;
@@ -1999,16 +2012,12 @@ def download_now(
         has_waiting = bool(waiting(tmdb, downloads))
         had_file = bool(movie.get("hasFile"))
         old_file = (movie.get("movieFile") or {}).get("id") if had_file else None
-        if (
-            replace
-            and (profile_stamp or reviewed_file is not None)
-            and (type(reviewed_file) is not int or reviewed_file != old_file)
-        ):
-            raise NotNow("Radarr changed the file on disk. Search again before replacing it.")
         if had_file and not replace:
             raise NotNow(f"Radarr already has {describe(movie)}")
         if had_file and old_file is None:
             raise NotNow(f"Radarr did not report a file id for {describe(movie)}")
+        if replace and (type(reviewed_file) is not int or reviewed_file <= 0 or reviewed_file != old_file):
+            raise NotNow("Radarr changed the file on disk. Search again before replacing it.")
         if tmdb in active_movies(coord):
             raise NotNow(f"{describe(movie)} is downloading already")
         replace_rec = _active_replace(own, movie, norm_url)
@@ -2049,8 +2058,12 @@ def download_now(
             best = best_match(movie, coord)
             service, title_id, catalog = best.service, best.title_id, best.catalog or None
         _, engine = sonarr_sync.resolve_worker(service, config, coordinator=coord)
-        request = movie_request(entry, movie, service, title_id, config, downloads, engine, catalog=catalog)
+        request = movie_request(
+            entry, movie, service, title_id, config, downloads, engine, catalog=catalog, tracks=tracks
+        )
         latest_movie = radarrs_movie(url, key, tmdb)
+        if had_file and not latest_movie.get("hasFile"):
+            raise NotNow("Radarr removed the file on disk. Search again.")
         if latest_movie.get("hasFile"):
             if not replace or not had_file:
                 raise NotNow(f"Radarr already has {describe(movie)}")

@@ -114,11 +114,10 @@ export function QuickPickerDialog({
         title: hit.title,
         ...(hit.catalog ? { catalog: hit.catalog } : {}),
         ...(hit.decision?.stamp !== undefined ? { profile_stamp: hit.decision.stamp } : {}),
-        ...(hit.decision?.movieFileId !== undefined
-          ? { movieFileId: hit.decision.movieFileId }
+        ...(imported
+          ? { replace: true, movieFileId: hit.decision?.movieFileId ?? movie.movieFileId }
           : {}),
         ...(isUpgradeHit(hit) ? { profile_upgrade: true } : {}),
-        ...(imported ? { replace: true } : {}),
       };
       void runtime.http
         .request(`/api/movies/${String(movie.tmdbId)}/download`, {

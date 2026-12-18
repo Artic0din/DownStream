@@ -151,7 +151,7 @@ export const RunLogView = memo(function RunLogView({
         }
         const meta = fallbackRef.current;
         if (info.wasClean) {
-          appendLines([`▸ ${meta.label} on ${meta.serviceName}`]);
+          appendLines(['This run log is no longer available.', `▸ ${meta.label} on ${meta.serviceName}`]);
           tail = meta.fallbackText.slice(0, MAX_TAIL_CHARS);
         } else {
           isErr = true;

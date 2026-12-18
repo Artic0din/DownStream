@@ -1,3 +1,5 @@
+import { MonitorButton } from '../../ui/journeys/MonitorButton';
+import { TrackReview, type Tracks } from '../../ui/journeys/TrackReview';
 import {
   useCallback,
   useEffect,
@@ -52,6 +54,7 @@ export interface MovieDetailScreenProps {
 }
 
 interface PendingMovieAction {
+  readonly fileId: number | null;
   readonly key: string;
   readonly hit: MovieSearchMatch;
   readonly kind: ServiceOfferActionKind;
@@ -202,10 +205,10 @@ export function MovieDetailScreen({ tmdb }: MovieDetailScreenProps) {
   }, [pendingAction]);
 
   const loadMovie = useCallback(
-    (initialKeepDraft: boolean) => {
+    (initialKeepDraft: boolean, refresh = false) => {
       const run = (keepDraft: boolean) => {
         const now = ++askedRef.current;
-        void runtime.http.request<MoviesPayload>('/api/movies').then(
+        void runtime.http.request<MoviesPayload>(refresh ? '/api/movies?refresh=1' : '/api/movies').then(
           (raw) => {
             if (!mountedRef.current || now !== askedRef.current) {
               return;
@@ -368,6 +371,7 @@ export function MovieDetailScreen({ tmdb }: MovieDetailScreenProps) {
         setBusyAction(null);
         const message = caught instanceof Error ? caught.message : String(caught);
         setErrorSlot({ where, message });
+        if (caught instanceof HttpError && caught.status === 409) loadMovie(true, true);
       },
     );
   };
@@ -376,6 +380,8 @@ export function MovieDetailScreen({ tmdb }: MovieDetailScreenProps) {
     key: string,
     where: 'hero' | 'found',
     hit: MovieSearchMatch | undefined,
+    tracks?: Tracks,
+    fileId?: number | null,
   ) => {
     const body: Record<string, unknown> = {
       ...(hit
@@ -384,13 +390,15 @@ export function MovieDetailScreen({ tmdb }: MovieDetailScreenProps) {
             title: hit.title,
             ...(hit.catalog ? { catalog: hit.catalog } : {}),
             ...(hit.decision?.stamp !== undefined ? { profile_stamp: hit.decision.stamp } : {}),
-            ...(hit.decision?.movieFileId !== undefined
-              ? { movieFileId: hit.decision.movieFileId }
-              : {}),
+            ...(fileId ? { movieFileId: hit.decision?.movieFileId ?? fileId } : {}),
+            ...(tracks?.audio || tracks?.subtitles ? { tracks: {
+              ...(tracks.audio ? { audio: tracks.audio } : {}),
+              ...(tracks.subtitles ? { subtitles: tracks.subtitles } : {}),
+            } } : {}),
             ...(isUpgradeHit(hit) ? { profile_upgrade: true } : {}),
           }
         : imported
-          ? { retry: true }
+          ? { retry: true, movieFileId: movie.movieFileId }
           : {}),
       ...(imported ? { replace: true } : {}),
     };
@@ -485,8 +493,9 @@ export function MovieDetailScreen({ tmdb }: MovieDetailScreenProps) {
     const actionKey = `get-${String(i)}`;
     const rowBusy = busyAction === actionKey;
     const disabled =
-      movie.status === 'downloading' || Boolean(movie.waiting) || !h.ladder_fit;
+      busyAction !== null || movie.status === 'downloading' || Boolean(movie.waiting) || !h.ladder_fit || (imported && !movie.movieFileId);
 
+    const retryCheck = !h.ladder_fit && !!h.track_error && !h.track_error.startsWith('Outside quality ladder ');
     const extraContent = h.track_error ? null : h.decision ? (
       <DecisionView
         decision={h.decision}
@@ -514,11 +523,12 @@ export function MovieDetailScreen({ tmdb }: MovieDetailScreenProps) {
       needsSignIn,
       signInHref: buildSignInHref(h.service, returnHash),
       actionKind: kind,
-      actionDisabled: disabled,
+      actionDisabled: retryCheck ? busyAction !== null : disabled,
+      actionLabel: retryCheck ? 'Retry' : offerActionLabel(kind),
       actionBusy: rowBusy,
-      actionAriaLabel: `${offerActionLabel(kind)} from ${svc(tag)}`,
-      onAction: () => {
-        setPendingAction({ key: actionKey, hit: h, kind });
+      actionAriaLabel: retryCheck ? `Retry ${svc(tag)}` : `${offerActionLabel(kind)} from ${svc(tag)}`,
+      onAction: retryCheck ? undefined : () => {
+        setPendingAction({ key: actionKey, hit: h, kind, fileId: movie.movieFileId ?? null });
       },
     });
   }
@@ -534,6 +544,15 @@ export function MovieDetailScreen({ tmdb }: MovieDetailScreenProps) {
       facts: [failure.reason || 'Sign in to check availability'],
       needsSignIn: true,
       signInHref: buildSignInHref(failure.service, returnHash),
+    });
+  }
+
+  for (const failure of nonAuthFailures) {
+    if (seenOfferServices.has(failure.service)) continue;
+    seenOfferServices.add(failure.service);
+    offerItems.push({
+      key: failure.service, tag: failure.service, errorText: failure.reason || 'Check failed',
+      actionLabel: 'Retry', actionDisabled: busyAction !== null,
     });
   }
 
@@ -564,6 +583,8 @@ export function MovieDetailScreen({ tmdb }: MovieDetailScreenProps) {
           <Icon name="back" />
           Back to Movies
         </a>
+        <MonitorButton key={movie.tmdbId} url={`/api/movies/${String(movie.tmdbId)}/monitored`} id={movie.id}
+          monitored={movie.monitored} refresh={() => { loadMovie(true); }} />
       </div>
 
       <section className="detail-head" aria-labelledby="view-h">
@@ -656,7 +677,7 @@ export function MovieDetailScreen({ tmdb }: MovieDetailScreenProps) {
 
         {search ? (
           offerItems.length > 0 ? (
-            <ServiceOfferList items={offerItems} variant="cards" resolveServiceName={svc} />
+            <ServiceOfferList items={offerItems} variant="cards" resolveServiceName={svc} onRetry={handleSearch} />
           ) : search.searched.length > 0 ? (
             <EmptyState icon="tray" title="Not Found on Configured Services" />
           ) : (
@@ -679,10 +700,11 @@ export function MovieDetailScreen({ tmdb }: MovieDetailScreenProps) {
         )}
 
         {errorSlot?.where === 'found' ? (
-          <p className="fnote bad" data-err="" role="alert">
+          <div className="fnote bad" data-err="">
             <Icon name="alert" />
-            {errorSlot.message}
-          </p>
+            <span role="alert">{errorSlot.message}</span>
+            <button type="button" className="btn sm" onClick={handleSearch} disabled={busyAction !== null}>Review again</button>
+          </div>
         ) : null}
 
         {search && search.searched.length > 0 ? (
@@ -693,12 +715,6 @@ export function MovieDetailScreen({ tmdb }: MovieDetailScreenProps) {
           </p>
         ) : null}
 
-        {nonAuthFailures.map((f, idx) => (
-          <p className="fnote bad" key={`${f.service}-${String(idx)}`}>
-            <Icon name="alert" />
-            <span>{`${svc(f.service)}: ${f.reason}`}</span>
-          </p>
-        ))}
       </section>
 
       <section aria-labelledby="mv-dates">
@@ -777,45 +793,18 @@ export function MovieDetailScreen({ tmdb }: MovieDetailScreenProps) {
         }}
       >
         {pendingAction ? (
-          <>
-            <header>
-              <div>
-                <h2 id="mv-preview-title">
-                  {`${offerActionLabel(pendingAction.kind)} preview`}
-                </h2>
-                <span className="detail-dialog-sub">{previewServiceName}</span>
-              </div>
-              <button className="btn sm" type="button" onClick={closePreview}>
-                Close
-              </button>
-            </header>
-            <div className="detail-dialog-body">
-              <strong>{movie.title}</strong>
-              <p>{previewDiffLine}</p>
-              {pendingAction.hit.decision?.comparison?.reason ? (
-                <small className="detail-dialog-sub">
-                  {pendingAction.hit.decision.comparison.reason}
-                </small>
-              ) : null}
-            </div>
-            <div className="detail-dialog-footer">
-              <button className="btn sm" type="button" onClick={closePreview}>
-                Cancel
-              </button>
-              <button
-                className="btn sm primary"
-                type="button"
-                data-confirm-download=""
-                onClick={() => {
-                  const chosen = pendingAction;
-                  closePreview();
-                  triggerDownload(chosen.key, 'found', chosen.hit);
-                }}
-              >
-                {offerActionLabel(pendingAction.kind)}
-              </button>
-            </div>
-          </>
+          <TrackReview title={movie.title} titleId="mv-preview-title" choices={pendingAction.hit}
+            service={[previewServiceName, previewTargetQuality].filter(Boolean).join(' · ')}
+            action={offerActionLabel(pendingAction.kind)} confirmAttr="data-confirm-download"
+            review={<><p>{previewDiffLine}</p><small>{pendingAction.hit.decision?.comparison?.reason}</small></>}
+            onBack={closePreview} onClose={closePreview} onQueue={(tracks) => {
+              closePreview();
+              if (pendingAction.fileId !== (movie.movieFileId ?? null) || movie.status === 'downloading' || movie.waiting) {
+                setErrorSlot({ where: 'found', message: 'This movie changed. Review it again.' });
+                return;
+              }
+              triggerDownload(pendingAction.key, 'found', pendingAction.hit, tracks, pendingAction.fileId);
+            }} />
         ) : null}
       </dialog>
     </div>

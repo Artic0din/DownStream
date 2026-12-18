@@ -223,8 +223,8 @@ def test_same_tier_audio_upgrade_waits_for_approval(downstream, tmp_path, page, 
         expect(page.locator(".scard .sc-n").first).to_contain_text("1080p Quality HDR")
     assert not server.downloader.jobs
     page.locator(".tick").first.check()
-    page.get_by_role("button", name="Download", exact=True).click()
-    page.get_by_role("alertdialog").get_by_role("button", name="Upgrade", exact=True).click()
+    page.locator("[data-get]").click()
+    page.get_by_role("dialog", name="Review selection").get_by_role("button", name="Queue 1").click()
     dialog = page.get_by_role("dialog", name="Review Redownload")
     expect(dialog.get_by_text("On disk", exact=False).first).to_be_visible()
     if alternatives == "different":
@@ -269,12 +269,14 @@ def test_movie_manual_choice_rechecks_tracks(downstream, tmp_path, page):
     pick = page.get_by_role("button", name="Download from Disney+")
     server.downloader.films["DSNP"][0]["bitrate"] = 4200
     pick.click()
+    page.get_by_role("button", name="Review", exact=True).click()
     page.locator("[data-confirm-download]").click()
     expect(on_screen(page, "Selected tracks changed", exact=False).first).to_be_visible()
     assert not server.downloader.jobs
     page.get_by_role("button", name="Check Again").click()
     expect(on_screen(page, "4200 kbps", exact=False)).to_be_visible()
     pick.click()
+    page.get_by_role("button", name="Review", exact=True).click()
     page.locator("[data-confirm-download]").click()
     wait_until(lambda: bool(server.downloader.jobs))
     key = next(iter(server.downloader.jobs))
@@ -334,6 +336,7 @@ def test_manual_redownload_explains_unknown_disk_without_claiming_an_upgrade(dow
     page.locator("[data-ep-pick]").first.click()
     picker = page.get_by_role("dialog")
     picker.get_by_role("button", name=re.compile(r"^Replace")).click()
+    picker.get_by_role("button", name="Review", exact=True).click()
     picker.locator("[data-quick-confirm]").click()
     dialog = page.get_by_role("dialog", name="Review Redownload")
     expect(dialog.get_by_text("On disk · Score unknown")).to_be_visible()
@@ -512,12 +515,14 @@ def test_movie_replacement_requires_the_reviewed_file(downstream, tmp_path, page
     server.sonarr.radarr[0]["movieFile"] = {"id": 6}
     pick.click()
     with page.expect_response("**/download") as result:
+        page.get_by_role("button", name="Review", exact=True).click()
         page.locator("[data-confirm-download]").click()
     assert result.value.status == 409 and not server.downloader.jobs
     with page.expect_response("**/api/movies"):
         page.get_by_role("button", name="Check Again").click()
     expect(pick).to_be_enabled()
     pick.click()
+    page.get_by_role("button", name="Review", exact=True).click()
     page.locator("[data-confirm-download]").click()
     wait_until(lambda: bool(server.downloader.jobs))
 
@@ -565,13 +570,14 @@ def test_movie_upgrade_uses_eligible_improvement_after_search(downstream, tmp_pa
     if origin == "upgrades":
         page.goto(f"{server.url}/#/downloads/upgrades")
         page.get_by_role("checkbox", name="The Long Harbor", exact=False).check()
-        page.get_by_role("button", name="Download").click()
+        page.get_by_role("button", name="Review 1").click()
         with page.expect_request("**/api/movies/*/download") as sent:
-            page.get_by_role("alertdialog").get_by_role("button", name="Upgrade").click()
+            page.get_by_role("dialog", name="Review selection").get_by_role("button", name="Queue 1").click()
         assert sent.value.post_data_json["profile_upgrade"] is True
         assert sent.value.post_data_json["movieFileId"] == 5
     else:
         page.get_by_role("button", name="Upgrade from Disney+", exact=True).click()
+        page.get_by_role("button", name="Review", exact=True).click()
         page.locator("[data-confirm-download]").click()
     wait_until(lambda: bool(server.downloader.jobs))
     assert next(iter(server.downloader.jobs.values()))["service"] == "DSNP"

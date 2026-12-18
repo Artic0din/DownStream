@@ -274,7 +274,6 @@ def test_5_downloads(downstream, tmp_path, screen):
     nav(screen, "Downloads").click()
     expect(heading(screen, "Downloads")).to_be_visible()
     screen.get_by_role("link", name=re.compile("Harbor Lights S01E03")).click()  # the failed run's log, as plain text
-    screen.get_by_role("button", name="View Details").click()
     log = screen.get_by_role("log")
     expect(log).to_contain_text("Download failed: session expired")  # FAILED_LOG
     expect(log).to_contain_text(OVERWRITING)
@@ -293,12 +292,14 @@ def test_5_downloads(downstream, tmp_path, screen):
     screen.get_by_role("button", name="Send").click()
     wait_until(lambda: "123456" in server.downloader.answers, 15)
     screen.get_by_role("button", name=re.compile("Stop Harbor Lights S01E04")).click()
+    screen.get_by_role("button", name="Cancel job", exact=True).click()
     wait_until(lambda: jobs_for(server, "S01E04")[0]["status"] == "cancelled", 15)
     wait_until(lambda: not [run for run in runs() if run["outcome"] == "running"], 15)  # its run over too
     screen.get_by_role("button", name=re.compile("Retry Harbor Lights S01E03")).click()
     wait_until(lambda: jobs_for(server, "S01E03"), 15)
     expect(screen.get_by_role("textbox", name=JOB_PROMPT)).to_be_visible()  # the page shows it running, not queued
     screen.get_by_role("button", name=re.compile("Stop Harbor Lights S01E03")).click()
+    screen.get_by_role("button", name="Cancel job", exact=True).click()
     wait_until(lambda: jobs_for(server, "S01E03")[0]["status"] == "cancelled", 15)
     wait_until(lambda: not [run for run in runs() if run["outcome"] == "running"], 15)  # its job over too
     # a job of two episodes, paused as the backend pauses one itself (a proxy that keeps failing): its waiting episode
@@ -312,6 +313,7 @@ def test_5_downloads(downstream, tmp_path, screen):
     assert paused()
     screen.reload()  # paused behind the page's back: /api/runs/live says nothing of an episode that only waits
     screen.get_by_role("button", name=re.compile("Stop Harbor Lights S01E03")).click()
+    screen.get_by_role("button", name="Cancel job", exact=True).click()
     wait_until(lambda: jobs_for(server, "S01E03")[-1]["status"] == "cancelled", 15)
     wait_until(
         lambda: not [run for run in runs() if run["sxxeyy"] == "S01E03" and run["outcome"] == "running"],
@@ -435,7 +437,8 @@ def test_8_catch_up_and_stats(downstream, tmp_path, screen):
     screen.get_by_role("checkbox", name=re.compile("^Harbor Lights Episode 4 S01E04")).check()
     expect(on_screen(screen, "1 Selected")).to_be_visible()
     with screen.expect_request(re.compile(r"/api/ui/download$")) as asked:
-        screen.get_by_role("button", name="Download").click()
+        screen.get_by_role("button", name="Review 1").click()
+        screen.get_by_role("dialog", name="Review selection").get_by_role("button", name="Queue 1").click()
     assert asked.value.post_data_json == {"episodeIds": [1004]}
     expect(screen.locator("#live")).to_have_text("1 episode queued")
     expect(screen.get_by_role("checkbox", name=re.compile("Episode 4"))).to_have_count(0)  # queued: not offered again

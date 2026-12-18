@@ -31,7 +31,8 @@ def test_no_orphan_css_classes():
     for path in css_files:
         text = re.sub(r"/\*.*?\*/", "", path.read_text(encoding="utf8"), flags=re.S)
         rel = path.relative_to(ROOT).as_posix()
-        for name in CLASS_SELECTOR.findall(text):
+        # An asset extension in url(...) is not a selector.
+        for name in CLASS_SELECTOR.findall(re.sub(r"url\([^)]*\)", "", text)):
             css_classes.setdefault(name, rel)
 
     runtime_parts = [p.read_text(encoding="utf8") for p in sorted(STATIC.rglob("*")) if p.suffix in {".js", ".html"}]

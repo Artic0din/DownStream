@@ -47,6 +47,8 @@ def _call(method: str, url: str, key: str, path: str, *, timeout: float = READ_T
             f"Radarr's address redirects (HTTP {r.status_code}): enter the address it ends at in Settings › Radarr"
         )
     r.raise_for_status()
+    if method == "PUT" and not r.content:
+        return None
     return r.json()
 
 
@@ -91,6 +93,14 @@ def radarr_movie(url: str, key: str, movie_id: int) -> dict:
     if not isinstance(movie, dict):
         raise RadarrProtocolError("Radarr returned an unexpected movie")
     return movie
+
+
+def monitor_movie(url: str, key: str, movie: dict, monitored: bool) -> dict:
+    rows = _call("PUT", url, key, "movie/editor", json={"movieIds": [movie["id"]], "monitored": monitored})
+    row = _arr_http.confirmed_monitoring(rows, movie["id"], monitored, lambda: radarr_movie(url, key, movie["id"]))
+    if row is None:
+        raise RadarrProtocolError("Radarr did not confirm the movie monitoring change")
+    return row
 
 
 def radarr_command(url: str, key: str, command_id: int) -> dict:

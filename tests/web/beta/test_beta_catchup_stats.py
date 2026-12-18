@@ -63,7 +63,7 @@ def test_catch_up_lists_by_series_and_selects_a_whole_series(downstream, tmp_pat
     expect(on_screen(screen, "2 Selected")).to_be_visible()
     long_field.get_by_role("button", name="Deselect All of The Long Field").click()
     expect(on_screen(screen, "Select Episodes")).to_be_visible()
-    expect(screen.get_by_role("button", name="Download")).to_be_disabled()
+    expect(screen.locator("[data-get]")).to_be_disabled()
     assert_accessible(screen)
 
 
@@ -79,7 +79,7 @@ def test_catch_up_filters_by_days_and_says_when_nothing_is_missing(downstream, t
     screen.get_by_label("Aired", exact=True).select_option(label="Last 30 Days")
     expect(screen.get_by_role("heading", name="Nothing Missing")).to_be_visible()
     expect(on_screen(screen, "Nothing aired in the last 30 days is missing.")).to_be_visible()
-    expect(screen.get_by_role("button", name="Download")).to_have_count(0)  # nothing to pick: no selection either
+    expect(screen.locator("[data-get]")).to_have_count(0)  # nothing to pick: no selection either
     assert_accessible(screen)
     screen.get_by_role("button", name="Show All Time").press("Enter")
     expect(screen.get_by_role("heading", name="Caught Up")).to_be_visible()
@@ -91,12 +91,13 @@ def test_catch_up_shows_a_refusal_and_keeps_the_selection(downstream, tmp_path, 
     answer(screen, "ui/download", REFUSED, 429)
     opened(downstream, tmp_path, screen, "#/downloads/catchup")
     tick(screen, "^Harbor Lights Episode 3").check()
-    screen.get_by_role("button", name="Download").click()
+    screen.locator("[data-get]").click()
+    screen.get_by_role("dialog", name="Review selection").get_by_role("button", name="Queue 1").click()
     expect(on_screen(screen, "Not Queued")).to_be_visible()
     expect(on_screen(screen, REFUSED)).to_be_visible()
     expect(screen.locator("#live")).to_have_text(REFUSED)
     expect(tick(screen, "^Harbor Lights Episode 3")).to_be_checked()
-    expect(screen.get_by_role("button", name="Download")).to_be_enabled()
+    expect(screen.locator("[data-get]")).to_be_enabled()
     assert_accessible(screen)
 
 
@@ -115,7 +116,8 @@ def test_a_catch_up_download_answered_after_it_was_left_says_nothing(downstream,
     page.route(re.compile(r"/api/ui/download$"), lambda route: held.append(route))
     opened(downstream, tmp_path, page, "#/downloads/catchup")
     tick(page, "^Harbor Lights Episode 3").check()
-    page.get_by_role("button", name="Download").click()
+    page.locator("[data-get]").click()
+    page.get_by_role("dialog", name="Review selection").get_by_role("button", name="Queue 1").click()
     page.evaluate("location.hash = '#/series'")  # left before the server answers
     page.wait_for_function("() => document.title.startsWith('Series')")
     assert held, "the download was not asked"
@@ -183,7 +185,8 @@ def test_catch_up_offers_again_an_episode_whose_download_from_here_ended_unfiled
     live = stream(page)
     opened(downstream, tmp_path, page, "#/downloads/catchup", configured(tmp_path))
     tick(page, "^Harbor Lights Episode 3").check()
-    page.get_by_role("button", name="Download").click()
+    page.locator("[data-get]").click()
+    page.get_by_role("dialog", name="Review selection").get_by_role("button", name="Queue 1").click()
     expect(tick(page, "^Harbor Lights Episode 3")).to_have_count(0)  # queued: not offered again
     assert live, "the live stream was not asked"
     live[0].fulfill(**sse([run(1003)], []))  # it ran, then failed: Sonarr still misses it
@@ -199,7 +202,8 @@ def test_catch_up_keeps_hiding_an_episode_queued_here_behind_another_download(do
         **sse([run(1001)])
     )  # another download going on: Episode 4 waits its turn, which the stream does not carry
     tick(page, "Episode 4").check()
-    page.get_by_role("button", name="Download").click()
+    page.locator("[data-get]").click()
+    page.get_by_role("dialog", name="Review selection").get_by_role("button", name="Queue 1").click()
     expect(tick(page, "Episode 4")).to_have_count(0)
     page.get_by_label("Aired", exact=True).select_option(label="Last 30 Days")
     expect(tick(page, "Episode 3")).to_be_visible()
@@ -250,7 +254,8 @@ def test_catch_up_offers_again_episodes_whose_downloads_failed_before_the_live_d
     stream(page)  # silent: each failed between two of its looks, 0.5 s apart
     opened(downstream, tmp_path, page, "#/downloads/catchup", configured(tmp_path))
     page.get_by_role("button", name="Select All of Harbor Lights").click()
-    page.get_by_role("button", name="Download").click()
+    page.locator("[data-get]").click()
+    page.get_by_role("dialog", name="Review selection").get_by_role("button", name="Queue 2").click()
     expect(page.get_by_role("heading", name="Caught Up")).to_be_visible()  # both queued: not offered
     cards += [card(1003, "failed"), card(1004, "failed")]
     until(page, lambda: reads)
@@ -264,7 +269,8 @@ def test_catch_up_offers_again_an_episode_whose_download_never_started(downstrea
     config["series"][900001]["episode_offset"] = -3  # the service's first episode is Sonarr's E04: E03 is not on it
     opened(downstream, tmp_path, page, "#/downloads/catchup", config)
     tick(page, "^Harbor Lights Episode 3").check()
-    page.get_by_role("button", name="Download").click()
+    page.locator("[data-get]").click()
+    page.get_by_role("dialog", name="Review selection").get_by_role("button", name="Queue 1").click()
     expect(page.locator("#live")).to_have_text("1 episode queued")
     expect(tick(page, "^Harbor Lights Episode 3")).to_have_count(0)  # queued: not offered until its card is read
     expect(tick(page, "^Harbor Lights Episode 3")).to_be_visible(timeout=5000)  # its card read, 2 s after the answer
@@ -281,7 +287,8 @@ def test_catch_up_offers_again_an_episode_taken_out_of_the_queue_elsewhere(downs
     expect(tick(page, "Episode 4")).to_be_visible()
     live[0].fulfill(**sse([run(1001)]))  # another download going on: Episode 4 waits its turn
     tick(page, "Episode 4").check()
-    page.get_by_role("button", name="Download").click()
+    page.locator("[data-get]").click()
+    page.get_by_role("dialog", name="Review selection").get_by_role("button", name="Queue 1").click()
     cards.append(card(1004, "waiting"))
     expect(page.locator("#live")).to_have_text("1 episode queued")
     until(page, lambda: reads)
@@ -299,7 +306,8 @@ def test_catch_up_keeps_hiding_an_episode_queued_again_in_its_job_after_a_try_th
     expect(tick(page, "Episode 4")).to_be_visible()
     live[0].fulfill(**sse([run(1001)]))  # another download going on: Episode 4 waits its turn
     tick(page, "Episode 4").check()
-    page.get_by_role("button", name="Download").click()
+    page.locator("[data-get]").click()
+    page.get_by_role("dialog", name="Review selection").get_by_role("button", name="Queue 1").click()
     cards += [
         card(1004, "waiting"),
         card(1004, "failed"),
@@ -427,7 +435,8 @@ def test_catch_up_offers_again_an_episode_whose_download_ended_before_its_answer
     live = stream(page)
     opened(downstream, tmp_path, page, "#/downloads/catchup", configured(tmp_path))
     tick(page, "^Harbor Lights Episode 3").check()
-    page.get_by_role("button", name="Download").click()
+    page.locator("[data-get]").click()
+    page.get_by_role("dialog", name="Review selection").get_by_role("button", name="Queue 1").click()
     until(page, lambda: held and live)
     polls = polled(page)
     live[0].fulfill(**sse([run(1003)], []))  # it started and failed before the server's answer came
@@ -435,7 +444,7 @@ def test_catch_up_offers_again_an_episode_whose_download_ended_before_its_answer
     held[0].fulfill(json={})
     expect(page.locator("#live")).to_have_text("1 episode queued")  # the page has had the answer
     expect(tick(page, "^Harbor Lights Episode 3")).to_be_visible()
-    expect(page.get_by_role("button", name="Download")).to_be_disabled()  # nothing picked once the ask is over
+    expect(page.locator("[data-get]")).to_be_disabled()  # nothing picked once the ask is over
 
 
 def test_catch_up_asks_once_while_a_download_is_out(downstream, tmp_path, page):
@@ -445,7 +454,8 @@ def test_catch_up_asks_once_while_a_download_is_out(downstream, tmp_path, page):
     opened(downstream, tmp_path, page, "#/downloads/catchup", configured(tmp_path))
     page.get_by_label("Aired", exact=True).select_option(label="Last 7 Days")  # Episode 4 alone
     tick(page, "Episode 4").check()
-    page.get_by_role("button", name="Download").click()
+    page.locator("[data-get]").click()
+    page.get_by_role("dialog", name="Review selection").get_by_role("button", name="Queue 1").click()
     until(page, lambda: held and live)
     polls = polled(page)
     live[0].fulfill(**sse([run(1004)], []))  # it started and failed before the server's answer came: offered again
@@ -457,9 +467,7 @@ def test_catch_up_asks_once_while_a_download_is_out(downstream, tmp_path, page):
     assert len(held) == 1, "a second download was asked while the first was out"
     held[0].fulfill(json={})
     expect(page.locator("#live")).to_have_text("1 episode queued")
-    expect(
-        page.get_by_role("button", name="Download")
-    ).to_be_enabled()  # its busy state gone: the episode picked again can be asked
+    expect(page.locator("[data-get]")).to_be_enabled()  # its busy state gone: the episode picked again can be asked
 
 
 def test_catch_up_reads_the_missing_list_again_when_a_download_ends(downstream, tmp_path, page):
@@ -548,3 +556,25 @@ def test_stats_wraps_a_long_service_name_within_its_table(downstream, tmp_path, 
     table = screen.get_by_role("region", name="By Service").locator(".tblw")
     expect(table.get_by_role("row", name=re.compile(name))).to_be_visible()
     assert table.evaluate("e => e.scrollWidth <= e.clientWidth"), "a column of By Service is pushed out of sight"
+
+
+def test_catch_up_reviews_without_a_profile_and_excludes_a_new_live_job(downstream, tmp_path, screen):
+    live = stream(screen)
+    asked = []
+    screen.route(
+        re.compile("/api/ui/download$"),
+        lambda route: (asked.append(route.request.post_data_json), route.fulfill(json=QUEUED)),
+    )
+    opened(downstream, tmp_path, screen, "#/downloads/catchup", configured(tmp_path))
+    screen.get_by_role("button", name="Select eligible").click()
+    review = screen.get_by_role("dialog", name="Review selection")
+    screen.get_by_role("button", name="Review 2").click()
+    expect(review.get_by_role("button", name="Queue 2")).to_be_visible()
+    review.get_by_role("button", name="Back").click()
+    assert not asked
+    screen.get_by_role("button", name="Review 2").click()
+    live[0].fulfill(**sse([run(1003)]))
+    expect(review).to_contain_text("already queued")
+    review.get_by_role("button", name="Queue 1").click()
+    expect(on_screen(screen, "1 queued · 1 skipped")).to_be_visible()
+    assert asked == [{"episodeIds": [1004]}]

@@ -47,3 +47,9 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## BoardUI
+
+The download journeys adapt BoardUI's Button, SettingsCard, SettingsRow, SegmentedControl,
+Select and ProgressTrack registry components and theme for locally scoped CSS.
+Source [BoardUI](https://www.boardui.com/).

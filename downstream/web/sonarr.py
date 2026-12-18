@@ -401,6 +401,10 @@ class SonarrClient(Protocol):
 
     def episode(self, target: SonarrTarget, episode_id: int) -> dict[str, Any]: ...
 
+    def monitor_series(self, target: SonarrTarget, series_id: int, monitored: bool) -> dict[str, Any]: ...
+
+    def monitor_episode(self, target: SonarrTarget, episode_id: int, monitored: bool) -> dict[str, Any]: ...
+
     def episode_files(self, target: SonarrTarget, series_id: int) -> list[dict[str, Any]]: ...
 
     def episode_file(self, target: SonarrTarget, file_id: int) -> dict[str, Any]: ...
@@ -602,6 +606,34 @@ class HttpSonarrClient:
 
     def episode(self, target: SonarrTarget, episode_id: int) -> dict[str, Any]:
         return _call("GET", target, f"episode/{int(episode_id)}", on_response=self._on_response)
+
+    def monitor_series(self, target: SonarrTarget, series_id: int, monitored: bool) -> dict[str, Any]:
+        rows = _call(
+            "PUT",
+            target,
+            "series/editor",
+            json_body={"seriesIds": [series_id], "monitored": monitored},
+            timeout=WRITE_TIMEOUT,
+            on_response=self._on_response,
+        )
+        row = _arr_http.confirmed_monitoring(rows, series_id, monitored, lambda: self.series(target, series_id))
+        if row is None:
+            raise SonarrProtocolError("Sonarr did not confirm the series monitoring change")
+        return row
+
+    def monitor_episode(self, target: SonarrTarget, episode_id: int, monitored: bool) -> dict[str, Any]:
+        rows = _call(
+            "PUT",
+            target,
+            "episode/monitor",
+            json_body={"episodeIds": [episode_id], "monitored": monitored},
+            timeout=WRITE_TIMEOUT,
+            on_response=self._on_response,
+        )
+        row = _arr_http.confirmed_monitoring(rows, episode_id, monitored, lambda: self.episode(target, episode_id))
+        if row is None:
+            raise SonarrProtocolError("Sonarr did not confirm the episode monitoring change")
+        return row
 
     def episode_files(self, target: SonarrTarget, series_id: int) -> list[dict[str, Any]]:
         return _call("GET", target, "episodefile", params={"seriesId": int(series_id)}, on_response=self._on_response)
@@ -987,6 +1019,22 @@ class FakeSonarr:
         for item in self._episodes:
             if item.get("id") == int(episode_id):
                 return copy.deepcopy(item)
+        return {}
+
+    def monitor_series(self, target: SonarrTarget, series_id: int, monitored: bool) -> dict[str, Any]:
+        self._record_and_check("monitor_series", target, series_id=series_id, monitored=monitored)
+        for row in self._series:
+            if row["id"] == series_id:
+                row["monitored"] = monitored
+                return copy.deepcopy(row)
+        return {}
+
+    def monitor_episode(self, target: SonarrTarget, episode_id: int, monitored: bool) -> dict[str, Any]:
+        self._record_and_check("monitor_episode", target, episode_id=episode_id, monitored=monitored)
+        for row in self._episodes:
+            if row["id"] == episode_id:
+                row["monitored"] = monitored
+                return copy.deepcopy(row)
         return {}
 
     def episode_files(self, target: SonarrTarget, series_id: int) -> list[dict[str, Any]]:

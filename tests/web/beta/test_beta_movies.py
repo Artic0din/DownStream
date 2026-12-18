@@ -68,6 +68,7 @@ def confirm_download(page: Page, button):
     button.click()
     dialog = page.locator("dialog.detail-dialog[open]")
     expect(dialog).to_be_visible()
+    dialog.get_by_role("button", name="Review", exact=True).click()
     dialog.locator("[data-confirm-download]").click()
 
 
@@ -518,15 +519,16 @@ def test_a_movies_quality_is_saved_and_its_options_never_reach_the_page(downstre
     assert not [w for w in ("hunter2", '"options"', '"service_options"') if w in answer]  # nor its API answer
 
 
-def test_a_download_refused_is_said_where_it_was_asked(downstream, tmp_path, page: Page):
+@pytest.mark.parametrize("service", ["Disney+", "Apple TV+"])
+def test_a_download_refused_is_said_where_it_was_asked(downstream, tmp_path, page: Page, service):
     server = shelf(downstream, tmp_path, page)
     movie_page(server, page)
     found = search_services(page)
     server.sonarr.radarr = [{**FILM, "hasFile": True}]  # Radarr got it by itself since the page was drawn
-    for name in ("Download from Disney+", "Download from Apple TV+"):
-        confirm_download(page, found.get_by_role("button", name=name))
-        expect(page.get_by_role("alert")).to_have_text("Radarr already has The Long Harbor (2021)")
-        expect(found.get_by_role("button", name=name)).to_be_enabled()
+    confirm_download(page, found.get_by_role("button", name=f"Download from {service}"))
+    expect(page.get_by_role("alert")).to_have_text("Radarr already has The Long Harbor (2021)")
+    expect(page.locator(".detail-pills")).to_contain_text("On disk")
+    expect(found.get_by_role("button", name=f"Download from {service}")).to_have_count(0)
     assert not server.downloader.jobs
 
 
@@ -810,7 +812,12 @@ def test_an_on_disk_movie_can_be_searched_redownloaded_and_retried(downstream, t
 
     with page.expect_request("**/download") as asked:
         confirm_download(page, found.get_by_role("button", name="Replace from Disney+"))
-    assert asked.value.post_data_json == {"service": "DSNP", "title": FILM_PAGES["DSNP"], "replace": True}
+    assert asked.value.post_data_json == {
+        "service": "DSNP",
+        "title": FILM_PAGES["DSNP"],
+        "replace": True,
+        "movieFileId": 5,
+    }
     expect(page.locator("#live")).to_have_text("The Long Harbor queued")
     wait_until(lambda: started(server) == ["DSNP"])
     expect(page.locator(".detail-pills")).to_contain_text("Downloading")
@@ -830,7 +837,7 @@ def test_an_on_disk_movie_can_be_searched_redownloaded_and_retried(downstream, t
     server.sonarr.radarr_import_error = ""
     with page.expect_request("**/download") as retried:
         page.get_by_role("button", name="Retry Import").click()
-    assert retried.value.post_data_json == {"retry": True, "replace": True}
+    assert retried.value.post_data_json == {"retry": True, "replace": True, "movieFileId": 5}
     expect(page.locator("#live")).to_have_text("The Long Harbor handed to Radarr")
     expect(page.locator(".detail-pills")).to_contain_text("On disk")
     expect(found.get_by_role("button", name="Replace from Apple TV+")).to_be_enabled()
@@ -853,3 +860,95 @@ def test_cached_movie_detail_revalidates_external_preference_changes(downstream,
     )
     page.locator('.lib-tile[data-item-key="700001"] .lib-open').click()
     expect(page.get_by_label("Quality")).to_have_value("1080p")
+
+
+def test_monitoring_is_persisted_per_title_and_an_episode_is_independent(downstream, tmp_path, screen):
+    server = downstream(with_radarr(tmp_path))
+    server.sonarr.radarr = [dict(FILM), dict(NOWHERE)]
+    server.log_in(screen)
+    for path in ("movies/700001", "series/900001", "series/900001/episodes/1001"):
+        screen.goto(f"{server.url}/#/{path}")
+        eye = screen.get_by_role("button", name="Monitored", exact=True)
+        eye.focus()
+        expect(screen.get_by_role("tooltip")).to_have_text("Monitored")
+        eye.press("Space")
+        off = screen.get_by_role("button", name="Unmonitored", exact=True)
+        expect(off).to_have_attribute("aria-pressed", "false")
+        screen.reload()
+        expect(off).to_be_visible()
+    assert not server.sonarr.radarr[0]["monitored"] and server.sonarr.radarr[1]["monitored"]
+    assert server.sonarr.series_edits == [{"seriesIds": [1], "monitored": False}]
+    assert not server.sonarr.series(1)["monitored"]
+    assert server.sonarr.monitored == {1001: False}
+
+
+def test_movie_rechecks_the_reviewed_file_and_keeps_track_choices_local(downstream, tmp_path, screen):
+    server = downstream(with_radarr(tmp_path))
+    movie = {**FILM, "hasFile": True, "movieFile": {"id": 5}}
+    server.sonarr.radarr = [movie]
+    server.log_in(screen)
+    movie_page(server, screen, movie)
+    found = search_services(screen)
+    replace = found.get_by_role("button", name="Replace from Disney+")
+    replace.click()
+    tracks = screen.get_by_role("dialog", name="Choose tracks")
+    tracks.get_by_label("Subtitles").select_option("off")
+    tracks.get_by_role("button", name="Review", exact=True).click()
+    review = screen.get_by_role("dialog", name="Replace preview")
+    expect(review).to_contain_text("Subtitles · Off")
+    assert not started(server)
+    server.sonarr.radarr[0]["movieFile"] = {"id": 11, "mediaInfo": {"width": 1280, "height": 720}}
+    with screen.expect_response("**/download") as response:
+        review.get_by_role("button", name="Queue replace").click()
+    assert response.value.status == 409
+    assert response.value.request.post_data_json["tracks"] == {"subtitles": "off"}
+    expect(found.get_by_role("alert")).to_contain_text("changed the file")
+    expect(screen.locator(".detail-pills")).to_contain_text("720p")
+    assert not started(server)
+    found.get_by_role("button", name="Review again").click()
+    replace.click()
+    expect(tracks.get_by_label("Subtitles")).to_have_value("")
+    tracks.get_by_role("button", name="Review", exact=True).click()
+    expect(review).to_contain_text("720p")
+
+
+def test_failed_monitor_change_keeps_the_eye_and_a_conflict_refreshes_radarr(downstream, tmp_path, screen):
+    server = downstream(with_radarr(tmp_path))
+    server.sonarr.radarr = [dict(FILM)]
+    server.log_in(screen)
+    movie_page(server, screen)
+    eye = screen.get_by_role("button", name="Monitored", exact=True)
+    screen.route(
+        "**/monitored",
+        lambda route: route.fulfill(status=502, content_type="text/plain", body="Radarr offline"),
+        times=1,
+    )
+    eye.click()
+    expect(screen.get_by_role("alert")).to_contain_text("Radarr offline")
+    expect(eye).to_have_attribute("aria-pressed", "true")
+    server.sonarr.radarr[0]["monitored"] = False
+    with screen.expect_response("**/monitored") as response:
+        eye.click()
+    assert response.value.status == 409
+    expect(screen.get_by_role("button", name="Unmonitored", exact=True)).to_be_visible()
+    assert not server.sonarr.radarr[0]["monitored"]
+
+
+def test_movie_quick_picker_replaces_the_file_shown_on_the_shelf(downstream, tmp_path, screen):
+    server = downstream(with_radarr(tmp_path))
+    server.sonarr.radarr = [{**FILM, "hasFile": True, "movieFile": {"id": 57}}]
+    server.log_in(screen)
+    screen.goto(server.url)
+    open_movies(screen)
+    screen.get_by_role("button", name="Choose download options for The Long Harbor").click()
+    picker = screen.get_by_role("dialog", name="The Long Harbor")
+    picker.get_by_role("button", name="Check availability").click()
+    with screen.expect_response("**/api/movies/700001/download") as queued:
+        picker.locator(".lib-offer").filter(has_text="Disney+").get_by_role("button", name="Replace").click()
+    assert queued.value.request.post_data_json == {
+        "service": "DSNP",
+        "title": FILM_PAGES["DSNP"],
+        "replace": True,
+        "movieFileId": 57,
+    }
+    assert queued.value.ok

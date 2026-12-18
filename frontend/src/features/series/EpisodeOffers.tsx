@@ -1,3 +1,5 @@
+import { Button } from '../../ui/journeys/Board';
+import type { TrackChoices } from '../../ui/journeys/TrackReview';
 import { useEffect, useState } from 'react';
 import { useAppRuntime, useAppState } from '../../app/index';
 import {
@@ -10,7 +12,8 @@ import {
 import type { UpgradeCandidate } from '../../ui/index';
 import type { AvailabilityResponse, EpisodeCheck, SeriesEpisode } from './types';
 
-export interface EpisodeChoice {
+export interface EpisodeChoice extends TrackChoices {
+  fileId: number | null;
   tag: string;
   listingId: string;
   serviceName: string;
@@ -20,6 +23,7 @@ export interface EpisodeChoice {
 }
 
 interface Props {
+  refreshOnMount?: boolean;
   tvdb: number;
   episode: SeriesEpisode;
   upgrade: UpgradeCandidate | null;
@@ -30,6 +34,7 @@ interface Props {
 }
 
 export function EpisodeOffers({
+  refreshOnMount = false,
   tvdb,
   episode,
   upgrade,
@@ -41,7 +46,7 @@ export function EpisodeOffers({
   const runtime = useAppRuntime();
   const { svc } = useAppState();
   const [report, setReport] = useState<EpisodeCheck | null>(null);
-  const [retry, setRetry] = useState(0);
+  const [retry, setRetry] = useState(refreshOnMount ? 1 : 0);
   useEffect(() => {
     let active = true;
     const query = new URLSearchParams({ episode: String(episode.id) });
@@ -86,10 +91,13 @@ export function EpisodeOffers({
       serviceName,
       facts: [targetQuality, offer.code],
       actionKind: kind,
-      actionDisabled: Boolean(disabled),
+      actionDisabled: Boolean(disabled || busyTag || (episode.hasFile && !episode.episodeFileId)),
       actionBusy: busyTag === tag,
       onAction: () => {
         onSelect({
+          fileId: episode.episodeFileId ?? null,
+          audio: offer.audio ?? [],
+          subtitles: offer.subtitles ?? [],
           tag,
           serviceName,
           kind,
@@ -118,16 +126,16 @@ export function EpisodeOffers({
           {svc(service)} · {reason}
         </p>
       ))}
-      <button
-        className="btn sm"
+      <Button
+        variant="secondary"
         type="button"
         onClick={() => {
           setReport(null);
           setRetry((n) => n + 1);
         }}
       >
-        Check again
-      </button>
+        {report.failures.length || report.state === 'Check incomplete' ? 'Retry' : 'Check again'}
+      </Button>
     </>
   );
 }
