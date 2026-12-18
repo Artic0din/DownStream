@@ -7,11 +7,11 @@ These are settled. Build to them without re-asking; code that contradicts one is
 Source selection, availability, ranking or upgrades: read [ADR 0001](docs/adr/0001-automatic-series-source-selection.md) first.
 
 - Every eligible service competes for each episode and movie. A saved match identifies a listing; downloads stay open to all services.
-- Rank by quality first, then service priority (global in Settings, optional per-series override).
+- Service priority only breaks ties after quality, and after stream score when a streaming profile is set. It is global in Settings, with an optional per-series override.
 - Learn availability and quality by probing the configured services directly.
 - Movies search all configured services and show every match with its quality, for every movie.
 - Replacing a file on disk always waits for approval.
-- Minimum quality is 1080p, except the Australian catch-ups: ABC iview, SBS On Demand, 7plus, 9Now, 10 Play.
+- Every provider except the Australian catch-ups (ABC iview, SBS On Demand, 7plus, 9Now, 10 Play) must deliver at least 1080p. Treat lower output from them as a provider bug. Quality ladders and profiles still decide which copy to download.
 - DownStream talks to exactly one Sonarr and one Radarr.
 
 Interface:
