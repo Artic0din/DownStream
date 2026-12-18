@@ -1,6 +1,6 @@
 """Sonarr v5 client, error classification, unified library cache, and in-memory test fake.
 
-Every call takes an explicit ``SonarrTarget`` (address, API key, and optional instance name),
+Every call takes an explicit ``SonarrTarget`` (address and API key),
 disables HTTP redirects so an API key never follows a 3xx response to another host, and never
 repeats an invalid API key in error messages.
 """
@@ -66,16 +66,14 @@ SONARR_ERRORS = (requests.RequestException, SonarrError)
 
 @dataclass(frozen=True)
 class SonarrTarget:
-    """Explicit Sonarr instance target; empty ``name`` denotes the main Sonarr instance."""
+    """A snapshot of the Sonarr connection."""
 
     url: str
     api_key: str = field(repr=False)
-    name: str = ""
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "url", str(self.url or "").strip().rstrip("/"))
         object.__setattr__(self, "api_key", str(self.api_key or ""))
-        object.__setattr__(self, "name", str(self.name or ""))
 
     @property
     def headers(self) -> dict[str, str]:
@@ -86,25 +84,11 @@ class SonarrTarget:
         return (self.url, self.api_key)
 
     @classmethod
-    def from_instance(cls, inst: Mapping[str, Any]) -> SonarrTarget:
+    def from_settings(cls, settings: Mapping[str, Any]) -> SonarrTarget:
         return cls(
-            url=str(inst.get("url") or ""),
-            api_key=str(inst.get("api_key") or ""),
-            name=str(inst.get("name") or ""),
+            url=str(settings.get("sonarr_url") or ""),
+            api_key=str(settings.get("sonarr_api_key") or ""),
         )
-
-    @classmethod
-    def from_settings(cls, settings: Mapping[str, Any], name: str = "") -> SonarrTarget:
-        if not name:
-            return cls(
-                url=str(settings.get("sonarr_url") or ""),
-                api_key=str(settings.get("sonarr_api_key") or ""),
-                name="",
-            )
-        for item in settings.get("sonarrs") or ():
-            if isinstance(item, Mapping) and str(item.get("name") or "") == name:
-                return cls.from_instance(item)
-        raise KeyError(f"No Sonarr named {name}")
 
 
 def sonarr_answered(error: Exception) -> bool:
@@ -122,28 +106,21 @@ def sonarr_answered(error: Exception) -> bool:
     return isinstance(error, (SonarrProtocolError, json.JSONDecodeError))
 
 
-def sonarr_failure(error: Exception, name: str = "") -> str:
-    """Why a request to Sonarr, or to the other Sonarr of that name, failed: refused or failed when it answered,
-    can't be reached when no answer came."""
+def sonarr_failure(error: Exception) -> str:
+    """Distinguish a rejected key or failed request from an unreachable Sonarr."""
     if isinstance(error, SonarrKeyError):
         return str(error)
-    who, detail = f"Sonarr {name}" if name else "Sonarr", no_credentials(error)
+    detail = no_credentials(error)
     if not sonarr_answered(error):
-        return (
-            f"Sonarr {name} is unreachable: {detail}"
-            if name
-            else (
-                f"Can't reach Sonarr. Check its address in Settings › Sonarr and that Sonarr is running, then try again. ({detail})"
-            )
-        )
+        return f"Can't reach Sonarr. Check its address in Settings › Sonarr and that Sonarr is running, then try again. ({detail})"
     if (
         isinstance(error, requests.HTTPError)
         and error.response is not None
         and error.response.status_code == 401
         and not error.response.headers.get("WWW-Authenticate", "").strip()
     ):
-        return f"{who} refused the API key. Copy it again from Sonarr's Settings › General, then try again."
-    return f"{who} answered with an error. Check its address and Sonarr's log, then try again. ({detail})"
+        return "Sonarr refused the API key. Copy it again from Sonarr's Settings › General, then try again."
+    return f"Sonarr answered with an error. Check its address and Sonarr's log, then try again. ({detail})"
 
 
 def _request_raw(
@@ -241,47 +218,32 @@ class SonarrSeriesCache:
     def __init__(self, *, clock: Callable[[], float] | None = None) -> None:
         self._lock = threading.RLock()
         self._generation = 0
-        self._entries: dict[str, _SeriesCacheEntry] = {}
+        self._entry: _SeriesCacheEntry | None = None
         self._clock = clock or time.monotonic
 
     def _now(self) -> float:
         return self._clock()
 
-    def invalidate(self, name: str | None = None) -> None:
-        """Drop cached series for ``name`` (or all instances when ``None``) and bump generation."""
+    def invalidate(self) -> None:
         with self._lock:
             self._generation += 1
-            if name is None:
-                self._entries.clear()
-            else:
-                self._entries.pop(name, None)
+            self._entry = None
 
-    def expire_ui(self, name: str | None = None) -> None:
-        """Force the next UI series-list read to refetch while preserving connection-matched order lookups."""
+    def expire_ui(self) -> None:
+        """Force a UI refresh while preserving connection-matched order lookups."""
         with self._lock:
             self._generation += 1
-            if name is None:
-                for entry in self._entries.values():
-                    entry.ui_expired = True
-            elif (found := self._entries.get(name)) is not None:
-                found.ui_expired = True
+            if self._entry is not None:
+                self._entry.ui_expired = True
 
-    def reconfigure(
-        self,
-        apply_fn: Callable[[], T],
-        *,
-        invalidated_names: Collection[str] = (),
-        expire_ui_names: Collection[str] = (),
-    ) -> T:
-        """Run a settings transition atomically under the cache lock and invalidate affected entries."""
+    def reconfigure(self, apply_fn: Callable[[], T], *, connection_changed: bool) -> T:
+        """Apply settings and invalidate in-flight fetches under the same lock."""
         with self._lock:
             result = apply_fn()
-            self._generation += 1
-            for name in invalidated_names:
-                self._entries.pop(name, None)
-            for name in expire_ui_names:
-                if (entry := self._entries.get(name)) is not None:
-                    entry.ui_expired = True
+            if connection_changed:
+                self.invalidate()
+            else:
+                self.expire_ui()
             return result
 
     def update_series(
@@ -298,7 +260,7 @@ class SonarrSeriesCache:
         with self._lock:
             if expire_ui:
                 self._generation += 1
-            entry = self._entries.get(target.name)
+            entry = self._entry
             if entry is None or entry.connection != target.connection_key:
                 return
             if expire_ui:
@@ -322,7 +284,7 @@ class SonarrSeriesCache:
         now = self._now()
         with self._lock:
             generation = self._generation
-            entry = self._entries.get(target.name)
+            entry = self._entry
             if (
                 entry is not None
                 and not entry.ui_expired
@@ -336,7 +298,7 @@ class SonarrSeriesCache:
         done_at = self._now()
         with self._lock:
             if generation == self._generation:
-                self._entries[target.name] = _SeriesCacheEntry(
+                self._entry = _SeriesCacheEntry(
                     connection=target.connection_key,
                     fetched_at=done_at,
                     raw=raw,
@@ -361,7 +323,7 @@ class SonarrSeriesCache:
             with self._lock:
                 generation = self._generation
                 active = target_resolver() if target_resolver is not None else target
-                entry = self._entries.get(active.name)
+                entry = self._entry
                 if entry is not None and entry.connection == active.connection_key:
                     age = self._now() - entry.fetched_at
                     if age <= max_age and (age <= miss_retry or wanted_set <= set(entry.by_tvdb)):
@@ -374,7 +336,7 @@ class SonarrSeriesCache:
                     # The connection changed while asking: return the new Sonarr's IDs, never the old one's.
                     continue
                 if generation == self._generation:
-                    self._entries[active.name] = _SeriesCacheEntry(
+                    self._entry = _SeriesCacheEntry(
                         connection=active.connection_key,
                         fetched_at=done_at,
                         raw=raw,
@@ -383,17 +345,11 @@ class SonarrSeriesCache:
                     )
             return dict(by_tvdb)
 
-    def known_order(self, tvdb_id: int, targets: Sequence[SonarrTarget]) -> str:
-        """Return cached episode order (``seasonType``) for ``tvdb_id`` without making any HTTP request.
-
-        Checks each target in order and accepts a cached library only when its stored connection key
-        matches ``target.connection_key``.
-        """
+    def known_order(self, tvdb_id: int, target: SonarrTarget) -> str:
+        """Return the cached episode order only for the current connection."""
         with self._lock:
-            for target in targets:
-                entry = self._entries.get(target.name)
-                if entry is None or entry.connection != target.connection_key:
-                    continue
+            entry = self._entry
+            if entry is not None and entry.connection == target.connection_key:
                 serie = entry.by_tvdb.get(tvdb_id)
                 if serie is not None:
                     return str(serie.get("seasonType") or "official")
@@ -505,11 +461,11 @@ class SonarrClient(Protocol):
         **params: Any,
     ) -> Any: ...
 
-    def known_order(self, tvdb_id: int, targets: Sequence[SonarrTarget]) -> str: ...
+    def known_order(self, tvdb_id: int, target: SonarrTarget) -> str: ...
 
-    def invalidate_series_cache(self, name: str | None = None) -> None: ...
+    def invalidate_series_cache(self) -> None: ...
 
-    def expire_series_ui_cache(self, name: str | None = None) -> None: ...
+    def expire_series_ui_cache(self) -> None: ...
 
     def update_cached_series(
         self,
@@ -523,8 +479,7 @@ class SonarrClient(Protocol):
         self,
         apply_fn: Callable[[], T],
         *,
-        invalidated_names: Collection[str] = (),
-        expire_ui_names: Collection[str] = (),
+        connection_changed: bool,
     ) -> T: ...
 
 
@@ -779,14 +734,14 @@ class HttpSonarrClient:
     ) -> Any:
         return _call("GET", target, path, params=params or None, timeout=timeout, on_response=self._on_response)
 
-    def known_order(self, tvdb_id: int, targets: Sequence[SonarrTarget]) -> str:
-        return self._cache.known_order(tvdb_id, targets)
+    def known_order(self, tvdb_id: int, target: SonarrTarget) -> str:
+        return self._cache.known_order(tvdb_id, target)
 
-    def invalidate_series_cache(self, name: str | None = None) -> None:
-        self._cache.invalidate(name)
+    def invalidate_series_cache(self) -> None:
+        self._cache.invalidate()
 
-    def expire_series_ui_cache(self, name: str | None = None) -> None:
-        self._cache.expire_ui(name)
+    def expire_series_ui_cache(self) -> None:
+        self._cache.expire_ui()
 
     def update_cached_series(
         self,
@@ -801,130 +756,92 @@ class HttpSonarrClient:
         self,
         apply_fn: Callable[[], T],
         *,
-        invalidated_names: Collection[str] = (),
-        expire_ui_names: Collection[str] = (),
+        connection_changed: bool,
     ) -> T:
         return self._cache.reconfigure(
             apply_fn,
-            invalidated_names=invalidated_names,
-            expire_ui_names=expire_ui_names,
+            connection_changed=connection_changed,
         )
 
 
-def _normalize_per_instance_list(
-    raw: Sequence[Mapping[str, Any]] | Mapping[str, Sequence[Mapping[str, Any]]] | None,
-) -> dict[str, list[dict[str, Any]]]:
-    if raw is None:
-        return {"": []}
-    if isinstance(raw, Mapping):
-        return {str(name): [copy.deepcopy(dict(item)) for item in items] for name, items in raw.items()}
-    return {"": [copy.deepcopy(dict(item)) for item in raw]}
+def _records(raw: Sequence[Mapping[str, Any]] | None) -> list[dict[str, Any]]:
+    return [copy.deepcopy(dict(item)) for item in raw or ()]
 
 
-def _normalize_per_instance_id_map(
-    raw: Sequence[Mapping[str, Any]] | Mapping[Any, Any] | None,
-) -> dict[str, dict[int, dict[str, Any]]]:
-    if raw is None:
-        return {"": {}}
+def _records_by_id(raw: Sequence[Mapping[str, Any]] | Mapping[Any, Any] | None) -> dict[int, dict[str, Any]]:
     if isinstance(raw, Mapping):
-        if (
-            raw
-            and all(isinstance(k, str) for k in raw)
-            and all(isinstance(v, (Mapping, list, tuple)) for v in raw.values())
-        ):
-            first_val = next(iter(raw.values()))
-            if isinstance(first_val, (list, tuple)) or (
-                isinstance(first_val, Mapping) and (not first_val or all(isinstance(k, int) for k in first_val))
-            ):
-                out: dict[str, dict[int, dict[str, Any]]] = {}
-                for name, bucket in raw.items():
-                    if isinstance(bucket, Mapping):
-                        out[str(name)] = {int(k): copy.deepcopy(dict(v)) for k, v in bucket.items()}
-                    else:
-                        out[str(name)] = {int(item["id"]): copy.deepcopy(dict(item)) for item in bucket}
-                return out
-        return {"": {int(k): copy.deepcopy(dict(v)) for k, v in raw.items()}}
-    return {"": {int(item["id"]): copy.deepcopy(dict(item)) for item in raw}}
+        return {int(k): copy.deepcopy(dict(v)) for k, v in raw.items()}
+    return {int(item["id"]): item for item in _records(raw)}
 
 
 class FakeSonarr:
-    """In-memory ``SonarrClient`` test adapter scoped by explicit ``SonarrTarget``.
-
-    Supports multi-instance data keyed by instance name (``""`` for the main Sonarr),
-    uses the real ``SonarrSeriesCache`` with an optional injectable clock, records every
-    call in ``self.calls``, and allows injecting errors or custom handlers via ``set_error``
-    and ``on_call``.
-    """
+    """In-memory Sonarr client using the real series cache, with injectable errors and handlers."""
 
     def __init__(
         self,
         *,
-        version: str | Mapping[str, str] = "5.0.0",
-        series: Sequence[Mapping[str, Any]] | Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
-        episodes: Sequence[Mapping[str, Any]] | Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+        version: str = "5.0.0",
+        series: Sequence[Mapping[str, Any]] | None = None,
+        episodes: Sequence[Mapping[str, Any]] | None = None,
         episode_files: Sequence[Mapping[str, Any]] | Mapping[Any, Any] | None = None,
-        calendar: Sequence[Mapping[str, Any]] | Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
-        root_folders: Sequence[Mapping[str, Any]] | Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+        calendar: Sequence[Mapping[str, Any]] | None = None,
+        root_folders: Sequence[Mapping[str, Any]] | None = None,
         quality_profiles: Mapping[Any, Any] | None = None,
-        languages: Sequence[Mapping[str, Any]] | Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+        languages: Sequence[Mapping[str, Any]] | None = None,
         filesystem: Mapping[str, Mapping[str, Any]] | None = None,
         manual_import_candidates: Mapping[str, Sequence[Mapping[str, Any]]]
         | Callable[[SonarrTarget, str], list[dict[str, Any]]]
         | None = None,
-        connections: Sequence[Mapping[str, Any]] | Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+        connections: Sequence[Mapping[str, Any]] | None = None,
         connection_schema: Sequence[Mapping[str, Any]] | None = None,
         clock: Callable[[], float] | None = None,
         auto_complete_imports: bool = True,
     ) -> None:
         self._cache = SonarrSeriesCache(clock=clock)
-        self._versions: dict[str, str] = (
-            {str(k): str(v) for k, v in version.items()} if isinstance(version, Mapping) else {"": str(version)}
-        )
-        self._series = _normalize_per_instance_list(series)
-        self._episodes = _normalize_per_instance_list(episodes)
-        self._episode_files = _normalize_per_instance_id_map(episode_files)
-        self._calendar: dict[str, list[dict[str, Any]]] | None = (
-            _normalize_per_instance_list(calendar) if calendar is not None else None
-        )
-        self._root_folders = _normalize_per_instance_list(root_folders)
-        self._quality_profiles = _normalize_per_instance_id_map(quality_profiles)
-        self._languages = _normalize_per_instance_list(languages)
+        self._version = version
+        self._series = _records(series)
+        self._episodes = _records(episodes)
+        self._episode_files = _records_by_id(episode_files)
+        self._calendar = _records(calendar) if calendar is not None else None
+        self._root_folders = _records(root_folders)
+        self._quality_profiles = _records_by_id(quality_profiles)
+        self._languages = _records(languages)
         self._filesystem: dict[str, dict[str, Any]] = {
             str(k): copy.deepcopy(dict(v)) for k, v in (filesystem or {}).items()
         }
         self._manual_import_candidates = manual_import_candidates
-        self._connections = _normalize_per_instance_list(connections)
+        self._connections = _records(connections)
         self._connection_schema: list[dict[str, Any]] = [
             copy.deepcopy(dict(item)) for item in (connection_schema or DEFAULT_WEBHOOK_SCHEMA)
         ]
-        self._commands: dict[str, dict[int, dict[str, Any]]] = {}
+        self._commands: dict[int, dict[str, Any]] = {}
         self._next_command_id = 1
         self._next_file_id = 9000
         self._next_connection_id = 1
         self._auto_complete_imports = auto_complete_imports
-        self._errors: dict[tuple[str, str | None], Exception] = {}
+        self._errors: dict[str, Exception] = {}
         self._handlers: dict[str, Callable[..., Any]] = {}
         self.calls: list[tuple[str, str, dict[str, Any]]] = []
-        self.imports: list[tuple[str, list[dict[str, Any]], str]] = []
+        self.imports: list[tuple[list[dict[str, Any]], str]] = []
 
-    def add_series(self, serie: Mapping[str, Any], *, instance: str = "") -> None:
-        self._series.setdefault(instance, []).append(copy.deepcopy(dict(serie)))
+    def add_series(self, serie: Mapping[str, Any]) -> None:
+        self._series.append(copy.deepcopy(dict(serie)))
 
-    def add_episode(self, ep: Mapping[str, Any], *, instance: str = "") -> None:
-        self._episodes.setdefault(instance, []).append(copy.deepcopy(dict(ep)))
+    def add_episode(self, ep: Mapping[str, Any]) -> None:
+        self._episodes.append(copy.deepcopy(dict(ep)))
 
-    def add_episode_file(self, ep_file: Mapping[str, Any], *, instance: str = "") -> None:
+    def add_episode_file(self, ep_file: Mapping[str, Any]) -> None:
         item = copy.deepcopy(dict(ep_file))
-        self._episode_files.setdefault(instance, {})[int(item["id"])] = item
+        self._episode_files[int(item["id"])] = item
 
-    def set_status(self, version: str, *, instance: str = "") -> None:
-        self._versions[instance] = version
+    def set_status(self, version: str) -> None:
+        self._version = version
 
-    def set_error(self, operation: str, error: Exception | None, *, instance: str | None = None) -> None:
+    def set_error(self, operation: str, error: Exception | None) -> None:
         if error is None:
-            self._errors.pop((operation, instance), None)
+            self._errors.pop(operation, None)
         else:
-            self._errors[(operation, instance)] = error
+            self._errors[operation] = error
 
     def on_call(self, operation: str, handler: Callable[..., Any] | None) -> None:
         if handler is None:
@@ -933,24 +850,14 @@ class FakeSonarr:
             self._handlers[operation] = handler
 
     def _record_and_check(self, operation: str, target: SonarrTarget, **details: Any) -> Any:
-        self.calls.append((operation, target.name, details))
-        err = self._errors.get((operation, target.name)) or self._errors.get((operation, None))
+        self.calls.append((operation, target.url, details))
+        err = self._errors.get(operation)
         if err is not None:
             raise err
         return self._handlers.get(operation)
 
-    def _series_bucket(self, target: SonarrTarget) -> list[dict[str, Any]]:
-        return self._series.get(target.name, [])
-
-    def _episodes_bucket(self, target: SonarrTarget) -> list[dict[str, Any]]:
-        return self._episodes.get(target.name, [])
-
-    def _files_bucket(self, target: SonarrTarget) -> dict[int, dict[str, Any]]:
-        return self._episode_files.get(target.name, {})
-
     def _attach_subresources(
         self,
-        target: SonarrTarget,
         ep: dict[str, Any],
         include_subresources: str | Sequence[str] | None,
     ) -> dict[str, Any]:
@@ -960,12 +867,12 @@ class FakeSonarr:
         subs = (include_subresources,) if isinstance(include_subresources, str) else tuple(include_subresources)
         if "series" in subs and "series" not in result:
             sid = result.get("seriesId")
-            serie = next((s for s in self._series_bucket(target) if s.get("id") == sid), None)
+            serie = next((s for s in self._series if s.get("id") == sid), None)
             if serie is not None:
                 result["series"] = copy.deepcopy(serie)
         if "episodeFile" in subs and "episodeFile" not in result:
             fid = result.get("episodeFileId")
-            if fid and (ef := self._files_bucket(target).get(int(fid))) is not None:
+            if fid and (ef := self._episode_files.get(int(fid))) is not None:
                 result["episodeFile"] = copy.deepcopy(ef)
         return result
 
@@ -973,15 +880,13 @@ class FakeSonarr:
         handler = self._record_and_check("status", target, url=target.url)
         if handler is not None:
             return str(handler(target))
-        if target.name in self._versions:
-            return self._versions[target.name]
-        return self._versions.get("", "5.0.0")
+        return self._version
 
     def _fetch_all_series(self, target: SonarrTarget) -> list[dict[str, Any]]:
         handler = self._record_and_check("series_list", target, url=target.url)
         if handler is not None:
             return [copy.deepcopy(dict(item)) for item in handler(target)]
-        return [copy.deepcopy(item) for item in self._series_bucket(target)]
+        return [copy.deepcopy(item) for item in self._series]
 
     def series_list(
         self,
@@ -1013,7 +918,7 @@ class FakeSonarr:
         handler = self._record_and_check("series", target, series_id=series_id)
         if handler is not None:
             return copy.deepcopy(dict(handler(target, series_id)))
-        for item in self._series_bucket(target):
+        for item in self._series:
             if item.get("id") == int(series_id):
                 return copy.deepcopy(item)
         return {}
@@ -1022,7 +927,7 @@ class FakeSonarr:
         handler = self._record_and_check("series_lookup", target, tvdb_id=tvdb_id)
         if handler is not None:
             return [copy.deepcopy(dict(item)) for item in handler(target, tvdb_id=tvdb_id)]
-        return [copy.deepcopy(item) for item in self._series_bucket(target) if item.get("tvdbId") == int(tvdb_id)]
+        return [copy.deepcopy(item) for item in self._series if item.get("tvdbId") == int(tvdb_id)]
 
     def update_series(
         self,
@@ -1034,7 +939,7 @@ class FakeSonarr:
         if handler is not None:
             return copy.deepcopy(dict(handler(target, series_id, payload)))
         updated = copy.deepcopy(dict(payload))
-        bucket = self._series.setdefault(target.name, [])
+        bucket = self._series
         for idx, item in enumerate(bucket):
             if item.get("id") == int(series_id):
                 bucket[idx] = updated
@@ -1067,19 +972,19 @@ class FakeSonarr:
                     include_subresources=include_subresources,
                 )
             ]
-        items = self._episodes_bucket(target)
+        items = self._episodes
         if series_id is not None:
             items = [e for e in items if str(e.get("seriesId")) == str(series_id)]
         if episode_ids is not None:
             wanted = set(episode_ids)
             items = [e for e in items if e.get("id") in wanted]
-        return [self._attach_subresources(target, e, include_subresources) for e in items]
+        return [self._attach_subresources(e, include_subresources) for e in items]
 
     def episode(self, target: SonarrTarget, episode_id: int) -> dict[str, Any]:
         handler = self._record_and_check("episode", target, episode_id=episode_id)
         if handler is not None:
             return copy.deepcopy(dict(handler(target, episode_id)))
-        for item in self._episodes_bucket(target):
+        for item in self._episodes:
             if item.get("id") == int(episode_id):
                 return copy.deepcopy(item)
         return {}
@@ -1090,7 +995,7 @@ class FakeSonarr:
             return [copy.deepcopy(dict(item)) for item in handler(target, series_id)]
         return [
             copy.deepcopy(ef)
-            for ef in self._files_bucket(target).values()
+            for ef in self._episode_files.values()
             if ef.get("seriesId") is None or ef.get("seriesId") == int(series_id)
         ]
 
@@ -1098,7 +1003,7 @@ class FakeSonarr:
         handler = self._record_and_check("episode_file", target, file_id=file_id)
         if handler is not None:
             return copy.deepcopy(dict(handler(target, file_id)))
-        ef = self._files_bucket(target).get(int(file_id))
+        ef = self._episode_files.get(int(file_id))
         return copy.deepcopy(ef) if ef is not None else {}
 
     def calendar(
@@ -1134,32 +1039,32 @@ class FakeSonarr:
                     timeout=timeout,
                 )
             ]
-        source = self._calendar.get(target.name, []) if self._calendar is not None else self._episodes_bucket(target)
+        source = self._calendar if self._calendar is not None else self._episodes
         out = []
         for ep in source:
             if include_unmonitored is False and not ep.get("monitored", True):
                 continue
-            out.append(self._attach_subresources(target, ep, include_subresources))
+            out.append(self._attach_subresources(ep, include_subresources))
         return out
 
     def root_folders(self, target: SonarrTarget) -> list[dict[str, Any]]:
         handler = self._record_and_check("root_folders", target)
         if handler is not None:
             return [copy.deepcopy(dict(item)) for item in handler(target)]
-        return [copy.deepcopy(item) for item in self._root_folders.get(target.name, [])]
+        return [copy.deepcopy(item) for item in self._root_folders]
 
     def quality_profile(self, target: SonarrTarget, profile_id: int) -> dict[str, Any]:
         handler = self._record_and_check("quality_profile", target, profile_id=profile_id)
         if handler is not None:
             return copy.deepcopy(dict(handler(target, profile_id)))
-        profile = self._quality_profiles.get(target.name, {}).get(int(profile_id))
+        profile = self._quality_profiles.get(int(profile_id))
         return copy.deepcopy(profile) if profile is not None else {"id": int(profile_id), "items": []}
 
     def languages(self, target: SonarrTarget) -> list[dict[str, Any]]:
         handler = self._record_and_check("languages", target)
         if handler is not None:
             return [copy.deepcopy(dict(item)) for item in handler(target)]
-        return [copy.deepcopy(item) for item in self._languages.get(target.name, [])]
+        return [copy.deepcopy(item) for item in self._languages]
 
     def filesystem(self, target: SonarrTarget, path: str) -> dict[str, Any]:
         handler = self._record_and_check("filesystem", target, path=path)
@@ -1193,25 +1098,25 @@ class FakeSonarr:
             import_mode=import_mode,
             timeout=timeout,
         )
-        self.imports.append((target.name, file_list, import_mode))
+        self.imports.append((file_list, import_mode))
         if handler is not None:
             return copy.deepcopy(dict(handler(target, file_list, import_mode=import_mode, timeout=timeout)))
         cmd_id = self._next_command_id
         self._next_command_id += 1
         cmd = {"id": cmd_id, "name": "ManualImport", "status": "completed"}
-        self._commands.setdefault(target.name, {})[cmd_id] = cmd
+        self._commands[cmd_id] = cmd
         if self._auto_complete_imports:
             for item in file_list:
                 file_id = self._next_file_id
                 self._next_file_id += 1
-                self._episode_files.setdefault(target.name, {})[file_id] = {
+                self._episode_files[file_id] = {
                     "id": file_id,
                     "seriesId": item.get("seriesId"),
                     "path": item.get("path", ""),
                     "quality": item.get("quality", {}),
                 }
                 wanted_ids = set(item.get("episodeIds") or ())
-                for ep in self._episodes.get(target.name, []):
+                for ep in self._episodes:
                     if ep.get("id") in wanted_ids:
                         ep["hasFile"] = True
                         ep["episodeFileId"] = file_id
@@ -1221,14 +1126,14 @@ class FakeSonarr:
         handler = self._record_and_check("command", target, command_id=command_id)
         if handler is not None:
             return copy.deepcopy(dict(handler(target, command_id)))
-        cmd = self._commands.get(target.name, {}).get(int(command_id))
+        cmd = self._commands.get(int(command_id))
         return copy.deepcopy(cmd) if cmd is not None else {"id": int(command_id), "status": "completed"}
 
     def connections(self, target: SonarrTarget) -> list[dict[str, Any]]:
         handler = self._record_and_check("connections", target)
         if handler is not None:
             return [copy.deepcopy(dict(item)) for item in handler(target)]
-        return [copy.deepcopy(item) for item in self._connections.get(target.name, [])]
+        return [copy.deepcopy(item) for item in self._connections]
 
     def connection_schema(self, target: SonarrTarget) -> list[dict[str, Any]]:
         handler = self._record_and_check("connection_schema", target)
@@ -1243,7 +1148,7 @@ class FakeSonarr:
         item = copy.deepcopy(dict(payload))
         item.setdefault("id", self._next_connection_id)
         self._next_connection_id = max(self._next_connection_id + 1, int(item["id"]) + 1)
-        self._connections.setdefault(target.name, []).append(item)
+        self._connections.append(item)
         return copy.deepcopy(item)
 
     def update_connection(
@@ -1262,7 +1167,7 @@ class FakeSonarr:
             return copy.deepcopy(dict(handler(target, connection_id, payload)))
         item = copy.deepcopy(dict(payload))
         item["id"] = int(connection_id)
-        bucket = self._connections.setdefault(target.name, [])
+        bucket = self._connections
         for idx, existing in enumerate(bucket):
             if existing.get("id") == int(connection_id):
                 bucket[idx] = item
@@ -1275,8 +1180,8 @@ class FakeSonarr:
         if handler is not None:
             handler(target, connection_id)
             return
-        bucket = self._connections.get(target.name, [])
-        self._connections[target.name] = [item for item in bucket if item.get("id") != int(connection_id)]
+        bucket = self._connections
+        self._connections = [item for item in bucket if item.get("id") != int(connection_id)]
 
     def get(
         self,
@@ -1336,14 +1241,14 @@ class FakeSonarr:
             return self.connection_schema(target)
         raise SonarrProtocolError(f"FakeSonarr does not handle GET {path}")
 
-    def known_order(self, tvdb_id: int, targets: Sequence[SonarrTarget]) -> str:
-        return self._cache.known_order(tvdb_id, targets)
+    def known_order(self, tvdb_id: int, target: SonarrTarget) -> str:
+        return self._cache.known_order(tvdb_id, target)
 
-    def invalidate_series_cache(self, name: str | None = None) -> None:
-        self._cache.invalidate(name)
+    def invalidate_series_cache(self) -> None:
+        self._cache.invalidate()
 
-    def expire_series_ui_cache(self, name: str | None = None) -> None:
-        self._cache.expire_ui(name)
+    def expire_series_ui_cache(self) -> None:
+        self._cache.expire_ui()
 
     def update_cached_series(
         self,
@@ -1358,11 +1263,9 @@ class FakeSonarr:
         self,
         apply_fn: Callable[[], T],
         *,
-        invalidated_names: Collection[str] = (),
-        expire_ui_names: Collection[str] = (),
+        connection_changed: bool,
     ) -> T:
         return self._cache.reconfigure(
             apply_fn,
-            invalidated_names=invalidated_names,
-            expire_ui_names=expire_ui_names,
+            connection_changed=connection_changed,
         )

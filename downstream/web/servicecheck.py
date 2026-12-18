@@ -267,35 +267,27 @@ def aired(ep: dict, now: datetime) -> bool:
 def stand_ins(tvdb: int, show: dict) -> list[tuple[int, dict]]:
     """Up to STAND_INS programmes already matched for a programmes series on its service, each as the series to try,
     with the match's episode code and name under "stand_in". Kept matches only: matching one asks Sonarr, searches
-    the service and writes the programmes file. A match is the series' when its episode is, by each Sonarr's own
-    episode ids (another Sonarr's are kept under its name); a miss is no match. Aired episodes first (an early
-    match may have no tracks yet), the latest first; one try a programme, however many episodes share it. None
-    when no Sonarr answers."""
+    the service and writes the programmes file. Prefer the latest aired episodes and try each
+    programme once, even if several episodes share it."""
     kept = read_json(sync.PROGRAMMES_FILE, {})
     if not isinstance(kept, dict):
         return []
     now = datetime.now(timezone.utc)
     ranked = []
     client = sync._sonarr_client()
-    for inst in [None, *sync.current_coordinator().sonarrs().values()]:
-        target = sync.sonarr_target(inst)
-        resolver = (lambda: sync.sonarr_target()) if inst is None else None
-        try:
-            serie = client.series_by_tvdb(target, {tvdb}, target_resolver=resolver).get(tvdb) or {}
-            if not serie.get("id"):
-                continue  # not in this Sonarr
-            if inst is None and sync.sonarr_target().connection_key != target.connection_key:
-                continue  # its connection changed: its ids may not be these
-            episodes = client.episodes(target, series_id=serie["id"])
-        except (*sync.SONARR_ERRORS, ValueError):
-            continue
-        for ep in episodes if isinstance(episodes, list) else []:
-            match = isinstance(ep, dict) and kept.get(
-                f"{(inst or {}).get('name', '')}:{show['service']}:{ep.get('id')}"
-            )
-            if isinstance(match, dict) and isinstance(match.get("title"), str) and match["title"].strip():
-                key = (aired(ep, now), number(ep.get("seasonNumber")), number(ep.get("episodeNumber")))
-                ranked.append((key, match))
+    target = sync.sonarr_target()
+    try:
+        serie = client.series_by_tvdb(target, {tvdb}, target_resolver=sync.sonarr_target).get(tvdb) or {}
+        if not serie.get("id") or sync.sonarr_target().connection_key != target.connection_key:
+            return []
+        episodes = client.episodes(target, series_id=serie["id"])
+    except (*sync.SONARR_ERRORS, ValueError):
+        return []
+    for ep in episodes if isinstance(episodes, list) else []:
+        match = isinstance(ep, dict) and kept.get(f":{show['service']}:{ep.get('id')}")
+        if isinstance(match, dict) and isinstance(match.get("title"), str) and match["title"].strip():
+            key = (aired(ep, now), number(ep.get("seasonNumber")), number(ep.get("episodeNumber")))
+            ranked.append((key, match))
     found: dict[str, tuple[int, dict]] = {}
     for _, match in sorted(ranked, key=lambda pick: pick[0], reverse=True):
         title = match["title"].strip()

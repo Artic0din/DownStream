@@ -1166,7 +1166,6 @@ def test_a_programmes_only_service_with_no_usable_kept_programme_stays_skipped(c
         "miss::IP:9": {"at": 1, "why": "Not found on the service"},  # a miss is no match
         ":ITVX:9": {"title": "old-service", "code": "S01E03", "name": "Nine", "how": "title"},  # the service it had
         ":IP:44": {"title": "removed-series", "code": "S01E01", "name": "Gone", "how": "title"},  # no episode of it
-        "Other:IP:9": {"title": "other-sonarr", "code": "S01E03", "name": "Nine", "how": "title"},
     }
     _programmes(check, tmp_path, monkeypatch, PROGRAMMES_ONLY, kept)
 
@@ -1241,37 +1240,6 @@ def test_kept_programmes_are_not_tried_for_a_service_with_a_series_of_its_own(ch
 
 def _listed(check, service: str = "IP") -> list:
     return [p["title_id"] for op, p in check.serve.calls if op == "catalogue.list_titles" and p["service"] == service]
-
-
-def test_a_programme_kept_by_another_sonarr_is_tried_through_that_sonarr(check, tmp_path, monkeypatch):
-    from downstream.web.sonarr import FakeSonarr
-
-    kept = {"4K:IP:55": {"title": "uhd-55", "code": "S01E05", "name": "Five", "how": "title"}}
-    _programmes(check, tmp_path, monkeypatch, PROGRAMMES_ONLY, kept)
-    monkeypatch.setattr(check.sync, "SONARRS", {"4K": {"name": "4K", "url": "http://4k", "api_key": "k"}})
-    asked: list[str] = []
-    fake = FakeSonarr(
-        series={
-            "": [{"id": 222, "tvdbId": 222, "title": "Docs"}],
-            "4K": [{"id": 50, "tvdbId": 222, "title": "Docs"}],
-        },
-        episodes={
-            "": [],
-            "4K": [{"id": 55, "seriesId": 50, "seasonNumber": 1, "episodeNumber": 5}],
-        },
-    )
-
-    def record_episodes(target, *, series_id=None, **_kw):
-        asked.append(target.url)
-        return [{"id": 55, "seriesId": 50, "seasonNumber": 1, "episodeNumber": 5}] if series_id == 50 else []
-
-    fake.on_call("episodes", record_episodes)
-    check.sync.set_sonarr(fake)
-
-    result = check.run_check(NOW)["services"]["IP"]
-
-    assert result["ok"] is True and _listed(check) == ["uhd-55"]
-    assert asked[-1] == "http://4k"
 
 
 def test_episodes_sharing_one_kept_programme_take_one_try(check, tmp_path, monkeypatch):

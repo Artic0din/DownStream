@@ -601,8 +601,8 @@ def test_multi_service_scan_upgrades_quality_and_service_priority_and_cache_inva
 
     monkeypatch.setattr(sync, "list_tracks", fake_list_tracks)
 
-    assert web.scan_upgrades_in(None, "") is True
-    items = {i["episodeId"]: i for i in web.read_json(web.upgrades_file(""), {})["items"]}
+    assert web.scan_upgrades() is True
+    items = {i["episodeId"]: i for i in web.read_json(web.UPGRADES_FILE, {})["items"]}
     assert items[101]["service"] == "STAN"
     assert items[101]["upgrade_reason"] == "quality"
     assert items[101]["current_service"] == "BINGE"
@@ -614,16 +614,16 @@ def test_multi_service_scan_upgrades_quality_and_service_priority_and_cache_inva
 
     # Re-scanning with identical config uses upgrades_seen cache (zero extra list_tracks calls)
     track_calls.clear()
-    assert web.scan_upgrades_in(None, "") is True
+    assert web.scan_upgrades() is True
     assert track_calls == []
 
     # 2) Same-step service-priority upgrade on 1080p-only ladder where disk file is ALREADY step == 0!
     active_config = _fbi_config(ladder="1080p", upgrade_by_service_priority=True)
     monkeypatch.setattr(sync, "sonarr_get", lambda ep, **kw: [ep_s7])
     track_calls.clear()
-    assert web.scan_upgrades_in(None, "") is True
+    assert web.scan_upgrades() is True
     assert track_calls  # cache invalidated by ladder change
-    items_1080 = {i["episodeId"]: i for i in web.read_json(web.upgrades_file(""), {})["items"]}
+    items_1080 = {i["episodeId"]: i for i in web.read_json(web.UPGRADES_FILE, {})["items"]}
     assert items_1080[701]["service"] == "ATVP"
     assert items_1080[701]["upgrade_reason"] == "service"
     assert items_1080[701]["current_service"] == "BINGE"
@@ -631,8 +631,8 @@ def test_multi_service_scan_upgrades_quality_and_service_priority_and_cache_inva
     # 3) Disabled globally: skipped on 1080p ladder (step == 0) AND skipped on 4K ladder when same step
     active_config = _fbi_config(ladder="1080p", upgrade_by_service_priority=False)
     assert web.upgrade_candidates(active_config) == []
-    assert web.scan_upgrades_in(None, "") is True
-    assert web.read_json(web.upgrades_file(""), {})["items"] == []
+    assert web.scan_upgrades() is True
+    assert web.read_json(web.UPGRADES_FILE, {})["items"] == []
 
     # 4) Disabled per-series (even when globally enabled): skipped!
     active_config = _fbi_config(
@@ -641,8 +641,8 @@ def test_multi_service_scan_upgrades_quality_and_service_priority_and_cache_inva
         show_overrides={"upgrade_by_service_priority": False},
     )
     assert web.upgrade_candidates(active_config) == []
-    assert web.scan_upgrades_in(None, "") is True
-    assert web.read_json(web.upgrades_file(""), {})["items"] == []
+    assert web.scan_upgrades() is True
+    assert web.read_json(web.UPGRADES_FILE, {})["items"] == []
 
     # 5) Changing service_priority invalidates upgrades_seen cache and finds new priority winner
     active_config = _fbi_config(
@@ -651,14 +651,14 @@ def test_multi_service_scan_upgrades_quality_and_service_priority_and_cache_inva
         upgrade_by_service_priority=True,
     )
     track_calls.clear()
-    assert web.scan_upgrades_in(None, "") is True
+    assert web.scan_upgrades() is True
     # BINGE is rank 0, so 1080p BINGE on disk has no upgrade when only 1080p exists for S07E01
-    assert web.read_json(web.upgrades_file(""), {})["items"] == []
+    assert web.read_json(web.UPGRADES_FILE, {})["items"] == []
     assert track_calls  # queried once and cached
 
     # Re-scan without change: cached -> 0 calls
     track_calls.clear()
-    assert web.scan_upgrades_in(None, "") is True
+    assert web.scan_upgrades() is True
     assert track_calls == []
 
     # Now flip priority so ATVP > BINGE -> cache invalidated by ladder_stamp -> finds ATVP service upgrade!
@@ -668,9 +668,9 @@ def test_multi_service_scan_upgrades_quality_and_service_priority_and_cache_inva
         upgrade_by_service_priority=True,
     )
     track_calls.clear()
-    assert web.scan_upgrades_in(None, "") is True
+    assert web.scan_upgrades() is True
     assert track_calls  # re-queried after priority change!
-    items_flipped = {i["episodeId"]: i for i in web.read_json(web.upgrades_file(""), {})["items"]}
+    items_flipped = {i["episodeId"]: i for i in web.read_json(web.UPGRADES_FILE, {})["items"]}
     assert items_flipped[701]["service"] == "ATVP"
     assert items_flipped[701]["upgrade_reason"] == "service"
     assert items_flipped[701]["current_service"] == "BINGE"
@@ -772,9 +772,9 @@ def test_multi_service_scan_upgrades_uses_per_source_service_list_to_skip_absent
 
     monkeypatch.setattr(sync, "list_tracks", fake_list_tracks)
 
-    assert web.scan_upgrades_in(None, "") is True
+    assert web.scan_upgrades() is True
     assert set(asked_services) == {"PMTP", "BINGE"}
-    items = {i["episodeId"]: i for i in web.read_json(web.upgrades_file(""), {})["items"]}
+    items = {i["episodeId"]: i for i in web.read_json(web.UPGRADES_FILE, {})["items"]}
     assert items[801]["service"] == "PMTP"
     assert items[801]["upgrade_reason"] == "service"
     assert items[801]["current_service"] == "BINGE"
@@ -991,7 +991,7 @@ def test_fallthrough_resets_stale_card_numbering_and_retry_numbering_is_source_s
         },
     }
     monkeypatch.setattr(web, "last_attempts", lambda *a, **k: [scoped_card])
-    retried = web.retried_numbering([101], "", "")
+    retried = web.retried_numbering([101], "")
     assert retried == {
         "service": "STAN",
         "title": "https://www.stan.com.au/watch/fbi",
@@ -1267,8 +1267,8 @@ def test_cross_ladder_mapping_does_not_count_lone_dv_as_hybrid(tmp_path, monkeyp
             }
         ],
     )
-    assert web.scan_upgrades_in(None, "") is True
-    assert web.read_json(web.upgrades_file(""), {})["items"] == []
+    assert web.scan_upgrades() is True
+    assert web.read_json(web.UPGRADES_FILE, {})["items"] == []
 
 
 def test_post_download_no_upgrade_cache_skipped_after_partial_probe_failure(tmp_path, monkeypatch):
@@ -1304,7 +1304,7 @@ def test_post_download_no_upgrade_cache_skipped_after_partial_probe_failure(tmp_
     monkeypatch.setattr(sync, "list_tracks", fake_list_tracks_partial_fail)
     rc = sync.run_episodes(config, {}, [_episode(101, 1, 1)], manual=True, replace=False, kind="manual")
     assert rc == 0
-    seen_after_partial = web.read_json(web.upgrades_seen_file(""), {})
+    seen_after_partial = web.read_json(web.upgrades_seen_file(), {})
     assert "101" not in seen_after_partial
 
     # When ALL sources probe cleanly (STAN genuinely absent [], ATVP has 1080p), upgrades_seen IS written.
@@ -1316,7 +1316,7 @@ def test_post_download_no_upgrade_cache_skipped_after_partial_probe_failure(tmp_
     monkeypatch.setattr(sync, "list_tracks", fake_list_tracks_clean)
     rc2 = sync.run_episodes(config, {}, [_episode(102, 1, 2)], manual=True, replace=False, kind="manual")
     assert rc2 == 0
-    seen_after_clean = web.read_json(web.upgrades_seen_file(""), {})
+    seen_after_clean = web.read_json(web.upgrades_seen_file(), {})
     assert "102" in seen_after_clean and seen_after_clean["102"]["download"] is True
 
 
@@ -1379,13 +1379,13 @@ def test_upgrades_seen_invalidated_when_listing_remaps_episode_code(tmp_path, mo
     monkeypatch.setattr(sync, "list_tracks", fake_list_tracks)
 
     # First scan caches no upgrade for (ATVP:S01E01, STAN:S01E01).
-    assert web.scan_upgrades_in(None, "") is True
+    assert web.scan_upgrades() is True
     assert len(asked) == 2
-    assert web.read_json(web.upgrades_file(""), {})["items"] == []
+    assert web.read_json(web.UPGRADES_FILE, {})["items"] == []
 
     # Second scan with same listing hits cache (0 new calls).
     asked.clear()
-    assert web.scan_upgrades_in(None, "") is True
+    assert web.scan_upgrades() is True
     assert asked == []
 
     # Refreshed listing remaps STAN's episode 101 to S01E02 (which has 4K) -> invalidates cache and finds upgrade!
@@ -1404,9 +1404,9 @@ def test_upgrades_seen_invalidated_when_listing_remaps_episode_code(tmp_path, mo
     }
     web.keep_service_list(349464, show, listing_v2)
 
-    assert web.scan_upgrades_in(None, "") is True
+    assert web.scan_upgrades() is True
     assert ("STAN", "S01E02") in asked
-    items = web.read_json(web.upgrades_file(""), {})["items"]
+    items = web.read_json(web.UPGRADES_FILE, {})["items"]
     assert len(items) == 1 and items[0]["service"] == "STAN" and "2160p" in items[0]["better"]
 
 
@@ -1596,10 +1596,10 @@ def test_two_title_urls_on_same_service_do_not_clobber_each_other(tmp_path, monk
 
     web.keep_service_list(349464, show, found, qualities=qualities)
     asked_urls.clear()
-    assert web.scan_upgrades_in(None, "") is True
+    assert web.scan_upgrades() is True
     assert (url1, "S01E01") in asked_urls
     assert (url2, "S01E01") in asked_urls
-    items = {i["episodeId"]: i for i in web.read_json(web.upgrades_file(""), {})["items"]}
+    items = {i["episodeId"]: i for i in web.read_json(web.UPGRADES_FILE, {})["items"]}
     assert set(items) == {101, 201}
 
 
@@ -1635,8 +1635,8 @@ def test_combined_sibling_locks_do_not_deadlock_between_concurrent_durable_jobs(
     }
 
     store = sync.job_store()
-    store.admit(jobs.NormalizedJobRequest(None, None, (jobs.episode_item(None, 101),), {}), job_id="job-e1")
-    store.admit(jobs.NormalizedJobRequest(None, None, (jobs.episode_item(None, 102),), {}), job_id="job-e2")
+    store.admit(jobs.NormalizedJobRequest(None, None, (jobs.episode_item(101),), {}), job_id="job-e1")
+    store.admit(jobs.NormalizedJobRequest(None, None, (jobs.episode_item(102),), {}), job_id="job-e2")
 
     # Barrier guarantees BOTH threads hold their own base episode_lock before expanding into the combined sibling lock.
     barrier = threading.Barrier(2, timeout=5)
@@ -1739,7 +1739,7 @@ def test_combined_coverage_persisted_before_submit_cleared_on_fallthrough_and_re
 
     # Part A: STAN (combined E01+E02) claims BEFORE submit, fails, falls through to ATVP (non-combined) -> claim cleared.
     store.admit(
-        jobs.NormalizedJobRequest(None, None, (jobs.episode_item(None, 101), jobs.episode_item(None, 102)), {}),
+        jobs.NormalizedJobRequest(None, None, (jobs.episode_item(101), jobs.episode_item(102)), {}),
         job_id="batch-fallthrough",
     )
     observed_during_submit: list[tuple[str, tuple[str, ...], str | None, str | None]] = []
@@ -1769,7 +1769,7 @@ def test_combined_coverage_persisted_before_submit_cleared_on_fallthrough_and_re
     store.complete_child("batch-fallthrough", "sonarr:102")
     sync.imported_at.clear()
     admitted = store.admit(
-        jobs.NormalizedJobRequest(None, None, (jobs.episode_item(None, 101), jobs.episode_item(None, 102)), {}),
+        jobs.NormalizedJobRequest(None, None, (jobs.episode_item(101), jobs.episode_item(102)), {}),
         job_id="batch-resume",
     )
     assert admitted.outcome == "added"
@@ -1829,7 +1829,7 @@ def test_resume_pending_submission_prefers_submission_source_over_stale_attempt_
     store = sync.job_store()
     batch = "batch-sub-resume"
     assert (
-        store.admit(jobs.NormalizedJobRequest(None, None, (jobs.episode_item(None, 101),), {}), job_id=batch).outcome
+        store.admit(jobs.NormalizedJobRequest(None, None, (jobs.episode_item(101),), {}), job_id=batch).outcome
         == "added"
     )
     out_dir = sync.episode_folder(ep1)
@@ -2170,8 +2170,8 @@ def test_cross_ladder_ranking_uses_effective_selected_track_not_unrelated_step_t
     monkeypatch.setattr(web, "read_config", lambda *a, **k: config)
     monkeypatch.setattr(sync, "sonarr_series", lambda ids: {349464: {"id": 42, "tvdbId": 349464, "title": "FBI"}})
     monkeypatch.setattr(sync, "sonarr_get", lambda ep, **kw: [_episode(101, 1, 1, file_info=hdr10_file)])
-    assert web.scan_upgrades_in(None, "") is True
-    assert web.read_json(web.upgrades_file(""), {})["items"] == []
+    assert web.scan_upgrades() is True
+    assert web.read_json(web.UPGRADES_FILE, {})["items"] == []
 
 
 def test_legacy_download_upgrades_seen_without_target_coordinates_is_cache_miss(tmp_path, monkeypatch):
@@ -2190,7 +2190,7 @@ def test_legacy_download_upgrades_seen_without_target_coordinates_is_cache_miss(
     ep_single = _episode(101, 1, 1, file_info={**_file_1080p_sdr(501, "STAN", "S01E01"), "dateAdded": added})
     ladder = sync.ladder_of(single_show, single_cfg)
     web.write_atomic(
-        web.upgrades_seen_file(""),
+        web.upgrades_seen_file(),
         json.dumps(
             {
                 "101": {
@@ -2217,7 +2217,7 @@ def test_legacy_download_upgrades_seen_without_target_coordinates_is_cache_miss(
             or [_track_part(height=1080, width=1920, codec="AVC", range_="SDR", season=1, number=1)]
         ),
     )
-    assert web.scan_upgrades_in(None, "") is True
+    assert web.scan_upgrades() is True
     assert asked == ["STAN"]
 
     # Multi-source legacy entry without "targets"
@@ -2226,7 +2226,7 @@ def test_legacy_download_upgrades_seen_without_target_coordinates_is_cache_miss(
     multi_show["sources"] = multi_show["sources"][:2]
     multi_lad = sync.series_ladder_of(multi_show, multi_cfg)
     web.write_atomic(
-        web.upgrades_seen_file(""),
+        web.upgrades_seen_file(),
         json.dumps(
             {
                 "101": {
@@ -2243,7 +2243,7 @@ def test_legacy_download_upgrades_seen_without_target_coordinates_is_cache_miss(
     asked.clear()
     monkeypatch.setattr(sync, "read_file", lambda *a, **k: multi_cfg)
     monkeypatch.setattr(web, "read_config", lambda *a, **k: multi_cfg)
-    assert web.scan_upgrades_in(None, "") is True
+    assert web.scan_upgrades() is True
     assert sorted(asked) == ["BINGE", "STAN"]
 
 
@@ -2289,7 +2289,7 @@ def test_multi_source_upgrades_seen_targets_order_is_canonical(tmp_path, monkeyp
     rc = sync.run_episodes(config, {}, [_episode(101, 1, 1)], manual=True, replace=False, kind="manual")
     assert rc == 0
 
-    seen_after_dl = web.read_json(web.upgrades_seen_file(""), {})["101"]
+    seen_after_dl = web.read_json(web.upgrades_seen_file(), {})["101"]
     assert seen_after_dl["targets"] == [
         ["ATVP", "https://tv.apple.com/show/fbi", "S01E01"],
         ["STAN", "https://www.stan.com.au/watch/fbi", "S01E01"],
@@ -2310,7 +2310,7 @@ def test_multi_source_upgrades_seen_targets_order_is_canonical(tmp_path, monkeyp
         "list_tracks",
         lambda *a, **k: pytest.fail("canonicalized targets should hit upgrades_seen cache"),
     )
-    assert web.scan_upgrades_in(None, "") is True
+    assert web.scan_upgrades() is True
 
 
 def test_download_time_title_matches_does_not_merge_temporary_numbering_into_service_lists(tmp_path, monkeypatch):
@@ -2520,31 +2520,9 @@ def test_ladder_disabled_source_evaluated_by_request_constraints_in_upgrades(tmp
     )
     monkeypatch.setattr(web, "UPGRADE_PAUSE", 0)
 
-    assert web.scan_upgrades_in(None, "") is True
-    found = web.read_json(web.upgrades_file(""), {}).get("items") or []
+    assert web.scan_upgrades() is True
+    found = web.read_json(web.UPGRADES_FILE, {}).get("items") or []
     assert found == []
-
-
-def test_secondary_sonarr_instance_config_overrides_per_source_ladder(tmp_path, monkeypatch):
-    sync, _ = _reload(tmp_path, monkeypatch)
-    config = {
-        "series": {
-            349464: {
-                "service": "ATVP",
-                "title": "https://tv.apple.com/show/fbi",
-                "ladder": "1080p",
-                "sources": [
-                    {"service": "ATVP", "title": "https://tv.apple.com/show/fbi", "ladder": "1080p"},
-                    {"service": "STAN", "title": "https://www.stan.com.au/watch/fbi", "ladder": "1080p"},
-                ],
-            }
-        },
-        "quality_ladders": quality.BUILTIN_LADDERS,
-    }
-    inst = {"name": "4k", "url": "http://sonarr-4k", "quality_ladder": "4K, then 1080p"}
-    inst_cfg = sync.instance_config(inst, config)
-    mat = sync.sources.series_sources(inst_cfg["series"][349464])
-    assert [m["ladder"] for m in mat] == ["4K, then 1080p", "4K, then 1080p"]
 
 
 def test_multi_source_programmes_resolves_per_source_and_falls_through_on_unmatched(tmp_path, monkeypatch):
@@ -2631,42 +2609,6 @@ def test_order_changed_checks_source_owned_numbering(tmp_path, monkeypatch):
     assert "dvd order" in reason and "aired order" in reason
 
 
-def test_secondary_sonarr_instance_config_preserves_service_options_on_sources(tmp_path, monkeypatch):
-    sync, _ = _reload(tmp_path, monkeypatch)
-    config = {
-        "series": {
-            349464: {
-                "service": "ATVP",
-                "title": "https://tv.apple.com/show/fbi",
-                "sources": [
-                    {
-                        "service": "ATVP",
-                        "title": "https://tv.apple.com/show/fbi",
-                        "service_options": {"--region": "au"},
-                    },
-                    {
-                        "service": "STAN",
-                        "title": "https://www.stan.com.au/watch/fbi",
-                        "service_options": {"--stan-flag": "1"},
-                    },
-                ],
-                "sonarrs": {
-                    "4k": {
-                        "service_options": {"--profile": "uhd"},
-                    }
-                },
-            }
-        },
-        "quality_ladders": quality.BUILTIN_LADDERS,
-    }
-    inst = {"name": "4k", "url": "http://sonarr-4k", "quality_ladder": "4K, then 1080p"}
-    inst_cfg = sync.instance_config(inst, config)
-    mat = sync.sources.series_sources(inst_cfg["series"][349464])
-    by_svc = {m["service"]: m for m in mat}
-    assert by_svc["ATVP"]["service_options"] == {"--region": "au", "--profile": "uhd"}
-    assert by_svc["STAN"]["service_options"] == {"--stan-flag": "1"}
-
-
 def test_multi_source_upgrades_skip_divergent_source_ladders_without_shared_ladder(tmp_path, monkeypatch):
     sync, web = _reload(tmp_path, monkeypatch)
     _stub_sync_runtime(sync, tmp_path, monkeypatch)
@@ -2708,8 +2650,8 @@ def test_multi_source_upgrades_skip_divergent_source_ladders_without_shared_ladd
     monkeypatch.setattr(web, "UPGRADE_PAUSE", 0)
 
     assert web.upgrade_candidates(config) == []
-    assert web.scan_upgrades_in(None, "") is True
-    assert (web.read_json(web.upgrades_file(""), {}).get("items") or []) == []
+    assert web.scan_upgrades() is True
+    assert (web.read_json(web.UPGRADES_FILE, {}).get("items") or []) == []
 
 
 def test_multi_source_upgrades_compare_release_group_against_winning_source(tmp_path, monkeypatch):
@@ -2795,8 +2737,8 @@ def test_multi_source_upgrades_compare_release_group_against_winning_source(tmp_
     )
     monkeypatch.setattr(web, "UPGRADE_PAUSE", 0)
 
-    assert web.scan_upgrades_in(None, "") is True
-    found = web.read_json(web.upgrades_file(""), {}).get("items") or []
+    assert web.scan_upgrades() is True
+    found = web.read_json(web.UPGRADES_FILE, {}).get("items") or []
     assert [i["episodeId"] for i in found] == [102]
     assert found[0]["service"] == "DSNP"
     assert found[0]["group"] == "FOREIGN"
@@ -3050,8 +2992,8 @@ def test_multi_source_upgrade_identifies_season_page_override_service(tmp_path, 
         ],
     )
 
-    assert web.scan_upgrades_in(None, "") is True
-    found = web.read_json(web.upgrades_file(""), {}).get("items") or []
+    assert web.scan_upgrades() is True
+    found = web.read_json(web.UPGRADES_FILE, {}).get("items") or []
     assert [i["episodeId"] for i in found] == [201]
     assert found[0]["service"] == "ATVP"
     assert found[0]["upgrade_reason"] == "service"
@@ -3100,10 +3042,10 @@ def test_multi_source_upgrade_identifies_season_page_override_service(tmp_path, 
     monkeypatch.setattr(sync, "read_file", lambda *a, **k: fallback_config)
     monkeypatch.setattr(web, "read_config", lambda *a, **k: fallback_config)
     monkeypatch.setattr(sync, "sonarr_get", lambda path, **kw: [ep_atvp] if path == "episode" else [])
-    web.upgrades_seen_file("").unlink(missing_ok=True)
+    web.upgrades_seen_file().unlink(missing_ok=True)
 
-    assert web.scan_upgrades_in(None, "") is True
-    found_fb = web.read_json(web.upgrades_file(""), {}).get("items") or []
+    assert web.scan_upgrades() is True
+    found_fb = web.read_json(web.UPGRADES_FILE, {}).get("items") or []
     assert found_fb == []
 
     # Pre-patch cached upgrades_seen decision (old multi-source ladder_stamp without season-tags-v2) is invalidated.
@@ -3189,7 +3131,7 @@ def test_multi_source_upgrade_identifies_season_page_override_service(tmp_path, 
     monkeypatch.setattr(sync, "sonarr_get", lambda path, **kw: [ep_sbs_own] if path == "episode" else [])
     monkeypatch.setattr(sync, "SETTINGS", {**sync.SETTINGS, "upgrade_other_groups": True})
     web.write_atomic(
-        web.upgrades_seen_file(""),
+        web.upgrades_seen_file(),
         json_mod.dumps(
             {
                 "203": {
@@ -3207,5 +3149,5 @@ def test_multi_source_upgrade_identifies_season_page_override_service(tmp_path, 
         ),
     )
 
-    assert web.scan_upgrades_in(None, "") is True
-    assert (web.read_json(web.upgrades_file(""), {}).get("items") or []) == []
+    assert web.scan_upgrades() is True
+    assert (web.read_json(web.UPGRADES_FILE, {}).get("items") or []) == []

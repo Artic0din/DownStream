@@ -138,7 +138,7 @@ def test_isolated_job_coordinators_do_not_share_state(tmp_path: Path):
     assert coord_a.reserve_start("batch-3") is False  # capacity limit reached on coord_a only
     assert coord_b.reserve_start("batch-1") is True  # coord_b is completely isolated
 
-    req = jobs.NormalizedJobRequest(None, None, (jobs.episode_item(None, 42),), {"kind": "manual"}, None)
+    req = jobs.NormalizedJobRequest(None, None, (jobs.episode_item(42),), {"kind": "manual"})
     admitted = coord_b.admit_download(req, "20260601-100000-abcdef")
     assert isinstance(admitted, jobs.Added)
     assert coord_b.durable_work_pending(admitted.job_id, 42) is True
@@ -218,7 +218,7 @@ def test_coordinator_download_slot_fairness_and_cancellation(tmp_path: Path):
 def test_coordinator_reconcile_startup_restores_pause_state(tmp_path: Path):
     coord = JobCoordinator(data_dir=tmp_path, engine=FakeEngine())
     store = coord.job_store()
-    req = jobs.NormalizedJobRequest(None, None, (jobs.episode_item(None, 7),), {"kind": "manual"}, None)
+    req = jobs.NormalizedJobRequest(None, None, (jobs.episode_item(7),), {"kind": "manual"})
     admitted = store.admit(req, job_id="20260601-120000-111111")
     assert isinstance(admitted, jobs.Added)
     store.set_job_paused(admitted.job_id, True)
@@ -462,14 +462,14 @@ def test_config_store_hand_edit_immediately_after_write_triggers_reload_and_free
         on_external_reload=lambda cfg: reloaded.append(cfg["settings"]["country"]),
     )
 
-    store.write({"settings": {"country": "AU", "sonarrs": [{"name": "4K"}]}})
+    store.write({"settings": {"country": "AU", "workers": [{"name": "remote"}]}})
     # Verify nested dict & list values in read_raw() are deeply frozen.
     raw = store.read_raw()
     with pytest.raises(TypeError):
         raw["settings"]["country"] = "XX"  # type: ignore[index]
-    assert isinstance(raw["settings"]["sonarrs"], tuple)
+    assert isinstance(raw["settings"]["workers"], tuple)
     with pytest.raises(TypeError):
-        raw["settings"]["sonarrs"][0]["name"] = "hacked"  # type: ignore[index]
+        raw["settings"]["workers"][0]["name"] = "hacked"  # type: ignore[index]
 
     # Hand-edit immediately after write (no extra read before settings_snapshot).
     store.write({"settings": {"country": "AU", "downloads_at_once": 1}})
@@ -578,13 +578,13 @@ def test_build_app_isolated_coordinators_restore_distinct_stores_and_independent
     coord_a = JobCoordinator(data_dir=tmp_path / "a", engine=FakeEngine(services=[{"tag": "ATVP"}]))
     coord_b = JobCoordinator(data_dir=tmp_path / "b", engine=FakeEngine(services=[{"tag": "NF"}]))
 
-    req_a = jobs.NormalizedJobRequest(None, None, (jobs.episode_item(None, 101),), {"kind": "manual"}, None)
+    req_a = jobs.NormalizedJobRequest(None, None, (jobs.episode_item(101),), {"kind": "manual"})
     admitted_a = coord_a.job_store().admit(req_a, job_id="20260601-100000-aaaaaa")
     assert isinstance(admitted_a, jobs.Added)
     coord_a.job_store().set_job_paused(admitted_a.job_id, True)
     coord_a.waiting["waiting-101"] = {"id": "waiting-101", "batch": admitted_a.job_id, "outcome": "running"}
 
-    req_b = jobs.NormalizedJobRequest(None, None, (jobs.episode_item(None, 202),), {"kind": "manual"}, None)
+    req_b = jobs.NormalizedJobRequest(None, None, (jobs.episode_item(202),), {"kind": "manual"})
     admitted_b = coord_b.job_store().admit(req_b, job_id="20260601-100000-bbbbbb")
     assert isinstance(admitted_b, jobs.Added)
 
@@ -850,7 +850,9 @@ def test_settings_snapshot_is_immutable_and_new_file_after_missing_triggers_relo
     assert reloaded == []
 
     # File then appears externally: must trigger on_external_reload and update settings_snapshot().
-    cfg_path.write_text("settings:\n  country: NZ\n  sonarrs:\n    - name: 4K\n      url: http://4k\n", encoding="utf8")
+    cfg_path.write_text(
+        "settings:\n  country: NZ\n  workers:\n    - name: remote\n      url: http://remote\n", encoding="utf8"
+    )
     snap = store.settings_snapshot()
     assert snap.values["country"] == "NZ"
     assert reloaded == ["NZ"]
@@ -861,15 +863,15 @@ def test_settings_snapshot_is_immutable_and_new_file_after_missing_triggers_relo
     with pytest.raises(TypeError):
         snap.sonarr_headers["X-Api-Key"] = "tampered"  # type: ignore[index]
     with pytest.raises(TypeError):
-        snap.sonarrs["4K"]["url"] = "http://evil"  # type: ignore[index]
+        snap.values["workers"][0]["url"] = "http://evil"  # type: ignore[index]
 
 
 def test_admit_download_honors_custom_coordinator_capacity_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     web = _reload_web(tmp_path, monkeypatch)
     custom = JobCoordinator(data_dir=tmp_path / "cap", engine=FakeEngine(), capacity_limit=1)
     store = custom.job_store()
-    req1 = jobs.NormalizedJobRequest(None, None, (jobs.episode_item(None, 1),), {"kind": "manual"}, None)
-    req2 = jobs.NormalizedJobRequest(None, None, (jobs.episode_item(None, 2),), {"kind": "manual"}, None)
+    req1 = jobs.NormalizedJobRequest(None, None, (jobs.episode_item(1),), {"kind": "manual"})
+    req2 = jobs.NormalizedJobRequest(None, None, (jobs.episode_item(2),), {"kind": "manual"})
 
     assert isinstance(web.admit_download(store, req1, "20260601-100000-000001", coordinator=custom), jobs.Added)
     refused = web.admit_download(store, req2, "20260601-100000-000002", coordinator=custom)
@@ -1390,7 +1392,7 @@ def test_isolated_resume_queue_and_pause_resume_launch_durable_records_per_coord
     )
 
     # Pre-seed coord_a with a paused Sonarr job, and coord_b with an active direct download job.
-    req_a = jobs.NormalizedJobRequest(None, None, (jobs.episode_item(None, 701),), {"kind": "manual"}, None)
+    req_a = jobs.NormalizedJobRequest(None, None, (jobs.episode_item(701),), {"kind": "manual"})
     admitted_a = coord_a.job_store().admit(req_a, job_id="20260601-120000-111111")
     assert isinstance(admitted_a, jobs.Added)
     coord_a.job_store().set_job_paused(admitted_a.job_id, True)
@@ -1522,13 +1524,12 @@ def test_isolated_audio_add_adopts_retained_attempt_without_resubmitting(
     }
 
     # Pre-seed durable audio_add job on coord_a with a retained attempt_job_id.
-    item = jobs.episode_item(None, 801)
+    item = jobs.episode_item(801)
     req = jobs.NormalizedJobRequest(
         None,
         None,
         (item,),
         {"kind": "audio_add", "audio": "fr"},
-        None,
     )
     batch = "20260602-120000-111111"
     admitted = coord_a.job_store().admit(req, job_id=batch)
@@ -1681,8 +1682,8 @@ def test_isolated_inbox_webhook_terminal_and_null_card_resilience(tmp_path: Path
 
     # 4. Null JSON run-card file must not abort startup reconciliation probe OR EpisodeRun fold_attempts/fold_checks.
     (coord_a.runs_dir() / f"{today}-120001-000002-6001-S01E01.json").write_text("null")
-    null_item = jobs.episode_item(None, 601)
-    null_req = jobs.NormalizedJobRequest(None, None, (null_item,), {"kind": "manual"}, None)
+    null_item = jobs.episode_item(601)
+    null_req = jobs.NormalizedJobRequest(None, None, (null_item,), {"kind": "manual"})
     null_batch = "20260602-120500-111111"
     admitted_null = coord_a.job_store().admit(null_req, job_id=null_batch)
     assert isinstance(admitted_null, jobs.Added)
@@ -1707,12 +1708,12 @@ def test_isolated_inbox_webhook_terminal_and_null_card_resilience(tmp_path: Path
             assert mine_b is True
 
     # Broadcast episode cache invalidation on EpisodeRun.finish clears only the owning coordinator's cache.
-    sync._broadcast_episodes[("", 1)] = (time.monotonic(), [{"id": 1}])
-    coord_a.broadcast_episodes_cache[("", 1)] = (time.monotonic(), [{"id": 2}])
+    sync._broadcast_episodes[1] = (time.monotonic(), [{"id": 1}])
+    coord_a.broadcast_episodes_cache[1] = (time.monotonic(), [{"id": 2}])
     run_cache = sync.EpisodeRun(ep_a, {"service": "ATVP"}, "manual", "S01E01", None, coordinator=coord_a)
     run_cache.finish("downloaded")
     assert coord_a.broadcast_episodes_cache == {}
-    assert ("", 1) in sync._broadcast_episodes
+    assert 1 in sync._broadcast_episodes
     sync._broadcast_episodes.clear()
 
     # 5. Sonarr series cache, release_slot timezone, and service listing / sent notifications stay coordinator-scoped.
@@ -2396,7 +2397,7 @@ def test_thread_constructor_failure_and_audio_handoff_handle_rollback(tmp_path: 
     assert "batch-legacy" not in coord.reserved_starts
 
 
-def test_clean_leftovers_acquires_episode_lock_and_uses_coordinator_sonarrs(
+def test_clean_leftovers_acquires_episode_lock_and_uses_coordinator_settings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     import os
@@ -2408,7 +2409,7 @@ def test_clean_leftovers_acquires_episode_lock_and_uses_coordinator_sonarrs(
     dl.mkdir()
     locked_dir = dl / "downloader-111-S01E01"
     unlocked_dir = dl / "downloader-111-S01E02"
-    hand_dir = dl / "downloader-4k-111-S01E03"
+    hand_dir = dl / "downloader-222-S01E03"
     now = 2_000_000_000.0
     stale_mtime = now - 20 * 86400
     for d in (locked_dir, unlocked_dir, hand_dir):
@@ -2424,9 +2425,8 @@ def test_clean_leftovers_acquires_episode_lock_and_uses_coordinator_sonarrs(
                 "settings": {
                     "downloads": str(dl),
                     "leftovers_days": 14,
-                    "sonarrs": [{"name": "4k", "url": "http://4k:8989", "api_key": "k", "download_only": True}],
                 },
-                "series": {111: {"service": "NF"}},
+                "series": {111: {"service": "NF"}, 222: {"service": "NF", "download_only": True}},
             }
         ),
         encoding="utf8",
@@ -2446,12 +2446,12 @@ def test_clean_leftovers_acquires_episode_lock_and_uses_coordinator_sonarrs(
     monkeypatch.setattr(sync, "leftovers", leftovers_then_lock)
 
     with sync.on_coordinator(coord):
-        assert sync.waits_for_hand(111, coord.config_store.read_copy(), "4k") is True
+        assert sync.waits_for_hand(222, coord.config_store.read_copy()) is True
         gone = sync.clean_leftovers(now=now)
 
     assert gone == ["downloader-111-S01E02"]
     assert locked_dir.exists(), "clean_leftovers deleted an episode folder held by episode_lock"
-    assert hand_dir.exists(), "clean_leftovers deleted a folder owned by a coordinator download_only Sonarr"
+    assert hand_dir.exists(), "clean_leftovers deleted a download-only series folder"
     assert not unlocked_dir.exists()
 
     # A folder whose video was replaced with a fresh download after leftovers() scanned it must NOT be deleted.
@@ -2472,31 +2472,13 @@ def test_clean_leftovers_acquires_episode_lock_and_uses_coordinator_sonarrs(
         assert sync.clean_leftovers(now=now) == []
     assert refreshed_dir.exists(), "clean_leftovers deleted a freshly rewritten episode folder"
 
-    # Malformed settings.sonarrs (mapping instead of list) or corrupt settings section must skip cleanup, never delete.
+    # A corrupt settings section must skip cleanup.
     monkeypatch.setattr(sync, "leftovers", real_leftovers)
-    stale_dir = dl / "downloader-anime-111-S01E05"
+    stale_dir = dl / "downloader-111-S01E05"
     stale_dir.mkdir()
     stale_video = stale_dir / "Show.mkv"
     stale_video.write_bytes(b"kept")
     os.utime(stale_video, (stale_mtime, stale_mtime))
-    cfg_path.write_text(
-        yaml.safe_dump(
-            {
-                "settings": {
-                    "downloads": str(dl),
-                    "leftovers_days": 14,
-                    "sonarrs": {"anime": {"url": "http://anime:8989", "api_key": "k", "download_only": True}},
-                },
-                "series": {111: {"service": "NF"}},
-            }
-        ),
-        encoding="utf8",
-    )
-    os.utime(cfg_path, (time.time() + 10, time.time() + 10))
-    with sync.on_coordinator(coord):
-        assert sync.clean_leftovers(now=now) == []
-    assert stale_dir.exists(), "clean_leftovers deleted videos when settings.sonarrs had wrong shape"
-
     cfg_path.write_text("settings: oops\n", encoding="utf8")
     os.utime(cfg_path, (time.time() + 12, time.time() + 12))
     with sync.on_coordinator(coord):
@@ -2589,7 +2571,7 @@ def test_config_store_recovers_from_malformed_yaml_and_invalid_field_types(
             assert (await client.get("/api/session")).status == 200
             assert (await client.get("/api/config")).status == 401
 
-            # Invalid field types (including proxy_auth_header list, non-str auth.secret, non-list sonarrs) stay non-fatal.
+            # Invalid field types (including proxy_auth_header list, non-str auth.secret) stay non-fatal.
             cfg_path.write_text(
                 "auth:\n  password: "
                 + web.hash_password("correct-horse")
@@ -2601,8 +2583,7 @@ def test_config_store_recovers_from_malformed_yaml_and_invalid_field_types(
                 + "  auto_days: inf\n"
                 + "  history_keep: nope\n"
                 + "  history_days: true\n"
-                + "  timezone: Not/A_Zone\n"
-                + "  sonarrs: 5\n",
+                + "  timezone: Not/A_Zone\n",
                 encoding="utf8",
             )
             os.utime(cfg_path, (time.time() + 4, time.time() + 4))
@@ -2613,7 +2594,6 @@ def test_config_store_recovers_from_malformed_yaml_and_invalid_field_types(
             assert (await sess2.json())["configured"] is True
             assert prot2.status == 401
 
-            # External reload hook also survives non-list sonarrs.
             web.sonarr_sync._on_config_changed(store.read_copy())
 
             # Non-ASCII auth.api_key in config must never raise TypeError in /api/v1/ auth.
@@ -2646,7 +2626,6 @@ def test_config_store_recovers_from_malformed_yaml_and_invalid_field_types(
     assert snap.auto_days == 14.0
     assert snap.runs_keep == 300
     assert snap.runs_max_days == 60
-    assert snap.sonarrs == {}
 
     # Cold-start malformed YAML reports config_error on /api/session and refuses setup & login (503) instead of overwriting.
     cold_root = tmp_path / "cold_iso"
@@ -3224,9 +3203,9 @@ def test_isolated_backup_offsite_setup_found_and_event_lock_isolation(tmp_path: 
 
     # 4. process_sonarr_events uses coord.config_store.lock, so holding it blocks event completion mid-save.
     queue = web.event_queue(iso_coord)
-    queue.configure("", "http://stale-sonarr.test", "tok")
-    assert queue.accept("", "http://stale-sonarr.test", "tok", {"eventType": "Grab"}) is True
-    assert "" in queue.pending()
+    queue.configure("http://stale-sonarr.test", "tok")
+    assert queue.accept("http://stale-sonarr.test", "tok", {"eventType": "Grab"}) is True
+    assert queue.pending() is not None
     finished = threading.Event()
     with iso_coord.config_store.lock:
         worker = threading.Thread(target=lambda: (web.process_sonarr_events(iso_coord), finished.set()))
@@ -3234,7 +3213,7 @@ def test_isolated_backup_offsite_setup_found_and_event_lock_isolation(tmp_path: 
         assert not finished.wait(0.15)
     assert finished.wait(5)
     worker.join(5)
-    assert queue.pending() == {}
+    assert queue.pending() is None
 
 
 def test_provider_backed_setters_context_rebind_and_create_app_subapp_propagation(
@@ -3355,7 +3334,7 @@ def test_coordinator_reuses_persistent_job_store_and_hits_snapshot_cache(
     store2 = coord.job_store()
     assert store1 is store2
 
-    item = jobs.episode_item(None, 7)
+    item = jobs.episode_item(7)
     req = jobs.NormalizedJobRequest(None, None, (item,), {"kind": "manual"})
     assert store1.admit(req, job_id="batch-cache").outcome == "added"
 
@@ -3385,7 +3364,7 @@ def test_idle_save_queue_avoids_lock_reparse_and_double_read(tmp_path: Path, mon
 
     coord = JobCoordinator(data_dir=tmp_path)
     store = coord.job_store()
-    item = jobs.episode_item(None, 12)
+    item = jobs.episode_item(12)
     req = jobs.NormalizedJobRequest(None, None, (item,), {"kind": "manual"})
     store.admit(req, job_id="batch-idle")
     coord.ensure_migrated(store)
@@ -3438,7 +3417,7 @@ def test_iter_job_episodes_checks_durable_child_outside_jobs_lock(
 ) -> None:
     coord = JobCoordinator(data_dir=tmp_path)
     store = coord.job_store()
-    item = jobs.episode_item(None, 42)
+    item = jobs.episode_item(42)
     req = jobs.NormalizedJobRequest(None, None, (item,), {"kind": "manual"})
     store.admit(req, job_id="batch-paused")
 
@@ -3451,9 +3430,9 @@ def test_iter_job_episodes_checks_durable_child_outside_jobs_lock(
     orig_durable_child = coord.durable_child
     orig_decode = jobs._decode_meta_and_rows
 
-    def spy_durable_child(batch, episode_id, sonarr=None):
+    def spy_durable_child(batch, episode_id):
         lock_states.append(coord.jobs_lock.locked())
-        return orig_durable_child(batch, episode_id, sonarr)
+        return orig_durable_child(batch, episode_id)
 
     def counting_decode(*args, **kwargs):
         nonlocal parses
@@ -3471,7 +3450,7 @@ def test_iter_job_episodes_checks_durable_child_outside_jobs_lock(
         if sleeps >= 3:
             coord.paused_jobs.discard("batch-paused")
 
-    yielded = list(coord.iter_job_episodes(episodes, "batch-paused", sonarr_name=lambda: None, sleep=fake_sleep))
+    yielded = list(coord.iter_job_episodes(episodes, "batch-paused", sleep=fake_sleep))
     assert yielded == [{"id": 42}]
     assert sleeps == 3
     assert lock_states == [False, False, False]
@@ -3543,7 +3522,7 @@ def test_reconcile_startup_still_prunes_when_reconciliation_makes_no_changes(
     records = []
     for idx in range(4):
         ts = base + timedelta(minutes=idx)
-        item = jobs.episode_item(None, idx + 1)
+        item = jobs.episode_item(idx + 1)
         req = jobs.NormalizedJobRequest(None, None, (item,), {"kind": "manual"})
         records.append(
             jobs.DownstreamJob(
@@ -3556,7 +3535,7 @@ def test_reconcile_startup_still_prunes_when_reconciliation_makes_no_changes(
                 ts,
             )
         )
-    active_item = jobs.episode_item(None, 99)
+    active_item = jobs.episode_item(99)
     active_req = jobs.NormalizedJobRequest(None, None, (active_item,), {"kind": "manual"})
     records.append(
         jobs.DownstreamJob(

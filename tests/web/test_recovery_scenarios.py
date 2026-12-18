@@ -26,7 +26,7 @@ from downstream.web.coordinator import JobCoordinator
 
 TOTAL_SEEDS = 10_000
 SHARD_SIZE = 100
-FAST_SEEDS = tuple(range(0, TOTAL_SEEDS, 250))
+FAST_SEEDS = (*range(0, TOTAL_SEEDS, 250), 3, 18)  # 3 settles a journal on restart, 18 redelivers a publish
 SERVICE = "FAKE"
 WORKER = "eu-worker"
 BUILTIN = ""  # the backend name of the built-in engine
@@ -48,9 +48,8 @@ class Killed(BaseException):
 
 @dataclass
 class Library:
-    """One fake Sonarr instance: its episodes, the files it has imported, and its webhook secret."""
+    """Fake Sonarr episodes, imported files and webhook credentials."""
 
-    name: str
     address: str
     token: str
     files: dict[int, tuple[int, ...]]  # episode ID -> every episode the same file covers
@@ -77,7 +76,7 @@ class World:
     seed: int
     root: Path
     rng: random.Random
-    libraries: list[Library]
+    library: Library
     coord: JobCoordinator = field(init=False)
     store: jobs.JobStore = field(init=False)
     events: sonarr_events.EventQueue = field(init=False)
@@ -90,7 +89,7 @@ class World:
     finished: set[str] = field(default_factory=set)  # downloads done whose result no run has recorded yet
     unconfirmed: dict[tuple[str, str], tuple[str, str] | None] = field(default_factory=dict)  # submission -> attempt
     publishes: Counter[str] = field(default_factory=Counter)  # files moved into the library, less those moved out
-    sent: list[tuple[str, dict, datetime]] = field(default_factory=list)
+    sent: list[tuple[dict, datetime]] = field(default_factory=list)
     trace: list[str] = field(default_factory=list)
     counter: int = 0
     stale_rejected: int = 0
@@ -105,8 +104,7 @@ class World:
         self.config_digest = file_digest(self.config)
         self.downloads = self.coord.downloads_dir()
         self.downloads.mkdir()
-        for library in self.libraries:
-            self.events.configure(library.name, library.address, library.token)
+        self.events.configure(self.library.address, self.library.token)
 
     def open_process(self) -> None:
         """A new process: a coordinator with nothing in memory, over the same durable files."""
@@ -124,9 +122,6 @@ class World:
         self.counter += 1
         return f"{prefix}-{self.counter:05d}"
 
-    def library(self, name: str | None) -> Library:
-        return next(lib for lib in self.libraries if lib.name == name)
-
     def children(self, *, active_jobs: bool = False):
         for job in self.store.load():
             if not active_jobs or job.state in jobs.ACTIVE_JOB_STATES:
@@ -140,38 +135,36 @@ def file_digest(path: Path) -> str:
 
 def build_world(seed: int, root: Path) -> World:
     rng = random.Random(seed)
-    libraries = []
     next_episode = 100
-    for index in range(rng.choice((1, 1, 2))):
-        name = ("main", "anime")[index]
-        files: dict[int, tuple[int, ...]] = {}
-        for _ in range(rng.randint(1, 4)):
-            covered = tuple(range(next_episode, next_episode + (2 if rng.random() < 0.3 else 1)))
-            next_episode += len(covered)
-            files.update(dict.fromkeys(covered, covered))
-        libraries.append(Library(name, f"http://sonarr-{name}.invalid", f"token-{name}-{seed}", files))
-    return World(seed, root.resolve(), rng, libraries)  # resolved: the publish code resolves its folders
+    files: dict[int, tuple[int, ...]] = {}
+    for _ in range(rng.randint(1, 4)):
+        covered = tuple(range(next_episode, next_episode + (2 if rng.random() < 0.3 else 1)))
+        next_episode += len(covered)
+        files.update(dict.fromkeys(covered, covered))
+    library = Library("http://sonarr.invalid", f"token-{seed}", files)
+    return World(seed, root.resolve(), rng, library)
 
 
 # Scheduled and event-driven sync: the library is authoritative; wanted episodes have no file yet.
-def sync_library(world: World, library: Library) -> None:
-    rescan(world, library)
+def sync_library(world: World) -> None:
+    library = world.library
+    rescan(world)
     wanted = sorted(set(library.files) - library.has_file)
     pending = {
         child.request.sonarr_episode_id
-        for job, child in world.children(active_jobs=True)
-        if job.request.sonarr == library.name and child.state in jobs.ACTIVE_CHILD_STATES
+        for _, child in world.children(active_jobs=True)
+        if child.state in jobs.ACTIVE_CHILD_STATES
     }
     if world.rng.random() < 0.6:  # the scheduler's own filter; otherwise admission alone must refuse duplicates
         wanted = [episode for episode in wanted if episode not in pending]
     if not wanted:
         return
-    items = tuple(jobs.episode_item(library.name, episode) for episode in wanted)
-    request = jobs.NormalizedJobRequest(None, None, items, BASE_OPTIONS, library.name)
+    items = tuple(jobs.episode_item(episode) for episode in wanted)
+    request = jobs.NormalizedJobRequest(None, None, items, BASE_OPTIONS)
     now = world.tick()
     result = world.store.admit(request, job_id=f"{now:%Y%m%d-%H%M%S}-{world.counter:06x}", now=now)
     world.counter += 1
-    world.trace.append(f"sync {library.name} {wanted} -> {type(result).__name__}")
+    world.trace.append(f"sync {wanted} -> {type(result).__name__}")
     assert isinstance(result, jobs.Added | jobs.AlreadyQueued | jobs.Refused), result
     assert not (pending & set(wanted) and isinstance(result, jobs.Added)), "admission queued active work again"
     if isinstance(result, jobs.Refused):
@@ -179,62 +172,59 @@ def sync_library(world: World, library: Library) -> None:
 
 
 def send_event(world: World) -> None:
-    library = world.rng.choice(world.libraries)
+    library = world.library
     if world.rng.random() < 0.3:  # Sonarr gained an episode; only the event (or the next schedule) reveals it
-        episode = max(e for lib in world.libraries for e in lib.files) + 1
+        episode = max(library.files) + 1
         library.files[episode] = (episode,)
     before = world.events.pending()
     roll = world.rng.random()
-    recent = [(name, body) for name, body, at in world.sent if world.clock - at < REPLAY_WINDOW]
+    recent = [body for body, at in world.sent if world.clock - at < REPLAY_WINDOW]
     if roll < 0.15 and recent:  # replay: the same delivery again must not create new work
-        name, body = world.rng.choice(recent)
-        lib = world.library(name)
-        assert world.events.accept(lib.name, lib.address, lib.token, body)
-        world.trace.append(f"replay {name}")
+        body = world.rng.choice(recent)
+        assert world.events.accept(library.address, library.token, body)
+        world.trace.append("replay")
         assert world.events.pending() == before, "a replayed event created new pending work"
         return
     body = {"eventType": world.rng.choice(("Download", "SeriesAdd", "Grab")), "eventId": world.next_id("event")}
-    if roll < 0.3:  # unauthenticated: wrong secret, another instance's secret, or none
-        other = world.rng.choice(world.libraries)
-        token = world.rng.choice(("", "forged", other.token if other is not library else "forged"))
-        accepted = world.events.accept(library.name, library.address, token, body)
-        world.trace.append(f"forged event {library.name}")
+    if roll < 0.3:
+        token = world.rng.choice(("", "forged"))
+        accepted = world.events.accept(library.address, token, body)
+        world.trace.append("forged event")
         assert not accepted, "an unauthenticated event was accepted"
         assert world.events.pending() == before, "an unauthenticated event created pending work"
         return
-    assert world.events.accept(library.name, library.address, library.token, body)
-    world.sent.append((library.name, body, world.clock))
-    world.trace.append(f"event {library.name}")
-    assert library.name in world.events.pending()
+    assert world.events.accept(library.address, library.token, body)
+    world.sent.append((body, world.clock))
+    world.trace.append("event")
+    assert world.events.pending() is not None
 
 
 def reconcile_events(world: World) -> None:
-    pending = list(world.events.pending().items())
-    world.rng.shuffle(pending)  # out-of-order handling across instances
-    for name, generation in pending:
-        sync_library(world, world.library(name))
-        if world.rng.random() < 0.2:  # a new event lands while this one is reconciled: it must survive completion
-            library = world.library(name)
-            body = {"eventType": "Download", "eventId": world.next_id("event")}
-            assert world.events.accept(library.name, library.address, library.token, body)
-            world.events.complete(name, generation)
-            assert name in world.events.pending(), "completing an older generation dropped a newer event"
-        else:
-            world.events.complete(name, generation)
-        world.trace.append(f"reconcile events {name}")
+    generation = world.events.pending()
+    if generation is None:
+        return
+    sync_library(world)
+    arrived = world.rng.random() < 0.2
+    if arrived:
+        body = {"eventType": "Download", "eventId": world.next_id("event")}
+        assert world.events.accept(world.library.address, world.library.token, body)
+    world.events.complete(generation)
+    if arrived:
+        assert world.events.pending() is not None, "completing an older generation dropped a newer event"
+    world.trace.append("reconcile events")
 
 
-def covered_episodes(world: World, job: jobs.DownstreamJob, child: jobs.JobChild) -> tuple[int, ...]:
-    library = world.library(job.request.sonarr)
+def covered_episodes(world: World, child: jobs.JobChild) -> tuple[int, ...]:
     episode = child.request.sonarr_episode_id
     assert episode is not None
-    return library.files[episode]
+    return world.library.files[episode]
 
 
-def rescan(world: World, library: Library) -> None:
+def rescan(world: World) -> None:
     """Sonarr scans its folder: every episode whose video is there has its file."""
+    library = world.library
     for episode in library.files:
-        if (world.downloads / library.name / library.outputs(episode)[0]).is_file():
+        if (world.downloads / "series" / library.outputs(episode)[0]).is_file():
             library.has_file.add(episode)
 
 
@@ -248,9 +238,9 @@ def route(world: World) -> str:
 
 
 def start(world: World, job: jobs.DownstreamJob, child: jobs.JobChild) -> None:
-    library = world.library(job.request.sonarr)
-    covered = covered_episodes(world, job, child)
-    rescan(world, library)
+    library = world.library
+    covered = covered_episodes(world, child)
+    rescan(world)
     if set(covered) <= library.has_file:  # the run rechecks Sonarr first: an imported file is not downloaded again
         world.store.complete_child(job.id, child.id, now=world.tick())
         world.trace.append(f"skip imported {child.id}")
@@ -361,22 +351,22 @@ def deliver(world: World, attempt: Attempt, outcome: str) -> None:
 
 def download(world: World, attempt: Attempt, run: sync.EpisodeRun) -> Path:
     """The worker downloads into the run's staging folder: the video and its subtitles."""
-    job, child = fresh(world, attempt.job_id, attempt.item_id)
-    library = world.library(job.request.sonarr)
+    _, child = fresh(world, attempt.job_id, attempt.item_id)
+    library = world.library
     staging = sync._staging_root(world.coord) / run.id
     staging.mkdir(parents=True)
-    for name in library.outputs(covered_episodes(world, job, child)[0]):
-        (staging / name).write_text(f"{library.name}/{name}\n", encoding="utf-8")
+    for name in library.outputs(covered_episodes(world, child)[0]):
+        (staging / name).write_text(f"series/{name}\n", encoding="utf-8")
     return staging
 
 
 def publish(world: World, attempt: Attempt, run: sync.EpisodeRun) -> str:
     """Move the download into the library through the publish journal, as a direct run does. A resumed run whose
     attempt an earlier process already moved (it died before marking the item complete) finds the files there."""
-    job, child = fresh(world, attempt.job_id, attempt.item_id)
-    library = world.library(job.request.sonarr)
-    covered = covered_episodes(world, job, child)
-    out = world.downloads / library.name
+    _, child = fresh(world, attempt.job_id, attempt.item_id)
+    library = world.library
+    covered = covered_episodes(world, child)
+    out = world.downloads / "series"
     video = library.outputs(covered[0])[0]
     assert attempt.staging is not None
     if sync._staging_has_files(attempt.staging) or sync._publish_journal_path(attempt.staging, world.coord).exists():
@@ -389,7 +379,7 @@ def publish(world: World, attempt: Attempt, run: sync.EpisodeRun) -> str:
             run.verify_ownership()
             outcome, _, _ = sync._direct_output_outcome([video], [], [], out, str(out), require_video=True)
         world.trace.append(f"redeliver {attempt.attempt_id}")
-    rescan(world, library)  # told to import: Sonarr takes the one file for every episode it covers
+    rescan(world)  # told to import: Sonarr takes the one file for every episode it covers
     return outcome
 
 
@@ -558,16 +548,16 @@ def check_invariants(world: World) -> None:
         for key in {child.request.id, *child.covered_items}:
             assert key not in owners, f"{key} is downloading in {owners[key]} and {child.id}"
             owners[key] = child.id
-    downloading: dict[tuple[str, int], str] = {}
+    downloading: dict[int, str] = {}
     for attempt in world.inflight:
         if attempt.attempt_id not in world.running[attempt.backend] or attempt.attempt_id in world.finished:
             continue
-        job, child = fresh(world, attempt.job_id, attempt.item_id)
-        library = world.library(job.request.sonarr)
-        for episode in covered_episodes(world, job, child):
-            key = (library.name, episode)
-            assert key not in downloading, f"{key} is downloading in {downloading[key]} and {attempt.attempt_id}"
-            downloading[key] = attempt.attempt_id
+        _, child = fresh(world, attempt.job_id, attempt.item_id)
+        for episode in covered_episodes(world, child):
+            assert episode not in downloading, (
+                f"{episode} is downloading in {downloading[episode]} and {attempt.attempt_id}"
+            )
+            downloading[episode] = attempt.attempt_id
     assert file_digest(world.config) == world.config_digest, "the configuration changed outside settings"
 
 
@@ -577,7 +567,7 @@ def step(world: World) -> None:
     waiting = [(j, c) for j, c in world.children(active_jobs=True) if startable(world, j, c)]
     retryable = [(j, c) for j, c in world.children() if c.state in ("failed", "stopped")]
     if roll < 0.18:
-        sync_library(world, rng.choice(world.libraries))
+        sync_library(world)
     elif roll < 0.30:
         send_event(world)
     elif roll < 0.38:
@@ -627,8 +617,7 @@ def drain(world: World) -> None:
             if any(c.state in ("failed", "stopped") for c in job.children):
                 retry(world, job.id, None)
         reconcile_events(world)
-        for library in world.libraries:
-            sync_library(world, library)
+        sync_library(world)
         for job, child in list(world.children(active_jobs=True)):
             job, child = fresh(world, job.id, child.id)  # an earlier start this round may have settled it
             if startable(world, job, child):
@@ -654,15 +643,14 @@ def settled(world: World) -> bool:
         not world.inflight
         and not world.unconfirmed
         and not world.events.pending()
-        and all(set(lib.files) <= lib.has_file for lib in world.libraries)
+        and set(world.library.files) <= world.library.has_file
         and all(job.state == "completed" for job in world.store.load())
     )
 
 
 def check_outcome(world: World) -> None:
-    expected = {
-        f"{lib.name}/{name}" for lib in world.libraries for episode in lib.files for name in lib.outputs(episode)
-    }
+    library = world.library
+    expected = {f"series/{name}" for episode in library.files for name in library.outputs(episode)}
     on_disk = {
         p.relative_to(world.downloads).as_posix()
         for p in world.downloads.rglob("*")
@@ -673,15 +661,14 @@ def check_outcome(world: World) -> None:
         assert (world.downloads / path).read_text(encoding="utf-8") == f"{path}\n"
     assert world.publishes == Counter(dict.fromkeys(expected, 1)), f"publish counts {dict(world.publishes)}"
     assert not list((world.coord.runs_dir() / "publish-journals").glob("*.json")), "a publish journal was left behind"
-    for library in world.libraries:
-        assert library.has_file == set(library.files), f"{library.name} missing {set(library.files) - library.has_file}"
+    assert library.has_file == set(library.files), f"missing {set(library.files) - library.has_file}"
     for job in world.store.load():
         for child in job.children:
             assert child.state == "completed", f"{job.id} ended {[c.state for c in job.children]}"
             assert child.attempt_job_id is None and child.submission is None, f"{child.id} completed, still owned"
         assert base_options(job) == BASE_OPTIONS, f"{job.id} defaults changed: {base_options(job)}"
     assert file_digest(world.config) == world.config_digest, "the configuration changed outside settings"
-    assert world.events.pending() == {}
+    assert world.events.pending() is None
     restarted = jobs.JobStore(world.store.path).load()
     assert restarted == world.store.load(), "the durable store differs from what the process saw"
 
@@ -763,7 +750,7 @@ def test_scenarios_cover_every_recovery_path(tmp_path, offline):
         root.mkdir()
         world = run_scenario(seed, root)
         seen["stale"] += world.stale_rejected
-        seen["combined"] += any(len(set(lib.files.values())) < len(lib.files) for lib in world.libraries)
+        seen["combined"] += len(set(world.library.files.values())) < len(world.library.files)
         for line in world.trace:
             seen[line.split(" ", 1)[0]] += 1
             seen["settled"] += "settled=" in line
