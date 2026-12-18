@@ -150,7 +150,8 @@ def test_recovery_before_completion_is_not_an_ordinary_timing(tab, site, trigger
     assert accepted and clean["offline_events"] == clean["online_events"] == 0
 
 
-def test_delayed_link_delivery_cannot_move_a_reconnect_to_the_next_visit(tab):
+@pytest.mark.parametrize("complete", [True, False])
+def test_delayed_link_delivery_cannot_move_a_reconnect_to_the_next_visit(tab, complete):
     tab.evaluate("""() => {
         window.deferred = [];
         const deliver = window.__benchmarkLink;
@@ -162,7 +163,8 @@ def test_delayed_link_delivery_cannot_move_a_reconnect_to_the_next_visit(tab):
         tab.context.set_offline(True)
         tab.context.set_offline(False)
         tab.wait_for_function("deferred.length === 2")
-        tab.evaluate("window.ready = true")
+        if complete:
+            tab.evaluate("window.ready = true")
 
     def next_visit():
         click(tab)
@@ -170,7 +172,7 @@ def test_delayed_link_delivery_cannot_move_a_reconnect_to_the_next_visit(tab):
 
     accepted, interrupted = attempt(tab, reconnect, ready="() => window.ready === true")
     clean, following = attempt(tab, next_visit)
-    assert not accepted and interrupted["outcome"] == "connectivity-changed"
+    assert not accepted and interrupted["outcome"] == ("connectivity-changed" if complete else "TimeoutError")
     assert interrupted["offline_events"] == interrupted["online_events"] == 1
     assert clean and following["offline_events"] == following["online_events"] == 0
 

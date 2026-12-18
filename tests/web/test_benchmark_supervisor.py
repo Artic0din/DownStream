@@ -66,7 +66,7 @@ def test_exit_code_keeps_an_earlier_failure_even_when_the_last_cell_passes(brows
 
 
 def test_cli_separates_excluded_request_errors_from_valid_visits(browser_cli, monkeypatch, capsys):
-    sys.argv.extend(["--state", "cold", "--only", "movies", "--runs", "4"])
+    sys.argv.extend(["--state", "cold", "--only", "movies", "--runs", "5"])
 
     def collect(args, folder, report):
         good = {"outcome": "ok", "visible_ms": 20, "overflow_px": 0, "failed_requests": 1, **CONNECTED}
@@ -75,6 +75,7 @@ def test_cli_separates_excluded_request_errors_from_valid_visits(browser_cli, mo
                 good,
                 dict(good, offline_events=1, visible_ms=999, failed_requests=2),
                 {"outcome": "TimeoutError", "failed_requests": 3},
+                {"outcome": "TimeoutError", "failed_requests": 4, **CONNECTED},
                 {"outcome": "driver-timeout"},
             ]
         }
@@ -85,9 +86,9 @@ def test_cli_separates_excluded_request_errors_from_valid_visits(browser_cli, mo
     assert runner.main() == 1
     summary = json.loads(capsys.readouterr().out.split(" ", 1)[1])
     assert summary["failed_requests"] == 1
-    assert summary["excluded_failed_requests"] == 5
+    assert summary["excluded_failed_requests"] == 9
     assert summary["excluded_request_counts_missing"] == 1
-    assert summary["failed"] == 3 and summary["worst"] == 20
+    assert summary["failed"] == 4 and summary["worst"] == 20
 
 
 def test_checkout_change_fails_the_command_even_when_every_sample_passes(browser_cli, monkeypatch):
