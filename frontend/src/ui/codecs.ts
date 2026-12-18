@@ -6,7 +6,7 @@ const codecs: readonly [id: string, label: string, pattern: RegExp][] = [
   ['EC3', 'Dolby Digital+', /\b(?:E-?AC-?3|EC-?3|DDP|Dolby Digital Plus)\b|\bDD\+/gi],
   ['AC3', 'Dolby Digital', /\b(?:AC-?3|DD)\b/gi],
   ['ATMOS', 'Atmos', /\batmos\b/gi],
-  ['OTHER', 'Other', /\bOTHER\b/g],
+  ['OTHER', 'Other', /\bOTHER\b/gi],
 ];
 
 export function codecName(text: string | null | undefined): string {
