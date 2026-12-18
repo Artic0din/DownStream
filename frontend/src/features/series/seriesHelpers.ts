@@ -305,7 +305,7 @@ export function orderName(s: SeriesItem, t: string | undefined): string {
   const key = t ?? 'official';
   const named = s.orders?.[key];
   if (named) {
-    return `${proper(named)} order`;
+    return `${proper(named.replace(/\s+order$/i, ''))} order`;
   }
   return key === 'official' ? 'aired order' : `${key} order`;
 }

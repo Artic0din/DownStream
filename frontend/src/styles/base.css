@@ -502,7 +502,8 @@ dialog.bell-panel { width: min(432px, 96vw); max-width: none; max-height: min(68
 .bell-sync-footer { display: flex; align-items: center; gap: 10px; width: 100%; padding: 12px 16px; border-top: 0.5px solid var(--sep);
   background: var(--surface); color: var(--label); font: 500 var(--t-foot)/1.2 var(--font); text-align: start; }
 .bell-sync-footer .ic { width: 16px; height: 16px; color: var(--label-2); }
-.bell-sync-copy { flex: 1; min-width: 0; }
+.bell-sync-copy { flex: 1; min-width: 0; display: grid; gap: 4px; }
+.bell-sync-copy > span { font-size: var(--t-cap); color: var(--label-2); }
 .bell-activity { display: grid; gap: var(--s3); padding: 16px; }
 .bell-card { display: grid; gap: var(--s2); padding: 14px 16px; border-radius: var(--r-group); background: var(--surface); box-shadow: 0 0 0 0.5px var(--sep); }
 .bell-card .t { font: 600 var(--t-sub)/1.3 var(--font); }

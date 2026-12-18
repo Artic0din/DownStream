@@ -39,6 +39,7 @@ class Episodes:
         self.initialized = False
         self.locks = WeakValueDictionary()
         self.library = {}
+        self.quality = {}
         self.new = set()
         self.ready = asyncio.Event()
 
@@ -53,6 +54,22 @@ class Episodes:
         self.initialized = True
         self.library = library
         self.ready.set()
+
+    @staticmethod
+    def disk_heights(rows):
+        return sorted(
+            {
+                height
+                for row in rows
+                if (row.get("seasonNumber") or 0) > 0
+                and row.get("hasFile")
+                and (height := (row.get("file") or {}).get("height"))
+            }
+        )
+
+    def heights(self, target, series_id, revision):
+        saved = self.quality.get(self.key(target, series_id))
+        return saved[1] if saved and saved[0] == revision else []
 
     def save(self, key, rows, revision):
         with self.db.write() as conn:
@@ -73,11 +90,18 @@ class Episodes:
             revision = self.library[key][2] if key in self.library else None
             rows = await asyncio.to_thread(self.fetch, target, series_id)
             await asyncio.to_thread(self.save, key, rows, revision)
+            self.quality[key] = (revision, self.disk_heights(rows))
             self.new.discard(key)
             return rows
 
     async def refresh(self):
         index = await asyncio.to_thread(self.db.get_cache_entries, INDEX)
+        # Rebuild poster summaries from local rows on startup, outside the Library request.
+        cold = [key for key in self.library if key in index and key not in self.quality]
+        for start in range(0, len(cold), 20):
+            batch = await asyncio.to_thread(self.db.get_cache_entries, ROWS, cold[start : start + 20])
+            for key, rows in batch.items():
+                self.quality.setdefault(key, (index[key][0], self.disk_heights(rows)))
         due = set(self.new) - index.keys()
         overdue = []
         now = time.time()
@@ -85,6 +109,7 @@ class Episodes:
             if key not in self.library:
                 # A secondary Sonarr may be temporarily unavailable.
                 if now - saved > 7 * 86400:
+                    self.quality.pop(key, None)
                     await asyncio.to_thread(self.db.delete_cache_entry, ROWS, key)
                     await asyncio.to_thread(self.db.delete_cache_entry, INDEX, key)
             elif self.library[key][2] != revision:
