@@ -245,6 +245,16 @@ def run_browser(cells, args, server):
         page = open_page(browser, args.profile, server)
         with closing(page.context):
             dataset = verify_fixture(server, page, args.scale)
+            frame_ms = page.evaluate("""() => new Promise(resolve => {
+                const timestamps = [];
+                function frame(now) {
+                    timestamps.push(now);
+                    if (timestamps.length < 22) return requestAnimationFrame(frame);
+                    const gaps = timestamps.slice(1).map((t, i) => t - timestamps[i]).sort((a,b) => a-b);
+                    resolve(gaps[10]);
+                }
+                requestAnimationFrame(frame);
+            })""")
         conditions = {
             "schema": 1,
             "dataset": dataset,
@@ -265,7 +275,7 @@ def run_browser(cells, args, server):
             journeys = [j for j in journeys if j.name in args.only]
             if {j.name for j in journeys} != set(args.only):
                 raise ValueError("Unknown journey")
-        cells.send(("conditions", conditions))
+        cells.send(("conditions", conditions, frame_ms))
         run = {"library": library, "keyboard": library, "workflows": workflows}.get(args.state, sweep)
         for _ in range(args.runs):
             run(browser, server, journeys, cells, args)
@@ -291,7 +301,7 @@ def supervise(worker, args, server, report, *, deadline):
             if event == "done":
                 return
             if event == "conditions":
-                report["conditions"] = values[0]
+                report["conditions"], report["frame_ms"] = values
             elif event == "start":
                 name, budget = values
                 pending = report["cells"].setdefault(name, {"budget_ms": budget, "samples": []})["samples"]

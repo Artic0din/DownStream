@@ -75,9 +75,7 @@ def scorecard(before, after):
         raise ValueError("Unmatched benchmark conditions")
     if len({row["build"] for row in before}) != 1:
         raise ValueError("Baseline builds must be unchanged")
-    if len(before) > 1 and (
-        not all(row.get("run_id") for row in runs) or len({r["run_id"] for r in runs}) != len(runs)
-    ):
+    if not all(row.get("run_id") for row in runs) or len({r["run_id"] for r in runs}) != len(runs):
         raise ValueError("Expected independent runs")
     names = sorted(set().union(*(r["cells"] for r in runs)))
     if not names:
@@ -94,7 +92,10 @@ def scorecard(before, after):
         api = name.startswith("warm/api/")
         metric = "http_ms" if api else "visible_ms"
         *baseline, current = [summarize(cell["samples"], metric) for cell in cells]
-        result = compare(baseline, current, budget, frame_ms=cells[0].get("frame_ms", 0), check_layout=not api)
+        intervals = [run.get("frame_ms") for run in before]
+        calibrated = all(_duration(ms) and ms > 0 for ms in intervals)
+        frame_ms = median(intervals) if calibrated and not api else 0
+        result = compare(baseline, current, budget, frame_ms=frame_ms, check_layout=not api)
         if any(
             len(cell["samples"]) != run.get("runs", len(cell["samples"])) for cell, run in zip(cells, runs, strict=True)
         ):
@@ -130,29 +131,58 @@ def scorecard(before, after):
             for key in metrics
             if any(key in sample for cell in cells for sample in cell["samples"])
         }
-        if "visible_upper_ms" in details and result["verdict"] == "pass":
-            upper = details["visible_upper_ms"]
-            if any(row["failed"] for row in upper):
-                result["verdict"] = "invalid"
-            elif any(
-                upper[-1][key] >= budget
-                or (result[key]["before"] >= budget and upper[-1][key] > result[key]["before"] * 0.3)
-                or result[key]["before"] < budget <= median(row[key] for row in upper[:-1])
-                for key in ("median", "p95")
-            ):
-                result["verdict"] = "inconclusive"
-        if result["verdict"] == "pass":
-            required = ("server_ms", "external_calls", "statements", "slowest_execute_ms") if api else ()
-            if any(key not in details or any(r["failed"] for r in details[key]) for key in required):
-                result["verdict"] = "invalid"
-            elif any(details[key][-1]["worst"] for key in ("failed_requests", "external_calls") if key in details):
+        if api:
+            required = ("server_ms", "external_calls", "statements", "slowest_execute_ms")
+        else:
+            required = (
+                "dom_ms",
+                "visible_upper_ms",
+                "settled_ms",
+                "requests",
+                "duplicate_requests",
+                "failed_requests",
+                "stalls",
+                "max_frame_gap_ms",
+            )
+        if any(key not in details or any(r["failed"] for r in details[key]) for key in required):
+            result["verdict"] = "invalid"
+        if (
+            not api
+            and result["verdict"] != "invalid"
+            and any(
+                not (row["dom_ms"] <= row["visible_ms"] <= row["visible_upper_ms"])
+                or row["visible_ms"] > row["settled_ms"]
+                for cell in cells
+                for row in cell["samples"]
+            )
+        ):
+            result["verdict"] = "invalid"
+        if result["verdict"] != "invalid":
+            if any(details[key][-1]["worst"] for key in ("failed_requests", "external_calls") if key in details):
                 result["verdict"] = "fail"
-            elif any(
+            elif api and details["slowest_execute_ms"][-1]["worst"] >= 10:
+                result["verdict"] = "fail"
+            elif result["verdict"] == "pass" and any(
                 details[key][-1]["worst"] for key in ("duplicate_requests", "stalls", "long_tasks") if key in details
             ):
                 result["verdict"] = "inconclusive"
-            elif api and details["slowest_execute_ms"][-1]["worst"] >= 10:
-                result["verdict"] = "fail"
+        if not api and result["verdict"] == "pass":
+            upper = details["visible_upper_ms"]
+            for key in ("median", "p95"):
+                reference = result[key]["before"]
+                if (
+                    upper[-1][key] >= budget
+                    or (reference >= budget and upper[-1][key] > reference * 0.3)
+                    or (
+                        reference < budget
+                        and (
+                            not calibrated
+                            or median(row[key] for row in upper[:-1]) >= budget
+                            or upper[-1][key] > reference
+                        )
+                    )
+                ):
+                    result[key]["verdict"] = result["verdict"] = "inconclusive"
         result["metrics"] = details
         if "settled_ms" in details:
             result["settlement_overruns"] = sum(

@@ -585,6 +585,8 @@ def _workflows(states: Entry) -> list[Entry]:
 
     # A test is an executable source of steps and assertions, not a successful timed sample.
     for path in sorted(BETA.glob("test_*.py")):
+        if path.name.startswith("test_benchmark_"):
+            continue
         source = str(path.relative_to(ROOT))
         for fn in ast.parse(path.read_text(encoding="utf8")).body:
             if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) and fn.name.startswith("test_"):

@@ -201,6 +201,7 @@ def test_existing_browser_workflows_are_discoverable_but_not_measurements(manife
     cases = {
         f"{path.relative_to(ROOT)}::{fn.name}"
         for path in BETA.glob("test_*.py")
+        if not path.name.startswith("test_benchmark_")
         for fn in ast.parse(path.read_text()).body
         if isinstance(fn, ast.FunctionDef) and fn.name.startswith("test_")
     }

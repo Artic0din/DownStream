@@ -6,7 +6,20 @@ from tools.ci.benchmark_scorecard import compare, summarize
 
 
 def sample(ms, **fields):
-    return dict(outcome="ok", visible_ms=ms, overflow_px=0, **fields)
+    return {
+        "outcome": "ok",
+        "visible_ms": ms,
+        "overflow_px": 0,
+        "visible_upper_ms": ms,
+        "dom_ms": ms,
+        "settled_ms": ms,
+        "requests": 1,
+        "duplicate_requests": 0,
+        "failed_requests": 0,
+        "stalls": 0,
+        "max_frame_gap_ms": 16,
+        **fields,
+    }
 
 
 def batch(value, size=30):
@@ -58,6 +71,7 @@ def test_scorecard_rejects_silent_omissions_and_dataset_or_engine_changes():
         return {
             "conditions": {"dataset": dataset, "engine": "webkit"},
             "build": build,
+            "run_id": build,
             "cells": {name: {"budget_ms": 50, "samples": [sample(ms)] * 30} for name, ms in times.items()},
         }
 
@@ -103,6 +117,7 @@ def test_unproven_presentation_and_unexplained_duplicates_block_a_pass():
         return {
             "conditions": {"engine": "webkit"},
             "build": build,
+            "run_id": build,
             "cells": {
                 "first": {
                     "budget_ms": 50,
@@ -125,9 +140,73 @@ def test_backend_needs_server_and_upstream_evidence_without_browser_layout():
         return {
             "conditions": {"mode": "isolated-profiled-http"},
             "build": build,
+            "run_id": build,
             "cells": {"warm/api/movies": {"budget_ms": 30, "samples": [row] * 30}},
         }
 
     baseline = [report("old", 100, 5)]
     assert scorecard(baseline, report("new", 18, 0))["warm/api/movies"]["verdict"] == "pass"
     assert scorecard(baseline, report("new", 18, 1))["warm/api/movies"]["verdict"] == "fail"
+
+
+def browser_run(build, value, **fields):
+    row = sample(
+        value,
+        **{
+            "visible_upper_ms": value + 1,
+            "dom_ms": value,
+            "settled_ms": value,
+            "requests": 1,
+            "transfer_bytes": 1,
+            "duplicate_requests": 0,
+            "failed_requests": 0,
+            "stalls": 0,
+            "max_frame_gap_ms": 16,
+            **fields,
+        },
+    )
+    return {
+        "conditions": {"schema": 1, "engine": "webkit", "mode": "cold"},
+        "build": build,
+        "run_id": build,
+        "runs": 30,
+        "cells": {"cold/home": {"budget_ms": 300, "samples": [row] * 30}},
+    }
+
+
+@pytest.mark.parametrize("field", ["visible_upper_ms", "requests", "duplicate_requests", "failed_requests", "stalls"])
+def test_missing_or_invalid_browser_fields_cannot_pass(field):
+    from tools.ci.benchmark_scorecard import scorecard
+
+    after = browser_run("new", 100)
+    del after["cells"]["cold/home"]["samples"][0][field]
+    results = scorecard([browser_run("old", 500)], after)
+    assert results["cold/home"]["verdict"] == "invalid"
+
+
+def test_single_replayed_run_and_reversed_bounds_are_invalid():
+    from tools.ci.benchmark_scorecard import scorecard
+
+    before = browser_run("old", 500)
+    after = browser_run("new", 100, visible_upper_ms=99)
+    assert scorecard([before], after)["cold/home"]["verdict"] == "invalid"
+    with pytest.raises(ValueError, match="independent"):
+        scorecard([before], before)
+
+
+def test_browser_regression_noise_uses_measured_frame_and_never_relaxes_the_budget():
+    from tools.ci.benchmark_scorecard import scorecard
+
+    baselines = [dict(browser_run("old", 100), run_id=str(i), frame_ms=16.6) for i in range(5)]
+    row = scorecard(baselines, browser_run("new", 110))["cold/home"]
+    assert row["median"]["noise_ms"] == 16.6
+    assert row["verdict"] == "inconclusive"
+    assert scorecard(baselines, browser_run("new", 300))["cold/home"]["verdict"] == "fail"
+
+
+def test_failed_network_is_never_masked_by_an_uncertain_interval():
+    from tools.ci.benchmark_scorecard import scorecard
+
+    before = browser_run("old", 1200)
+    after = browser_run("new", 299, failed_requests=1)
+    assert scorecard([before], after)["cold/home"]["verdict"] == "fail"
