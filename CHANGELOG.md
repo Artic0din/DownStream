@@ -284,6 +284,7 @@ Every change worth knowing, newest first. The format follows
 
 ### Fixed
 
+- Fixed downloads that failed while merging video segments with embedded EIA-608 closed captions.
 - Fixed cropped posters, thumbnails, banners and hero images by keeping each service's original artwork proportions. (#508)
 - Fixed overlapping service logos and sideways scrolling on Home and in the Library, and sped up switching between TV and Movies.
 - Fixed Upgrades staying on Not Checked Yet, or keeping an old list, when a check finished just as the page read it.
