@@ -567,6 +567,49 @@ def test_inputs_on_different_timescales_keep_every_frame_time(
 
 
 @needs_ffmpeg
+def test_timescale_remux_preserves_c608_captions_and_audio(tmp_path: Path) -> None:
+    store = tmp_path / "Video_segments"
+    store.mkdir()
+    spans = []
+    for timescale, caption in ((90_000, "c849"), (10_000, "4fcb")):  # HI, OK
+        scc = store / f"{timescale}.scc"
+        scc.write_text(
+            f"Scenarist_SCC V1.0\n\n00:00:00;00\t9420 94ae {caption} 942f\n\n00:00:00;15\t942c\n",
+            encoding="ascii",
+        )
+        span = store / f"{timescale}.mp4"
+        subprocess.run(
+            [
+                *(str(binaries.FFMPEG), "-nostdin", "-v", "error"),
+                *("-f", "lavfi", "-i", "testsrc2=size=160x90:rate=10:duration=1"),
+                *("-i", str(scc), "-f", "lavfi", "-i", "sine=sample_rate=48000:duration=1"),
+                *("-map", "0:v", "-map", "1:s", "-map", "2:a"),
+                *("-c:v", "libx264", "-bf", "0", "-c:s", "copy", "-c:a", "aac"),
+                *("-video_track_timescale", str(timescale), "-f", "mov", str(span)),
+            ],
+            check=True,
+        )
+        spans.append(span)
+
+    save_path = tmp_path / "Video.mp4"
+    HLS.merge_segments(segments=spans, save_path=save_path, durations=[1.0, 1.0])
+
+    assert frames(save_path) == ("", [(k / 10, 160, 90) for k in range(20)])
+    captions = subprocess.run(
+        [
+            *(str(binaries.FFMPEG), "-nostdin", "-v", "error", "-i", str(save_path)),
+            *("-map", "0:s:0", "-c:s", "copy", "-f", "scc", "-"),
+            *("-map", "0:a:0", "-f", "null", os.devnull),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    assert "9420 94ae c849 942f" in captions
+    assert "9420 94ae 4fcb 942f" in captions
+
+
+@needs_ffmpeg
 def test_hvc1_inputs_with_different_parameter_sets_decode_at_their_own_size(tmp_path: Path) -> None:
     """hvc1 keeps parameter sets in the stsd, of which the concat keeps the first, so 320x180 decoded at 160x90 (#162)."""
     store = tmp_path / "Video_segments"
