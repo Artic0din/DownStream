@@ -443,7 +443,7 @@ def test_episodes_redownload_on_disk_and_show_full_and_probed_quality(downstream
     expect(page.get_by_role("heading", name="Season 1")).to_be_visible()
     # Probed per-season service quality (#139)
     expect(page.locator('[data-sq="1"] .qpill')).to_have_text(
-        ["2160p", "Dolby Vision", "H.265", "Dolby Digital+", "5.1", "ATMOS"]
+        ["2160p", "Dolby Vision", "H.265", "Dolby Digital+", "5.1", "Atmos"]
     )
     expect(page.locator(".ep-row .qavail")).to_have_count(0)
     # Full on-disk video/audio quality from e.file
@@ -638,7 +638,7 @@ def test_downloads_live_tracks_idle_collapse_history_filters_and_job_controls(do
 
     page.goto(f"{server.url}/#/downloads")
     expect(on_screen(page, "Video · 1080p HDR10 H.265")).to_be_visible()
-    expect(on_screen(page, "Audio · eng EAC3 5.1")).to_be_visible()
+    expect(on_screen(page, "Audio · eng Dolby Digital+ 5.1")).to_be_visible()
     expect(page.locator("main")).to_contain_text("1080p")
     page.get_by_role("button", name=re.compile(r"^Pause\b.*Harbor Lights|Pause Job")).first.click()
     wait_until(lambda: any("/api/jobs/job-42/pause" in u for u in job_actions))
