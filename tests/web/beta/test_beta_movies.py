@@ -280,6 +280,7 @@ def test_a_search_ranks_the_services_that_have_the_movie_and_the_shelf_then_name
     search = found.get_by_role("button", name="Search Services")
     expect(search).to_have_text("")
     expect(search.locator('use[href="#i-search"]')).to_be_visible()
+    expect(found.locator('use[href="#i-search"]')).to_have_count(1)
     expect(found.get_by_role("listitem")).to_have_count(0)
     expect(screen.get_by_role("button", name=re.compile("^Download"))).to_have_count(0)
     screen.wait_for_function(SETTLED)
@@ -303,13 +304,17 @@ def test_a_search_ranks_the_services_that_have_the_movie_and_the_shelf_then_name
     expect(again).to_be_enabled()
     expect(again).to_have_text("")
     expect(again.locator('use[href="#i-search"]')).to_be_visible()
-    held = []
-    screen.route(f"**/movies/{FILM['tmdbId']}/search", lambda route: held.append(route), times=1)
-    again.click()
-    checking = found.get_by_role("button", name="Checking")
-    expect(checking).to_have_attribute("aria-busy", "true")
-    expect(checking.locator(".spin")).to_be_visible()
-    held.pop().continue_()
+
+    def check_spinner(route):
+        checking = found.get_by_role("button", name="Checking")
+        expect(checking).to_have_attribute("aria-busy", "true")
+        expect(checking.locator(".spin")).to_be_visible()
+        route.continue_()
+
+    search_url = f"**/movies/{FILM['tmdbId']}/search"
+    screen.route(search_url, check_spinner, times=1)
+    with screen.expect_response(search_url):
+        again.click()
     expect(again).to_be_enabled()
     expect(search).to_have_count(0)
     assert not server.downloader.jobs  # a search alone downloads nothing
