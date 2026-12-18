@@ -3818,32 +3818,22 @@ def test_tens_season_and_episode_ahead_of_each_title_is_dropped():
     assert usable_title("Sea Change") == "sea change" and usable_title("S Club 7") == "s club 7"
 
 
-def test_a_series_network_says_its_country(tmp_path, monkeypatch):
-    monkeypatch.setenv("DOWNSTREAM_DATA", str(tmp_path))
-    import downstream.web.sync
-    import downstream.web.web
+@responses.activate
+def test_series_network_fetches_only_broadcaster_metadata(tmp_path, monkeypatch):
+    web = reloaded_web(tmp_path, monkeypatch)
+    monkeypatch.setattr(web, "tmdb_key", lambda: "test-key")
+    url = "https://api.themoviedb.org/3/tv/1"
+    responses.get(url, json={"networks": [{"name": "M6", "logo_path": "/m6.png", "origin_country": "FR"}]})
 
-    importlib.reload(downstream.web.sync)
-    web = importlib.reload(downstream.web.web)
-    answer = {
-        "networks": [{"name": "M6", "logo_path": "/m6.png", "origin_country": "FR"}],
-        "watch/providers": {"results": {}},
+    reply = asyncio.run(web.networks(SimpleNamespace(query={"tmdb": "1"})))
+
+    assert [call.request.url for call in responses.calls] == [f"{url}?api_key=test-key"]
+    assert json.loads(reply.text)["1"] == {
+        "name": "M6",
+        "logo": "https://image.tmdb.org/t/p/w92/m6.png",
+        "network_country": "FR",
+        "country": web.sonarr_sync.current_coordinator().settings()["country"],
     }
-    monkeypatch.setattr(
-        web.requests,
-        "get",
-        lambda *a, **k: type(
-            "R",
-            (),
-            {"raise_for_status": lambda self: None, "json": lambda self: answer},
-        )(),
-    )
-    found = web.tmdb_network(1)
-    assert (found["name"], found["network_country"], found["providers"]) == (
-        "M6",
-        "FR",
-        {},
-    )
 
 
 def test_the_api_key_opens_api_v1_only_and_its_answers_keep_their_shape(tmp_path, monkeypatch):
