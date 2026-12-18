@@ -979,6 +979,21 @@ def test_runs_crud_incremental_rev_and_indexed_queries(tmp_path: Path):
         db.close()
 
 
+def test_episode_lookups_ignore_newer_history_from_a_retired_library(tmp_path: Path):
+    db = StateDB(tmp_path / "state.db")
+    try:
+        current = {"id": "20260601-100000-000001-101-S01E01", "tvdbId": 101, "sxxeyy": "S01E01", "episodeId": 501}
+        retired = {**current, "id": "20260602-100000-000001-101-S01E01", "instance": "cinema"}
+        db.upsert_runs([(c["id"], c) for c in (current, retired)])
+
+        assert db.list_recent_runs(1) == [retired]
+        assert db.list_runs_by_episode(101, "S01E01") == [current]
+        assert db.latest_run_for_episode(501) == current
+        assert db.latest_runs_for_episodes([501]) == {501: current}
+    finally:
+        db.close()
+
+
 def test_migrate_runs_dir_archives_valid_keeps_corrupt_logs_and_journals(tmp_path: Path):
     runs_dir = tmp_path / "runs"
     runs_dir.mkdir()
