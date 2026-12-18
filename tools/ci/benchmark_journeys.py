@@ -3,6 +3,41 @@
 import json
 from dataclasses import dataclass
 
+from tools.ci.benchmark_fixture import catch_up_fanart
+
+
+def _catch_up_checks(scale, text):
+    # The episode list can render without the separately loaded catalogue.
+    fanart = catch_up_fanart(scale)
+    return f"""
+        const visibility = {{ opacityProperty: true, visibilityProperty: true }};
+        const operable = el => el?.matches(':enabled') && !el.closest('[inert]') &&
+            el.checkVisibility(visibility) && getComputedStyle(el).pointerEvents !== 'none';
+        if (target.innerText.trim() !== {text} || !operable(root.querySelector('#cu-days'))) return false;
+        const cards = root.querySelectorAll('.scard[data-tvdb]');
+        if (cards.length !== {len(fanart)}) return false;
+        const expectedArt = {json.dumps(fanart)};
+        const seen = new Set();
+        let visible = 0;
+        for (const card of cards) {{
+            const id = card.dataset.tvdb;
+            if (!Object.hasOwn(expectedArt, id) || seen.has(id)) return false;
+            seen.add(id);
+            const rect = card.getBoundingClientRect();
+            if (rect.bottom <= 0 || rect.top >= innerHeight) continue;
+            const image = card.querySelector('.sc-art img');
+            const button = card.querySelector('button[data-expand]');
+            if (!operable(button) || button.dataset.expand !== id) return false;
+            if (!image || image.getAttribute('src') !== expectedArt[id] ||
+                !image.checkVisibility(visibility)) return false;
+            const art = image.getBoundingClientRect();
+            if (!art.width || !art.height || art.bottom <= 0 || art.top >= innerHeight ||
+                art.right <= 0 || art.left >= innerWidth) return false;
+            visible++;
+        }}
+        return visible > 0;
+    """
+
 
 @dataclass(frozen=True)
 class Journey:
@@ -13,12 +48,14 @@ class Journey:
     text: str
     budget: int
     count: int = 0
+    scale: int = 1
 
     def ready_js(self):
         # A URL change alone can leave the previous view mounted while a chunk loads.
         expected = json.dumps("#/" if self.name == "fallback" else self.url.split("?")[0])
         selector = json.dumps(self.selector)
         text = json.dumps(self.text)
+        check = _catch_up_checks(self.scale, text) if self.name == "catch-up" else "return true;"
         return f"""() => {{
             if ((location.hash || '#/') !== {expected}) return false;
             const target = document.querySelector({selector});
@@ -33,7 +70,7 @@ class Journey:
                 if (root.querySelector('.lib-pos-text')?.innerText !== 'Title 1 of {self.count}') return false;
                 if (root.querySelectorAll('.lib-open').length < 48 || !target.querySelector('img')) return false;
             }}
-            return true;
+            {check}
         }}"""
 
 
@@ -56,7 +93,7 @@ def journey_table(run_id, profile_index=1, *, scale=1):
         for token, value in params.items():
             url = url.replace(token, value)
         count = {"tv": 359, "movies": 1101}.get(name, 0) * scale
-        journeys.append(Journey(name, path, url, selector, text, budget, count))
+        journeys.append(Journey(name, path, url, selector, text, budget, count, scale))
 
     add("home", "/", '.home-metrics [href="#/services/devices"] .num', "active", 300)
     add("tv", "/series", "main .lib-open", "TV Shows")
@@ -72,7 +109,7 @@ def journey_table(run_id, profile_index=1, *, scale=1):
     add(
         "run-log", "/downloads/log/$run", f'pre[role="log"][id="log-{run_id}"]', "Download failed: session expired", 100
     )
-    add("catch-up", "/downloads/catchup", ".sc-name", "Harbor Lights")
+    add("catch-up", "/downloads/catchup", '.scard[data-tvdb="900001"] .sc-t', "Harbor Lights")
     add("upgrades", "/downloads/upgrades", ".pickrow", "Upgrades")
     add(
         "statistics",

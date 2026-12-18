@@ -4,7 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import pytest
-from playwright.sync_api import Browser
+from playwright.sync_api import Browser, expect
 
 from tools.ci import benchmark_observer as observer
 from tools.ci.benchmark_fixture import start_offline_server
@@ -59,23 +59,33 @@ def test_both_answers_are_required(library, catch_up, profile, late, early):
         assert sample["visible_images"] > 0
         assert sample["failed_requests"] == 0
         page.locator("[data-expand]").first.click()
-        assert page.locator(".sc-rows").first.is_visible()
+        expect(page.locator(".sc-rows").first).to_be_visible()
 
 
 def test_wrong_artwork_and_unusable_controls_do_not_qualify(library, catch_up):
     server, journey = library
     with catch_up("desktop") as page:
-        page.goto(server.url + "/" + journey.url)
-        page.locator(".sc-art img").first.wait_for()
-        assert page.evaluate(journey.ready_js())
+        observer.arm(page, journey.ready_js(), "navigation")
+        page.goto(server.url + "/" + journey.url, wait_until="commit")
+        assert observer.finish(page)["visible_images"] > 0
         for selector, change in (
+            ('.scard[data-tvdb="900001"] .sc-t', "el.textContent = 'Harbor Lights extra'"),
             ("#cu-days", "el.disabled = true"),
+            ("#cu-days", "el.style.visibility = 'hidden'"),
+            ("[data-expand]", "el.style.visibility = 'hidden'"),
+            (".scard", "el.dataset.tvdb = document.querySelectorAll('.scard')[1].dataset.tvdb"),
             ("[data-expand]", "el.disabled = true"),
             (".sc-art img", "el.style.visibility = 'hidden'"),
             (".sc-art img", "el.src = document.querySelectorAll('.sc-art img')[1].src"),
         ):
+            assert page.evaluate(journey.ready_js())
             element = page.locator(selector).first
-            element.evaluate(f"el => {{ window.saved = el.cloneNode(true); {change} }}")
+            element.evaluate(f"""original => {{
+                window.saved = original;
+                const el = original.cloneNode(true);
+                original.replaceWith(el);
+                {change};
+            }}""")
             assert not page.evaluate(journey.ready_js()), selector
             element.evaluate("el => el.replaceWith(window.saved)")
 
