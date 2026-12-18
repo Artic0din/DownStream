@@ -357,7 +357,7 @@ def test_unsaved_movie_rule_does_not_change_the_saved_search(downstream, tmp_pat
     expect(page.locator("[data-results] h3").first).to_have_text("Apple TV+")
     assert not server.downloader.jobs and not server.config().get("scoring_rules")
     page.goto(f"{server.url}/#/movies/{FILM['tmdbId']}")
-    expect(page.locator("[data-search]")).to_have_text("Search Services")
+    expect(page.get_by_role("button", name="Search Services")).to_be_visible()
     expect(page.get_by_role("heading", name="Not Checked Yet")).to_be_visible()
     expect(page.locator("[data-found] [role='listitem']")).to_have_count(0)
 
