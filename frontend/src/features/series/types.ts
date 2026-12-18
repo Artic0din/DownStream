@@ -44,6 +44,7 @@ export interface FallbackConfig {
 export interface SeriesSourceEntry extends Omit<SeriesSourceConfig, 'sources'> {
   service: string;
   title: string;
+  options?: Record<string, unknown>;
   service_options?: Record<string, unknown>;
   season_map?: Record<string, number | string>;
   season_offset?: number;

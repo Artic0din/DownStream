@@ -9,6 +9,7 @@ from beta_harness import (
     SONARR_URL,
     assert_accessible,
     configured,
+    edit_listing,
     on_screen,
     wait_until,
 )
@@ -52,7 +53,7 @@ def test_order_changed_holds_and_keep_numbering_lifts_it(downstream, tmp_path, s
     expect(tile.locator(".lib-status-pill")).to_have_text("Held")
     tile.locator(".lib-open").click()
 
-    # Series detail shows the inline hold banner and opens the side panel to keep numbering.
+    # Series detail shows the inline hold banner and asks before keeping numbering.
     banner = screen.locator("[data-match-banner]")
     expect(banner).to_contain_text("New episodes held")
     expect(banner).to_contain_text("Sonarr changed from aired order to DVD order.")
@@ -60,19 +61,15 @@ def test_order_changed_holds_and_keep_numbering_lifts_it(downstream, tmp_path, s
     assert_accessible(screen)
     banner.get_by_role("button", name="Check numbering").click()
 
-    panel = screen.locator("dialog.match-panel")
-    expect(panel).to_be_visible()
-    expect(panel).to_contain_text("New episodes held")
-    expect(panel).to_contain_text("Sonarr now uses DVD order. Your saved match uses aired order.")
+    panel = screen.get_by_role("alertdialog", name="Keep saved numbering?")
+    expect(panel).to_contain_text("DVD order")
     screen.wait_for_function(SETTLED)
     assert_accessible(screen)
-    panel.get_by_role("button", name="Keep numbering").click()
-    expect(panel).to_contain_text("Keep saved numbering?")
     panel.get_by_role("button", name="Keep and resume").click()
 
     expect(panel).to_have_count(0)
-    expect(banner).to_contain_text("Numbering confirmed")
-    expect(banner).to_contain_text(said)
+    expect(banner).to_have_count(0)
+    expect(screen.get_by_role("region", name="Apple TV+")).to_contain_text(said)
     show = server.web.read_config()["series"][900001]
     assert show["sonarr_order"] == "dvd"
     assert (
@@ -112,9 +109,7 @@ def test_remote_login_question_is_answered_where_the_check_waits(downstream, tmp
     ]
     server.log_in(screen)
     screen.goto(f"{server.url}/#/series/900001{where}")
-    if not where:
-        screen.get_by_role("button", name="Series setup").click()
-    panel = screen.locator("dialog.match-panel")
+    panel = edit_listing(screen)
     expect(panel).to_be_visible()
     panel.get_by_role("button", name="Check match").click()
 
@@ -146,7 +141,7 @@ def test_the_series_own_question_comes_before_one_naming_no_service(downstream, 
         ),
         10,
     )
-    panel = screen.locator("dialog.match-panel")
+    panel = edit_listing(screen)
     expect(panel).to_be_visible()
     panel.get_by_role("button", name="Check match").click()
 

@@ -233,6 +233,52 @@ def test_start_without_service_exclude_and_prioritize(downstream, tmp_path, scre
     assert_accessible(screen)
 
 
+def test_sonarr_season_ten_never_extends_a_nine_season_listing(downstream, tmp_path, screen):
+    server = _seed_fbi_install(downstream, tmp_path)
+    server.sonarr.added.append({**server.sonarr.added[-1], "id": 2101, "seasonNumber": 10, "title": "Season ten"})
+    server.sonarr.changed[2] = {
+        "seasonType": "official",
+        "seasonTypes": [{"type": "official", "name": "Aired Order"}],
+    }
+    server.log_in(screen)
+    screen.goto(f"{server.url}/#/series/900002/setup")
+    available = avail_region(screen)
+    available.get_by_role("button", name="Start Managing").click()
+    expect(screen.locator('[data-season-tab="10"]')).to_be_visible()
+    binge = available.get_by_role("region", name="Binge")
+    expect(binge).to_contain_text("Seasons 1–9")
+    expect(binge).not_to_contain_text("Season 10")
+    binge.get_by_role("button", name="Confirm or correct match").click()
+    panel = screen.get_by_role("dialog", name="Binge")
+    expect(panel.get_by_label("Season map")).to_have_value("")
+    expect(panel).to_contain_text("Sonarr · aired order")
+    expect(panel).not_to_contain_text(re.compile("order order", re.I))
+    screen.route(
+        re.compile(r"/api/probe$"),
+        lambda route: route.fulfill(
+            json={
+                "titles": [{"key": f"S{n:02}E01"} for n in range(1, 10)],
+                "season_map": {"10": 10},
+            }
+        ),
+    )
+    panel.get_by_role("button", name="Check match").click()
+    expect(panel.locator(".m31-good")).to_contain_text("Seasons 1–9")
+    expect(panel.get_by_role("button", name="Use suggested")).to_have_count(0)
+    expect(panel).not_to_contain_text(re.compile(r"S10|Season 10"))
+    panel.get_by_role("button", name="Review changes").click()
+    panel.get_by_role("button", name="Save match").click()
+    wait_until(lambda: server.config()["series"][900002].get("sources"))
+    assert not server.config()["series"][900002]["sources"][0].get("season_map")
+    screen.reload()
+    expect(binge).to_contain_text("Seasons 1–9")
+    expect(binge).not_to_contain_text("Season 10")
+    screen.locator('[data-season-tab="10"]').click()
+    screen.locator('[data-ep-pick="2101"]').click()
+    expect(screen.get_by_role("dialog").locator("p[role=status]")).to_have_text("Unavailable")
+    expect(screen.get_by_role("dialog").locator("[data-offer-action]")).to_have_count(0)
+
+
 def test_episode_winner_and_one_off_do_not_invent_season_coverage(downstream, tmp_path, screen):
     server = _seed_fbi_install(downstream, tmp_path)
     server.log_in(screen)
@@ -386,10 +432,16 @@ def test_apple_catalogs_have_separate_numbering_on_one_service(downstream, tmp_p
     apple = available.get_by_role("region", name="Apple TV+")
     itunes = apple.locator(".series-listing").filter(has_text="iTunes")
     expect(apple.locator(".series-listing")).to_have_count(2 if both else 1)
-    itunes.locator("summary").last.click()
-    itunes.get_by_label("Season map").fill("1: 2")
-    itunes.get_by_label("Episode map").fill("S01E01: S02E03")
-    itunes.get_by_role("button", name="Save match").click()
+    itunes.get_by_role("button", name="Confirm or correct match").click()
+    editor = page.get_by_role("dialog", name="Apple TV+ · iTunes")
+    editor.get_by_label("Listing URL or ID").fill("The Long Field")
+    editor.get_by_role("button", name="Search", exact=True).click()
+    expect(editor.locator(".m31-result-btn")).to_have_count(1)
+    editor.get_by_role("button", name=re.compile("The Long Field.*Purchase")).click()
+    editor.get_by_label("Season map").fill("1: 2")
+    editor.get_by_label("Episode map").fill("S01E01: S02E03")
+    editor.get_by_role("button", name="Review changes").click()
+    editor.get_by_role("button", name="Save match").click()
     wait_until(lambda: server.config()["series"][900002].get("sources"))
     source = server.config()["series"][900002]["sources"][0]
     assert source["service_options"]["--catalog"] == "itunes"
@@ -399,11 +451,27 @@ def test_apple_catalogs_have_separate_numbering_on_one_service(downstream, tmp_p
     expect(apple.locator(".series-listing")).to_have_count(2 if both else 1)
     if both:
         subscription = apple.locator(".series-listing").filter(has_text="Subscription")
-        subscription.locator("summary").last.click()
-        expect(subscription.get_by_label("Season map")).to_have_value("")
-        subscription.get_by_role("button", name="Save match").click()
+        subscription.get_by_role("button", name="Confirm or correct match").click()
+        editor = page.get_by_role("dialog", name="Apple TV+ · Subscription")
+        expect(editor.get_by_label("Season map")).to_have_value("")
+        editor.get_by_role("button", name="Review changes").click()
+        editor.get_by_role("button", name="Save match").click()
         wait_until(lambda: len(server.config()["series"][900002]["sources"]) == 2)
         assert server.config()["series"][900002]["sources"][0] == source
+        sibling = server.config()["series"][900002]["sources"][1]
+        page.get_by_role("button", name="Series Settings").click()
+        sheet = page.get_by_role("dialog", name="The Long Field Settings")
+        section = sheet.locator("details").filter(has_text="iTunes Overrides")
+        section.locator("summary").click()
+        section.get_by_label("Service Options").fill("--region au")
+        section.get_by_label("Fallback Profiles").fill("family")
+        sheet.get_by_role("button", name="Save", exact=True).click()
+        expect(sheet).to_be_hidden()
+        updated, other = server.config()["series"][900002]["sources"]
+        assert updated["service_options"] == {"--catalog": "itunes", "--region": "au"}
+        assert updated["fallback_profiles"] == "family"
+        assert updated["episode_map"] == source["episode_map"]
+        assert other == sibling
     assert_accessible(page)
 
 
@@ -451,8 +519,9 @@ def test_legacy_matches_survive_edit_forget_and_change_of_listing(downstream, tm
     avail = avail_region(screen)
     stan = avail.get_by_role("region", name="Stan")
     stan.get_by_text("Edit match and numbering").click()
-    editor = stan.locator("details[open]")
+    editor = screen.get_by_role("dialog", name="Stan")
     editor.get_by_label("Listing URL or ID").fill("new-stan-id")
+    editor.get_by_role("button", name="Review changes").click()
     editor.get_by_role("button", name="Save match").click()
     wait_until(lambda: server.config()["series"][900001].get("sources"))
     saved = server.config()["series"][900001]
@@ -463,7 +532,8 @@ def test_legacy_matches_survive_edit_forget_and_change_of_listing(downstream, tm
     assert saved["sources"][1]["season_map"] == {4: 2}
     screen.reload()
     stan.get_by_text("Edit match and numbering").click()
-    stan.get_by_role("button", name="Forget match").click()
+    editor.get_by_role("button", name="Forget match").click()
+    editor.get_by_role("button", name="Forget match").click()
     wait_until(lambda: len(server.config()["series"][900001]["sources"]) == 1)
     remaining = server.config()["series"][900001]
     assert remaining["sources"] == [saved["sources"][1]]
@@ -491,6 +561,7 @@ def test_ambiguous_match_and_unverified_episodes_are_not_offered(downstream, tmp
     expect(dialog.locator("p[role=status]")).to_contain_text("Needs Confirmation")
     expect(dialog.locator("[data-offer-action]")).to_have_count(0)
     expect(dialog.get_by_role("button", name="Check again")).to_be_visible()
+    screen.wait_for_function("() => document.getAnimations().every(a => a.effect.getTiming().iterations === Infinity)")
     assert_accessible(screen)
 
 

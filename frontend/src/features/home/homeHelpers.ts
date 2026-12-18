@@ -1,6 +1,7 @@
 import type { ServiceNameResolver } from '../../ui/index';
 import {
   held,
+  isManaged,
   release,
   running,
   upcoming,
@@ -49,7 +50,9 @@ export function localDayKeyFromMs(ms: number): string {
 }
 
 export function signInKeyForSeries(state: AppStateData, series: SeriesItem): string {
-  const mine = uses(state.config.series?.[String(series.tvdbId)]);
+  const config = state.config.series?.[String(series.tvdbId)];
+  if (!isManaged(config)) return '';
+  const mine = uses(config);
   const auth = state.authentication ?? {};
   return (
     Object.keys(auth).find((k) => {
@@ -124,7 +127,7 @@ export function pickHomeFeature(
     return null;
   }
   const ofCard = (card: MergedRunCard): SeriesItem | undefined =>
-    card.tvdbId != null && state.config.series?.[String(card.tvdbId)]
+    card.tvdbId != null && isManaged(state.config.series?.[String(card.tvdbId)])
       ? byTvdb.get(card.tvdbId)
       : undefined;
 
@@ -142,7 +145,7 @@ export function pickHomeFeature(
   }
 
   const fail = state.series.find(
-    (s) => Boolean(state.config.series?.[String(s.tvdbId)]) && Boolean(state.health[String(s.tvdbId)]),
+    (s) => isManaged(state.config.series?.[String(s.tvdbId)]) && Boolean(state.health[String(s.tvdbId)]),
   );
   if (fail) {
     return { kind: 'fail', series: fail };
@@ -164,7 +167,7 @@ export function pickHomeFeature(
   const nextSeries = state.series
     .filter(
       (s) =>
-        Boolean(state.config.series?.[String(s.tvdbId)]) &&
+        isManaged(state.config.series?.[String(s.tvdbId)]) &&
         upcoming(release(state, s.tvdbId, s.nextAiring)),
     )
     .sort((a, b) => (a.nextAiring ?? '').localeCompare(b.nextAiring ?? ''))[0];
@@ -172,7 +175,7 @@ export function pickHomeFeature(
     return { kind: 'next', series: nextSeries };
   }
 
-  const firstManaged = state.series.find((s) => Boolean(state.config.series?.[String(s.tvdbId)]));
+  const firstManaged = state.series.find((s) => isManaged(state.config.series?.[String(s.tvdbId)]));
   if (firstManaged) {
     return { kind: 'fallback', series: firstManaged };
   }

@@ -1,4 +1,4 @@
-/* Slice 3: Title & Episode Details (details24 A) and Series Setup & Matching Side Panel (match31 B). */
+/* Slice 3: Title & Episode Details (details24 A) and Listing correction panel (match31 B). */
 
 .detail-page {
   max-width: 960px;
@@ -257,7 +257,7 @@
   padding: 12px 0;
 }
 
-/* Inline Series Setup & Hold Banner (#wrap31 / .match-banner) */
+/* Series numbering hold */
 .match-banner {
   display: flex;
   align-items: center;
@@ -601,7 +601,7 @@ label.checkrow {
   background: var(--control-2);
 }
 
-/* Series Setup & Matching Side Panel (match31 B) */
+/* Listing correction panel (match31 B) */
 dialog.match-panel {
   margin: 0 0 0 auto;
   height: 100dvh;
@@ -693,8 +693,7 @@ dialog.match-panel::backdrop {
   font-size: 14px;
 }
 
-.m31-card,
-.m31-warn {
+.m31-card {
   background: var(--surface);
   padding: 16px;
   border-radius: 16px;
@@ -702,12 +701,8 @@ dialog.match-panel::backdrop {
   border: 1px solid var(--sep);
 }
 
-.m31-warn b,
 .m31 [role="alert"] {
   color: light-dark(oklch(0.42 0.12 62), var(--warn));
-}
-
-.m31 [role="alert"] {
   margin-top: 10px;
   font-weight: 600;
   font-size: 0.875rem;
@@ -741,9 +736,8 @@ dialog.match-panel::backdrop {
   color: var(--label-2);
 }
 
-.m31 select,
-.m31 input[type="text"],
-.m31 input[type="search"] {
+.m31 textarea,
+.m31 input:not([type="checkbox"]) {
   font: inherit;
   color: var(--label);
   border: 1px solid var(--sep);
@@ -754,8 +748,8 @@ dialog.match-panel::backdrop {
   min-width: 0;
 }
 
-.m31-field input,
-.m31-field select {
+.m31-field input:not([type="checkbox"]),
+.m31-field textarea {
   flex: 1;
   min-width: 160px;
 }
@@ -796,18 +790,6 @@ dialog.match-panel::backdrop {
 .m31-result-btn[aria-pressed="true"] {
   background: color-mix(in oklch, var(--ok) 12%, var(--bg));
   font-weight: 600;
-}
-
-.m31-mapping {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 1fr;
-  align-items: center;
-  gap: 10px;
-  padding-top: 12px;
-}
-
-.m31-mapping select {
-  width: 100%;
 }
 
 .m31 details summary {
@@ -912,13 +894,8 @@ dialog.match-panel::backdrop {
     border-radius: 0;
   }
 
-  .m31-card,
-  .m31-warn {
+  .m31-card {
     padding: 13px;
-  }
-
-  .m31-mapping {
-    gap: 6px;
   }
 }
 
@@ -947,7 +924,7 @@ dialog.match-panel::backdrop {
 .series-service + .series-service {
   border-top: 1px solid var(--line);
 }
-.series-listing, .series-listing form {
+.series-listing {
   display: grid;
   gap: 8px;
   margin-top: 10px;
@@ -957,8 +934,12 @@ dialog.match-panel::backdrop {
   cursor: pointer;
   padding-block: 6px;
 }
-.series-listing input, .series-listing textarea {
-  display: block;
-  width: 100%;
-  margin-top: 4px;
+.series-listing > button {
+  justify-self: start;
+}
+#available-services {
+  scroll-margin-top: 5rem;
+}
+.m31-card, .m31 h2 {
+  overflow-wrap: anywhere;
 }

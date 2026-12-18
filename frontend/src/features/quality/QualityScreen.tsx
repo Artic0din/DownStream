@@ -8,6 +8,7 @@ import {
   useState,
   type SyntheticEvent,
 } from 'react';
+import { isManaged } from '../series/seriesHelpers';
 import { HttpError } from '../../api/index';
 import { useAppRuntime, useAppState } from '../../app/index';
 import {
@@ -813,7 +814,7 @@ function QualityAndProfilesView({ ladder, profiles, preset }: QualityAndProfiles
         } else {
           setGroups(extraRes as UpgradeGroupsPayload);
           const managed = rawSeries.filter((s) =>
-            Boolean(loadedConfig.series[String(s.tvdbId)]?.service),
+            isManaged(loadedConfig.series[String(s.tvdbId)]),
           );
           setQForm(initQualityForm(loadedConfig, sortedServices, managed));
         }
@@ -884,7 +885,7 @@ function QualityAndProfilesView({ ladder, profiles, preset }: QualityAndProfiles
     if (!config) {
       return [];
     }
-    return seriesList.filter((s) => Boolean(config.series[String(s.tvdbId)]?.service));
+    return seriesList.filter((s) => isManaged(config.series[String(s.tvdbId)]));
   }, [config, seriesList]);
 
   const qEditsResult = useMemo(() => {
@@ -1115,7 +1116,7 @@ function QualityAndProfilesView({ ladder, profiles, preset }: QualityAndProfiles
         return;
       }
       setConfig(saved);
-      const nextManaged = seriesList.filter((s) => Boolean(saved.series[String(s.tvdbId)]?.service));
+      const nextManaged = seriesList.filter((s) => isManaged(saved.series[String(s.tvdbId)]));
       setQForm(initQualityForm(saved, servicesList, nextManaged));
       say('Saved');
       queueMicrotask(() => {
@@ -1407,7 +1408,7 @@ function QualityAndProfilesView({ ladder, profiles, preset }: QualityAndProfiles
                       const u = config.series[k] ?? {};
                       const eff = ladderOf(config, u);
                       const inheritLabel =
-                        (u.sources?.length ?? 0) > 1
+                        (!u.service || (u.sources?.length ?? 0) > 1)
                           ? 'Same as Service / Default'
                           : `Same as ${svc(u.service ?? '')}`;
                       const seasonRows = form.series_seasons[k] ?? [];

@@ -1,5 +1,6 @@
 import { Link } from '@tanstack/react-router';
 import { useEffect, useRef, useState, type SyntheticEvent } from 'react';
+import { isManaged } from '../series/seriesHelpers';
 import { HttpError } from '../../api/index';
 import { useAppRuntime } from '../../app/index';
 import {
@@ -345,7 +346,7 @@ export function ProfileEditor({
       });
   }, [config.settings.radarr_url, runtime]);
 
-  const managedSeries = seriesList.filter((s) => Boolean(config.series[String(s.tvdbId)]));
+  const managedSeries = seriesList.filter((s) => isManaged(config.series[String(s.tvdbId)]));
 
   const markEdited = () => {
     revisionRef.current += 1;

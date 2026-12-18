@@ -637,7 +637,7 @@ export function seriesAvailability(
         if (info?.access?.[code] !== 'eligible') continue;
         const service = row.display_service || row.service;
         const video = info.verified?.[code];
-        offers.set(service, { service, change: undefined, resolution: video?.match(/^[0-9]+p/)?.[0] ?? '', sample: video ? { video } : null });
+        offers.set(service, { service, change: undefined, resolution: video?.match(/^[0-9]+p/)?.[0] ?? '', sample: null });
       }
     }
 

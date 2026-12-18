@@ -32,6 +32,7 @@ import {
   code,
   episodesPath,
   home,
+  isManaged,
   later,
   release,
 } from './seriesHelpers';
@@ -106,7 +107,7 @@ function EpisodeDetailLoaded({
   const allLiveCards = useLiveMergedRuns();
 
   const where = useMemo(() => home(state, series), [state, series]);
-  const managed = config?.managed ?? Boolean(config?.service || config?.sources?.length);
+  const managed = isManaged(config);
 
   const [episodes, setEpisodes] = useState<SeriesEpisode[] | null>(null);
   const [episodesError, setEpisodesError] = useState('');
@@ -399,7 +400,7 @@ function EpisodeDetailLoaded({
           <h2 id="ep-found">Available On</h2>
           {!managed ? (
             <a className="btn sm primary" href={`#/series/${encodeURIComponent(tvdb)}/setup`}>
-              Set up service
+              Available Services
             </a>
           ) : null}
         </div>
