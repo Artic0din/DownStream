@@ -1595,6 +1595,7 @@ def test_download_options_explicit_empty_controls_and_legacy_blank_strings(downs
     cfg["defaults"] = {
         "--quality": "1080",
         "--range-priority": "",  # legacy blank string must display as inherit, not explicit clear
+        "--vcodec-priority": "hevc,avc,other",
         "--acodec-priority": " , ",  # legacy comma-only priority must initialize as explicit clear
     }
     server = visit(downstream, tmp_path, page, "settings/options", cfg)
@@ -1603,6 +1604,7 @@ def test_download_options_explicit_empty_controls_and_legacy_blank_strings(downs
 
     expect(global_sec.get_by_label("Range Priority", exact=True)).to_have_value("inherit")
     expect(global_sec.get_by_label("Range Priority value")).to_be_hidden()
+    expect(global_sec.get_by_label("Video Codec Priority value")).to_have_value("H.265, H.264, Other")
     expect(global_sec.get_by_label("Audio Codec Priority", exact=True)).to_have_value("clear")
     expect(global_sec.get_by_label("Download Options (--flag value, one per line)")).to_have_value("--quality 1080")
     assert_accessible(page)
@@ -1638,13 +1640,20 @@ def test_download_options_explicit_empty_controls_and_legacy_blank_strings(downs
     expect(svc_sec.get_by_label("Subtitle Track Template", exact=True)).to_have_value("inherit")
     svc_sec.get_by_label("Subtitle Track Template", exact=True).select_option("clear")
     svc_sec.get_by_label("Video Codec Priority", exact=True).select_option("custom")
-    svc_sec.get_by_label("Video Codec Priority value").fill("HEVC,AVC")
+    video_priority = svc_sec.get_by_label("Video Codec Priority value")
+    expect(video_priority).to_have_attribute("placeholder", "H.265, H.264, Other")
+    video_priority.fill("H.265, H.264")
+    svc_sec.get_by_label("Audio Codec Priority", exact=True).select_option("custom")
+    audio_priority = svc_sec.get_by_label("Audio Codec Priority value")
+    expect(audio_priority).to_have_attribute("placeholder", "Atmos, Dolby Digital+, Dolby Digital, AAC")
+    audio_priority.fill("Atmos, Dolby Digital+, Dolby Digital, AAC")
     page.get_by_role("button", name="Save").click()
     wait_until(lambda: server.config()["defaults"].get("--range-priority") == {"clear": True})
 
     saved = server.config()
     assert saved["defaults"] == {
         "--quality": "1080",
+        "--vcodec-priority": "HEVC,AVC,OTHER",
         "--acodec-priority": {"clear": True},
         "--range-priority": {"clear": True},
         "--sub-track-name-template": "{name} [{variant}]",
@@ -1652,6 +1661,7 @@ def test_download_options_explicit_empty_controls_and_legacy_blank_strings(downs
     assert saved["service_defaults"]["ATVP"]["options"] == {
         "--sub-track-name-template": {"clear": True},
         "--vcodec-priority": "HEVC,AVC",
+        "--acodec-priority": "ATMOS,EC3,AC3,AAC",
     }
 
     # Reload confirms explicit clear round-trips cleanly without leaking [object Object] into the textarea.
@@ -1663,7 +1673,8 @@ def test_download_options_explicit_empty_controls_and_legacy_blank_strings(downs
     svc_sec.get_by_label("Service", exact=True).select_option("ATVP")
     expect(svc_sec.get_by_label("Subtitle Track Template", exact=True)).to_have_value("clear")
     expect(svc_sec.get_by_label("Video Codec Priority", exact=True)).to_have_value("custom")
-    expect(svc_sec.get_by_label("Video Codec Priority value")).to_have_value("HEVC,AVC")
+    expect(video_priority).to_have_value("H.265, H.264")
+    expect(audio_priority).to_have_value("Atmos, Dolby Digital+, Dolby Digital, AAC")
     assert_accessible(page)
 
     # Switching back to Inherit default removes the override on save.
@@ -1676,6 +1687,9 @@ def test_download_options_explicit_empty_controls_and_legacy_blank_strings(downs
     page.get_by_role("button", name="Settings").click()
     sheet = page.get_by_role("dialog")
     sheet.get_by_text("Download Options", exact=True).click()
+    expect(sheet.get_by_label("Audio Codec Priority value")).to_have_attribute(
+        "placeholder", "Atmos, Dolby Digital+, Dolby Digital, AAC"
+    )
     expect(sheet.get_by_label("Range Priority", exact=True)).to_have_value("inherit")
     sheet.get_by_label("Range Priority", exact=True).select_option("clear")
     sheet.get_by_role("button", name="Save").click()

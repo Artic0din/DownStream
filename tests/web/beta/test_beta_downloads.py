@@ -867,13 +867,18 @@ def test_retry_options_only_retry_distinct_failed_items_in_this_job(downstream, 
     screen.get_by_role("button", name=button, exact=True).click()
     dialog = screen.get_by_role("dialog")
     dialog.get_by_label("Download Options (--flag value)").fill("--quality 720")
+    dialog.get_by_label("Audio Codec Priority", exact=True).select_option("custom")
+    priority = dialog.get_by_label("Audio Codec Priority value")
+    expect(priority).to_have_attribute("placeholder", "Atmos, Dolby Digital+, Dolby Digital, AAC")
+    priority.fill("Dolby Digital+, AAC")
     dialog.evaluate("d => Promise.all(d.getAnimations({ subtree: true }).map(a => a.finished))")
     assert_accessible(screen)
     with screen.expect_request(re.compile(r"/api/ui/download$")) as request:
         dialog.get_by_role("button", name="Retry", exact=True).click()
     data = request.value.post_data_json
     assert data["episodeIds"] == ([1003, 1007] if bulk else [1003])
-    assert data["options"] == {"--quality": "720"} and data["retry"] and data["batch"] == BATCH
+    assert data["options"] == {"--quality": "720", "--acodec-priority": "EC3,AAC"}
+    assert data["retry"] and data["batch"] == BATCH
     expect(dialog).to_have_count(0)
 
 

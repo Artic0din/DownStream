@@ -23,18 +23,18 @@ import {
 } from '../../ui/index';
 import {
   CLEAR_META,
-  asAppState,
   eeLabel,
   eeStateFromOptions,
   explicitEmptySpecs,
   fmtOpts,
   mergeOpts,
-  type ExplicitEmptyState,
-} from './seriesHelpers';
+  type ExplicitEmptyEntry,
+  type OptionSpec,
+} from '../options/explicitEmpty';
+import { asAppState } from './seriesHelpers';
 import type {
   AppConfigSnapshot,
   AppStateData,
-  ExplicitEmptySpec,
   SeriesConfigEntry,
   SeriesItem,
 } from './types';
@@ -206,7 +206,7 @@ interface SettingsFormState {
   [key: `fallback_profiles_${string}`]: string;
   main_off: boolean;
   ser_sonarrs: string;
-  ee: Record<string, ExplicitEmptyState>;
+  ee: Record<string, ExplicitEmptyEntry>;
 }
 
 function overrideListings(config: SeriesConfigEntry) {
@@ -217,7 +217,7 @@ function buildInitialForm(
   state: AppStateData,
   series: SeriesItem,
   u: SeriesConfigEntry,
-  eeSpecs: readonly ExplicitEmptySpec[],
+  eeSpecs: readonly OptionSpec[],
 ): SettingsFormState {
   const eeSkip = new Set(eeSpecs.map((o) => o.flag));
   const overrides: Record<string, string> = {};
@@ -284,7 +284,7 @@ function serializeFormValues(form: SettingsFormState): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(form)) {
     if (k === 'ee') {
-      const ee = v as Record<string, ExplicitEmptyState>;
+      const ee = v as Record<string, ExplicitEmptyEntry>;
       for (const [flag, st] of Object.entries(ee)) {
         const key = flag.slice(2);
         out[`ser_m_${key}`] = st.mode;
@@ -1611,7 +1611,7 @@ function SeriesSettingsSheetContent({
                     data-ee-mode={spec.flag}
                     value={cur.mode}
                     onChange={(event) => {
-                      const nextMode = event.target.value as ExplicitEmptyState['mode'];
+                      const nextMode = event.target.value as ExplicitEmptyEntry['mode'];
                       setFormState((prev) => ({
                         ...prev,
                         ee: {

@@ -1,5 +1,6 @@
 import { Link } from '@tanstack/react-router';
 import { useEffect, useRef, useState, type SyntheticEvent } from 'react';
+import { codecId, codecName, codecRuleName } from '../../ui/codecs';
 import { isManaged } from '../series/seriesHelpers';
 import { HttpError } from '../../api/index';
 import { useAppRuntime } from '../../app/index';
@@ -69,7 +70,13 @@ const DIMENSIONS: ReadonlyArray<
 
 const NON_HYBRID_RANGES = RANGES.filter(([k]) => k !== 'HYBRID');
 
-function parseRuleValue(field: string, raw: string): string | number | boolean {
+function parseRuleValue({ field, value: raw, original }: EditableRule): string | number | boolean {
+  if (field === 'codec' || field === 'audio_codec') {
+    if (original?.field === field && codecName(String(original.value)) === raw) {
+      return original.value;
+    }
+    return codecId(raw);
+  }
   if (field === 'atmos' || field === 'original') {
     return raw === 'true' ? true : raw === 'false' ? false : raw.trim();
   }
@@ -94,6 +101,7 @@ interface EditableStep {
 }
 
 interface EditableRule {
+  original?: ScoringRule;
   id: string;
   name: string;
   field: string;
@@ -178,10 +186,12 @@ function buildInitialState(
       max_kbps: st.max_kbps == null ? '' : String(st.max_kbps),
     })),
     rules: rulesList.map((r) => ({
+      original: r,
       id: r.id,
-      name: r.name,
+      name: codecRuleName(r.name),
       field: r.field,
-      value: String(r.value),
+      value:
+        r.field === 'codec' || r.field === 'audio_codec' ? codecName(String(r.value)) : String(r.value),
       points: r.points == null ? '' : String(r.points),
       reject: Boolean(r.reject),
       height: r.height == null ? '' : String(r.height),
@@ -224,14 +234,13 @@ function serializeState(state: EditableProfileState): {
     .sort((a, b) => a.tier - b.tier);
 
   const rules: ScoringRule[] = state.rules.map((r) => {
-    const field = r.field.trim();
     const codec = r.codec.trim();
     const height = Number(r.height.trim());
     return {
       id: r.id,
-      name: r.name.trim(),
-      field,
-      value: parseRuleValue(field, r.value),
+      name: r.original && r.name === codecRuleName(r.original.name) ? r.original.name : r.name.trim(),
+      field: r.field,
+      value: parseRuleValue(r),
       ...(codec ? { codec } : {}),
       ...(height ? { height } : {}),
       ...(r.reject ? { reject: true } : { points: Number(r.points.trim()) }),

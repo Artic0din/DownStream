@@ -30,6 +30,7 @@ RICH_TRACKS_S1 = {
             "height": 2160,
             "width": 3840,
             "codec": "HEVC",
+            "codec_display": "HEVC",
             "range": "DV",
             "hdr10_base": True,
             "bitrate": 24500,
@@ -486,6 +487,9 @@ def test_choose_tracks_modal_filters_toggles_reset_cancel_and_a11y(downstream, t
 
     # Filter inside Video tab narrows visible rows without dropping selection.
     trk_q = dlg.get_by_role("searchbox", name="Filter tracks")
+    trk_q.fill("H.265")
+    expect(dlg.locator('.trk-row input[value="v-4k-dv"]')).to_be_checked()
+    expect(dlg.locator('.trk-row input[value="v-1080-avc-lo"]')).to_have_count(0)
     trk_q.fill("HDR10+")
     expect(dlg.locator(".trk-row")).to_have_count(1)
     dlg.locator('.trk-row input[value="v-1080-hdr10p"]').check()
@@ -553,6 +557,11 @@ def test_choose_tracks_service_switch_and_end_to_end_download_options(downstream
 
     # Audio tab: uncheck Atmos and select AAC 2.0 + French DD+ -> --a-lang en-US,fr, --noatmos.
     dlg.get_by_role("tab", name=re.compile(r"^Audio\b")).click()
+    track_filter = dlg.get_by_role("searchbox", name="Filter tracks")
+    track_filter.fill("Dolby Digital+")
+    expect(dlg.get_by_text("Dolby Digital+ Atmos", exact=True)).to_be_visible()
+    expect(dlg.locator('.trk-row input[value="a-en-aac"]')).to_have_count(0)
+    track_filter.fill("")
     dlg.locator('.trk-row input[value="a-en-atmos"]').uncheck()
     dlg.locator('.trk-row input[value="a-en-aac"]').check()
     dlg.locator('.trk-row input[value="a-fr-ddp"]').check()

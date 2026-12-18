@@ -1,3 +1,4 @@
+import { codecName } from '../../ui/codecs';
 import type { IconName } from '../../ui/index';
 import { time } from '../../ui/index';
 
@@ -102,17 +103,6 @@ export interface SeriesArt {
   clearlogo?: string | null;
 }
 
-export interface DlOptionSpec {
-  flag: string;
-  kind?: string;
-  explicit_empty?: boolean;
-}
-
-export interface ExplicitEmptyEntry {
-  mode: 'inherit' | 'clear' | 'custom';
-  val: string;
-}
-
 export type OutcomeTone = '' | 'ok' | 'warn' | 'bad';
 
 export interface OutcomeMeta {
@@ -133,16 +123,11 @@ export interface HistoryFilterDef {
   match: (run: DownloadRun) => boolean;
 }
 
-const VCODEC_DISPLAY: Record<string, string> = {
-  AVC: 'H.264',
-  HEVC: 'H.265',
-};
-
 export function videoTag(v: RunVideoOverride | null | undefined): string {
   if (!v) {
     return '';
   }
-  const codec = v.vcodec ? (VCODEC_DISPLAY[v.vcodec] ?? v.vcodec) : '';
+  const codec = codecName(v.vcodec);
   return [v.quality ? `${String(v.quality)}p` : '', codec].filter(Boolean).join(' ');
 }
 
@@ -348,155 +333,4 @@ export function lineClass(line: string): string {
     return 'h';
   }
   return '';
-}
-
-// ---------- Download options & explicit-empty flags (from options.js) ----------
-
-export const CLEAR_META: Record<string, readonly [string, string]> = {
-  '--range-priority': ['Range Priority', 'DV,HDR10,SDR'],
-  '--vcodec-priority': ['Video Codec Priority', 'HEVC,AVC,OTHER'],
-  '--acodec-priority': ['Audio Codec Priority', 'ATMOS,EC3,AC3,AAC'],
-  '--audio-quality-priority': ['Channel Priority', '7.1,5.1,2.0'],
-  '--sub-track-name-template': ['Subtitle Track Template', '{name} [{variant}]'],
-  '--sub-file-name-template': ['Subtitle File Template', '{base}.{tag}{flag}'],
-};
-
-export function eeLabel(flag: string): string {
-  return (
-    CLEAR_META[flag]?.[0] ??
-    flag
-      .slice(2)
-      .replace(/-/g, ' ')
-      .replace(/\b\w/g, (c) => c.toUpperCase())
-  );
-}
-
-export function isExplicitEmpty(v: unknown): boolean {
-  if (!v || typeof v !== 'object' || Array.isArray(v)) {
-    return false;
-  }
-  const rec = v as Record<string, unknown>;
-  return rec['clear'] === true && Object.keys(rec).length === 1;
-}
-
-export function explicitEmptySpecs(list: unknown): DlOptionSpec[] {
-  if (!Array.isArray(list)) {
-    return [];
-  }
-  const out: DlOptionSpec[] = [];
-  for (const item of list) {
-    if (item && typeof item === 'object') {
-      const rec = item as Record<string, unknown>;
-      if (rec['explicit_empty'] && typeof rec['flag'] === 'string') {
-        out.push({
-          flag: rec['flag'],
-          ...(typeof rec['kind'] === 'string' ? { kind: rec['kind'] } : {}),
-          explicit_empty: true,
-        });
-      }
-    }
-  }
-  return out;
-}
-
-export function fmtOpts(
-  obj: Record<string, unknown> | null | undefined,
-  skip: ReadonlySet<string> | null = null,
-): string {
-  if (!obj) {
-    return '';
-  }
-  return Object.entries(obj)
-    .filter(
-      ([k, v]) =>
-        (!skip || !skip.has(k)) &&
-        v !== null &&
-        v !== undefined &&
-        v !== '' &&
-        !isExplicitEmpty(v),
-    )
-    .map(([k, v]) => (v === true ? k : `${k} ${String(v)}`))
-    .join('\n');
-}
-
-export function parseOpts(text: string): Record<string, unknown> {
-  const result: Record<string, unknown> = {};
-  for (const rawLine of (text || '').split(/\n/)) {
-    const line = rawLine.trim();
-    if (!line) {
-      continue;
-    }
-    const [k, ...rest] = line.split(/\s+/);
-    if (!k || !k.startsWith('-')) {
-      continue;
-    }
-    const v = rest.join(' ').trim();
-    result[k] = v === '' ? true : v;
-  }
-  return result;
-}
-
-export function eeStateFromOptions(
-  obj: Record<string, unknown> | null | undefined,
-  specs: readonly DlOptionSpec[],
-): Record<string, ExplicitEmptyEntry> {
-  const out: Record<string, ExplicitEmptyEntry> = {};
-  for (const s of specs) {
-    const raw = obj?.[s.flag];
-    const isList = s.kind === 'list' || s.kind === 'int_list';
-    if (
-      isExplicitEmpty(raw) ||
-      (isList &&
-        ((Array.isArray(raw) && raw.length === 0) ||
-          (typeof raw === 'string' &&
-            raw.trim() !== '' &&
-            !raw.split(',').some((x) => x.trim()))))
-    ) {
-      out[s.flag] = { mode: 'clear', val: '' };
-    } else if (
-      Array.isArray(raw)
-        ? raw.length > 0
-        : typeof raw === 'string'
-          ? raw.trim() !== ''
-          : raw !== undefined && raw !== null && raw !== false
-    ) {
-      out[s.flag] = {
-        mode: 'custom',
-        val: Array.isArray(raw) ? raw.map(String).join(',') : String(raw),
-      };
-    } else {
-      out[s.flag] = { mode: 'inherit', val: '' };
-    }
-  }
-  return out;
-}
-
-export function mergeOpts(
-  text: string,
-  eeMap: Readonly<Record<string, ExplicitEmptyEntry>>,
-  specs: readonly DlOptionSpec[],
-): Record<string, unknown> {
-  const parsed = parseOpts(text);
-  for (const s of specs) {
-    if (Object.prototype.hasOwnProperty.call(parsed, s.flag)) {
-      throw new Error(`Use the ${eeLabel(s.flag)} control instead of typing ${s.flag} here`);
-    }
-    const st = eeMap[s.flag];
-    if (!st || st.mode === 'inherit') {
-      continue;
-    }
-    if (st.mode === 'clear') {
-      parsed[s.flag] = { clear: true };
-    } else {
-      const v = st.val.trim();
-      const emptyList =
-        (s.kind === 'list' || s.kind === 'int_list') &&
-        !v.split(',').some((x) => x.trim());
-      if (!v || emptyList) {
-        throw new Error(`${eeLabel(s.flag)} needs a value, or choose Clear (empty)`);
-      }
-      parsed[s.flag] = v;
-    }
-  }
-  return parsed;
 }
