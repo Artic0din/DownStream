@@ -283,12 +283,18 @@ function hasNum(o: Record<string, unknown> | undefined): boolean {
   });
 }
 
+export function isManaged(
+  config: { managed?: boolean; service?: string; sources?: readonly unknown[] } | undefined,
+): boolean {
+  return config?.managed ?? Boolean(config?.service || config?.sources?.length);
+}
+
 export function held(
   state: AppStateData | undefined,
   s: SeriesItem,
   u: SeriesConfigEntry | undefined = state?.config.series?.[String(s.tvdbId)],
 ): boolean {
-  if (!u?.sonarr_order || (s.order || 'official') === u.sonarr_order) {
+  if (!isManaged(u) || !u?.sonarr_order || (s.order || 'official') === u.sonarr_order) {
     return false;
   }
   return hasNum(u) || (u.sources ?? []).some((src) => hasNum(src));
@@ -305,7 +311,7 @@ export function orderName(s: SeriesItem, t: string | undefined): string {
   const key = t ?? 'official';
   const named = s.orders?.[key];
   if (named) {
-    return `${proper(named.replace(/\s+order$/i, ''))} order`;
+    return `${proper(named.trim().replace(/\s+order$/i, ''))} order`;
   }
   return key === 'official' ? 'aired order' : `${key} order`;
 }

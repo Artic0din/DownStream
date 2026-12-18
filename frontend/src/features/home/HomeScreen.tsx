@@ -20,6 +20,7 @@ import {
   episodesPath,
   nextEp,
   orderName,
+  isManaged,
   pct,
   progress,
   release,
@@ -209,7 +210,7 @@ export function HomeScreen() {
       return 0;
     }
     return state.series.reduce((sum, s) => {
-      const managed = Boolean(state.config.series?.[String(s.tvdbId)]);
+      const managed = isManaged(state.config.series?.[String(s.tvdbId)]);
       if (!managed || unmonitored(s)) {
         return sum;
       }
@@ -330,11 +331,8 @@ export function HomeScreen() {
         <section className="home-hero home-hero-empty" aria-labelledby="home-hero-h">
           <span className="home-hero-kicker">Welcome to DownStream</span>
           <h2 id="home-hero-h" className="home-hero-title">
-            Set up your first series
+            Start managing your first series
           </h2>
-          <span className="home-hero-sub">
-            Choose a streaming service for your shows to start tracking and downloading episodes.
-          </span>
           <a
             className="home-hero-cta"
             href="#/series"

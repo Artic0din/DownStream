@@ -10,12 +10,14 @@ import re
 from playwright.sync_api import Page, expect
 
 from beta_harness import (
+    edit_listing,
+    searchable_services,
     DOWNLOADER_KEY,
     DROPPED_BY_THE_SERVER,
     HEADERS,
     MOVED_DOWNLOADS,
     PASSWORD,
-    PASTED_TITLE,
+    saved_listing_leaves,
     SONARR_KEY,
     assert_accessible,
     configured,
@@ -47,7 +49,7 @@ window.EventSource = class extends Opened {
 
 def settled(dialog) -> None:
     """Its entrance over: a scan mid-fade measures the colours half-way."""
-    dialog.evaluate("d => Promise.all(d.getAnimations({ subtree: true }).map(a => a.finished))")
+    dialog.evaluate("d => Promise.allSettled(d.getAnimations({ subtree: true }).map(a => a.finished))")
 
 
 def _until_route(page: Page, check, timeout_ms: int = 5_000) -> None:
@@ -138,23 +140,16 @@ def test_saving_a_unit_keeps_every_other_key_and_sends_no_secret(downstream, tmp
 
     # 2. Save a Series unit.
     screen.goto(f"{server.url}/#/series/900001/setup")
-    panel = screen.get_by_role("dialog", name="Episode matching")
-    expect(panel).to_be_visible()
-    panel.get_by_role("button", name="Match manually", exact=True).click()
-    title_field = panel.get_by_label("Title or URL", exact=True)
-    expect(title_field).to_be_visible()
-    title_field.fill(PASTED_TITLE)
+    panel = edit_listing(screen)
+    panel.get_by_label("Season map").fill("1: 2")
     panel.get_by_role("button", name="Check match", exact=True).click()
     expect(panel.locator(".m31-good")).to_contain_text(re.compile(r"\d+ episodes"))
     panel.get_by_role("button", name="Review changes", exact=True).click()
     panel.get_by_role("button", name="Save match", exact=True).click()
-    wait_until(lambda: server.config()["series"][900001]["title"] == PASTED_TITLE)
-
-    kept[("settings", "sonarr_downloads")], kept[("series", 900001, "title")] = (
-        MOVED_DOWNLOADS,
-        PASTED_TITLE,
-    )
-    after = leaves(server.config())
+    wait_until(lambda: server.config()["series"][900001].get("sources"))
+    assert server.config()["series"][900001]["sources"][0]["season_map"] == {1: 2}
+    kept[("settings", "sonarr_downloads")] = MOVED_DOWNLOADS
+    after = saved_listing_leaves(server.config())
     assert {p: (v, after.get(p)) for p, v in kept.items() if after.get(p) != v} == {}  # no key lost, no value changed
     assert [body["changed"] for body in sent] == [
         ["settings"],
@@ -241,7 +236,10 @@ def test_a_stream_refused_once_the_session_ended_goes_to_sign_in(downstream, tmp
 
 def test_session_boundary_clears_held_refresh_downloads_and_setup_drafts(downstream, tmp_path, page: Page):
     seed_downloads(tmp_path)
-    server = downstream(configured(tmp_path))
+    config = configured(tmp_path)
+    config["series"][900002] = {"managed": True}
+    server = downstream(config)
+    searchable_services(server)
     server.log_in(page)
 
     old_live_card = {
@@ -326,9 +324,9 @@ def test_session_boundary_clears_held_refresh_downloads_and_setup_drafts(downstr
     page.route(re.compile(r"/api/downloader/authentication/"), lambda route: held_auth_start.append(route))
     phase["stage"] = "needs_signin"
     page.goto(f"{server.url}/#/series/900002")
-    page.get_by_role("button", name="Set up service", exact=True).click()
-    panel = page.get_by_role("dialog", name="Episode matching")
-    panel.get_by_label("Service", exact=True).select_option("ATVP")
+    panel = edit_listing(page)
+    panel.get_by_label("Listing URL or ID").fill("unsaved-listing")
+    panel.get_by_label("Season map").fill("1: 3")
     sign_in_btn = panel.get_by_role("button", name="Sign in", exact=True)
     expect(sign_in_btn).to_be_visible()
     sign_in_btn.click()
@@ -338,8 +336,9 @@ def test_session_boundary_clears_held_refresh_downloads_and_setup_drafts(downstr
     # Same-session return to Setup restores the in-memory draft (Apple TV+ stays selected),
     # then navigate to Services again so an active draft remains in memory across sign-out.
     page.goto(f"{server.url}/#/series/900002/setup")
-    panel = page.get_by_role("dialog", name="Episode matching")
-    expect(panel.get_by_label("Service", exact=True)).to_have_value("ATVP")
+    panel = page.locator("dialog.match-panel[open]")
+    expect(panel.get_by_label("Listing URL or ID")).to_have_value("unsaved-listing")
+    expect(panel.get_by_label("Season map")).to_have_value("1: 3")
     panel.get_by_role("button", name="Sign in", exact=True).click()
     expect(page.get_by_role("heading", name="Services", exact=True)).to_be_visible()
     while held_auth_start:
@@ -397,9 +396,10 @@ def test_session_boundary_clears_held_refresh_downloads_and_setup_drafts(downstr
     expect(page.locator("main .ask")).to_have_count(0)
 
     page.evaluate("location.hash = '#/series/900002/setup'")
-    panel = page.get_by_role("dialog", name="Episode matching")
-    expect(panel).to_be_visible()
-    expect(panel.get_by_label("Service", exact=True)).to_have_value("")
+    expect(page.get_by_role("heading", name="Available Services")).to_be_visible()
+    expect(panel).to_have_count(0)
+    panel = edit_listing(page)
+    expect(panel.get_by_label("Listing URL or ID")).not_to_have_value("unsaved-listing")
     expect(panel.get_by_role("button", name="Sign in", exact=True)).to_have_count(0)
 
     for route in held_session2:

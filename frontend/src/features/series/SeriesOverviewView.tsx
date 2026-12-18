@@ -32,19 +32,15 @@ import {
 import { EpisodeOffers, type EpisodeChoice } from './EpisodeOffers';
 import { getEpisodeTrailNode } from './SeriesHero';
 import { AvailableServices } from './AvailableServices';
-import { SeriesMatchPanel } from './SeriesMatchPanel';
 import { SeriesSettingsSheet } from './SeriesSettingsSheet';
 import {
   aired,
   code,
-  effectiveOrder,
   episodesPath,
-  held,
   home,
+  isManaged,
   later,
   listed,
-  numbering,
-  orderName,
   release,
   sameUpgrade,
   upgradeBatches,
@@ -73,8 +69,7 @@ export interface SeriesOverviewViewProps {
   series: SeriesItem;
   config: SeriesConfigEntry | undefined;
   autoCheck: boolean;
-  initialMatchOpen?: boolean;
-  onMatchClose?: (() => void) | undefined;
+  focusServices?: boolean;
   onConsumeAutoCheck: () => void;
   onSavedForRecheck: (tvdbId: number) => void;
   onConfigUpdated: () => void;
@@ -137,8 +132,7 @@ export function SeriesOverviewView({
   series,
   config: u,
   autoCheck,
-  initialMatchOpen = false,
-  onMatchClose,
+  focusServices = false,
   onConsumeAutoCheck,
   onSavedForRecheck,
   onConfigUpdated,
@@ -152,7 +146,7 @@ export function SeriesOverviewView({
   const allLiveCards = useLiveMergedRuns();
 
   const where = useMemo(() => home(state, series), [state, series]);
-  const managed = u?.managed ?? Boolean(u?.service || u?.sources?.length);
+  const managed = isManaged(u);
   const trackerConfig = u ?? EMPTY_CONFIG;
 
   const [episodes, setEpisodes] = useState<SeriesEpisode[] | null>(null);
@@ -169,7 +163,6 @@ export function SeriesOverviewView({
     : state.health[String(series.tvdbId)];
 
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [matchOpen, setMatchOpen] = useState(initialMatchOpen);
   const [batchModal, setBatchModal] = useState<BatchModalMode>('closed');
   const [quickPicker, setQuickPicker] = useState<QuickPickerState | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
@@ -181,7 +174,6 @@ export function SeriesOverviewView({
 
   const mountedRef = useRef(true);
   const rootRef = useRef<HTMLDivElement | null>(null);
-  const matchTriggerRef = useRef<HTMLButtonElement | null>(null);
   const batchDialogRef = useRef<HTMLDialogElement | null>(null);
   const pickerDialogRef = useRef<HTMLDialogElement | null>(null);
   const pickerTriggerRef = useRef<HTMLElement | null>(null);
@@ -926,20 +918,7 @@ export function SeriesOverviewView({
     goBackTo('/series');
   };
 
-  const isHeld = held(state, series, u);
   const isUnmonitored = unmonitored(series);
-
-  const serviceSummary = (() => {
-    if (!managed || !u) {
-      return 'Not set up';
-    }
-    if ((u.sources?.length ?? 0) > 1) {
-      return effectiveOrder(state, u.sources ?? [], u.service_priority)
-        .map((x) => svc(x.service))
-        .join(', ');
-    }
-    return u.service ? svc(u.service) : 'Automatic';
-  })();
 
   const positiveSeasonsCount =
     seasonNums.filter((n) => n > 0).length || series.seasonCount || 0;
@@ -950,12 +929,10 @@ export function SeriesOverviewView({
   const headerSummaryLine = [
     positiveSeasonsCount > 0 ? plural(positiveSeasonsCount, 'season', 'seasons') : '',
     episodes ? plural(totalEpisodesCount, 'episode', 'episodes') : '',
-    serviceSummary,
+    managed ? 'Managed' : '',
   ]
     .filter(Boolean)
     .join(' · ');
-
-  const configuredNumbering = u ? numbering(u, svc) : '';
 
   const scan = upgradesAll?.scan;
   const upgradeControl = (() => {
@@ -1160,40 +1137,15 @@ export function SeriesOverviewView({
         </div>
       ) : null}
 
-      <AvailableServices state={state} series={series} config={u} tracker={qt} onSaved={onConfigUpdated} />
-
-      <div
-        id="wrap31"
-        className={isHeld ? 'match-banner warn' : 'match-banner'}
-        data-match-banner=""
-      >
-        <div className="match-banner-copy">
-          {isHeld ? (
-            <>
-              <b>New episodes held</b>
-              <small>
-                {`Sonarr changed from ${orderName(series, u?.sonarr_order)} to ${orderName(series, series.order)}.`}
-              </small>
-            </>
-          ) : (
-            <>
-              {u?.service && <strong>Numbering confirmed</strong>}
-              {configuredNumbering && <small>{configuredNumbering}</small>}
-            </>
-          )}
-        </div>
-        <button
-          ref={matchTriggerRef}
-          className={isHeld || !managed ? 'btn sm primary' : 'btn sm'}
-          type="button"
-          data-open-match=""
-          onClick={() => {
-            setMatchOpen(true);
-          }}
-        >
-          {isHeld ? 'Check numbering' : !managed ? 'Set up service' : 'Series setup'}
-        </button>
-      </div>
+      <AvailableServices
+        state={state}
+        series={series}
+        config={u}
+        tracker={qt}
+        focusServices={focusServices}
+        onSaved={onConfigUpdated}
+        onSavedForRecheck={onSavedForRecheck}
+      />
 
       {inlineError ? (
         <p className="fnote bad d24-mb-12" role="alert">
@@ -1504,7 +1456,7 @@ export function SeriesOverviewView({
                     <div className="checkrow" key={ep.id}>
                       <span className="checkrow-copy">
                         <strong>{`${code(ep)} · ${ep.title}`}</strong>
-                        <small>{serviceSummary}</small>
+                        <small>Automatic selection</small>
                       </span>
                       <button
                         className="checkrow-remove"
@@ -1527,7 +1479,7 @@ export function SeriesOverviewView({
                     const disk = formatDiskPills(ep.file).summary || 'On disk';
                     const target = upgrade
                       ? qualityName(upgrade.better) || (u ? upgradeLabel(upgrade, u, ep, svc) : '')
-                      : serviceSummary;
+                      : 'Automatic selection';
                     return (
                       <div className="checkrow" key={ep.id}>
                         <span className="checkrow-copy">
@@ -1665,24 +1617,6 @@ export function SeriesOverviewView({
           )
         ) : null}
       </dialog>
-
-      <SeriesMatchPanel
-        open={matchOpen}
-        state={state}
-        series={series}
-        config={u}
-        episodes={episodes}
-        triggerRef={matchTriggerRef}
-        onClose={() => {
-          setMatchOpen(false);
-          onMatchClose?.();
-        }}
-        onSavedForRecheck={onSavedForRecheck}
-        onConfigUpdated={onConfigUpdated}
-        onStoppedManaging={() => {
-          void navigate({ to: '/series' });
-        }}
-      />
 
       {u ? (
         <SeriesSettingsSheet

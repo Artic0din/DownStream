@@ -27,10 +27,8 @@ import {
   eeLabel,
   eeStateFromOptions,
   explicitEmptySpecs,
-  fmtKV,
   fmtOpts,
   mergeOpts,
-  parseKV,
   type ExplicitEmptyState,
 } from './seriesHelpers';
 import type {
@@ -199,26 +197,20 @@ interface SettingsFormState {
   bc_days: string;
   bc_per: string;
   bc_gap: string;
-  season_offset: string;
-  season_offset_from: string;
-  episode_offset: string;
-  season_map: string;
-  episode_map: string;
   parts: string;
   join_parts: boolean;
-  programmes: boolean;
-  programme_map: string;
-  season_pages: string;
   episode_name: string;
   file_name: string;
   options: string;
-  service_options: string;
-  fallback_profiles: string;
-  fb_service: string;
-  fb_title: string;
+  [key: `service_options_${string}`]: string;
+  [key: `fallback_profiles_${string}`]: string;
   main_off: boolean;
   ser_sonarrs: string;
   ee: Record<string, ExplicitEmptyState>;
+}
+
+function overrideListings(config: SeriesConfigEntry) {
+  return config.sources?.length ? config.sources : config.service ? [config] : [];
 }
 
 function buildInitialForm(
@@ -228,8 +220,13 @@ function buildInitialForm(
   eeSpecs: readonly ExplicitEmptySpec[],
 ): SettingsFormState {
   const eeSkip = new Set(eeSpecs.map((o) => o.flag));
+  const overrides: Record<string, string> = {};
+  const hiddenFlags = new Set(['--catalog']);
+  overrideListings(u).forEach((entry, index) => {
+    overrides[`service_options_${String(index)}`] = fmtOpts(entry.service_options, hiddenFlags);
+    overrides[`fallback_profiles_${String(index)}`] = entry.fallback_profiles ?? '';
+  });
   const bc = u.broadcast ?? {};
-  const fb = u.fallback ?? {};
   const hidden = (state.config.hidden_series ?? []).includes(series.tvdbId);
   const bcDaysVal = Array.isArray(bc.days)
     ? bc.days
@@ -271,25 +268,12 @@ function buildInitialForm(
     bc_days: bcDaysVal,
     bc_per: bc.per_evening ? String(bc.per_evening) : '',
     bc_gap: bc.gap ? String(bc.gap) : '',
-    season_offset: String(u.season_offset ?? 0),
-    season_offset_from: String(u.season_offset_from ?? 1),
-    episode_offset: String(u.episode_offset ?? 0),
-    season_map: fmtKV(u.season_map),
-    episode_map: fmtKV(u.episode_map),
     parts: u.parts ? String(u.parts) : '',
     join_parts: u.join_parts !== false,
-    programmes: Boolean(u.programmes),
-    programme_map: fmtKV(u.programme_map),
-    season_pages: Object.entries(u.season_pages ?? {})
-      .map(([k, v]) => `${k}: ${v.service ? `${v.service}|` : ''}${v.url ?? ''}`)
-      .join('\n'),
     episode_name: u.episode_name || 'joined',
     file_name: u.file_name ?? '',
     options: fmtOpts(u.options, eeSkip),
-    service_options: fmtOpts(u.service_options),
-    fallback_profiles: u.fallback_profiles ?? '',
-    fb_service: fb.service ?? '',
-    fb_title: fb.title ?? '',
+    ...overrides,
     main_off: Boolean(u.main_off),
     ser_sonarrs: u.sonarrs ? JSON.stringify(u.sonarrs, null, 2) : '',
     ee: eeStateFromOptions(u.options, eeSpecs),
@@ -611,21 +595,8 @@ function SeriesSettingsSheetContent({
       },
     );
 
-    const season_pages: Record<string, { service?: string; url: string; season?: number }> = {};
-    for (const [k, raw] of Object.entries(parseKV(curForm.season_pages))) {
-      const parts = raw.split('|').map((x) => x.trim());
-      const p1 = parts[0] ?? '';
-      const p2 = parts[1];
-      const prevSp = u.season_pages?.[k];
-      season_pages[k] = {
-        ...(prevSp?.season ? { season: prevSp.season } : {}),
-        ...(p2 ? { service: p1, url: p2 } : { url: p1 }),
-      };
-    }
-
     const changed = changedFieldsList(submittedSnapshot, baseSavedSnapshot);
     const bc = u.broadcast ?? {};
-    const fb = u.fallback ?? {};
 
     const bcStart = curForm.bc_start.trim();
     const bcTime = curForm.bc_time.trim();
@@ -664,23 +635,6 @@ function SeriesSettingsSheetContent({
     }
     if (daysRaw && (!bcDays.length || bcDays.includes(-1))) {
       markInvalid('bc_days', 'Enter days such as mon, thu or numbers from 0 to 6.');
-    }
-
-    const fallback =
-      curForm.fb_service || curForm.fb_title.trim()
-        ? {
-            ...fb,
-            service: curForm.fb_service,
-            title: curForm.fb_title.trim(),
-            options: fb.options ?? {},
-            service_options: fb.service_options ?? {},
-          }
-        : null;
-    if (fallback && !fallback.service) {
-      markInvalid('fb_service', 'Choose a fallback service.');
-    }
-    if (fallback && !fallback.title) {
-      markInvalid('fb_title', 'Enter the fallback title or URL.');
     }
 
     let sonarrs: Record<string, Record<string, unknown>> | null = null;
@@ -728,37 +682,25 @@ function SeriesSettingsSheetContent({
       audio_accept: curForm.audio_accept.trim(),
       audio_prefer: curForm.audio_prefer.trim(),
       subs_accept: curForm.subs_accept.trim(),
-      season_offset: Number(curForm.season_offset || 0),
-      season_offset_from: Number(curForm.season_offset_from || 1),
-      episode_offset: Number(curForm.episode_offset || 0),
-      season_map: parseKV(curForm.season_map),
-      episode_map: parseKV(curForm.episode_map),
       parts: Number(curForm.parts || 0) || null,
       join_parts: curForm.join_parts,
       episode_name: curForm.episode_name || 'joined',
       file_name: curForm.file_name.trim(),
-      programmes: curForm.programmes,
-      programme_map: parseKV(curForm.programme_map),
-      season_pages,
       options,
-      service_options: {},
-      fallback_profiles: curForm.fallback_profiles.trim(),
-      fallback,
       main_off: curForm.main_off,
       sonarrs,
     };
 
     const changes: Record<string, unknown> = {};
     for (const name of changed) {
+      if (name.startsWith('service_options_') || name.startsWith('fallback_profiles_')) continue;
       const key = name.startsWith('bc_')
         ? 'broadcast'
-        : name.startsWith('fb_')
-          ? 'fallback'
-          : name === 'ser_sonarrs'
-            ? 'sonarrs'
-            : name.startsWith('ser_')
-              ? 'options'
-              : name;
+        : name === 'ser_sonarrs'
+          ? 'sonarrs'
+          : name.startsWith('ser_')
+            ? 'options'
+            : name;
       changes[key] = edits[key];
     }
     if ('release_zone' in changes || 'release_time' in changes) {
@@ -774,45 +716,64 @@ function SeriesSettingsSheetContent({
       }
     }
 
-    for (const name of Object.keys(changes)) {
-      if (name === 'options' || name === 'service_options') {
-        const targetMap = changes[name] as Record<string, unknown>;
-        const existingMap = (name === 'options' ? u.options : u.service_options) ?? {};
-        for (const [flag, val] of Object.entries(existingMap)) {
-          if (val === '' && !Object.prototype.hasOwnProperty.call(targetMap, flag)) {
-            targetMap[flag] = val;
-          }
-        }
-        const initialLines = new Set((initialSnapshotRef.current[name] ?? '').split('\n'));
-        const seenFlags = new Set<string>();
-        const currentText = submittedSnapshot[name] ?? '';
-        for (const line of currentText.split('\n')) {
-          if (!line.trim()) {
-            continue;
-          }
-          const match = /^(-\S+)(?:\s+(.*))?$/.exec(line.trim());
-          const flag = match?.[1];
-          const val = match?.[2];
-          if (!flag || seenFlags.has(flag)) {
-            markInvalid(name, 'Use one distinct flag per line, starting with a dash.');
-            break;
-          }
-          seenFlags.add(flag);
-          targetMap[flag] = initialLines.has(line) ? existingMap[flag] : val ?? true;
-        }
-      } else if (name.endsWith('_map') || name === 'season_pages') {
-        const lines = (submittedSnapshot[name] ?? '')
-          .split('\n')
-          .filter((l) => l.trim().length > 0);
-        const mapVal = changes[name] as Record<string, unknown>;
-        if (Object.keys(mapVal).length !== lines.length) {
-          markInvalid(
-            name,
-            'Use one key and value per line, separated by a colon or equals sign.',
-          );
+    const readFlags = (
+      name: string,
+      existingMap: Record<string, unknown>,
+      targetMap: Record<string, unknown>,
+    ) => {
+      for (const [flag, val] of Object.entries(existingMap)) {
+        if (val === '' && !Object.prototype.hasOwnProperty.call(targetMap, flag)) {
+          targetMap[flag] = val;
         }
       }
-    }
+      const initialLines = new Set((initialSnapshotRef.current[name] ?? '').split('\n'));
+      const seenFlags = new Set<string>();
+      const currentText = submittedSnapshot[name] ?? '';
+      for (const line of currentText.split('\n')) {
+        if (!line.trim()) {
+          continue;
+        }
+        const match = /^(-\S+)(?:\s+(.*))?$/.exec(line.trim());
+        const flag = match?.[1];
+        const val = match?.[2];
+        if (name !== 'options' && flag === '--catalog') {
+          markInvalid(name, 'Choose the listing in Available Services to change catalogs.');
+          break;
+        }
+        if (!flag || seenFlags.has(flag)) {
+          markInvalid(name, 'Use one distinct flag per line, starting with a dash.');
+          break;
+        }
+        seenFlags.add(flag);
+        targetMap[flag] = initialLines.has(line) ? existingMap[flag] : val ?? true;
+      }
+    };
+    if ('options' in changes) readFlags('options', { ...u.options }, options);
+
+    const sources = [...(u.sources ?? [])];
+    overrideListings(u).forEach((entry, index) => {
+      const flags = `service_options_${String(index)}`;
+      const profiles = `fallback_profiles_${String(index)}`;
+      if (!changed.includes(flags) && !changed.includes(profiles)) return;
+      const editsForListing: Pick<SeriesConfigEntry, 'service_options' | 'fallback_profiles'> = {};
+      if (changed.includes(flags)) {
+        const existing = entry.service_options ?? {};
+        const updated: Record<string, unknown> = {};
+        if ('--catalog' in existing) updated['--catalog'] = existing['--catalog'];
+        readFlags(flags, { ...existing }, updated);
+        editsForListing.service_options = updated;
+      }
+      if (changed.includes(profiles)) {
+        editsForListing.fallback_profiles = submittedSnapshot[profiles]?.trim() ?? '';
+      }
+      const source = sources[index];
+      if (source) {
+        sources[index] = { ...source, ...editsForListing };
+        changes['sources'] = sources;
+      } else {
+        Object.assign(changes, editsForListing);
+      }
+    });
 
     const errorNames = Object.keys(nextErrors);
     if (errorNames.length > 0) {
@@ -856,10 +817,6 @@ function SeriesSettingsSheetContent({
           'audio upgrade language': 'audio_prefer',
           'required subtitle languages': 'subs_accept',
           'start date': 'since',
-          'episode table': 'episode_map',
-          'season numbers': 'season_map',
-          'programme urls': 'programme_map',
-          'fallback url': 'fb_title',
         };
         if (subject === 'broadcast schedule') {
           const reason = message.split(': ')[1] ?? '';
@@ -1208,13 +1165,6 @@ function SeriesSettingsSheetContent({
     ['', 'Same as Service / Default'],
     ['off', 'Off'],
     ...(state?.config.quality_ladders ?? []).map((l): [string, string] => [l.name, l.name]),
-  ];
-
-  const svcs: Array<[string, string]> = [
-    ['', 'None'],
-    ...[...(state?.services ?? [])]
-      .sort((a, b) => svc(a).localeCompare(svc(b)))
-      .map((t): [string, string] => [t, svc(t)]),
   ];
 
   const renderSelect = (
@@ -1576,57 +1526,6 @@ function SeriesSettingsSheetContent({
               <Icon name="chev" className="chev" />
             </summary>
             <Field
-              name="season_offset"
-              label="Season Offset"
-              type="number"
-              value={formState.season_offset}
-              error={fieldErrors['season_offset']}
-              onChange={(event) => {
-                setField('season_offset', event.target.value);
-              }}
-            />
-            <Field
-              name="season_offset_from"
-              label="Season Offset From"
-              type="number"
-              min={1}
-              value={formState.season_offset_from}
-              error={fieldErrors['season_offset_from']}
-              onChange={(event) => {
-                setField('season_offset_from', event.target.value);
-              }}
-            />
-            <Field
-              name="episode_offset"
-              label="Episode Offset"
-              type="number"
-              value={formState.episode_offset}
-              error={fieldErrors['episode_offset']}
-              onChange={(event) => {
-                setField('episode_offset', event.target.value);
-              }}
-            />
-            <Field
-              name="season_map"
-              label="Season Map (sonarr: service)"
-              type="textarea"
-              value={formState.season_map}
-              error={fieldErrors['season_map']}
-              onChange={(event) => {
-                setField('season_map', event.target.value);
-              }}
-            />
-            <Field
-              name="episode_map"
-              label="Episode Map (S01E01: S01E02)"
-              type="textarea"
-              value={formState.episode_map}
-              error={fieldErrors['episode_map']}
-              onChange={(event) => {
-                setField('episode_map', event.target.value);
-              }}
-            />
-            <Field
               name="parts"
               label="Parts per Episode"
               type="number"
@@ -1639,27 +1538,6 @@ function SeriesSettingsSheetContent({
               }}
             />
             {renderToggle('join_parts', 'Join Multi-Part Episodes')}
-            {renderToggle('programmes', 'Each Episode Is Own Programme')}
-            <Field
-              name="programme_map"
-              label="Programme Map (S01E01: url)"
-              type="textarea"
-              value={formState.programme_map}
-              error={fieldErrors['programme_map']}
-              onChange={(event) => {
-                setField('programme_map', event.target.value);
-              }}
-            />
-            <Field
-              name="season_pages"
-              label="Season Pages (season: service|url)"
-              type="textarea"
-              value={formState.season_pages}
-              error={fieldErrors['season_pages']}
-              onChange={(event) => {
-                setField('season_pages', event.target.value);
-              }}
-            />
           </details>
 
           <details className="group">
@@ -1814,43 +1692,38 @@ function SeriesSettingsSheetContent({
             })}
           </details>
 
-          <details className="group">
-            <summary className="cell go">
-              Service Overrides
-              <Icon name="chev" className="chev" />
-            </summary>
-            <Field
-              name="service_options"
-              label="Service Options (--flag value)"
-              type="textarea"
-              value={formState.service_options}
-              note={svcOptNote || undefined}
-              error={fieldErrors['service_options']}
-              onChange={(event) => {
-                setField('service_options', event.target.value);
-              }}
-            />
-            <Field
-              name="fallback_profiles"
-              label="Fallback Profiles"
-              value={formState.fallback_profiles}
-              note={profNote || undefined}
-              error={fieldErrors['fallback_profiles']}
-              onChange={(event) => {
-                setField('fallback_profiles', event.target.value);
-              }}
-            />
-            {renderSelect('fb_service', 'Fallback Service', svcs)}
-            <Field
-              name="fb_title"
-              label="Fallback Title / URL"
-              value={formState.fb_title}
-              error={fieldErrors['fb_title']}
-              onChange={(event) => {
-                setField('fb_title', event.target.value);
-              }}
-            />
-          </details>
+          {overrideListings(u).map((entry, index) => {
+            const flags = `service_options_${String(index)}` as const;
+            const profiles = `fallback_profiles_${String(index)}` as const;
+            const name =
+              entry.service_options?.['--catalog'] === 'itunes' ? 'iTunes' : svc(entry.service ?? '');
+            return (
+              <details className="group" key={index}>
+                <summary className="cell go">
+                  {u.sources?.length ? `${name} Overrides` : 'Service Overrides'}
+                  <Icon name="chev" className="chev" />
+                </summary>
+                {u.sources?.length ? <p className="fnote">{entry.title}</p> : null}
+                <Field
+                  name={flags}
+                  label="Service Options (--flag value)"
+                  type="textarea"
+                  value={formState[flags] ?? ''}
+                  note={entry.service === u.service ? svcOptNote || undefined : undefined}
+                  error={fieldErrors[flags]}
+                  onChange={(event) => { setField(flags, event.target.value); }}
+                />
+                <Field
+                  name={profiles}
+                  label="Fallback Profiles"
+                  value={formState[profiles] ?? ''}
+                  note={entry.service === u.service ? profNote || undefined : undefined}
+                  error={fieldErrors[profiles]}
+                  onChange={(event) => { setField(profiles, event.target.value); }}
+                />
+              </details>
+            );
+          })}
 
           <details className="group">
             <summary className="cell go">

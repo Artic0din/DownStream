@@ -1,78 +1,47 @@
-import {
-  Fragment,
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-  type RefObject,
-} from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useAppRuntime, useAppState, useSetupDrafts } from '../../app/index';
-import type { SetupDraft } from '../../query/index';
 import { buildSignInHref } from '../../ui/AvailabilityParts';
-import {
-  SafeImage,
-  ServiceLogo,
-  plural,
-  posterHue,
-  say,
-  seat,
-  unseatFrom,
-  type ServiceNameResolver,
-} from '../../ui/index';
+import { SafeImage, ServiceLogo, plural, posterHue, say, seat, unseatFrom } from '../../ui/index';
 import { RemoteAskBanner } from './RemoteAskBanner';
-import { held, home, listed, orderName } from './seriesHelpers';
+import { listingEdits, listingLabel, sameListing, savedListings } from './listingEdits';
+import { fmtKV, held, home, listed, orderName, parseKV } from './seriesHelpers';
 import type {
   AppConfigSnapshot,
   AppStateData,
   ProbeResult,
   SearchResultItem,
   SeriesConfigEntry,
-  SeriesEpisode,
+  AvailabilityServiceRow,
+  SeriesSourceEntry,
   SeriesItem,
 } from './types';
 
-export type PanelMode =
-  | 'edit'
-  | 'confirm-save'
-  | 'confirm-keep'
-  | 'confirm-discard'
-  | 'confirm-stop';
+type PanelMode = 'edit' | 'confirm-save' | 'confirm-discard' | 'confirm-forget';
 
-export interface SeasonRowInfo {
-  readonly season: number;
-  readonly count: number;
+interface SeriesMatchPanelProps {
+  row: AvailabilityServiceRow;
+  state: AppStateData;
+  series: SeriesItem;
+  config: SeriesConfigEntry;
+  onClose: () => void;
+  onSavedForRecheck: (tvdbId: number) => void;
+  onConfigUpdated: () => void;
 }
 
-export interface MatchDraft {
-  readonly service: string;
-  readonly title: string;
-  readonly seasonMap: Readonly<Record<string, string>>;
-  readonly fallbackService: string;
-  readonly fallbackTitle: string;
-}
-
-export interface SeriesMatchPanelProps {
-  readonly open: boolean;
-  readonly state: AppStateData;
-  readonly series: SeriesItem;
-  readonly config: SeriesConfigEntry | undefined;
-  readonly episodes: readonly SeriesEpisode[] | null;
-  readonly triggerRef?: RefObject<HTMLElement | null>;
-  readonly onClose: () => void;
-  readonly onSavedForRecheck: (tvdbId: number) => void;
-  readonly onConfigUpdated: () => void;
-  readonly onStoppedManaging?: (() => void) | undefined;
-}
-
-function capitalize(text: string): string {
-  return text ? text.charAt(0).toUpperCase() + text.slice(1) : '';
-}
-
-function pad2(n: number): string {
-  return String(n).padStart(2, '0');
+function numberingFields(item?: SeriesSourceEntry) {
+  return {
+    season_map: fmtKV(item?.season_map),
+    episode_map: fmtKV(item?.episode_map),
+    season_offset: String(item?.season_offset ?? 0),
+    season_offset_from: String(item?.season_offset_from ?? 1),
+    episode_offset: String(item?.episode_offset ?? 0),
+    programmes: Boolean(item?.programmes),
+    programme_map: fmtKV(item?.programme_map),
+    season_pages: Object.entries(item?.season_pages ?? {})
+      .map(([key, page]) => `${key}: ${page.service ? page.service + '|' : ''}${page.url ?? ''}`)
+      .join('\n'),
+  };
 }
 
 function titleInitials(title: string): string {
@@ -107,255 +76,50 @@ function closeDialogModal(dialog: HTMLDialogElement): void {
   }
 }
 
-export function deriveSonarrSeasons(
-  series: SeriesItem,
-  episodes: readonly SeriesEpisode[] | null,
-  config: SeriesConfigEntry | undefined,
-  probe: ProbeResult | null,
-): SeasonRowInfo[] {
-  const counts = new Map<number, number>();
-  for (const ep of episodes ?? []) {
-    if (ep.seasonNumber > 0) {
-      counts.set(ep.seasonNumber, (counts.get(ep.seasonNumber) ?? 0) + 1);
-    }
-  }
-  if (!counts.size) {
-    const count = series.seasonCount ?? 0;
-    for (let i = 1; i <= count; i += 1) {
-      counts.set(i, 0);
-    }
-    for (const key of Object.keys(config?.season_map ?? {})) {
-      const n = Number(key);
-      if (Number.isInteger(n) && n > 0 && !counts.has(n)) {
-        counts.set(n, 0);
-      }
-    }
-    for (const key of Object.keys(probe?.season_map ?? {})) {
-      const n = Number(key);
-      if (Number.isInteger(n) && n > 0 && !counts.has(n)) {
-        counts.set(n, 0);
-      }
-    }
-  }
-  return [...counts.entries()]
-    .sort(([a], [b]) => a - b)
-    .map(([season, count]) => ({ season, count }));
-}
-
-export function buildSavedMatchDraft(
-  series: SeriesItem,
-  config: SeriesConfigEntry | undefined,
-  seasons: readonly SeasonRowInfo[],
-): MatchDraft {
-  const seasonMap: Record<string, string> = {};
-  for (const { season } of seasons) {
-    const key = String(season);
-    const configured = config?.season_map?.[key];
-    if (configured != null && String(configured).trim() !== '') {
-      seasonMap[key] = String(configured);
-    } else if (config?.service) {
-      seasonMap[key] = key;
-    } else {
-      seasonMap[key] = '';
-    }
-  }
-  const extraSource =
-    !config?.fallback?.service && (config?.sources?.length ?? 0) > 1
-      ? config?.sources?.[1]
-      : undefined;
-  return {
-    service: config?.service ?? '',
-    title: config?.title ?? series.title,
-    seasonMap,
-    fallbackService: config?.fallback?.service ?? extraSource?.service ?? '',
-    fallbackTitle: config?.fallback?.title ?? extraSource?.title ?? '',
-  };
-}
-
-export function applyRestoredDraft(
-  saved: MatchDraft,
-  restored: SetupDraft | null,
-  defaultService: string,
-): MatchDraft {
-  if (restored) {
-    return {
-      ...saved,
-      service: restored.service || saved.service,
-      title: restored.title || saved.title,
-    };
-  }
-  if (!saved.service && defaultService) {
-    return {
-      ...saved,
-      service: defaultService,
-    };
-  }
-  return saved;
-}
-
-export function isMatchDraftDirty(
-  draft: MatchDraft,
-  saved: MatchDraft,
-  seasons: readonly SeasonRowInfo[],
-): boolean {
-  if (
-    draft.service !== saved.service ||
-    draft.title.trim() !== saved.title.trim() ||
-    draft.fallbackService !== saved.fallbackService ||
-    draft.fallbackTitle.trim() !== saved.fallbackTitle.trim()
-  ) {
-    return true;
-  }
-  for (const { season } of seasons) {
-    const key = String(season);
-    if ((draft.seasonMap[key] ?? '') !== (saved.seasonMap[key] ?? '')) {
-      return true;
-    }
-  }
-  return false;
-}
-
-export function validateMatchDraft(
-  draft: MatchDraft,
-  seasons: readonly SeasonRowInfo[],
-): string {
-  if (!draft.service) {
-    return 'Choose a service before continuing.';
-  }
-  if (!draft.title.trim()) {
-    return 'Enter a title or URL before continuing.';
-  }
-  if (seasons.length > 0 && seasons.some(({ season }) => !draft.seasonMap[String(season)])) {
-    return seasons.length === 1
-      ? 'Map the season before continuing.'
-      : 'Map all seasons before continuing.';
-  }
-  return '';
-}
-
-export function buildMatchSaveEdits(
-  draft: MatchDraft,
-  series: SeriesItem,
-  config: SeriesConfigEntry | undefined,
-  seasons: readonly SeasonRowInfo[],
-): Record<string, unknown> {
-  const changedPage =
-    draft.service !== config?.service || draft.title.trim() !== (config.title ?? '').trim();
-  const hasHiddenNumbering = Boolean(
-    config?.season_offset ||
-      config?.episode_offset ||
-      Object.keys(config?.episode_map ?? {}).length > 0,
-  );
-  const mapped: Record<string, number> = {};
-  if (!changedPage && config.season_map) {
-    const shown = new Set(seasons.map(({ season }) => String(season)));
-    for (const [k, v] of Object.entries(config.season_map)) {
-      const num = Number(v);
-      if (!shown.has(k) && Number.isInteger(num) && num > 0 && String(num) !== k) {
-        mapped[k] = num;
-      }
-    }
-  }
-  for (const { season } of seasons) {
-    const raw = draft.seasonMap[String(season)];
-    const num = Number(raw);
-    if (Number.isInteger(num) && num > 0 && num !== season) {
-      mapped[String(season)] = num;
-    }
-  }
-  const changedService = draft.service !== config?.service;
-  const fallbackEdit = draft.fallbackService
-    ? {
-        fallback: {
-          service: draft.fallbackService,
-          title: draft.fallbackTitle.trim() || draft.title.trim(),
-        },
-      }
-    : config?.fallback
-      ? { fallback: null }
-      : {};
-  const edits = {
-    service: draft.service,
-    title: draft.title.trim(),
-    season_map: mapped,
-    ...(changedPage && config?.title ? {
-      season_pages: {}, episode_map: {}, season_offset: 0, season_offset_from: 1, episode_offset: 0,
-      service_options: changedService ? {} : config.service_options,
-    } : {}),
-    ...(hasHiddenNumbering ? {} : { sonarr_order: series.order || 'official' }),
-    ...(changedService ? { release_time: '', release_day: 0, release_zone: '' } : {}),
-    ...fallbackEdit,
-  };
-  if (!config?.sources?.length) return edits;
-  const next = config.sources.map(src =>
-    src.service === config.service && src.title === config.title &&
-    src.service_options?.['--catalog'] === config.service_options?.['--catalog']
-      ? { ...src, ...edits }
-      : src);
-  return { ...edits, sources: next };
-}
-
-export function formatMappingSummary(
-  draft: MatchDraft,
-  seasons: readonly SeasonRowInfo[],
-  svc: ServiceNameResolver,
-): string {
-  const serviceLabel = draft.service ? svc(draft.service) : 'No service';
-  const mapParts = seasons
-    .map(({ season }) => {
-      const mapped = draft.seasonMap[String(season)];
-      return mapped ? `S${String(season)} → S${mapped}` : `S${String(season)} unmapped`;
-    });
-  const fallbackLabel = draft.fallbackService
-    ? `Fallback ${svc(draft.fallbackService)}`
-    : 'Fallback off';
-  return [serviceLabel, ...mapParts, fallbackLabel].filter(Boolean).join(' · ');
-}
-
-export function formatLiveMappingPreview(
-  draft: MatchDraft,
-  seasons: readonly SeasonRowInfo[],
-): string {
-  if (!seasons.length) {
-    return 'No seasons listed in Sonarr';
-  }
-  const unmapped = seasons.filter(({ season }) => !draft.seasonMap[String(season)]);
-  if (unmapped.length > 0) {
-    return seasons.length === 2 && unmapped.length === 2
-      ? 'Check both seasons'
-      : `Check ${plural(unmapped.length, 'unmapped season', 'unmapped seasons')}`;
-  }
-  const shifted = seasons.find(
-    ({ season }) => Number(draft.seasonMap[String(season)]) !== season,
-  );
-  const sample = shifted ?? seasons[seasons.length - 1] ?? seasons[0];
-  if (!sample) {
-    return '';
-  }
-  const target = Number(draft.seasonMap[String(sample.season)] || sample.season);
-  return `S${pad2(sample.season)}E01 → S${pad2(target)}E01`;
-}
-
-function SeriesMatchPanelContent({
+export function SeriesMatchPanel({
+  row,
   state,
   series,
   config,
-  episodes,
-  triggerRef,
   onClose,
   onSavedForRecheck,
   onConfigUpdated,
-  onStoppedManaging,
-}: Omit<SeriesMatchPanelProps, 'open'>) {
+}: SeriesMatchPanelProps) {
   const runtime = useAppRuntime();
   const { svc } = useAppState();
   const drafts = useSetupDrafts();
+  const [base] = useState(() => ({ config, snapshot: state.config }));
+  const item = savedListings(base.config).find((entry) => sameListing(entry, row));
+  const serviceName = [svc(row.service), listingLabel(row)].filter(Boolean).join(' · ');
+  const catalog = row.catalog || (row.display_service === 'ITUNES' ? 'itunes' : '');
+  const initialTitle = row.url || (row.candidates?.length ? '' : series.title);
+  const [restored] = useState(() =>
+    row.status === 'draft' ? drafts.getSetupDraft(series.tvdbId) : null,
+  );
+  useEffect(() => {
+    if (restored) drafts.takeSetupDraft(series.tvdbId);
+  }, [drafts, restored, series.tvdbId]);
 
-  const baseConfigRef = useRef<AppConfigSnapshot>(state.config);
+  const [draft, setDraft] = useState(() => ({
+    title: restored?.title ?? initialTitle,
+    ...numberingFields(item),
+    ...restored?.numbering,
+  }));
+  const samePage = draft.title.trim() === initialTitle;
+  const dirty =
+    JSON.stringify(draft) !== JSON.stringify({ title: initialTitle, ...numberingFields(item) });
+  const [mode, setMode] = useState<PanelMode>('edit');
+  const [replacement, setReplacement] = useState<SeriesSourceEntry | null>(null);
+  const [probe, setProbe] = useState<ProbeResult | null>(null);
+  const where = home(state, series);
+  const serviceOptions = {
+    ...item?.service_options,
+    ...(catalog ? { '--catalog': catalog } : {}),
+  };
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const headingRef = useRef<HTMLHeadingElement | null>(null);
   const alertRef = useRef<HTMLDivElement | null>(null);
-  const fallbackTriggerRef = useRef<HTMLElement | null>(
+  const triggerRef = useRef<HTMLElement | null>(
     typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
       ? document.activeElement
       : null,
@@ -363,63 +127,17 @@ function SeriesMatchPanelContent({
   const mountedRef = useRef(true);
   const opSeqRef = useRef(0);
 
-  const [restoredDraft] = useState(() => drafts.getSetupDraft(series.tvdbId));
-  useEffect(() => {
-    if (restoredDraft) {
-      drafts.takeSetupDraft(series.tvdbId);
-    }
-  }, [drafts, restoredDraft, series.tvdbId]);
-
-  const where = useMemo(() => home(state, series), [state, series]);
-  const [probe, setProbe] = useState<ProbeResult | null>(null);
-  const seasons = useMemo(
-    () => deriveSonarrSeasons(series, episodes, config, probe),
-    [series, episodes, config, probe],
-  );
-
-  const savedBaseline = useMemo(
-    () => buildSavedMatchDraft(series, config, seasons),
-    [series, config, seasons],
-  );
-
-  const defaultService = state.network_services[String(series.tvdbId)] ?? '';
-  const [rawDraft, setDraft] = useState<MatchDraft>(() =>
-    applyRestoredDraft(savedBaseline, restoredDraft, defaultService),
-  );
-  const [mode, setMode] = useState<PanelMode>('edit');
-  const [manualOpen, setManualOpen] = useState<boolean>(
-    () => !config?.service || Boolean(restoredDraft),
-  );
   const [searching, setSearching] = useState(false);
   const [searchResults, setSearchResults] = useState<SearchResultItem[] | null>(null);
   const [searchError, setSearchError] = useState('');
   const [checking, setChecking] = useState(false);
   const [checkError, setCheckError] = useState('');
-  const [validationError, setValidationError] = useState('');
+  const [validationError, setValidationError] = useState<{
+    field: keyof typeof draft;
+    message: string;
+  } | null>(null);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState('');
-
-  // Fill any newly loaded Sonarr seasons into the view draft without mutating refs during render.
-  const draft = useMemo<MatchDraft>(() => {
-    let missing = false;
-    for (const { season } of seasons) {
-      if (!(String(season) in rawDraft.seasonMap)) {
-        missing = true;
-        break;
-      }
-    }
-    if (!missing) {
-      return rawDraft;
-    }
-    const merged: Record<string, string> = { ...rawDraft.seasonMap };
-    for (const { season } of seasons) {
-      const k = String(season);
-      if (!(k in merged)) {
-        merged[k] = savedBaseline.seasonMap[k] ?? '';
-      }
-    }
-    return { ...rawDraft, seasonMap: merged };
-  }, [rawDraft, seasons, savedBaseline]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -430,7 +148,6 @@ function SeriesMatchPanelContent({
   }, []);
 
   const isHeld = held(state, series, config);
-  const dirty = isMatchDraftDirty(draft, savedBaseline, seasons);
   const dirtyRef = useRef(dirty);
   const modeRef = useRef(mode);
   const savingRef = useRef(saving);
@@ -442,7 +159,7 @@ function SeriesMatchPanelContent({
 
   const finishClose = useCallback(() => {
     onClose();
-    const target = triggerRef?.current ?? fallbackTriggerRef.current;
+    const target = triggerRef.current;
     if (target?.isConnected) {
       queueMicrotask(() => {
         if (target.isConnected) {
@@ -450,17 +167,13 @@ function SeriesMatchPanelContent({
         }
       });
     }
-  }, [onClose, triggerRef]);
+  }, [onClose]);
 
   const requestClose = useCallback(() => {
     if (savingRef.current) {
       return;
     }
-    if (
-      modeRef.current === 'confirm-save' ||
-      modeRef.current === 'confirm-keep' ||
-      modeRef.current === 'confirm-stop'
-    ) {
+    if (modeRef.current === 'confirm-save' || modeRef.current === 'confirm-forget') {
       setMode('edit');
       setSaveError('');
       return;
@@ -498,54 +211,29 @@ function SeriesMatchPanelContent({
     };
   }, [requestClose]);
 
+  useLayoutEffect(() => {
+    if (mode !== 'edit') {
+      dialogRef.current?.querySelector<HTMLElement>('h3')?.focus();
+    }
+  }, [mode]);
+
   useEffect(() => {
+    if (validationError) {
+      const input = dialogRef.current?.querySelector<HTMLElement>('[aria-invalid="true"]');
+      const group = input?.closest('details');
+      if (group) group.open = true;
+      input?.focus();
+      if (typeof input?.scrollIntoView === 'function') input.scrollIntoView({ block: 'center' });
+      return;
+    }
     const el = alertRef.current;
-    if ((validationError || saveError || checkError) && el && typeof el.scrollIntoView === 'function') {
+    if ((saveError || checkError || searchError) && el && typeof el.scrollIntoView === 'function') {
       el.scrollIntoView({ block: 'nearest' });
     }
-  }, [validationError, saveError, checkError]);
+  }, [validationError, saveError, checkError, searchError]);
 
-  const sortedServices = useMemo(
-    () => [...(state.services ?? [])].sort((a, b) => svc(a).localeCompare(svc(b))),
-    [state.services, svc],
-  );
-
-  const needsSignIn = Boolean(
-    draft.service && state.authentication?.[draft.service]?.needs_user_action,
-  );
-
-  const serviceSeasonCount = useMemo(() => {
-    let maxS = 1;
-    for (const { season } of seasons) {
-      if (season > maxS) {
-        maxS = season;
-      }
-    }
-    for (const val of Object.values(draft.seasonMap)) {
-      const n = Number(val);
-      if (Number.isInteger(n) && n > maxS) {
-        maxS = n;
-      }
-    }
-    for (const val of Object.values(probe?.season_map ?? {})) {
-      const n = Number(val);
-      if (Number.isInteger(n) && n > maxS) {
-        maxS = n;
-      }
-    }
-    for (const t of probe?.titles ?? []) {
-      const n = t.page ?? Number(t.key?.match(/^S(\d+)/)?.[1]);
-      if (Number.isFinite(n) && n > maxS) {
-        maxS = n;
-      }
-    }
-    return maxS;
-  }, [seasons, draft.seasonMap, probe]);
-
-  const serviceSeasonOptions = useMemo(
-    () => Array.from({ length: serviceSeasonCount }, (_, i) => i + 1),
-    [serviceSeasonCount],
-  );
+  const needsSignIn = Boolean(state.authentication?.[row.service]?.needs_user_action);
+  const busy = !draft.title.trim() || needsSignIn || searching || checking;
 
   const dropPendingOps = useCallback(() => {
     opSeqRef.current += 1;
@@ -554,51 +242,45 @@ function SeriesMatchPanelContent({
     setSearchError('');
     setCheckError('');
     setSaveError('');
-    setValidationError('');
+    setValidationError(null);
   }, []);
 
-  const handleServiceChange = (nextService: string) => {
+  const changeTitle = (title: string) => {
     dropPendingOps();
-    setSearchResults(null);
     setProbe(null);
-    const clearedMap: Record<string, string> = {};
-    for (const { season } of seasons) {
-      clearedMap[String(season)] = '';
-    }
-    setDraft((prev) => ({
-      ...prev,
-      service: nextService,
-      seasonMap: clearedMap,
-      fallbackService: prev.fallbackService === nextService ? '' : prev.fallbackService,
-      fallbackTitle: prev.fallbackService === nextService ? '' : prev.fallbackTitle,
-    }));
+    setDraft({ title, ...numberingFields(title.trim() === initialTitle ? item : undefined) });
   };
 
   const handleSignInClick = () => {
-    if (!draft.service) {
-      return;
-    }
+    const { title, ...numbering } = draft;
     drafts.setSetupDraft(series.tvdbId, {
-      service: draft.service,
-      title: draft.title,
+      service: row.service,
+      title,
+      numbering,
+      ...(row.url ? { url: row.url } : {}),
+      ...(catalog ? { catalog } : {}),
     });
-    const href = buildSignInHref(draft.service, `#/series/${String(series.tvdbId)}/setup`);
+    const href = buildSignInHref(row.service, `#/series/${String(series.tvdbId)}/setup`);
     if (typeof window !== 'undefined') {
       window.location.hash = href.slice(1);
     }
   };
 
   const handleSearch = () => {
-    if (!draft.service || !draft.title.trim() || searching || checking) {
+    if (busy) {
       return;
     }
     const myOp = ++opSeqRef.current;
     setSearching(true);
     setSearchError('');
+    setCheckError('');
     void runtime.http
       .request<{ results: SearchResultItem[] }>('/api/series/search', {
         method: 'POST',
-        body: { show: { service: draft.service }, query: draft.title.trim() },
+        body: {
+          show: { service: row.service, service_options: serviceOptions },
+          query: draft.title.trim(),
+        },
       })
       .then(
         (answer) => {
@@ -606,9 +288,14 @@ function SeriesMatchPanelContent({
             return;
           }
           setSearching(false);
-          setSearchResults(answer.results);
+          const results = answer.results.filter(
+            (hit) =>
+              row.service !== 'ATVP' ||
+              (hit.display_service === 'ITUNES') === (catalog === 'itunes'),
+          );
+          setSearchResults(results);
           setProbe(null);
-          say(plural(answer.results.length, 'result', 'results'));
+          say(plural(results.length, 'result', 'results'));
         },
         (caught: unknown) => {
           if (!mountedRef.current || myOp !== opSeqRef.current) {
@@ -621,21 +308,18 @@ function SeriesMatchPanelContent({
   };
 
   const handleCheckMatch = () => {
-    if (!draft.service || !draft.title.trim() || needsSignIn || checking || searching) {
+    if (busy) {
       return;
     }
+    const listing = readListing();
+    if (!listing) return;
     const myOp = ++opSeqRef.current;
     setChecking(true);
+    setSearchError('');
     setCheckError('');
-    setValidationError('');
-    const show: SeriesConfigEntry = {
-      ...config,
-      service: draft.service,
-      title: draft.title.trim(),
-      ...(draft.service !== config?.service || draft.title.trim() !== config.title
-        ? { season_map: {} }
-        : {}),
-    };
+    setValidationError(null);
+
+    const show = { ...listing, options: { ...base.config.options, ...listing.options } };
     void runtime.http
       .request<ProbeResult>('/api/probe', {
         method: 'POST',
@@ -668,146 +352,160 @@ function SeriesMatchPanelContent({
       );
   };
 
-  const handleUseSuggested = () => {
-    setValidationError('');
-    const changedPage =
-      draft.service !== config?.service || draft.title.trim() !== (config.title ?? '').trim();
-    const nextMap: Record<string, string> = {};
-    for (const { season } of seasons) {
-      const k = String(season);
-      const suggested = probe?.season_map?.[k];
-      const kept = !changedPage ? config.season_map?.[k] : undefined;
-      nextMap[k] =
-        suggested != null && String(suggested).trim() !== ''
-          ? String(suggested)
-          : kept != null && String(kept).trim() !== ''
-            ? String(kept)
-            : k;
-    }
-    setDraft((prev) => ({ ...prev, seasonMap: nextMap }));
-  };
+  const suggestions = useMemo(() => {
+    const listedSeasons = new Set(
+      (probe?.titles ?? []).map(
+        (episode) => episode.page ?? Number(episode.key?.match(/^S(\d+)/)?.[1]),
+      ),
+    );
+    return Object.fromEntries(
+      Object.entries(probe?.season_map ?? {}).filter(([, target]) =>
+        listedSeasons.has(Number(target)),
+      ),
+    );
+  }, [probe]);
 
-  const handleReviewChanges = () => {
-    const err = validateMatchDraft(draft, seasons);
-    if (err) {
-      setValidationError(err);
-      say(err);
+  function readListing(): SeriesSourceEntry | undefined {
+    const title = draft.title.trim();
+    if (!title) {
+      setValidationError({ field: 'title', message: 'Enter the listing URL or ID.' });
       return;
     }
-    setValidationError('');
+    for (const key of ['season_map', 'episode_map', 'season_pages', 'programme_map'] as const) {
+      const text = draft[key];
+      const parsed = parseKV(text);
+      if (
+        Object.keys(parsed).length !== text.split('\n').filter((line) => line.trim()).length ||
+        Object.values(parsed).some((val) => !val)
+      ) {
+        setValidationError({ field: key, message: 'Enter one distinct mapping per line.' });
+        return;
+      }
+      if (
+        key === 'episode_map' &&
+        Object.entries(parsed).some(
+          ([a, b]) => !/^S\d+E\d+$/i.test(a) || !/^S\d+E\d+(?:\.\d+)?$/i.test(b),
+        )
+      ) {
+        setValidationError({ field: key, message: 'Use episode codes such as S01E01 = S02E03.' });
+        return;
+      }
+      if (
+        key === 'season_map' &&
+        Object.entries(parsed).some(([a, b]) => !/^\d+$/.test(a) || !/^\d+$/.test(b))
+      ) {
+        setValidationError({ field: key, message: 'Enter whole season numbers.' });
+        return;
+      }
+    }
+    for (const key of ['season_offset', 'season_offset_from', 'episode_offset'] as const) {
+      if (
+        !Number.isInteger(Number(draft[key])) ||
+        (key === 'season_offset_from' && Number(draft[key]) < 1)
+      ) {
+        setValidationError({
+          field: key,
+          message:
+            key === 'season_offset_from'
+              ? 'Enter a starting season of 1 or more.'
+              : 'Enter a whole number.',
+        });
+        return;
+      }
+    }
+    const season_pages = Object.fromEntries(
+      Object.entries(parseKV(draft.season_pages)).map(([key, value]) => {
+        const [first = '', url] = value.split('|').map((v) => v.trim());
+        const season = samePage ? item?.season_pages?.[key]?.season : undefined;
+        return [
+          key,
+          {
+            ...(season ? { season } : {}),
+            ...(url ? { service: first, url } : { url: value }),
+          },
+        ];
+      }),
+    );
+    return {
+      ...item,
+      service: row.service,
+      title,
+      service_options: serviceOptions,
+      season_map: parseKV(draft.season_map),
+      episode_map: parseKV(draft.episode_map),
+      season_offset: Number(draft.season_offset),
+      season_offset_from: Number(draft.season_offset_from),
+      episode_offset: Number(draft.episode_offset),
+      programmes: draft.programmes,
+      programme_map: parseKV(draft.programme_map),
+      season_pages,
+    };
+  }
+
+  const handleReviewChanges = () => {
+    const listing = readListing();
+    if (!listing) return;
+    setReplacement(listing);
+    setValidationError(null);
     setSaveError('');
     setMode('confirm-save');
   };
 
-  const handleSaveMatch = () => {
-    if (saving) {
-      return;
-    }
+  const save = async () => {
+    if (saving) return;
     setSaving(true);
     setSaveError('');
-    const edits = buildMatchSaveEdits(draft, series, config, seasons);
-    void runtime
-      .saveConfig<AppConfigSnapshot>(
-        baseConfigRef.current,
+    try {
+      const next = mode === 'confirm-forget' ? null : replacement;
+      const edits = listingEdits(base.config, row, next, series.order || 'official');
+      await runtime.saveConfig<AppConfigSnapshot>(
+        base.snapshot,
         `series:${String(series.tvdbId)}`,
         edits,
-      )
-      .then(
-        () => {
-          if (!mountedRef.current) {
-            return;
-          }
-          setSaving(false);
-          say(config ? 'Saved' : `Managing ${series.title}`);
-          onSavedForRecheck(series.tvdbId);
-          onConfigUpdated();
-          finishClose();
-        },
-        (caught: unknown) => {
-          if (!mountedRef.current) {
-            return;
-          }
-          setSaving(false);
-          const msg = caught instanceof Error ? caught.message : String(caught);
-          setSaveError(msg);
-          say(msg);
-        },
       );
-  };
-
-  const handleKeepNumbering = () => {
-    if (saving) {
-      return;
+      if (!mountedRef.current) return;
+      say(next ? 'Match saved' : 'Match forgotten');
+      if (next) onSavedForRecheck(series.tvdbId);
+      onConfigUpdated();
+      finishClose();
+    } catch (caught) {
+      if (!mountedRef.current) return;
+      setSaving(false);
+      const message = caught instanceof Error ? caught.message : String(caught);
+      setSaveError(message);
+      say(message);
     }
-    setSaving(true);
-    setSaveError('');
-    void runtime
-      .saveConfig<AppConfigSnapshot>(baseConfigRef.current, `series:${String(series.tvdbId)}`, {
-        sonarr_order: series.order || 'official',
-      })
-      .then(
-        () => {
-          if (!mountedRef.current) {
-            return;
-          }
-          setSaving(false);
-          say('Numbering kept');
-          onConfigUpdated();
-          finishClose();
-        },
-        (caught: unknown) => {
-          if (!mountedRef.current) {
-            return;
-          }
-          setSaving(false);
-          const msg = caught instanceof Error ? caught.message : String(caught);
-          setSaveError(msg);
-          say(msg);
-        },
-      );
   };
 
-  const handleStopManaging = () => {
-    if (saving) {
-      return;
-    }
-    setSaving(true);
-    setSaveError('');
-    void runtime
-      .saveConfig<AppConfigSnapshot>(baseConfigRef.current, `series:${String(series.tvdbId)}`, null)
-      .then(
-        () => {
-          if (!mountedRef.current) {
-            return;
-          }
-          setSaving(false);
-          say(`Stopped managing ${series.title}`);
-          onConfigUpdated();
-          onClose();
-          if (onStoppedManaging) {
-            onStoppedManaging();
-          } else if (typeof window !== 'undefined') {
-            window.location.hash = '#/series';
-          }
-        },
-        (caught: unknown) => {
-          if (!mountedRef.current) {
-            return;
-          }
-          setSaving(false);
-          const msg = caught instanceof Error ? caught.message : String(caught);
-          setSaveError(msg);
-          say(msg);
-        },
-      );
+  const validationProps = (key: keyof typeof draft) =>
+    validationError?.field === key
+      ? { 'aria-invalid': true, 'aria-describedby': 'match-validation-error' }
+      : {};
+  const field = (
+    key: Exclude<keyof typeof draft, 'title' | 'programmes'>,
+    label: string,
+    placeholder?: string,
+  ) => {
+    const props = {
+      ...validationProps(key),
+      name: key,
+      value: draft[key],
+      onChange: (event: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+        setValidationError(null);
+        setDraft({ ...draft, [key]: event.target.value });
+      },
+    };
+    return (
+      <label className="m31-field">
+        <span>{label}</span>
+        {placeholder ? (
+          <textarea {...props} placeholder={placeholder} />
+        ) : (
+          <input {...props} type="number" min={key === 'season_offset_from' ? 1 : undefined} />
+        )}
+      </label>
+    );
   };
-
-  const serviceName = draft.service ? svc(draft.service) : 'Choose service';
-  const currentOrderLabel = orderName(series, series.order);
-  const savedOrderLabel = orderName(series, config?.sonarr_order);
-  const fallbackOptions = sortedServices.filter((tag) => tag !== draft.service);
-  const livePreview = formatLiveMappingPreview(draft, seasons);
-  const saveSummary = formatMappingSummary(draft, seasons, svc);
 
   const dialogNode = (
     <dialog
@@ -838,7 +536,7 @@ function SeriesMatchPanelContent({
           <div className="m31-line-grow">
             <small>{series.title}</small>
             <h2 id="match-panel-title" ref={headingRef} tabIndex={-1}>
-              Episode matching
+              {serviceName}
             </h2>
           </div>
           <button
@@ -854,180 +552,99 @@ function SeriesMatchPanelContent({
 
         {mode === 'edit' ? (
           <>
-            <div className={isHeld ? 'm31-warn m31-line' : 'm31-card m31-line'}>
-              <div className="m31-line-grow">
-                {isHeld ? (
-                  <>
-                    <b>New episodes held</b>
-                    <small>
-                      {`Sonarr now uses ${currentOrderLabel}. Your saved match uses ${savedOrderLabel}.`}
-                    </small>
-                  </>
-                ) : config ? (
-                  <>
-                    <strong>{capitalize(currentOrderLabel)}</strong>
-                    <small>Downloads enabled</small>
-                  </>
-                ) : (
-                  <>
-                    <strong>Not managed yet</strong>
-                    <small>Match a service and confirm seasons to enable downloads.</small>
-                  </>
-                )}
-              </div>
-              {isHeld ? (
-                <button
-                  className="btn sm"
-                  type="button"
-                  data-match-keep=""
-                  onClick={() => {
-                    setSaveError('');
-                    setMode('confirm-keep');
-                  }}
-                >
-                  Keep numbering
-                </button>
-              ) : null}
-            </div>
-
             <div className="m31-card">
               <div className="m31-line">
-                {draft.service ? (
-                  <ServiceLogo tag={draft.service} resolveServiceName={svc} />
-                ) : null}
-                <div className="m31-line-grow">
-                  <h3>{serviceName}</h3>
-                  <small>
-                    {[draft.title || series.title, series.year ? String(series.year) : '']
-                      .filter(Boolean)
-                      .join(' · ')}
+                <ServiceLogo tag={row.service} resolveServiceName={svc} decorative />
+                <h3>Listing URL or ID</h3>
+              </div>
+              {needsSignIn ? (
+                <div className="m31-line m31-mt-12">
+                  <small className="m31-line-grow">
+                    {`${svc(row.service)} requires sign-in before checking matches.`}
                   </small>
+                  <button
+                    className="btn sm warn-pill"
+                    type="button"
+                    data-match-signin={row.service}
+                    onClick={handleSignInClick}
+                  >
+                    Sign in
+                  </button>
                 </div>
+              ) : null}
+
+              <div className="m31-search-row">
+                <input
+                  type="text"
+                  aria-label="Listing URL or ID"
+                  {...validationProps('title')}
+                  list="listing-candidates"
+                  placeholder={series.title}
+                  value={draft.title}
+                  onChange={(event) => {
+                    changeTitle(event.target.value);
+                    setSearchResults(null);
+                  }}
+                />
                 <button
                   className="btn sm"
                   type="button"
-                  data-match-manual=""
-                  onClick={() => {
-                    setManualOpen((v) => !v);
-                  }}
+                  data-match-search=""
+                  disabled={busy}
+                  aria-busy={searching ? 'true' : undefined}
+                  aria-label={searching ? 'Searching' : undefined}
+                  onClick={handleSearch}
                 >
-                  {manualOpen ? 'Done' : 'Match manually'}
+                  {searching ? <span className="spin" /> : 'Search'}
                 </button>
               </div>
 
-              {manualOpen ? (
-                <>
-                  <label className="m31-field">
-                    <span>Service</span>
-                    <select
-                      aria-label="Service"
-                      value={draft.service}
-                      onChange={(event) => {
-                        handleServiceChange(event.target.value);
-                      }}
-                    >
-                      <option value="">Choose a service</option>
-                      {sortedServices.map((tag) => (
-                        <option key={tag} value={tag}>
-                          {svc(tag)}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-
-                  {sortedServices.length === 0 && state.downloader_error ? (
-                    <div role="alert" ref={alertRef}>
-                      {state.downloader_error}
-                    </div>
-                  ) : null}
-
-                  {needsSignIn ? (
-                    <div className="m31-line m31-mt-12">
-                      <small className="m31-line-grow">
-                        {`${svc(draft.service)} requires sign-in before checking matches.`}
-                      </small>
-                      <button
-                        className="btn sm warn-pill"
-                        type="button"
-                        data-match-signin={draft.service}
-                        onClick={handleSignInClick}
-                      >
-                        Sign in
-                      </button>
-                    </div>
-                  ) : null}
-
-                  <div className="m31-search-row">
-                    <input
-                      type="text"
-                      aria-label="Title or URL"
-                      placeholder={series.title}
-                      value={draft.title}
-                      onChange={(event) => {
-                        const nextTitle = event.target.value;
-                        dropPendingOps();
-                        setDraft((prev) => ({ ...prev, title: nextTitle }));
-                        setProbe(null);
-                      }}
-                    />
-                    <button
-                      className="btn sm"
-                      type="button"
-                      data-match-search=""
-                      disabled={
-                        !draft.service || !draft.title.trim() || needsSignIn || searching || checking
-                      }
-                      aria-busy={searching ? 'true' : undefined}
-                      aria-label={searching ? 'Searching' : undefined}
-                      onClick={handleSearch}
-                    >
-                      {searching ? <span className="spin" /> : 'Search'}
-                    </button>
-                  </div>
-
-                  {searchError ? (
-                    <div role="alert" ref={alertRef}>
-                      {searchError}
-                    </div>
-                  ) : null}
-
-                  {searchResults ? (
-                    searchResults.length > 0 ? (
-                      <div className="m31-results" role="list">
-                        {searchResults.map((item, idx) => {
-                          const targetVal = item.url || item.title;
-                          const selected = draft.title.trim() === targetVal;
-                          return (
-                            <button
-                              key={`${item.id ?? item.title}-${String(idx)}`}
-                              className="m31-result-btn"
-                              type="button"
-                              aria-pressed={selected}
-                              onClick={() => {
-                                dropPendingOps();
-                                setDraft((prev) => ({ ...prev, title: targetVal }));
-                                setProbe(null);
-                              }}
-                            >
-                              <div>{item.title}</div>
-                              {item.label || item.description ? (
-                                <small>{item.label || item.description}</small>
-                              ) : null}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    ) : (
-                      <small className="m31-mt-8">No search results found.</small>
-                    )
-                  ) : null}
-                </>
+              {searchError ? (
+                <div role="alert" ref={alertRef}>
+                  {searchError}
+                </div>
               ) : null}
 
+              {searchResults ? (
+                searchResults.length > 0 ? (
+                  <div className="m31-results">
+                    {searchResults.map((item, idx) => {
+                      const targetVal = item.url || item.id || item.title;
+                      const selected = draft.title.trim() === targetVal;
+                      return (
+                        <button
+                          key={`${item.id ?? item.title}-${String(idx)}`}
+                          className="m31-result-btn"
+                          type="button"
+                          aria-pressed={selected}
+                          onClick={() => {
+                            changeTitle(targetVal);
+                          }}
+                        >
+                          <div>{item.title}</div>
+                          {item.label || item.description ? (
+                            <small>{item.label || item.description}</small>
+                          ) : null}
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <small className="m31-mt-8">No search results found.</small>
+                )
+              ) : null}
+
+              <datalist id="listing-candidates">
+                {row.candidates?.map((candidate) => (
+                  <option key={candidate.url || candidate.id} value={candidate.url || candidate.id}>
+                    {candidate.title} {candidate.label}
+                  </option>
+                ))}
+              </datalist>
               <RemoteAskBanner
                 active={checking}
                 series={series}
-                services={draft.service ? [draft.service] : []}
+                services={[row.service]}
                 waitingLabel="Checking match"
               />
 
@@ -1036,9 +653,7 @@ function SeriesMatchPanelContent({
                   className="btn sm"
                   type="button"
                   data-match-check=""
-                  disabled={
-                    !draft.service || !draft.title.trim() || needsSignIn || checking || searching
-                  }
+                  disabled={busy}
                   aria-busy={checking ? 'true' : undefined}
                   aria-label={checking ? 'Checking match' : undefined}
                   onClick={handleCheckMatch}
@@ -1060,250 +675,124 @@ function SeriesMatchPanelContent({
             </div>
 
             <div className="m31-card">
-              <h3>Season mapping</h3>
-              {seasons.length > 0 ? (
-                <div className="m31-mapping">
-                  <small>{`Sonarr · ${currentOrderLabel}`}</small>
-                  <small>{draft.service ? svc(draft.service) : 'Service'}</small>
-                  {seasons.map(({ season, count }) => {
-                    const key = String(season);
-                    return (
-                      <Fragment key={season}>
-                        <div>
-                          {`Season ${key}`}
-                          <small>
-                            {count > 0 ? plural(count, 'episode', 'episodes') : 'Season'}
-                          </small>
-                        </div>
-                        <select
-                          aria-label={`Season ${key} mapping`}
-                          value={draft.seasonMap[key] ?? ''}
-                          onChange={(event) => {
-                            const val = event.target.value;
-                            setValidationError('');
-                            setDraft((prev) => ({
-                              ...prev,
-                              seasonMap: { ...prev.seasonMap, [key]: val },
-                            }));
-                          }}
-                        >
-                          <option value="">Not mapped</option>
-                          {serviceSeasonOptions.map((opt) => (
-                            <option key={opt} value={String(opt)}>
-                              {`Season ${String(opt)}`}
-                            </option>
-                          ))}
-                        </select>
-                      </Fragment>
-                    );
-                  })}
+              <h3>Numbering</h3>
+              <small>{`Sonarr · ${orderName(series, series.order)}`}</small>
+              {field('season_map', 'Season map', '1: 2')}
+              {Object.keys(suggestions).length > 0 && (
+                <div className="m31-line m31-mt-12">
+                  <button
+                    type="button"
+                    className="btn sm"
+                    data-match-suggest=""
+                    onClick={() => {
+                      setValidationError(null);
+                      setDraft({
+                        ...draft,
+                        season_map: fmtKV({ ...parseKV(draft.season_map), ...suggestions }),
+                      });
+                    }}
+                  >
+                    Use suggested
+                  </button>
+                  <small>
+                    {Object.entries(suggestions)
+                      .map(([a, b]) => `S${a} → S${String(b)}`)
+                      .join(' · ')}
+                  </small>
                 </div>
-              ) : (
-                <small className="m31-mt-8">No seasons listed yet.</small>
               )}
-              <div className="m31-line m31-mt-14">
-                <button
-                  className="btn sm"
-                  type="button"
-                  data-match-suggest=""
-                  disabled={seasons.length === 0}
-                  onClick={handleUseSuggested}
-                >
-                  Use suggested
-                </button>
-                <small>{livePreview}</small>
-              </div>
-            </div>
-
-            <details className="m31-card" open={Boolean(draft.fallbackService) || undefined}>
-              <summary>Service overrides</summary>
-              <label className="m31-field">
-                <span>Fallback service</span>
-                <select
-                  aria-label="Fallback service"
-                  value={draft.fallbackService}
-                  onChange={(event) => {
-                    const nextFb = event.target.value;
-                    setDraft((prev) => ({
-                      ...prev,
-                      fallbackService: nextFb,
-                      fallbackTitle: nextFb ? prev.fallbackTitle : '',
-                    }));
-                  }}
-                >
-                  <option value="">None</option>
-                  {fallbackOptions.map((tag) => (
-                    <option key={tag} value={tag}>
-                      {svc(tag)}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              {draft.fallbackService ? (
+              {field('episode_map', 'Episode map', 'S01E01: S02E03')}
+              <details className="m31-mt-12">
+                <summary>Advanced numbering</summary>
+                {field('season_offset', 'Season offset')}
+                {field('season_offset_from', 'Season offset from')}
+                {field('episode_offset', 'Episode offset')}
+                {field('season_pages', 'Season pages', '2: service|url')}
                 <label className="m31-field">
-                  <span>Fallback title or URL</span>
                   <input
-                    type="text"
-                    aria-label="Fallback title or URL"
-                    placeholder={series.title}
-                    value={draft.fallbackTitle}
+                    type="checkbox"
+                    checked={draft.programmes}
                     onChange={(event) => {
-                      const nextTitle = event.target.value;
-                      setDraft((prev) => ({ ...prev, fallbackTitle: nextTitle }));
+                      setDraft({ ...draft, programmes: event.target.checked });
                     }}
                   />
+                  Each episode is a separate programme
                 </label>
-              ) : null}
-            </details>
-
+                {field('programme_map', 'Programme map', 'S01E01: url')}
+              </details>
+            </div>
             {validationError ? (
-              <div role="alert" ref={alertRef}>
-                {validationError}
+              <div role="alert" id="match-validation-error">
+                {validationError.message}
               </div>
             ) : null}
 
             <footer className="m31-footer">
-              {config ? (
+              {item && (
                 <button
-                  className="btn sm danger"
                   type="button"
-                  data-match-stop=""
+                  className="btn sm danger"
                   onClick={() => {
-                    setSaveError('');
-                    setMode('confirm-stop');
+                    setMode('confirm-forget');
                   }}
                 >
-                  Stop Managing
+                  Forget match
                 </button>
-              ) : null}
+              )}
               <button
                 className="btn sm primary"
                 type="button"
                 data-match-review=""
+                disabled={searching || checking}
                 onClick={handleReviewChanges}
               >
                 Review changes
               </button>
             </footer>
           </>
-        ) : mode === 'confirm-save' ? (
+        ) : mode === 'confirm-save' || mode === 'confirm-forget' ? (
           <>
             <div className="m31-card">
-              <h3>Save this match?</h3>
-              <small className="m31-mt-6">{saveSummary}</small>
-              {isHeld ? <p className="m31-mt-10">New episodes will resume.</p> : null}
-              {saveError ? (
+              <h3 tabIndex={-1}>
+                {mode === 'confirm-save' ? 'Save this match?' : 'Forget this match?'}
+              </h3>
+              <p>{mode === 'confirm-save' ? draft.title.trim() : item?.title}</p>
+              {mode === 'confirm-save' && (
+                <>
+                  {draft.season_map && <small>Season map · {draft.season_map}</small>}
+                  {draft.episode_map && <small>Episode map · {draft.episode_map}</small>}
+                  {item && !samePage && <small>The old listing’s numbering will be removed.</small>}
+                </>
+              )}
+              {isHeld && <p>Check numbering in Available Services to resume downloads.</p>}
+              {saveError && (
                 <div role="alert" ref={alertRef}>
                   {saveError}
                 </div>
-              ) : null}
+              )}
             </div>
             <footer className="m31-footer">
-              <button
-                className="btn sm"
-                type="button"
-                disabled={saving}
-                onClick={() => {
-                  setSaveError('');
-                  setMode('edit');
-                }}
-              >
+              <button className="btn sm" type="button" disabled={saving} onClick={requestClose}>
                 Cancel
               </button>
               <button
-                className="btn sm primary"
                 type="button"
+                className={mode === 'confirm-save' ? 'btn sm primary' : 'btn sm danger'}
                 data-match-confirm-save=""
                 disabled={saving}
-                aria-busy={saving ? 'true' : undefined}
-                aria-label={saving ? 'Saving match' : undefined}
-                onClick={handleSaveMatch}
-              >
-                {saving ? <span className="spin" /> : 'Save match'}
-              </button>
-            </footer>
-          </>
-        ) : mode === 'confirm-keep' ? (
-          <>
-            <div className="m31-card">
-              <h3>Keep saved numbering?</h3>
-              <small className="m31-mt-6">
-                {`Keep the saved season map for ${currentOrderLabel}. Any draft edits will be discarded.`}
-              </small>
-              <p className="m31-mt-10">New episodes will resume.</p>
-              {saveError ? (
-                <div role="alert" ref={alertRef}>
-                  {saveError}
-                </div>
-              ) : null}
-            </div>
-            <footer className="m31-footer">
-              <button
-                className="btn sm"
-                type="button"
-                disabled={saving}
+                aria-busy={saving || undefined}
                 onClick={() => {
-                  setSaveError('');
-                  setMode('edit');
+                  void save();
                 }}
               >
-                Cancel
-              </button>
-              <button
-                className="btn sm primary"
-                type="button"
-                data-match-confirm-keep=""
-                disabled={saving}
-                aria-busy={saving ? 'true' : undefined}
-                aria-label={saving ? 'Keeping numbering' : undefined}
-                onClick={handleKeepNumbering}
-              >
-                {saving ? <span className="spin" /> : 'Keep and resume'}
-              </button>
-            </footer>
-          </>
-        ) : mode === 'confirm-stop' ? (
-          <>
-            <div className="m31-card">
-              <h3>{`Stop Managing ${series.title}?`}</h3>
-              <small className="m31-mt-6">
-                {`DownStream forgets its ${(config?.sources?.length ?? 0) > 1 ? 'service links' : `${config?.service ? svc(config.service) : 'service'} link`} and stops downloading new episodes. Episodes already in Sonarr stay.`}
-              </small>
-              {saveError ? (
-                <div role="alert" ref={alertRef}>
-                  {saveError}
-                </div>
-              ) : null}
-            </div>
-            <footer className="m31-footer">
-              <button
-                className="btn sm"
-                type="button"
-                disabled={saving}
-                onClick={() => {
-                  setSaveError('');
-                  setMode('edit');
-                }}
-              >
-                Cancel
-              </button>
-              <button
-                className="btn sm danger"
-                type="button"
-                data-match-confirm-stop=""
-                disabled={saving}
-                aria-busy={saving ? 'true' : undefined}
-                aria-label={saving ? 'Stopping' : undefined}
-                onClick={handleStopManaging}
-              >
-                {saving ? <span className="spin" /> : 'Stop Managing'}
+                {mode === 'confirm-save' ? 'Save match' : 'Forget match'}
               </button>
             </footer>
           </>
         ) : (
           <>
             <div className="m31-card">
-              <h3>Discard unsaved changes?</h3>
+              <h3 tabIndex={-1}>Discard unsaved changes?</h3>
               <small className="m31-mt-6">The saved match will stay unchanged.</small>
             </div>
             <footer className="m31-footer">
@@ -1333,11 +822,4 @@ function SeriesMatchPanelContent({
 
   const portalTarget = typeof document !== 'undefined' ? document.getElementById('app') : null;
   return portalTarget ? createPortal(dialogNode, portalTarget) : dialogNode;
-}
-
-export function SeriesMatchPanel({ open, ...rest }: SeriesMatchPanelProps) {
-  if (!open) {
-    return null;
-  }
-  return <SeriesMatchPanelContent {...rest} />;
 }

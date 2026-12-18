@@ -22,6 +22,7 @@ from playwright.sync_api import (
     Locator,
     Page,
     Route,
+    expect,
 )
 
 from downstream.downloader.core.api.errors import EngineError
@@ -923,6 +924,20 @@ def jobs_for(server, episode: str) -> list[dict]:
     return [job for job in server.downloader.jobs.values() if job["wanted"] == [episode]]
 
 
+def searchable_services(server) -> None:
+    """Advertise the fake search API for series discovery in listing correction tests."""
+    server.downloader.services = [{**service, "has_search": True} for service in server.downloader.services]
+
+
+def edit_listing(page: Page, service: str = "Apple TV+"):
+    region = page.get_by_role("region", name="Available Services")
+    row = region.get_by_role("region", name=service, exact=True)
+    row.get_by_role("button", name=re.compile("Edit match and numbering|Confirm or correct match")).click()
+    panel = page.locator("dialog.match-panel[open]")
+    expect(panel).to_be_visible()
+    return panel
+
+
 def configured(data: Path) -> dict:
     """An install set up with the fakes: Harbor Lights managed on ATVP since 60 days."""
     return {
@@ -1234,6 +1249,16 @@ def rich(data: Path) -> dict:
         }
     )
     return config
+
+
+def saved_listing_leaves(config: dict) -> dict:
+    """Check every original rich fixture key after its two legacy links move into sources."""
+    show = config["series"][900001]
+    first, second = show["sources"]
+    assert not show.get("fallback")
+    assert (first["service"], first["title"]) == (show["service"], show["title"])
+    show.update(first, fallback=second)
+    return leaves(config)
 
 
 def leaves(value, path=()) -> dict:

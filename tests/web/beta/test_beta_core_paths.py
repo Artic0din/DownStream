@@ -7,6 +7,8 @@ import pytest
 from playwright.sync_api import Locator, Page, expect
 
 from beta_harness import (
+    edit_listing,
+    searchable_services,
     API_KEY,
     CONNECTIONS,
     HEADERS,
@@ -198,6 +200,7 @@ def test_2_login_logout_and_an_expired_session(downstream, tmp_path, screen):
 
 def test_3_series_set_up_and_stop_managing(downstream, tmp_path, screen):
     server = downstream(configured(tmp_path))
+    searchable_services(server)
     server.log_in(screen)
     screen.goto(server.url)
     expect(heading(screen, "Home")).to_be_visible()
@@ -205,11 +208,10 @@ def test_3_series_set_up_and_stop_managing(downstream, tmp_path, screen):
     expect(heading(screen, "Library")).to_be_visible()
     screen.get_by_role("link", name=re.compile("The Long Field")).click()
     expect(heading(screen, "The Long Field")).to_be_visible()
-    screen.get_by_role("button", name="Set up service", exact=True).click()
-    panel = screen.get_by_role("dialog", name="Episode matching")
-    expect(panel).to_be_visible()
-    panel.get_by_label("Service", exact=True).select_option("ATVP")
-    panel.get_by_label("Title or URL", exact=True).fill("The Long Field")
+    screen.get_by_role("button", name="Start Managing").click()
+    panel = edit_listing(screen)
+    assert not server.config()["series"][900002].get("service")
+    panel.get_by_label("Listing URL or ID").fill("The Long Field")
     panel.get_by_role("button", name="Search", exact=True).click()
     panel.get_by_role("button", name=re.compile("The Long Field")).click()
     panel.get_by_role("button", name="Check match", exact=True).click()
@@ -222,19 +224,25 @@ def test_3_series_set_up_and_stop_managing(downstream, tmp_path, screen):
         lambda: (
             managed().get("service") == "ATVP"
             and "the-long-field" in str(managed().get("title"))
-            and managed().get("season_map") == {1: 2}
+            and managed()["sources"][0].get("season_map") == {1: 2}
         )
     )
     expect(panel).to_be_hidden()
     assert_accessible(screen)
 
-    screen.get_by_role("button", name="Series setup", exact=True).click()
-    expect(panel).to_be_visible()
-    panel.get_by_role("button", name="Stop Managing", exact=True).click()
-    panel.locator("[data-match-confirm-stop]").click()
-    wait_until(lambda: 900002 not in server.config()["series"])
+    before = managed()
+    screen.get_by_role("button", name="Stop Managing", exact=True).click()
+    screen.get_by_role("alertdialog").get_by_role("button", name="Stop Managing").click()
+    expect(screen.get_by_role("button", name="Start Managing")).to_be_visible()
+    assert managed() == {**before, "managed": False}
+    screen.goto(f"{server.url}/#/series")
     expect(heading(screen, "Library")).to_be_visible()
-    expect(screen.get_by_role("link", name=re.compile(r"The Long Field.*Available to manage"))).to_be_visible()
+    series_link = screen.get_by_role("link", name=re.compile(r"The Long Field.*Available to manage"))
+    expect(series_link).to_be_visible()
+    series_link.click()
+    screen.get_by_role("button", name="Start Managing").click()
+    expect(screen.get_by_role("button", name="Stop Managing")).to_be_visible()
+    assert managed() == before
 
 
 def test_4_episodes_download_the_missing_ones(downstream, tmp_path, screen):

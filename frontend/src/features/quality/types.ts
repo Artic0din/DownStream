@@ -60,6 +60,7 @@ export interface SeriesSourceEntry {
 }
 
 export interface SeriesConfigEntry {
+  managed?: boolean;
   service?: string;
   ladder?: string;
   skip_upgrades?: boolean;
