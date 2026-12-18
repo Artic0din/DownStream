@@ -10,9 +10,35 @@ import pytest
 from playwright.sync_api import Error as BrowserError
 
 from tools.ci import benchmark_frontend as runner
-from tools.ci.benchmark_scorecard import scorecard
+from tools.ci import benchmark_observer as observer
+from tools.ci.benchmark_scorecard import scorecard, transfer_total
 
 CONNECTED = {"online_start": True, "online_end": True, "offline_events": 0, "online_events": 0}
+
+
+@pytest.mark.parametrize("stamp, uncertain", [(98, False), (99.6, True), (120.4, True), (122, False)])
+@pytest.mark.parametrize("pending", [True, False])
+def test_clock_edge_cannot_hide_a_pending_or_repeated_request(stamp, uncertain, pending):
+    visit = observer._Sample()
+    url = "https://example.invalid/art"
+    edge = Mock(timing={"startTime": stamp}, url=url, method="GET", failure=None)
+    visit.request(edge)
+    entries = []
+    if not pending:
+        second = Mock(timing={"startTime": 110}, url=url, method="GET", failure=None)
+        visit.request(second)
+        visit.request_finished(edge)
+        visit.request_finished(second)
+        entries.append(url)
+
+    counts = visit.network(100, 120, entries)
+    known = 812 * len(entries)
+    row = dict(counts, resource_entries=len(entries), unknown_transfer_entries=0, known_transfer_bytes=known)
+    assert counts["boundary_requests"] == int(uncertain)
+    assert counts["requests"] == len(entries) + int(uncertain)
+    assert counts["pending_requests"] == int(uncertain and pending)
+    assert counts["duplicate_requests"] == int(uncertain and not pending)
+    assert transfer_total(row) == (None if uncertain else known)
 
 
 @pytest.fixture
