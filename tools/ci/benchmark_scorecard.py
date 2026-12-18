@@ -47,7 +47,7 @@ def _judge(values, after, budget, frame_ms):
     }
 
 
-def compare(baselines, after, budget, *, frame_ms=0):
+def compare(baselines, after, budget, *, frame_ms=0, check_layout=True):
     """Each input is one summary of a complete run, not a pool of selected samples."""
     if not baselines or any(
         row["failed"] or row["attempts"] < MINIMUM_SAMPLES or row["attempts"] != after["attempts"]
@@ -56,9 +56,9 @@ def compare(baselines, after, budget, *, frame_ms=0):
         return {"verdict": "invalid"}
     results = {key: _judge([row[key] for row in baselines], after[key], budget, frame_ms) for key in ("median", "p95")}
     verdicts = {v["verdict"] for v in results.values()}
-    if any(row["overflow_px"] is None for row in [*baselines, after]):
+    if check_layout and any(row["overflow_px"] is None for row in [*baselines, after]):
         verdicts.add("inconclusive")
-    elif after["overflow_px"] > 0:
+    elif check_layout and after["overflow_px"] > 0:
         verdicts.add("fail")
     return {
         **results,
@@ -69,6 +69,8 @@ def compare(baselines, after, budget, *, frame_ms=0):
 
 def scorecard(before, after):
     runs = [*before, after]
+    if any(run.get("aborted") for run in runs):
+        raise ValueError("A benchmark run was aborted")
     if not before or not after["conditions"] or any(r["conditions"] != after["conditions"] for r in before):
         raise ValueError("Unmatched benchmark conditions")
     if len({row["build"] for row in before}) != 1:
@@ -89,8 +91,10 @@ def scorecard(before, after):
         budget = cells[0]["budget_ms"]
         if not _duration(budget) or not budget or any(cell["budget_ms"] != budget for cell in cells):
             raise ValueError(f"Changed or invalid budget for {name}")
-        *baseline, current = [summarize(cell["samples"]) for cell in cells]
-        result = compare(baseline, current, budget, frame_ms=cells[0].get("frame_ms", 0))
+        api = name.startswith("warm/api/")
+        metric = "http_ms" if api else "visible_ms"
+        *baseline, current = [summarize(cell["samples"], metric) for cell in cells]
+        result = compare(baseline, current, budget, frame_ms=cells[0].get("frame_ms", 0), check_layout=not api)
         if any(
             len(cell["samples"]) != run.get("runs", len(cell["samples"])) for cell, run in zip(cells, runs, strict=True)
         ):
@@ -106,6 +110,20 @@ def scorecard(before, after):
             "stalls",
             "max_frame_gap_ms",
             "long_tasks",
+            "server_ms",
+            "cpu_ms",
+            "peak_rss_bytes",
+            "workers",
+            "queue_ms",
+            "json_response_ms",
+            "input_blocks",
+            "output_blocks",
+            "statements",
+            "execute_ms",
+            "slowest_execute_ms",
+            "external_calls",
+            "engine_calls",
+            "decoded_bytes",
         )
         details = {
             key: [summarize(cell["samples"], key) for cell in cells]
@@ -123,6 +141,18 @@ def scorecard(before, after):
                 for key in ("median", "p95")
             ):
                 result["verdict"] = "inconclusive"
+        if result["verdict"] == "pass":
+            required = ("server_ms", "external_calls", "statements", "slowest_execute_ms") if api else ()
+            if any(key not in details or any(r["failed"] for r in details[key]) for key in required):
+                result["verdict"] = "invalid"
+            elif any(details[key][-1]["worst"] for key in ("failed_requests", "external_calls") if key in details):
+                result["verdict"] = "fail"
+            elif any(
+                details[key][-1]["worst"] for key in ("duplicate_requests", "stalls", "long_tasks") if key in details
+            ):
+                result["verdict"] = "inconclusive"
+            elif api and details["slowest_execute_ms"][-1]["worst"] >= 10:
+                result["verdict"] = "fail"
         result["metrics"] = details
         if "settled_ms" in details:
             result["settlement_overruns"] = sum(

@@ -67,7 +67,12 @@ def journey_table(run_id, profile_index=1):
     add("run-log", "/downloads/log/$run", f'button[data-details="{run_id}"]', "Harbor Lights", 100)
     add("catch-up", "/downloads/catchup", ".sc-name", "Harbor Lights")
     add("upgrades", "/downloads/upgrades", ".pickrow", "Upgrades")
-    add("statistics", "/downloads/stats", ".barc", "Downloaded")
+    add(
+        "statistics",
+        "/downloads/stats",
+        'table[aria-labelledby="st-w"] tbody tr:nth-child(8) th[scope="row"]',
+        "Downloaded",
+    )
     add("languages", "/downloads/languages", '[data-aq="add"][data-ep="1001"]', "Add the French audio track?")
     add("services", "/services", '[data-service="ATVP"]', "Apple TV+")
     add(

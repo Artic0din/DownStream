@@ -94,3 +94,40 @@ def test_repeated_samples_must_be_independent_and_unchanged():
         scorecard([run] * 5, after)
     with pytest.raises(ValueError, match="unchanged"):
         scorecard([run, {**run, "build": "different", "run_id": "different"}], after)
+
+
+def test_unproven_presentation_and_unexplained_duplicates_block_a_pass():
+    from tools.ci.benchmark_scorecard import scorecard
+
+    def report(build, ms, upper, duplicates):
+        return {
+            "conditions": {"engine": "webkit"},
+            "build": build,
+            "cells": {
+                "first": {
+                    "budget_ms": 50,
+                    "samples": [sample(ms, visible_upper_ms=upper, duplicate_requests=duplicates)] * 30,
+                }
+            },
+        }
+
+    baseline = [report("old", 200, 215, 0)]
+    assert scorecard(baseline, report("new", 45, 58, 0))["first"]["verdict"] == "inconclusive"
+    assert scorecard(baseline, report("new", 30, 46, 1))["first"]["verdict"] == "inconclusive"
+    assert scorecard(baseline, report("new", 30, 46, 0))["first"]["verdict"] == "pass"
+
+
+def test_backend_needs_server_and_upstream_evidence_without_browser_layout():
+    from tools.ci.benchmark_scorecard import scorecard
+
+    def report(build, ms, calls):
+        row = dict(outcome="ok", http_ms=ms, server_ms=ms - 1, statements=2, slowest_execute_ms=2, external_calls=calls)
+        return {
+            "conditions": {"mode": "isolated-profiled-http"},
+            "build": build,
+            "cells": {"warm/api/movies": {"budget_ms": 30, "samples": [row] * 30}},
+        }
+
+    baseline = [report("old", 100, 5)]
+    assert scorecard(baseline, report("new", 18, 0))["warm/api/movies"]["verdict"] == "pass"
+    assert scorecard(baseline, report("new", 18, 1))["warm/api/movies"]["verdict"] == "fail"

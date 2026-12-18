@@ -42,6 +42,8 @@ def record(cells, name, budget, action):
     except (BrowserError, TimeoutError, AssertionError) as exc:
         result = {"outcome": type(exc).__name__}
     cell["samples"].append(result)
+    if result["outcome"] != "ok":
+        print(name, result["outcome"], file=sys.stderr, flush=True)
     return result.get("outcome") == "ok"
 
 
@@ -81,6 +83,8 @@ def visit(page, server, journey, trigger, timeout):
 def sweep(browser, server, journeys, cells, args):
     if args.state == "cold":
         for journey in journeys:
+            if args.runs == 1:
+                print("cold/" + journey.name, file=sys.stderr, flush=True)
             page = open_page(browser, args.profile, server)
             with closing(page.context):
                 record(
@@ -138,11 +142,122 @@ def library(browser, server, journeys, cells, args):
                 break
 
 
+def workflows(browser, server, journeys, cells, args):
+    shelves = {j.name: j for j in journeys}
+    for shelf, label, title, key in (
+        ("tv", "TV Shows", "Harbor Lights", "900001"),
+        ("movies", "Movies", "The Long Harbor", "700001"),
+    ):
+        shelf_workflow(browser, server, shelves[shelf], cells, args, label, title, key)
+
+
+def shelf_workflow(browser, server, journey, cells, args, label, title, key):
+    shelf = journey.name
+    page = open_page(browser, args.profile, server)
+    with closing(page.context):
+        page.set_default_timeout(args.timeout)
+        visit(page, server, journey, "navigation", args.timeout)
+        method = "tap" if args.profile == "mobile" else "click"
+
+        def step(name, selector, ready, *, input_text=None, budget=50):
+            target = page.locator(selector)
+            action = getattr(target, method) if input_text is None else lambda: target.fill(input_text)
+            trigger = "click" if input_text is None else "input"
+            return record(
+                cells,
+                f"{shelf}/{trigger}/{name}",
+                budget,
+                lambda: measure(page, trigger, ready, action, args.timeout),
+            )
+
+        for layout in ("list", "grid"):
+            toggle = f'button[aria-label="{layout.title()} view"]'
+            ready = f"""() => Boolean(document.querySelector('{toggle}[aria-pressed="true"]') &&
+                document.querySelectorAll('.lib-{layout} .lib-open').length >= 2)"""
+            if not step(layout, toggle, ready, budget=16):
+                break
+        else:
+            ready = f"""() => document.querySelectorAll('.lib-open').length === 1 &&
+                document.querySelector('[data-item-key="{key}"] .lib-open')?.innerText.includes('{title}') &&
+                document.querySelector('.lib-pos-text')?.innerText === 'Title 1 of 1'"""
+            if not step("filter", f'input[aria-label="Filter {label}"]', ready, input_text=title, budget=16):
+                return
+            if not step(
+                "clear-filter",
+                ".lib-search-clear",
+                """() => document.querySelectorAll('.lib-open').length >= 48 &&
+                    document.querySelector('.lib-search input')?.value === ''""",
+                budget=16,
+            ):
+                return
+            if not step(
+                "sort-filter",
+                ".lib-filter-btn",
+                """() => Boolean(document.querySelector('dialog[open] #lib-sf-title') &&
+                    document.activeElement?.matches('dialog[open] select'))""",
+            ):
+                return
+            page.keyboard.press("Escape")
+            page.locator("dialog[open]").wait_for(state="hidden")
+            if shelf == "tv":
+                if not step(
+                    "open-search",
+                    "[data-global-search-trigger]",
+                    """() =>
+                        document.activeElement?.matches('dialog[open] .gs-input') === true""",
+                ):
+                    return
+                step(
+                    "search",
+                    ".gs-input",
+                    """() => {
+                    const titles = [...document.querySelectorAll('dialog[open] .gs-row .t')].map(e => e.innerText);
+                    return titles.includes("Harbor Lights") && titles.includes("The Long Harbor");
+                }""",
+                    input_text="Harbor",
+                    budget=16,
+                )
+            elif method == "click":
+                ready = """() => Boolean(document.activeElement?.matches('dialog[open] .cmd-input') &&
+                        document.querySelector('dialog[open] #cmd-list [role="option"]'))"""
+                page.keyboard.down("Control")
+                try:
+                    record(
+                        cells,
+                        "shell/keydown/command-palette",
+                        50,
+                        lambda ready=ready: measure(
+                            page, "keydown", ready, lambda: page.keyboard.press("k"), args.timeout
+                        ),
+                    )
+                finally:
+                    page.keyboard.up("Control")
+
+
 def benchmark(args, folder, report):
     from tools.ci.benchmark_fixture import start_offline_server, verify_fixture
 
-    server, stop = start_offline_server(folder, scale=args.scale)
+    server, stop = start_offline_server(folder, scale=args.scale, profile=args.state == "api")
     try:
+        if args.state == "api":
+            from types import SimpleNamespace
+            from tools.ci.benchmark_backend import collect
+
+            with sync_playwright() as playwright:
+                client = SimpleNamespace(request=playwright.request.new_context())
+                server.log_in(client)
+                dataset = verify_fixture(server, client, args.scale)
+                report["conditions"] = {
+                    "schema": 1,
+                    "dataset": dataset,
+                    "mode": "isolated-profiled-http",
+                    "system": platform.platform(),
+                    "python": platform.python_version(),
+                    "host": hashlib.sha256(platform.node().encode()).hexdigest(),
+                    "timezone": "Australia/Melbourne",
+                }
+                collect(client.request, server, dataset, args.runs, report["cells"])
+            return
         with sync_playwright() as playwright, getattr(playwright, args.browser).launch() as browser:
             page = open_page(browser, args.profile, server)
             with closing(page.context):
@@ -168,7 +283,7 @@ def benchmark(args, folder, report):
                 if {j.name for j in journeys} != set(args.only):
                     raise ValueError("Unknown journey")
             cells = report["cells"]
-            run = library if args.state in {"library", "keyboard"} else sweep
+            run = {"library": library, "keyboard": library, "workflows": workflows}.get(args.state, sweep)
             for _ in range(args.runs):
                 run(browser, server, journeys, cells, args)
     finally:
@@ -177,20 +292,25 @@ def benchmark(args, folder, report):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--browser", choices=["chromium", "webkit"], required=True)
-    parser.add_argument("--profile", choices=PROFILES, required=True)
+    parser.add_argument("--browser", choices=["chromium", "webkit"])
+    parser.add_argument("--profile", choices=PROFILES)
     parser.add_argument("--scale", type=int, choices=[1, 3], default=1)
     parser.add_argument("--runs", type=int, default=30)
-    parser.add_argument("--state", choices=["cold", "routes", "library", "keyboard"], required=True)
+    parser.add_argument("--state", choices=["cold", "routes", "library", "keyboard", "workflows", "api"], required=True)
     parser.add_argument("--only", nargs="+")
     parser.add_argument("--timeout", type=int, default=10000)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    if args.runs < 1 or args.timeout < 1 or (args.only and args.state in {"library", "keyboard"}):
+    if args.state == "api":
+        if args.only or args.browser or args.profile:
+            parser.error("API measures isolated HTTP reads, without a browser or filter.")
+    elif not args.browser or not args.profile:
+        parser.error("Browser and profile are required for UI runs.")
+    if args.runs < 1 or args.timeout < 1 or (args.only and args.state in {"library", "keyboard", "workflows"}):
         parser.error("Use positive runs and timeout. Library always measures both shelves.")
     if args.output.resolve().is_relative_to(ROOT):
         parser.error("Save performance samples outside the checkout")
-    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()  # nosec B603,B607
+    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     report = {"run_id": uuid.uuid4().hex, "build": revision, "runs": args.runs, "cells": {}, "load": os.getloadavg()}
     os.environ["TZ"] = "Australia/Melbourne"
     with args.output.open("x") as output, tempfile.TemporaryDirectory(prefix="downstream-bench-") as folder:
@@ -200,9 +320,15 @@ def main():
             json.dump(report, output, indent=2, allow_nan=False)
     failed = False
     for name, cell in report["cells"].items():
-        summary = summarize(cell["samples"])
-        print(name, json.dumps(summary))
-        failed |= bool(summary["failed"] or summary["overflow_px"] != 0 or summary["attempts"] != args.runs)
+        summary = summarize(cell["samples"], "http_ms" if args.state == "api" else "visible_ms")
+        request_errors = sum(r.get("failed_requests", 0) for r in cell["samples"])
+        print(name, json.dumps({**summary, "failed_requests": request_errors}))
+        failed |= bool(
+            request_errors
+            or summary["failed"]
+            or (args.state != "api" and summary["overflow_px"] != 0)
+            or summary["attempts"] != args.runs
+        )
     return int(failed or not report["cells"])
 
 

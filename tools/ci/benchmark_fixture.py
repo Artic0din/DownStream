@@ -55,14 +55,16 @@ def _empty_directory(tmp_path: Path, scale: int) -> Path:
     return data
 
 
-def start_offline_server(tmp_path: Path, scale: int = 1) -> tuple[OfflineServer, Callable[[], None]]:
+def start_offline_server(
+    tmp_path: Path, scale: int = 1, *, profile: bool = False
+) -> tuple[OfflineServer, Callable[[], None]]:
     """Use a separate interpreter so imports, request fakes, jobs and configuration cannot leak between runs."""
     data = _empty_directory(tmp_path, scale)
     # The route inventory may already have expanded the time-dependent FAILED_RUN.
     beta = sys.modules.get("beta_harness") or sys.modules.get("tests.web.beta.beta_harness")
     seeded = beta.SEEDED.isoformat() if beta else ""
     child = subprocess.Popen(  # nosec B603
-        [sys.executable, "-m", "tools.ci.benchmark_fixture", str(scale), seeded],
+        [sys.executable, "-m", "tools.ci.benchmark_fixture", str(scale), seeded, str(int(profile))],
         cwd=ROOT,
         env={
             "PATH": os.defpath,
@@ -493,7 +495,7 @@ def verify_fixture(server: OfflineServer, page: Page, scale: int) -> dict:
     return result
 
 
-def _serve(scale: int, seeded: str) -> None:
+def _serve(scale: int, seeded: str, profile: bool) -> None:
     def offline(event, args):
         if event in {"socket.connect", "socket.getaddrinfo", "socket.sendto"}:
             raise OSError("Outbound network disabled during offline benchmark")
@@ -503,6 +505,11 @@ def _serve(scale: int, seeded: str) -> None:
     for directory in ("downloads", "cookies", "downloader/WVDs", "downloader/PRDs", "artwork"):
         (data / directory).mkdir(parents=True, exist_ok=True)
     (data / "downloader" / "downstream.yaml").write_text("cdm:\n  default: test_device_000\n")
+
+    if profile:
+        from tools.ci import benchmark_backend
+
+        benchmark_backend.install_sql()
 
     sys.path.insert(0, str(ROOT / "tests/web/beta"))
     import beta_harness as beta
@@ -554,6 +561,8 @@ def _serve(scale: int, seeded: str) -> None:
     _seed_library(web, data, beta.NOW)
     web.check_health()
     expected = _snapshot(data, beta.FAILED_RUN, scale)
+    if profile:
+        benchmark_backend.install(web.app, beta, downloader.engine)
     url, stop = beta_server.serve(web.app)
     try:
         ready = {
@@ -570,4 +579,4 @@ def _serve(scale: int, seeded: str) -> None:
 
 if __name__ == "__main__":
     with contextlib.redirect_stdout(sys.stderr):
-        _serve(int(sys.argv[1]), sys.argv[2])
+        _serve(int(sys.argv[1]), sys.argv[2], sys.argv[3] == "1")
