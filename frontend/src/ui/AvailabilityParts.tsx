@@ -263,7 +263,7 @@ export function upgradeDescription(
   resolveServiceName: ServiceNameResolver = identityServiceName,
   fallback = '',
 ): string {
-  const tag = up.service || fallback;
+  const tag = up.display_service || up.service || fallback;
   const name = tag ? resolveServiceName(tag) : '';
   if (up.upgrade_reason === 'service' && name) {
     return `Switch to ${name}`;

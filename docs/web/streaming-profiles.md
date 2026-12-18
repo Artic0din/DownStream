@@ -51,5 +51,6 @@ to that listing. If Radarr replaces a movie after your search, search again to r
 Turn on **Suggest upgrades** to compare against library file metadata. You can allow audio-only and service-only
 improvements separately. Minimum gain is inclusive. When both a target tier and score are set, suggestions stop
 once the file meets both and includes the required languages. Missing evidence prevents an upgrade suggestion.
-Approve episode replacements in **Upgrades**. For movies, **Search Services** marks the highest-ranked qualifying
-improvement as recommended. Choose **Upgrade** to approve it or **Redownload** to replace the file manually.
+Approve episode and movie replacements in **Upgrades**. On a movie’s page, **Search Services** also marks the
+highest-ranked qualifying improvement as recommended. Choose **Upgrade** to approve it or **Redownload** to replace
+the file manually.

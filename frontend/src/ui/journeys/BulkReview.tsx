@@ -26,7 +26,9 @@ interface Episode {
   title?: string | null;
 }
 
-interface Props<T extends Episode> {
+type ReviewItem = Episode | { tmdbId: number; title: string; year?: number | null };
+
+interface Props<T extends ReviewItem> {
   items: T[];
   skipped: (item: T) => string | null;
   detail: (item: T) => string;
@@ -36,7 +38,7 @@ interface Props<T extends Episode> {
   onQueue: (items: T[]) => void;
 }
 
-export function BulkReview<T extends Episode>({
+export function BulkReview<T extends ReviewItem>({
   items,
   skipped,
   detail,
@@ -67,13 +69,15 @@ export function BulkReview<T extends Episode>({
       <Card>
         {items.map((item) => {
           const art = poster(item);
+          const movie = 'tmdbId' in item;
+          const description = movie ? [item.year] : [item.sxxeyy, item.title];
           return (
-            <div className="board-row" key={item.episodeId}>
+            <div className="board-row" key={movie ? 'movie:' + String(item.tmdbId) : item.episodeId}>
               {art && <SafeImage className="board-poster" alt="" src={art} />}
               <div className="board-copy">
-                <b>{item.series}</b>
+                <b>{movie ? item.title : item.series}</b>
                 <small>
-                  {[item.sxxeyy, item.title, skipped(item) ?? detail(item)]
+                  {[...description, skipped(item) ?? detail(item)]
                     .filter(Boolean)
                     .join(' · ')}
                 </small>

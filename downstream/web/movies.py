@@ -33,10 +33,10 @@ import re
 import shutil
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import asdict, dataclass, replace
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 import langcodes
@@ -46,6 +46,7 @@ from downstream.downloader.core.engine import EngineError, SyncEngine
 from downstream.downloader.core.remote_protocol import APIErrorCode
 from downstream.web import eligibility, jobs, options, profiles, quality, radarr, recheck, sources, state_db
 from downstream.web import sync as sonarr_sync
+from downstream.web.coordinator import JobCoordinator
 from downstream.web.files import file_stamp, no_credentials
 
 STATE_FILE = "movies.json"  # legacy path (migrated to state.db movies_state)
@@ -95,13 +96,13 @@ def movie_entries(config: dict) -> dict[int, dict]:
     return entries
 
 
-def movie_ladder(entry: dict, config: dict) -> dict | None:
+def movie_ladder(entry: Mapping, config: Mapping) -> dict | None:
     """The movie's own ladder, else the settings' ("off": none). Never a service's: one ladder ranks them all."""
     name = entry.get("ladder") or (config.get("settings") or {}).get("movie_quality_ladder")
-    return sonarr_sync.ladder_of({"service": "", "ladder": name}, config)
+    return sonarr_sync.ladder_of({"service": "", "ladder": name}, dict(config))
 
 
-def ladder_fingerprint(ladder: dict | None, config: dict | None = None) -> str:
+def ladder_fingerprint(ladder: dict | None, config: Mapping | None = None) -> str:
     """Digest of a ladder's steps/blind flag and service priority so editing either invalidates cached fits."""
     priority = service_priority_map(config) if config is not None else {}
     if not ladder and not priority:
@@ -209,7 +210,7 @@ def change_state(coord, tmdb: int, **fields) -> None:
         db.upsert_movies_in(conn, {key: cleaned})
 
 
-def _latest_search(report: dict) -> float:
+def _latest_search(report: Mapping) -> float:
     return max((report.get("service_searched_at") or {}).values(), default=float(report.get("searched_at") or 0))
 
 
@@ -489,6 +490,7 @@ class MovieCandidate:
     track_error: str = ""  # why its tracks are unknown, or outside the ladder
     display_service: str = ""
     catalog: str = ""
+    probe_failed: bool = False
 
     decision: dict | None = None
 
@@ -527,6 +529,8 @@ class MovieCandidate:
             del public["display_service"]
         if not self.catalog:
             del public["catalog"]
+        if not self.probe_failed:
+            del public["probe_failed"]
         if self.decision is None:
             public.pop("decision")
         return {**public, "title": public.pop("title_id"), "quality": self.quality_label}
@@ -693,7 +697,7 @@ def search_service(
                     deadline=deadline if deadline is not None else time.monotonic() + SEARCH_TIMEOUT,
                 )
             except EngineError as e:
-                return replace(film, ladder_fit=not ladder, track_error=no_credentials(e))
+                return replace(film, ladder_fit=not ladder, track_error=no_credentials(e), probe_failed=True)
             dv = bool(ladder) and sonarr_sync.generate_dv_of(show, config, engine=_engine_within(engine, deadline))
             result = judged(film, ladder, parts, dv, request)
             if result.decision and ladder and movie.get("hasFile"):
@@ -721,6 +725,7 @@ def search_service(
                         track_error=str(e) or f"No answer within {SEARCH_TIMEOUT} s",
                         display_service=display.tag if display else "",
                         catalog=sources.offer_catalog(service, display),
+                        probe_failed=True,
                     )
                 )
         return judged_matches
@@ -765,7 +770,7 @@ def search_services(
     return matches, failures
 
 
-def service_priority_map(config: dict) -> dict[str, int]:
+def service_priority_map(config: Mapping) -> dict[str, int]:
     """Global service priority positions from settings.service_priority, when configured."""
     raw = (config.get("settings") or {}).get("service_priority") or ()
     order = [str(tag) for tag in raw if isinstance(tag, str) and tag]
@@ -836,8 +841,37 @@ def _search_signatures(movie: dict, entry: dict, config: dict, services: list[st
     }
 
 
-def _failed_match(row: dict) -> bool:
-    return bool(row.get("track_error")) and not row["track_error"].startswith("Outside quality ladder ")
+_COMPLETED_TRACK_ERRORS = (
+    "Needs confirmation: access unknown",
+    "Payment required",
+    "Access denied",
+    "The service listed no video",
+)
+
+
+def _failed_match(row: Mapping) -> bool:
+    if "probe_failed" in row:
+        return bool(row["probe_failed"])
+    error = row.get("track_error")
+    if not error or row.get("decision") or error in _COMPLETED_TRACK_ERRORS:
+        return False
+    return not str(error).startswith("Outside quality ladder ")
+
+
+def search_matches_services(
+    report: Mapping, movie: dict, entry: dict, config: dict, services: list[str], coord
+) -> bool:
+    if set(report.get("searched") or ()) != set(services):
+        return False
+    saved = report.get("service_signatures")
+    if not isinstance(saved, Mapping):
+        return not services
+    expected = _search_signatures(movie, entry, config, services, coord)
+    return all(saved.get(tag) == sig for tag, sig in expected.items())
+
+
+def search_incomplete(report: Mapping) -> bool:
+    return bool(report.get("failures")) or any(_failed_match(row) for row in report.get("matches") or ())
 
 
 def recheck_movie(
@@ -868,7 +902,7 @@ def recheck_movie(
 
     fresh = _search_report(movie, coord, config, entry, due, now)
     report = fresh.to_public()
-    failed_now = bool(fresh.failures) or any(_failed_match(row) for row in report["matches"])
+    failed_now = search_incomplete(report)
     retained = {tag for tag in services if tag not in due and old_sigs.get(tag, signatures[tag]) == signatures[tag]}
     times = {**{tag: stamp for tag, stamp in times.items() if tag in retained}, **dict.fromkeys(due, now)}
     report.update(
@@ -1531,6 +1565,253 @@ def _media_height(resolution: str, width: int, height: int) -> int | None:
     if resolution and (match := re.fullmatch(r"(\d{1,5})\s*[xX]\s*(\d{1,5})", resolution)):
         width, height = map(int, match.groups())
     return quality.eq_height({"width": width, "height": height}) or None
+
+
+def movie_file_track(file: Mapping) -> dict:
+    """Radarr's video in the same resolution classes and kbps as a service's tracks."""
+    info = file.get("mediaInfo")
+    if not isinstance(info, Mapping):
+        info = {}
+    dynamic = quality.norm_range_name(info.get("videoDynamicRangeType") or info.get("videoDynamicRange"))
+    layers = ["DV"] if "DV" in dynamic or "DOLBY VISION" in dynamic else []
+    if "HDR10P" in dynamic:
+        layers.append("HDR10P")
+    elif "HDR" in dynamic or "PQ" in dynamic:
+        layers.append("HDR10")
+    if "HLG" in dynamic:
+        layers.append("HLG")
+    rate = str(info.get("videoBitrate") or "")
+    return {
+        "height": _media_height(
+            _media_label(info.get("resolution")), _positive(info.get("width")), _positive(info.get("height"))
+        )
+        or 0,
+        "codec": quality.norm_codec_name(info.get("videoCodec")),
+        "range": layers[0] if layers else "SDR",
+        "layers": layers or ["SDR"],
+        "bitrate": int(rate) // 1000 if rate.isdecimal() else 0,
+    }
+
+
+def _other_group(file: Mapping, service: str, current: str | None, entry: Mapping, config: Mapping) -> str | None:
+    if not (config.get("settings") or {}).get("upgrade_other_groups"):
+        return None
+    group = str(file.get("releaseGroup") or "")
+
+    def tag(source: str) -> str:
+        return sonarr_sync.release_group_of({**entry, "service": source}, dict(config))[0]
+
+    target = tag(service)
+    if not target or target.casefold() == group.casefold():
+        return None
+    if current and not sources.upgrade_by_service_priority_enabled(entry, config):
+        if (own := tag(current)) and own.casefold() == group.casefold():
+            return None
+    return group or "no group"
+
+
+def upgrade_eligible(movie: Mapping, entry: Mapping, config: Mapping, configured: Sequence[str] = ()) -> bool:
+    """Skip service searches when no allowed replacement could improve this file."""
+    file = movie.get("movieFile")
+    if (
+        not movie.get("hasFile")
+        or not isinstance(file, dict)
+        or type(file.get("id")) is not int
+        or type(movie.get("tmdbId")) is not int
+        or entry.get("skip_upgrades")
+    ):
+        return False
+    ladder = movie_ladder(entry, config)
+    if ladder and "profile" in ladder:
+        policy = ladder["profile"]
+        if not policy.get("upgrades"):
+            return False
+        target_tier, target_score = policy.get("target_tier"), policy.get("target_score")
+        if target_tier or target_score is not None:
+            current = profiles.disk(ladder, file)
+            score, tier = current.get("score"), current.get("tier")
+            missing = current.get("missing_audio") or current.get("missing_subs")
+            if (
+                score is not None
+                and not missing
+                and (not target_tier or (tier is not None and tier <= target_tier))
+                and (target_score is None or score >= target_score)
+            ):
+                return False
+        return True
+    track = movie_file_track(file)
+    if not ladder:
+        return quality.eq_height(track) > 0
+    if quality.step_of(ladder, track) != 1:
+        return True
+    current = sonarr_sync.file_source_service(file, configured)
+    return any(
+        sources.should_upgrade_candidate(
+            current_step=1, current_service=current, candidate_step=1, candidate_service=tag, show=entry, config=config
+        )[0]
+        or _other_group(file, tag, current, entry, config)
+        for tag in configured
+    )
+
+
+def upgrade_from_report(
+    movie: Mapping, report: Mapping, entry: Mapping, config: Mapping, *, checked: str | None = None
+) -> dict | None:
+    """First verified improvement in a movie search, already ranked across services."""
+    file = movie.get("movieFile")
+    if (
+        not movie.get("hasFile")
+        or not isinstance(file, dict)
+        or type(file.get("id")) is not int
+        or entry.get("skip_upgrades")
+    ):
+        return None
+    ladder = movie_ladder(entry, config)
+    profile = ladder.get("profile") if ladder else None
+    if profile is not None and not profile.get("upgrades"):
+        return None
+    track = movie_file_track(file)
+    if not ladder and not quality.eq_height(track):
+        return None
+    current = sonarr_sync.file_source_service(file, report.get("searched") or ())
+    step = quality.step_of(ladder, track) if ladder and not profile else None
+    for match in report.get("matches") or ():
+        if not match.get("ladder_fit") or match.get("track_error"):
+            continue
+        service = match["service"]
+        better = match.get("ladder_step")
+        group = decision = None
+        if profile:
+            decision = match.get("decision") or {}
+            comparison = decision.get("comparison") or {}
+            if not (reason := comparison.get("upgrade")):
+                continue
+            step = comparison["current"]["tier"]
+            current = comparison["current"]["service"]
+            better = decision["tier"]
+        else:
+            previous, proposed = step, better
+            if ladder:
+                if better is None:
+                    continue
+                group = _other_group(file, service, current, entry, config)
+            else:
+                before = quality.eq_height(track), quality.track_hdr_rank(track)
+                after = quality.eq_height(match), quality.track_hdr_rank({"range": match.get("video_range")})
+                if after < before:
+                    continue
+                previous, proposed = (2 if after > before else 1), 1
+            upgrade, reason = sources.should_upgrade_candidate(
+                current_step=previous,
+                current_service=current,
+                candidate_step=proposed,
+                candidate_service=service,
+                show=entry,
+                config=config,
+            )
+            if not upgrade:
+                if not group or step != better:
+                    continue
+                reason = "quality"
+        return {
+            "kind": "movie",
+            "tmdbId": int(movie["tmdbId"]),
+            "title": str(movie.get("title") or ""),
+            "year": movie.get("year") or None,
+            "movieFileId": file.get("id"),
+            "ladder": ladder["name"] if ladder else "",
+            "file": quality.track_label(track) + (f" from {group}" if group else ""),
+            "group": group,
+            "fileStep": step,
+            "better": match.get("quality") or quality.track_label({**match, "range": match.get("video_range")}),
+            "betterStep": better,
+            "service": service,
+            **{k: match[k] for k in ("display_service", "catalog") if match.get(k)},
+            "title_id": match["title"],
+            "upgrade_reason": reason,
+            **({"current_service": current} if current else {}),
+            **({"decision": decision} if decision else {}),
+            "profile_stamp": ladder_fingerprint(ladder, config),
+            "checked": checked
+            or datetime.fromtimestamp(_latest_search(report) or time.time(), timezone.utc).isoformat(),
+        }
+    return None
+
+
+def _checked_timestamp(value: object) -> float:
+    if not isinstance(value, str) or not value:
+        return 0.0
+    try:
+        return datetime.fromisoformat(value).timestamp()
+    except ValueError:
+        return 0.0
+
+
+def upgrade_listing(coord: JobCoordinator, library: list[dict], stored: list[dict], url: str) -> list[dict]:
+    """A newer complete search replaces a stored finding, even when it finds no upgrade."""
+    config = sonarr_sync.read_file(coord)
+    entries, state = movie_entries(config), read_state(coord)
+    saved = {item["tmdbId"]: item for item in stored if item.get("kind") == "movie" and type(item.get("tmdbId")) is int}
+    busy, downloads = active_movies(coord), coord.downloads_dir()
+    out = []
+    for movie in library:
+        tmdb, file = movie.get("tmdbId"), movie.get("movieFile")
+        if (
+            type(tmdb) is not int
+            or not movie.get("hasFile")
+            or not isinstance(file, dict)
+            or type(file.get("id")) is not int
+        ):
+            continue
+        own, entry = state.get(str(tmdb), {}), entries.get(tmdb, {})
+        if entry.get("skip_upgrades") or (not own.get("search") and tmdb not in saved):
+            continue
+        imported = own.get("imported") or {}
+        item = saved.get(tmdb)
+        if item:
+            ladder = movie_ladder(entry, config)
+            if (
+                type(item.get("movieFileId")) is not int
+                or item.get("movieFileId") != file.get("id")
+                or not isinstance(item.get("service"), str)
+                or not item["service"]
+                or not isinstance(item.get("title_id"), str)
+                or not item["title_id"]
+                or not isinstance(item.get("title"), str)
+                or not item["title"]
+                or item.get("profile_stamp") != ladder_fingerprint(ladder, config)
+                or (ladder and "profile" in ladder and not ladder["profile"].get("upgrades"))
+            ):
+                item = None
+        report = last_search(own, entry, config, movie)
+        if report and (
+            not item or not item.get("checked") or _latest_search(report) >= _checked_timestamp(item["checked"])
+        ):
+            try:
+                fresh = upgrade_from_report(movie, report, entry, config)
+            except (KeyError, TypeError, ValueError):
+                fresh = None
+            if fresh or not search_incomplete(report):
+                item = fresh
+        if not item:
+            continue
+        checked_at = _checked_timestamp(item.get("checked"))
+        if (
+            imported.get("file") is not None
+            and imported["file"] != file.get("id")
+            and float(imported.get("at") or 0) >= checked_at
+        ):
+            continue
+        images = {i.get("coverType"): i.get("remoteUrl") for i in movie.get("images") or [] if isinstance(i, dict)}
+        out.append(
+            {
+                **item,
+                "poster": images.get("poster"),
+                "fanart": images.get("fanart"),
+                "running": where(movie, own, busy, downloads, url=url)[0] == "downloading",
+            }
+        )
+    return sorted(out, key=lambda item: (str(item.get("title") or "").casefold(), item["tmdbId"]))
 
 
 def _file_summary(file: dict) -> dict | None:

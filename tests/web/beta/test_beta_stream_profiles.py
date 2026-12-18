@@ -518,7 +518,8 @@ def test_movie_replacement_requires_the_reviewed_file(downstream, tmp_path, page
         page.get_by_role("button", name="Review", exact=True).click()
         page.locator("[data-confirm-download]").click()
     assert result.value.status == 409 and not server.downloader.jobs
-    page.get_by_role("button", name="Check Again").click()
+    with page.expect_response("**/api/movies"):
+        page.get_by_role("button", name="Check Again").click()
     expect(pick).to_be_enabled()
     pick.click()
     page.get_by_role("button", name="Review", exact=True).click()
@@ -526,7 +527,8 @@ def test_movie_replacement_requires_the_reviewed_file(downstream, tmp_path, page
     wait_until(lambda: bool(server.downloader.jobs))
 
 
-def test_movie_upgrade_uses_eligible_improvement_after_search(downstream, tmp_path, page):
+@pytest.mark.parametrize("origin", ["movies", "upgrades"])
+def test_movie_upgrade_uses_eligible_improvement_after_search(downstream, tmp_path, page, origin):
     from beta_harness import FILM, FILM_PAGES, with_radarr
 
     cfg = {**with_radarr(tmp_path), **templates()}
@@ -565,8 +567,17 @@ def test_movie_upgrade_uses_eligible_improvement_after_search(downstream, tmp_pa
     expect(on_screen(page, "Audio upgrades disabled", exact=False)).to_be_visible()
     expect(on_screen(page, "Recommended · Tier 1 · 1,150 points")).to_be_visible()
     assert not server.downloader.jobs
-    page.get_by_role("button", name="Upgrade from Disney+", exact=True).click()
-    page.get_by_role("button", name="Review", exact=True).click()
-    page.locator("[data-confirm-download]").click()
+    if origin == "upgrades":
+        page.goto(f"{server.url}/#/downloads/upgrades")
+        page.get_by_role("checkbox", name="The Long Harbor", exact=False).check()
+        page.get_by_role("button", name="Review 1").click()
+        with page.expect_request("**/api/movies/*/download") as sent:
+            page.get_by_role("dialog", name="Review selection").get_by_role("button", name="Queue 1").click()
+        assert sent.value.post_data_json["profile_upgrade"] is True
+        assert sent.value.post_data_json["movieFileId"] == 5
+    else:
+        page.get_by_role("button", name="Upgrade from Disney+", exact=True).click()
+        page.get_by_role("button", name="Review", exact=True).click()
+        page.locator("[data-confirm-download]").click()
     wait_until(lambda: bool(server.downloader.jobs))
     assert next(iter(server.downloader.jobs.values()))["service"] == "DSNP"
