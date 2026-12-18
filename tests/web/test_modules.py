@@ -557,6 +557,7 @@ def test_cdm_devices_and_downloader_yaml_are_edited_safely(tmp_path):
     assert conf.read_text().split("remote_cdm:")[0] == before  # everything before it as it was
     for bad in (
         {"name": "x", "type": "playready", "host": "ftp://h/", "secret": "s"},
+        {"name": "x2", "type": "playready", "host": "https://?", "secret": "s"},
         {"name": "old_l1", "type": "decrypt_labs"},
         {"name": "y", "type": "custom_api"},
         {"name": "z", "type": "widevine", "host": "ftp://h", "secret": "s"},

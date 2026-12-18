@@ -57,6 +57,13 @@ def test_open_goes_through_upstream_session_without_probe(make: Any, base: type,
 
 
 @pytest.mark.parametrize("make", [widevine, playready])
+def test_trailing_slash_on_host_is_normalized_before_requests(make: Any, sent: list) -> None:
+    cdm = make(host=f"{HOST}/cdm/")
+    assert cdm.open() == b"\x00\xff"
+    assert sent == [(f"{HOST}/cdm/dev/open", "s3cret")]
+
+
+@pytest.mark.parametrize("make", [widevine, playready])
 @pytest.mark.parametrize("field", ["host", "secret", "device_name"])
 def test_missing_connection_field_raises(make: Any, field: str) -> None:
     with pytest.raises(ValueError):
