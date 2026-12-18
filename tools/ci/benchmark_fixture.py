@@ -142,6 +142,19 @@ def _images(title_id: int) -> list[dict]:
     ]
 
 
+def catch_up_fanart(scale: int) -> dict[int, str]:
+    """The initial managed show and every fourth added show, excluding unmonitored ones."""
+    from downstream.web.artwork import local_url
+
+    ids = [1, *(n for n in range(3, BASE["series"] * scale + 1, 4) if n % 5)]
+    fanart = {}
+    for sid in ids:
+        tvdb = 900000 + sid
+        url = next(item["remoteUrl"] for item in _images(tvdb) if item["coverType"] == "fanart")
+        fanart[tvdb] = local_url(url, {})
+    return fanart
+
+
 def _devices(scale: int) -> list[dict]:
     records = []
     for n in range(BASE["devices"] * scale):
