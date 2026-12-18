@@ -12,6 +12,8 @@ import pytest
 from playwright.sync_api import Page, Route, expect
 
 from beta_harness import (
+    FILM,
+    FILM_PAGES,
     NOW,
     SERIES,
     assert_accessible,
@@ -23,6 +25,7 @@ from beta_harness import (
     upgrades,
     wait_until,
     with_files,
+    with_radarr,
 )
 from downstream.web.sources import listing_id
 
@@ -516,3 +519,78 @@ def test_upgrades_and_quality_that_fail_to_load_try_again(downstream, tmp_path, 
     expect(heading(page, "Can’t Load Quality")).to_be_visible()
     expect(page.get_by_role("button", name="Try Again")).to_be_visible()
     assert_accessible(page)
+
+
+def test_movie_search_offers_a_replacement_in_upgrades_until_import(downstream, tmp_path, screen):
+    config = with_radarr(tmp_path)
+    config["settings"]["movie_quality_ladder"] = "off"
+    server = downstream(config)
+    film = {**FILM, "hasFile": True, "movieFile": {"id": 5, "mediaInfo": {"resolution": "1920x800"}}}
+    server.sonarr.radarr = [film]
+    server.log_in(screen)
+    screen.goto(f"{server.url}/#/movies/{FILM['tmdbId']}")
+    screen.get_by_role("button", name="Search Services").first.click()
+    expect(screen.get_by_role("button", name="Replace from Apple TV+")).to_be_enabled()
+    screen.goto(f"{server.url}/#/downloads/upgrades")
+    expect(on_screen(screen, "Select Movies")).to_be_visible()
+    card = screen.get_by_role("region", name=re.compile("^The Long Harbor"))
+    expect(card).to_contain_text("2021")
+    expect(card).to_contain_text("1080p on disk")
+    expect(card).to_contain_text("Upgrade to 2160p on Apple TV+")
+    card.get_by_role("checkbox").check()
+    screen.wait_for_function(SETTLED)
+    assert_accessible(screen)
+    screen.get_by_role("button", name="Download").click()
+    confirm = screen.get_by_role("alertdialog", name="Upgrade 1 Movie?")
+    expect(confirm).to_contain_text("The Long Harbor")
+    assert not server.downloader.jobs
+    with screen.expect_request(f"**/api/movies/{FILM['tmdbId']}/download") as sent:
+        confirm.get_by_role("button", name="Upgrade").click()
+    assert sent.value.post_data_json == {
+        "service": "ATVP",
+        "title": FILM_PAGES["ATVP"],
+        "catalog": "subscription",
+        "replace": True,
+        "movieFileId": 5,
+    }
+    wait_until(lambda: bool(server.downloader.jobs))
+    expect(card.get_by_role("checkbox")).to_have_count(0)
+    folder = tmp_path / "downloads" / f"radarr-{FILM['tmdbId']}" / "The Long Harbor (2021)"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "film.mkv").write_bytes(b"upgraded")
+    for job in server.downloader.jobs.values():
+        job.update(input_prompt=None, status="completed")
+    expect(card).to_have_count(0, timeout=15_000)
+    assert film["movieFile"]["id"] == 6
+
+
+def test_mixed_upgrades_with_equal_ids_queue_independently(downstream, tmp_path, page):
+    config = with_radarr(tmp_path)
+    config["settings"].update(quality_ladder="1080p", movie_quality_ladder="off")
+    server = downstream(config)
+    server.sonarr.radarr = [
+        {**FILM, "tmdbId": 1001, "hasFile": True, "movieFile": {"id": 9, "mediaInfo": {"height": 720}}}
+    ]
+    server.log_in(page)
+    checked(server, page)
+    page.goto(f"{server.url}/#/downloads/upgrades")
+    expect(on_screen(page, "Select Upgrades")).to_be_visible()
+    movie = page.get_by_role("region", name=re.compile("^The Long Harbor")).get_by_role("checkbox")
+    episode = pick(page, "Episode 1")
+    episode.check()
+    expect(movie).not_to_be_checked()
+    movie.check()
+    page.route(
+        "**/api/movies/1001/download", lambda route: route.fulfill(status=409, body=FULL, content_type="text/plain")
+    )
+    page.get_by_role("button", name="Download").click()
+    confirm = page.get_by_role("alertdialog", name="Upgrade 2 Items?")
+    expect(confirm).to_contain_text("The Long Harbor")
+    expect(confirm).to_contain_text("Harbor Lights S01E01")
+    with page.expect_request("**/api/ui/download") as sent:
+        confirm.get_by_role("button", name="Upgrade").click()
+    assert sent.value.post_data_json == replacement(1001, 1501, SERIES[0][3])
+    expect(on_screen(page, "Not Queued")).to_be_visible()
+    expect(on_screen(page, FULL)).to_be_visible()
+    expect(movie).to_be_checked()
+    expect(episode).to_have_count(0)

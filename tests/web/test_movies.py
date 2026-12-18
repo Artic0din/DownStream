@@ -2880,3 +2880,146 @@ def test_movies_sqlite_migration_decoupled_from_jobs_lock_cache_token_and_freshn
         assert movies.read_movie_state(bad_coord, 603)["imported"]["file"] == 1
     finally:
         bad_coord.state_db().close()
+
+
+def matrix_on_disk():
+    return {
+        **MATRIX,
+        "hasFile": True,
+        "movieFile": {"id": 42, "mediaInfo": {"resolution": "1280x720", "videoCodec": "H.264"}},
+        "images": [{"coverType": "poster", "remoteUrl": "https://image.tmdb.org/t/p/original/matrix.jpg"}],
+    }
+
+
+@responses.activate
+def test_movie_upgrades_from_search_appear_before_a_full_check(page, env):
+    web, run = page
+    on_services(env[3], {"ATVP": [video(2160, "DV")]})
+    radarr_list([matrix_on_disk()])
+
+    async def steps(web, browser, script):
+        await browser.post("/api/login", headers=PAGE, json={"password": "pw-for-tests"})
+        search = await browser.post("/api/movies/603/search", headers=PAGE, json={})
+        assert (await search.json())["matches"][0]["height"] == 2160
+        library = await (await browser.get("/api/movies")).json()
+        calls = len(responses.calls)
+        found = await (await browser.get("/api/upgrades")).json()
+        assert [item["tmdbId"] for item in found["items"]] == [603]
+        item = found["items"][0]
+        assert (item["kind"], item["movieFileId"], item["running"]) == ("movie", 42, False)
+        assert (item["service"], item["title_id"], item["catalog"]) == ("ATVP", "ATVP-603", "subscription")
+        assert item["poster"] == library["movies"][0]["poster"] and item["poster"].startswith("/artwork/")
+        assert len(responses.calls) == calls
+        assert (await (await browser.get("/api/upgrades?tvdb=603")).json())["items"] == []
+
+    run(steps)
+
+
+@responses.activate
+def test_movie_upgrades_scan_radarr_alone_and_reuse_a_complete_check(page, env, monkeypatch):
+    web, _ = page
+    sync, movies, _, fake, _ = env
+    monkeypatch.setattr(sync, "SONARR", "")
+    monkeypatch.setattr(web, "UPGRADE_PAUSE", 0)
+    on_services(fake, {"AA": [video(1080)]})
+    radarr_list([matrix_on_disk(), {**THING, "hasFile": False}])
+    assert web.scan_upgrades()
+    last = json.loads(web.upgrades_file().read_text())
+    assert [item["tmdbId"] for item in last["items"]] == [603]
+    assert web.upgrade_scan["done"] == web.upgrade_scan["total"] == 1
+    assert movies.read_state(sync.COORDINATOR)["603"]["search"]["searched"] == ["AA"]
+    assert web.scan_upgrades()
+    assert web.scan_upgrades(only={603})
+    assert json.loads(web.upgrades_file().read_text())["items"] == last["items"]
+    assert len(fake.recorded("catalogue.search")) == 1
+
+
+@responses.activate
+def test_movie_upgrades_refuse_a_changed_file_without_a_profile(page, env, monkeypatch):
+    web, run = page
+    on_services(env[3], {"AA": [video(1080)]})
+    radarr_list([matrix_on_disk()])
+    sent = sent_by(web.movies, monkeypatch)
+
+    async def steps(web, browser, script):
+        await browser.post("/api/login", headers=PAGE, json={"password": "pw-for-tests"})
+        for file_id, expected in [(41, 409), (True, 400), ("42", 400), (None, 400), (42, 200)]:
+            body = {"service": "AA", "title": "AA-603", "replace": True, "movieFileId": file_id}
+            answer = await browser.post("/api/movies/603/download", headers=PAGE, json=body)
+            assert answer.status == expected
+
+    run(steps)
+    assert len(sent) == 1
+
+
+@pytest.mark.parametrize(
+    ("height", "dynamic", "priority", "enabled", "expected"),
+    [
+        (2160, "SDR", [], False, "quality"),
+        (1080, "DV", [], False, "quality"),
+        (1080, "SDR", ["AA"], True, "service"),
+        (1080, "SDR", ["AA"], False, None),
+        (1080, "SDR", [], True, None),
+        (720, "DV", ["AA"], True, None),
+    ],
+)
+def test_movie_replacement_needs_more_than_bitrate_or_alphabetical_order(
+    env, height, dynamic, priority, enabled, expected
+):
+    sync, movies, _, fake, _ = env
+    config = set_config(sync, settings={"service_priority": priority, "upgrade_by_service_priority": enabled})
+    movie = matrix_on_disk()
+    movie["movieFile"].update(sceneName="The.Matrix.1080p.BB.WEB-DL", mediaInfo={"width": 1920, "height": 800})
+    on_services(fake, {"AA": [video(height, dynamic, 20000)], "BB": [video(1080)]})
+    report = movies.search_movie(603, sync.COORDINATOR, movie=movie).to_public()
+    item = movies.upgrade_from_report(movie, report, {}, config)
+    assert (item["upgrade_reason"] if item else None) == expected
+
+
+def test_movie_ladder_compares_hybrid_layers_and_honours_other_groups(env):
+    sync, movies, _, fake, _ = env
+    config = set_config(sync, settings={"movie_quality_ladder": LADDER["name"]}, quality_ladders=[LADDER])
+    movie = matrix_on_disk()
+    on_services(fake, {"AA": [video(2160, "DV")]})
+    report = movies.search_movie(603, sync.COORDINATOR, movie=movie).to_public()
+    assert movies.upgrade_from_report(movie, report, {}, config)["betterStep"] == 1
+    movie["movieFile"].update(
+        releaseGroup="Old", mediaInfo={"resolution": "3840x1600", "videoDynamicRange": "DV HDR10+"}
+    )
+    assert not movies.upgrade_eligible(movie, {}, config, ["AA"])
+    assert movies.upgrade_from_report(movie, report, {}, config) is None
+    config["defaults"] = {"--tag": "New"}
+    config["settings"]["upgrade_other_groups"] = True
+    assert movies.upgrade_eligible(movie, {}, config, ["AA"])
+    item = movies.upgrade_from_report(movie, report, {}, config)
+    assert item["fileStep"] == item["betterStep"] == 1
+    assert item["file"].endswith("DV + HDR10P from Old")
+    assert not movies.upgrade_eligible(movie, {"skip_upgrades": True}, config, ["AA"])
+
+
+@responses.activate
+def test_radarr_and_sonarr_failures_keep_the_other_library_and_the_retry_date(page, env, monkeypatch):
+    web, _ = page
+    sync, movies, _, fake, _ = env
+    monkeypatch.setattr(web, "UPGRADE_PAUSE", 0)
+    on_services(fake, {"AA": [video(1080)]})
+    radarr_list([matrix_on_disk()])
+    old = "2026-01-01T00:00:00+00:00"
+    episode = {"episodeId": 603, "tvdbId": 1, "sxxeyy": "S01E01"}
+    web.upgrades_file().write_text(json.dumps({"checked": old, "items": [episode], "scanned": [1]}))
+
+    def down(*a, **kw):
+        raise requests.ConnectionError()
+
+    monkeypatch.setattr(web, "upgrade_candidates", down)
+    assert not web.scan_upgrades()
+    last = json.loads(web.upgrades_file().read_text())
+    assert last["checked"] == old and last["scanned"] == [1]
+    assert [i.get("tmdbId") for i in last["items"] if i.get("kind") == "movie"] == [603]
+    assert any(i.get("episodeId") == 603 for i in last["items"])
+    monkeypatch.setattr(web, "upgrade_candidates", lambda *a: [])
+    monkeypatch.setattr(movies.radarr, "radarr_movies", down)
+    assert not web.scan_upgrades()
+    last = json.loads(web.upgrades_file().read_text())
+    assert last["checked"] == old and web.upgrade_scan["errors"] == 1
+    assert [i["tmdbId"] for i in last["items"]] == [603]
