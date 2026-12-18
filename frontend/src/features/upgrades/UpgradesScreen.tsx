@@ -44,7 +44,7 @@ interface MovieUpgradeItem extends UpgradeBase {
   tmdbId: number;
   title: string;
   year?: number | null;
-  movieFileId?: number | null;
+  movieFileId: number;
   service: string;
   title_id: string;
   catalog?: string;
@@ -428,7 +428,7 @@ export function UpgradesScreen() {
             title: movie.title_id,
             ...(movie.catalog ? { catalog: movie.catalog } : {}),
             replace: true,
-            ...(movie.movieFileId != null ? { movieFileId: movie.movieFileId } : {}),
+            movieFileId: movie.movieFileId,
             ...(movie.decision ? { profile_stamp: movie.decision.stamp, profile_upgrade: true } : {}),
           },
         });

@@ -554,6 +554,8 @@ def test_movie_search_offers_a_replacement_in_upgrades_until_import(downstream, 
         "movieFileId": 5,
     }
     wait_until(lambda: bool(server.downloader.jobs))
+    expect(card).to_be_visible()
+    expect(card).to_contain_text("Downloading")
     expect(card.get_by_role("checkbox")).to_have_count(0)
     folder = tmp_path / "downloads" / f"radarr-{FILM['tmdbId']}" / "The Long Harbor (2021)"
     folder.mkdir(parents=True, exist_ok=True)

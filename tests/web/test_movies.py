@@ -3167,6 +3167,12 @@ def test_movie_upgrade_listing_skips_malformed_stored_rows(env):
         "profile_stamp": "",
         "checked": "not-a-timestamp",
     }
+    assert movies.upgrade_listing(coord, [movie], [bad_stored], URL) == []
+
+    no_file_id = {**movie, "movieFile": {"mediaInfo": {"resolution": "1280x720"}}}
+    assert not movies.upgrade_eligible(no_file_id, {}, sync.read_file(), ["AA"])
+    assert movies.upgrade_listing(coord, [no_file_id], [bad_stored], URL) == []
+
     movies.change_state(
         coord,
         603,
@@ -3180,3 +3186,44 @@ def test_movie_upgrade_listing_skips_malformed_stored_rows(env):
         },
     )
     assert movies.upgrade_listing(coord, [movie], [bad_stored], URL) == []
+
+
+@responses.activate
+def test_stopped_scan_retains_unvisited_movies_and_service_change_forces_recheck(page, env, monkeypatch):
+    web, _ = page
+    sync, movies, _, fake, _ = env
+    monkeypatch.delenv("SONARR_URL", raising=False)
+    monkeypatch.setattr(sync, "SONARR", "")
+    monkeypatch.setattr(web, "UPGRADE_PAUSE", 0)
+    on_services(fake, {"AA": [video(1080)]})
+    movie = matrix_on_disk()
+    radarr_list([movie])
+    assert web.scan_upgrades()
+    first = json.loads(web.UPGRADES_FILE.read_text())
+    assert [i["tmdbId"] for i in first["items"]] == [603]
+
+    # Stop before scanning movies: prior movie finds stay and checked date does not advance.
+    old_checked = "2026-01-01T00:00:00+00:00"
+    web.UPGRADES_FILE.write_text(json.dumps({**first, "checked": old_checked}))
+
+    def stop_during_tv(*a, **kw):
+        web.upgrade_scan["stop"] = True
+        return []
+
+    monkeypatch.setattr(web, "upgrade_candidates", stop_during_tv)
+    assert not web.scan_upgrades()
+    after_stop = json.loads(web.UPGRADES_FILE.read_text())
+    assert after_stop["stopped"] is True
+    assert after_stop["checked"] == old_checked
+    assert [i["tmdbId"] for i in after_stop["items"]] == [603]
+
+    # Changing service defaults invalidates the cached search signature and forces a fresh search.
+    monkeypatch.setattr(web, "upgrade_candidates", lambda *a, **kw: [])
+    set_config(
+        sync,
+        settings={"radarr_url": URL, "radarr_api_key": KEY},
+        service_defaults={"AA": {"options": {"--quality": "2160"}}},
+    )
+    before = len(fake.recorded("catalogue.search"))
+    assert web.scan_upgrades()
+    assert len(fake.recorded("catalogue.search")) == before + 1

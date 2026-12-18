@@ -858,6 +858,18 @@ def _failed_match(row: Mapping) -> bool:
     return not str(error).startswith("Outside quality ladder ")
 
 
+def search_matches_services(
+    report: Mapping, movie: dict, entry: dict, config: dict, services: list[str], coord
+) -> bool:
+    if set(report.get("searched") or ()) != set(services):
+        return False
+    saved = report.get("service_signatures")
+    if not isinstance(saved, Mapping):
+        return not services
+    expected = _search_signatures(movie, entry, config, services, coord)
+    return all(saved.get(tag) == sig for tag, sig in expected.items())
+
+
 def search_incomplete(report: Mapping) -> bool:
     return bool(report.get("failures")) or any(_failed_match(row) for row in report.get("matches") or ())
 
@@ -1594,6 +1606,7 @@ def upgrade_eligible(movie: Mapping, entry: Mapping, config: Mapping, configured
     if (
         not movie.get("hasFile")
         or not isinstance(file, dict)
+        or type(file.get("id")) is not int
         or type(movie.get("tmdbId")) is not int
         or entry.get("skip_upgrades")
     ):
@@ -1636,7 +1649,12 @@ def upgrade_from_report(
 ) -> dict | None:
     """First verified improvement in a movie search, already ranked across services."""
     file = movie.get("movieFile")
-    if not movie.get("hasFile") or not isinstance(file, dict) or entry.get("skip_upgrades"):
+    if (
+        not movie.get("hasFile")
+        or not isinstance(file, dict)
+        or type(file.get("id")) is not int
+        or entry.get("skip_upgrades")
+    ):
         return None
     ladder = movie_ladder(entry, config)
     profile = ladder.get("profile") if ladder else None
@@ -1728,7 +1746,12 @@ def upgrade_listing(coord: JobCoordinator, library: list[dict], stored: list[dic
     out = []
     for movie in library:
         tmdb, file = movie.get("tmdbId"), movie.get("movieFile")
-        if type(tmdb) is not int or not movie.get("hasFile") or not isinstance(file, dict):
+        if (
+            type(tmdb) is not int
+            or not movie.get("hasFile")
+            or not isinstance(file, dict)
+            or type(file.get("id")) is not int
+        ):
             continue
         own, entry = state.get(str(tmdb), {}), entries.get(tmdb, {})
         if entry.get("skip_upgrades") or (not own.get("search") and tmdb not in saved):
@@ -1738,7 +1761,14 @@ def upgrade_listing(coord: JobCoordinator, library: list[dict], stored: list[dic
         if item:
             ladder = movie_ladder(entry, config)
             if (
-                item.get("movieFileId") != file.get("id")
+                type(item.get("movieFileId")) is not int
+                or item.get("movieFileId") != file.get("id")
+                or not isinstance(item.get("service"), str)
+                or not item["service"]
+                or not isinstance(item.get("title_id"), str)
+                or not item["title_id"]
+                or not isinstance(item.get("title"), str)
+                or not item["title"]
                 or item.get("profile_stamp") != ladder_fingerprint(ladder, config)
                 or (ladder and "profile" in ladder and not ladder["profile"].get("upgrades"))
             ):

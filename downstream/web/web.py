@@ -14560,16 +14560,15 @@ def _scan_episode_upgrades(only: set | None, config: dict, keep_days: float, now
 
 def _scan_movie_upgrades(
     config: dict, coord: JobCoordinator, keep_days: float, now: datetime
-) -> tuple[list[dict], set[int]]:
+) -> tuple[list[dict], set[int], set[int]]:
     """Reuse the Movies page's searches, retaining the search date on every result."""
     url, key = movies.radarr_setup(coord)
     if not url:
-        return [], set()
+        return [], set(), set()
     library = radarr.radarr_movies(url, key)
     entries = movies.movie_entries(config)
     state = movies.read_state(coord)
     configured = movies.configured_services(config, coord)
-    required = set(configured)
     work = []
     for movie in library:
         if type(tmdb := movie.get("tmdbId")) is not int:
@@ -14578,11 +14577,12 @@ def _scan_movie_upgrades(
         if movies.upgrade_eligible(movie, entry, config, configured):
             work.append((movie, entry))
     upgrade_scan["total"] += len(work)
-    found, failed = [], set()
+    found, failed, visited = [], set(), set()
     for movie, entry in work:
         if upgrade_scan["stop"]:
             break
         tmdb = movie["tmdbId"]
+        visited.add(tmdb)
         upgrade_scan["series"] = movie.get("title") or ""
         try:
             own = state.get(str(tmdb), {})
@@ -14590,7 +14590,7 @@ def _scan_movie_upgrades(
             if not (
                 report
                 and not movies.search_incomplete(report)
-                and required.issubset(report.get("searched") or ())
+                and movies.search_matches_services(report, movie, entry, config, configured, coord)
                 and now.timestamp() - report.get("searched_at", 0) < kept_days(f"movie-{tmdb}", keep_days) * 86400
             ):
                 try:
@@ -14608,7 +14608,7 @@ def _scan_movie_upgrades(
         if tmdb in failed:
             upgrade_scan["errors"] += 1
         upgrade_scan["done"] += 1
-    return found, failed
+    return found, failed, visited
 
 
 def scan_upgrades(only: set | None = None) -> bool:
@@ -14625,15 +14625,17 @@ def scan_upgrades(only: set | None = None) -> bool:
             return False
         movie_items: list[dict] = []
         failed_movies: set[int] = set()
+        visited_movies: set[int] = set()
         radarr_failed = False
         if not only and not upgrade_scan["stop"]:
             try:
-                movie_items, failed_movies = _scan_movie_upgrades(config, coord, keep_days, now)
+                movie_items, failed_movies, visited_movies = _scan_movie_upgrades(config, coord, keep_days, now)
             except (requests.RequestException, ValueError, EngineError, OSError) as err:
                 upgrade_scan["errors"] += 1
                 radarr_failed = True
                 print(f"Upgrades: {radarr.radarr_failure(err)}", flush=True)
-        incomplete = episodes is None or episodes.incomplete or radarr_failed or bool(failed_movies)
+        stopped = bool(upgrade_scan["stop"])
+        incomplete = episodes is None or episodes.incomplete or radarr_failed or bool(failed_movies) or stopped
         found = episodes.items if episodes else []
         with sonarr_sync.upgrades_lock:  # with drop_upgrade_find: a replace that ended during the check stays done
             last = read_json(UPGRADES_FILE, {})
@@ -14658,12 +14660,15 @@ def scan_upgrades(only: set | None = None) -> bool:
                 if i.get("episodeId") in keep_episodes and i.get("episodeId") not in got
             ]
             if not only:
-                keep_movies = failed_movies - {i["tmdbId"] for i in movie_items}
+                got_movies = {i["tmdbId"] for i in movie_items}
+                keep_movies = failed_movies - got_movies
                 found.extend(movie_items)
                 found.extend(
                     i
                     for i in last.get("items") or []
-                    if i.get("kind") == "movie" and (radarr_failed or i["tmdbId"] in keep_movies)
+                    if i.get("kind") == "movie"
+                    and i.get("tmdbId") not in got_movies
+                    and (radarr_failed or i["tmdbId"] in keep_movies or (stopped and i["tmdbId"] not in visited_movies))
                 )
             # a series checked on its own keeps its own date, shown on its card; a full check starts them afresh
             alone = (
