@@ -7665,7 +7665,7 @@ def _downloader_fields(text: str) -> dict:
         raise web.HTTPBadRequest(text="Cannot read these settings safely. Check downstream.yaml on disk.") from exc
 
 
-def _apply_downloader_fields(text: str, fields: dict) -> str:
+def _apply_downloader_fields(text: str, fields: dict, removed: list[list[str]] | None = None) -> str:
     """Patch the round-trip document so unchanged settings keep their formatting and comments."""
     from io import StringIO
 
@@ -7687,6 +7687,13 @@ def _apply_downloader_fields(text: str, fields: dict) -> str:
 
     if not isinstance(fields, dict):
         raise web.HTTPBadRequest(text="Expected a group of settings.")
+    if removed is not None and (
+        not isinstance(removed, list)
+        or any(
+            not isinstance(path, list) or not path or not all(isinstance(key, str) for key in path) for path in removed
+        )
+    ):
+        raise web.HTTPBadRequest(text="Invalid list edit.")
     for name in ("audio", "subtitle", "credentials", "services"):
         if fields.get(name) is not None and not isinstance(fields[name], dict):
             raise web.HTTPBadRequest(text=f"{name} must be a group of settings.")
@@ -7725,7 +7732,7 @@ def _apply_downloader_fields(text: str, fields: dict) -> str:
     if same(before, fields):
         return text
 
-    def merge(node, old, new):
+    def merge(node, old, new, deletions):
         if same(old, new):
             return node
         if isinstance(node, (dict, list)) and node.yaml_anchor():
@@ -7744,17 +7751,29 @@ def _apply_downloader_fields(text: str, fields: dict) -> str:
                     del target[key]
             for name, value in new.items():
                 key = keys[name] if name in keys else _yaml11_safe_str(name)
-                target[key] = merge(target.get(key), previous.get(name), value)
+                nested = [path[1:] for path in deletions if len(path) > 1 and path[0] == name]
+                target[key] = merge(target.get(key), previous.get(name), value, nested)
             return target
         if isinstance(new, list):
             target = node if isinstance(node, list) else []
-            previous = old if isinstance(old, list) else []
+            previous = list(old) if isinstance(old, list) else []
+            nested = [[] for _ in previous]
+            for path in deletions:
+                if not path[0].isdecimal() or len(path[0]) > 10:
+                    raise web.HTTPBadRequest(text="Invalid list index.")
+                index = int(path[0])
+                if index >= len(previous):
+                    continue
+                if len(path) == 1:
+                    del target[index], previous[index], nested[index]
+                else:
+                    nested[index].append(path[1:])
             del target[len(new) :]
             for i, value in enumerate(new):
                 if i < len(target):
-                    target[i] = merge(target[i], previous[i], value)
+                    target[i] = merge(target[i], previous[i], value, nested[i])
                 else:
-                    target.append(merge(None, None, value))
+                    target.append(merge(None, None, value, []))
             return target
         return _yaml11_safe_str(new) if isinstance(new, str) else new
 
@@ -7767,7 +7786,7 @@ def _apply_downloader_fields(text: str, fields: dict) -> str:
             for line in text.splitlines():
                 if not line.strip() or line.lstrip().startswith("#"):
                     buf.write(line + "\n")
-        rt.dump(merge(doc, before, fields), buf)
+        rt.dump(merge(doc, before, fields, removed or []), buf)
         result = buf.getvalue()
         if not same(_downloader_fields(result), fields):
             raise ValueError
@@ -7814,7 +7833,7 @@ async def downloader_yaml(request):
             if body.get("base") != fingerprint(text):
                 raise web.HTTPConflict(text="Downloader settings changed since you opened them. Reload and try again.")
             source = _downloader_version(version) if version else text
-            new = _apply_downloader_fields(source, body.get("fields"))
+            new = _apply_downloader_fields(source, body.get("fields"), body.get("removed"))
             if len(new) > 1_000_000:
                 raise web.HTTPBadRequest(text="That is too large for downstream.yaml")
             if new == text:

@@ -88,15 +88,16 @@ interface FieldProps {
 function SettingField({ name, path, label, value, onChange }: FieldProps) {
   const id = useId();
   if (path[0] === 'decryption' && name.toLowerCase() !== 'concurrency') {
+    const selected = value === 'mp4decrypt' ? value : 'shaka';
     return (
       <div className="fcell">
         <label htmlFor={id}>{label}</label>
         <select
           id={id}
           className="field"
-          value={String(value)}
+          value={selected}
           onChange={(e) => {
-            onChange(e.target.value === 'services' ? { default: value } : e.target.value);
+            onChange(e.target.value === 'services' ? { default: selected } : e.target.value);
           }}
         >
           <option value="shaka">Shaka Packager</option>
@@ -177,10 +178,11 @@ interface GroupProps {
   label: string;
   values: Settings | Setting[];
   onChange: (next: Settings | Setting[]) => void;
+  onRemoveItem: (path: string[]) => void;
   remove?: ReactNode;
 }
 
-function SettingGroup({ path, label, values, onChange, remove }: GroupProps) {
+function SettingGroup({ path, label, values, onChange, onRemoveItem, remove }: GroupProps) {
   const [adding, setAdding] = useState(false);
   const typeId = useId();
   const [kind, setKind] = useState('Text');
@@ -192,8 +194,10 @@ function SettingGroup({ path, label, values, onChange, remove }: GroupProps) {
   const update = (name: string, next: Setting | undefined) => {
     if (Array.isArray(values)) {
       const copy = values.slice();
-      if (next === undefined) copy.splice(Number(name), 1);
-      else copy[Number(name)] = next;
+      if (next === undefined) {
+        onRemoveItem([...path, name]);
+        copy.splice(Number(name), 1);
+      } else copy[Number(name)] = next;
       onChange(copy);
     } else {
       onChange(
@@ -251,6 +255,7 @@ function SettingGroup({ path, label, values, onChange, remove }: GroupProps) {
               label={childLabel}
               values={value}
               onChange={change}
+              onRemoveItem={onRemoveItem}
               remove={removeButton}
             />
           );
@@ -346,6 +351,7 @@ export function AdvancedSettings({ onClose, onSaved }: AdvancedSettingsProps) {
   const runtime = useAppRuntime();
   const section = useRef<HTMLElement>(null);
   const opened = useRef(false);
+  const removedItems = useRef<string[][]>([]);
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [version, setVersion] = useState<string>();
   const [prompt, setPrompt] = useState<Prompt | null>({ action: 'open' });
@@ -358,7 +364,7 @@ export function AdvancedSettings({ onClose, onSaved }: AdvancedSettingsProps) {
           '/api/downloader/config-file/apply',
           {
             method: 'POST',
-            body: { password, base: snapshot.base, fields: snapshot.fields, id: version },
+            body: { password, base: snapshot.base, fields: snapshot.fields, id: version, removed: removedItems.current },
           },
         );
         if (!section.current) return;
@@ -370,6 +376,7 @@ export function AdvancedSettings({ onClose, onSaved }: AdvancedSettingsProps) {
           method: 'POST',
           body: { password, id },
         });
+        removedItems.current = [];
         setSnapshot(id && snapshot ? { ...next, base: snapshot.base } : next);
         setVersion(id);
         setError('');
@@ -422,6 +429,9 @@ export function AdvancedSettings({ onClose, onSaved }: AdvancedSettingsProps) {
               path={[]}
               label="Downloader"
               values={snapshot.fields}
+              onRemoveItem={(path) => {
+                removedItems.current.push(path);
+              }}
               onChange={(fields) => {
                 if (!Array.isArray(fields)) setSnapshot({ ...snapshot, fields });
               }}

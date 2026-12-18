@@ -3,6 +3,7 @@ and refusal as a person sees it. A refusal shows in the server's own words, so e
 
 import re
 
+import pytest
 import yaml
 from playwright.sync_api import Page, expect
 
@@ -255,6 +256,47 @@ def test_advanced_settings_conflict_history_and_missing_file(downstream, tmp_pat
     path.unlink()
     page.reload()
     expect(on_screen(page, "No downstream.yaml")).to_be_visible()
+
+
+def test_advanced_settings_keeps_unsaved_downloader_changes(downstream, tmp_path, page: Page):
+    visit(downstream, tmp_path, page, "settings/downloader")
+    tag = page.get_by_label("Group Tag", exact=True)
+    tag.fill("Draft")
+    page.get_by_role("button", name="Advanced Settings").click()
+    expect(page.get_by_role("alert")).to_contain_text("Save your changes before opening Advanced Settings.")
+    expect(tag).to_have_value("Draft")
+    expect(page.get_by_role("dialog")).to_have_count(0)
+
+
+@pytest.mark.parametrize(("initial", "expected"), [("mp4decrypt", "mp4decrypt"), ("null", "shaka")])
+def test_advanced_settings_switches_to_per_service(downstream, tmp_path, page: Page, initial, expected):
+    visit(downstream, tmp_path, page, "settings/downloader")
+    path = tmp_path / YAML_PATH
+    path.write_text(path.read_text() + f"decryption: {initial}\n")
+    page.reload()
+    page.get_by_role("button", name="Advanced Settings").click()
+    password(page)
+    page.get_by_label("Decryption", exact=True).select_option(label="Per Service")
+    page.get_by_role("button", name="Save Settings").click()
+    password(page, action="Save")
+    assert yaml.safe_load(path.read_text())["decryption"] == {"default": expected}
+
+
+def test_advanced_settings_removes_the_selected_list_item(downstream, tmp_path, page: Page):
+    visit(downstream, tmp_path, page, "settings/downloader")
+    path = tmp_path / YAML_PATH
+    path.write_text(
+        path.read_text() + "extras:\n  - name: remove\n  - name: keep\n    created: 2026-12-10\n"
+        "    rules: {yes: first, false: second}\n"
+    )
+    expected = yaml.safe_load(path.read_text())["extras"][1]
+    page.get_by_role("button", name="Advanced Settings").click()
+    password(page)
+    page.get_by_role("button", name="Remove Extras item 1").click()
+    page.get_by_role("group", name="Extras item 1").get_by_label("Name", exact=True).fill("edited")
+    page.get_by_role("button", name="Save Settings").click()
+    password(page, action="Save")
+    assert yaml.safe_load(path.read_text())["extras"] == [{**expected, "name": "edited"}]
 
 
 def test_cancelling_the_password_keeps_downloader_settings(downstream, tmp_path, page: Page):
