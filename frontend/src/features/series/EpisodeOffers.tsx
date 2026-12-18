@@ -2,7 +2,9 @@ import { useEffect, useState } from 'react';
 import { useAppRuntime, useAppState } from '../../app/index';
 import {
   ServiceOfferList,
+  offerDisplayService,
   qualityName,
+  upgradeOffer,
   type ServiceOfferActionKind,
 } from '../../ui/AvailabilityParts';
 import type { UpgradeCandidate } from '../../ui/index';
@@ -66,17 +68,14 @@ export function EpisodeOffers({
 
   if (!report) return <p role="status">Checking episode access and quality</p>;
   const winner = report.offers[0];
-  const display = (service: string, catalog: string) => (catalog === 'itunes' ? 'ITUNES' : service);
+  const target = episode.hasFile && upgradeOffer(upgrade, report.offers);
   const items = report.offers.map((offer) => {
     const tag = offer.service;
-    const displayTag = display(tag, offer.catalog);
+    const displayTag = offerDisplayService(offer);
     const listingId = offer.listing_id;
     const serviceName = displayTag === 'ITUNES' ? 'iTunes' : svc(displayTag);
     const targetQuality = qualityName(offer.video);
-    const isUpgrade =
-      upgrade &&
-      upgrade.service === tag &&
-      (!upgrade.listing_id || upgrade.listing_id === listingId);
+    const isUpgrade = target === offer;
     const kind: ServiceOfferActionKind = !episode.hasFile
       ? 'download'
       : isUpgrade

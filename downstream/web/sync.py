@@ -11617,11 +11617,13 @@ def _run_episodes_in_context(
 
                 def _reset_multi_attempt() -> None:
                     nonlocal ep, group, sxxeyy, label
-                    _release_sibling_lock()
+                    # A single automatic listing owns its group for the whole run, across profile retries.
+                    if not combined_known:
+                        _release_sibling_lock()
+                        ep, group, sxxeyy, label = base_ep, [base_ep], base_sxxeyy, base_label
                     if not videos_in(out):
                         _clear_ended_attempt(run, coord)
                         _release_durable_claim()
-                    ep, group, sxxeyy, label = base_ep, [base_ep], base_sxxeyy, base_label
 
                 handled_meanwhile = False
                 lost_lock = False
@@ -11629,6 +11631,8 @@ def _run_episodes_in_context(
                 def _prepare_combined_for(cand_show: dict) -> str | None:
                     """Resolve combined episodes for ``cand_show``; return an error reason if unavailable."""
                     nonlocal ep, group, sxxeyy, label, sibling_lock, handled_meanwhile, lost_lock
+                    if combined_known:
+                        return None
                     _reset_multi_attempt()
                     cand_group = same_service_episode(cand_show, base_ep, **inst_kw)
                     if len(cand_group) <= 1:
@@ -11699,7 +11703,7 @@ def _run_episodes_in_context(
                         store.set_child_source(batch, durable.id, svc, ttl)
 
                 def _claim_winning_combined() -> None:
-                    if len(group) <= 1:
+                    if combined_known or len(group) <= 1:
                         return
                     with coord.jobs_lock:
                         grouped.update(m["id"] for m in group)
@@ -11847,8 +11851,6 @@ def _run_episodes_in_context(
                         )
                         multi_any_dv = any(bool(c.get("generate_dv")) for c in ranked_candidates)
                         for cand_idx, cand in enumerate(ranked_candidates):
-                            if not combined_known:
-                                _reset_multi_attempt()
                             cand_show = cand["show"]
                             cand_sxxeyy = cand["service_sxxeyy"]
                             cand_parts = cand.get("cached_parts")
@@ -11867,7 +11869,7 @@ def _run_episodes_in_context(
                                 run.card.pop("numbering", None)
                             run.card.update(service=cand_show["service"], serviceEpisode=cand_sxxeyy)
                             try:
-                                if not combined_known and (combined_why := _prepare_combined_for(cand_show)):
+                                if combined_why := _prepare_combined_for(cand_show):
                                     if handled_meanwhile or lost_lock:
                                         break
                                     raise ValueError(combined_why)
@@ -12069,7 +12071,7 @@ def _run_episodes_in_context(
                                 )
                                 if landed or archived_hit:
                                     _claim_winning_combined()
-                                    if not landed:
+                                    if not landed and not combined_known:
                                         _release_sibling_lock()
                                     missed = None
                                     error = cause = None

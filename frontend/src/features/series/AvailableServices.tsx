@@ -68,16 +68,7 @@ export function AvailableServices({
   const [error, setError] = useState('');
   const heading = useRef<HTMLHeadingElement>(null);
   const [confirm, setConfirm] = useState<'stop' | 'numbering' | null>(null);
-  const [editing, setEditing] = useState<AvailabilityServiceRow | null>(() => {
-    const draft = focusServices && runtime.drafts.getSetupDraft(series.tvdbId);
-    if (!draft) return null;
-    return {
-      service: draft.service,
-      status: 'draft',
-      ...(draft.catalog ? { catalog: draft.catalog } : {}),
-      ...(draft.url ? { url: draft.url } : {}),
-    };
-  });
+  const [editing, setEditing] = useState<AvailabilityServiceRow | null>(null);
   const closeEditor = useCallback(() => {
     setEditing(null);
   }, []);
@@ -105,13 +96,25 @@ export function AvailableServices({
   useEffect(() => {
     if (!focusServices) return;
     const frame = requestAnimationFrame(() => {
+      const draft = runtime.drafts.getSetupDraft(series.tvdbId);
+      if (draft) {
+        setEditing((open) =>
+          open ?? {
+            service: draft.service,
+            status: 'draft',
+            ...(draft.catalog ? { catalog: draft.catalog } : {}),
+            ...(draft.url ? { url: draft.url } : {}),
+          },
+        );
+        return;
+      }
       heading.current?.focus({ preventScroll: true });
       heading.current?.scrollIntoView({ block: 'start' });
     });
     return () => {
       cancelAnimationFrame(frame);
     };
-  }, [focusServices]);
+  }, [focusServices, runtime.drafts, series.tvdbId]);
 
   const priority = tracker.availability?.priority ?? [];
   const rank = (tag: string) => (priority.includes(tag) ? priority.indexOf(tag) : priority.length);

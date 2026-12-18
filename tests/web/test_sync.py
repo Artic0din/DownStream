@@ -5034,6 +5034,42 @@ def test_a_refused_login_is_tried_again_with_the_fallback_profiles(tmp_path, mon
     assert tried == ["default"]  # not a login: another profile would not help
 
 
+@responses.activate
+def test_automatic_profile_retries_keep_the_combined_episode_locked_through_import(tmp_path, monkeypatch):
+    sync = load(tmp_path, monkeypatch, verified=[("RTLP", "https://rtl/show", 1, 1)])
+    first, second = episode(111, 1, 1), episode(111, 1, 2)
+    responses.get(f"{SONARR}/api/v5/episode", json=[first, second])
+    config = sync.read_file()
+    config["series"][111].update(episode_map={"S01E02": "S01E01"}, fallback_profiles="alt, backup")
+    attempts, imports = [], []
+    sibling = sync.episode_folder(second)
+
+    def download(payload, run=None):
+        profile = payload.get("profile") or "default"
+        with sync.episode_lock(sibling) as acquired:
+            attempts.append((profile, acquired))
+        if profile != "backup":
+            raise EngineError(APIErrorCode.AUTH_FAILED, "401 Unauthorized: your session has expired", http_status=401)
+        out = Path(payload["output_dir"])
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "Show.S01E01-E02.mkv").touch()
+
+    def imported(ep, out, replace, covered=()):
+        with sync.episode_lock(sibling) as acquired:
+            imports.append(([item["id"] for item in covered], acquired))
+
+    monkeypatch.setattr(sync, "run_job_retrying", download)
+    monkeypatch.setattr(sync, "no_cdm", lambda *a, **k: "")
+    monkeypatch.setattr(sync, "import_episode", imported)
+    for name in ("finalize", "check_audio", "notify"):
+        monkeypatch.setattr(sync, name, lambda *a, **k: None)
+    assert sync.sync(config, {}, [first, second], manual=False, kind="auto") == 0
+    assert attempts == [("default", False), ("alt", False), ("backup", False)]
+    assert imports == [([101, 102], False)]
+    with sync.episode_lock(sibling) as released:
+        assert released
+
+
 def test_a_fallback_profile_with_missing_language_clears_the_authentication_failure(tmp_path, monkeypatch):
     sync = load(tmp_path, monkeypatch)
     config = sync.read_file()

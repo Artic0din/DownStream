@@ -829,18 +829,29 @@ def test_get_titles_skips_a_trailer_with_a_null_edit() -> None:
     assert titles[0].data == {"edit_id": "feature-edit"}
 
 
-def test_get_tracks_uses_main_playback_and_keeps_license_with_track() -> None:
+@pytest.mark.parametrize(
+    ("edits", "expected"),
+    [
+        ([{}], "eligible"),
+        ([{"editId": "edit-1"}], "eligible"),
+        ([{"editId": "edit-1"}, {"editId": "edit-1"}], "needs_confirmation"),
+        ([{"editId": "edit-2"}], "needs_confirmation"),
+    ],
+)
+def test_get_tracks_uses_main_playback_and_keeps_license_with_track(edits, expected) -> None:
     playback_url = CONFIG["endpoints"]["playback"]
     playback = {
         "videos": [
             {
                 "type": "main",
+                **edit,
                 "defaultAudioSelection": {"language": "en-AU"},
                 "annotations": [
                     {"type": "skip", "secondaryType": "intro", "start": 10.0, "end": 20.0},
                     {"type": "end-credits", "start": 50.0, "end": 60.0},
                 ],
             }
+            for edit in edits
         ],
         "drm": {"schemes": {"widevine": {"licenseUrl": "https://default.any-apac.prd.api.discomax.com/widevine"}}},
         "manifest": {"url": "https://cdn.example.test/primary.mpd"},
@@ -872,7 +883,7 @@ def test_get_tracks_uses_main_playback_and_keeps_license_with_track() -> None:
 
     assert result is tracks
     assert title.language == Language.get("en-AU")
-    assert episode_access(service, title) == "eligible"
+    assert episode_access(service, title) == expected
     assert title.data["annotations"] == playback["videos"][0]["annotations"]
     assert video.data["hmax_license_url"] == "https://default.any-apac.prd.api.discomax.com/widevine"
     from_url.assert_called_once_with(url="https://cdn.example.test/primary.mpd", session=session)

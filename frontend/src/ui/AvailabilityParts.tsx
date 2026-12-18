@@ -47,6 +47,7 @@ export interface UpgradeCandidate {
   betterStep?: number | null;
   running?: boolean;
   decision?: {
+    listing_id?: string;
     comparison: {
       reason: string;
       gain: number | null;
@@ -100,6 +101,7 @@ export interface ProbeListing {
 }
 
 export interface CachedAvailabilityService {
+  listing_id?: string;
   url?: string | null;
   excluded?: boolean;
   catalog?: string;
@@ -152,6 +154,29 @@ export interface SeriesAvailabilityResult {
 }
 
 const identityServiceName: ServiceNameResolver = (tag) => tag;
+
+export function offerDisplayService(offer: CachedAvailabilityService) {
+  if (offer.service === 'ATVP' && offer.catalog === 'itunes') return 'ITUNES';
+  return offer.display_service || offer.service;
+}
+
+export function upgradeOffer(
+  upgrade: UpgradeCandidate | null,
+  offers: readonly CachedAvailabilityService[],
+  fallbackService = '',
+) {
+  if (!upgrade) return;
+  const listing = upgrade.listing_id || upgrade.decision?.listing_id;
+  const service = upgrade.display_service || upgrade.service || fallbackService;
+  const matches = offers.filter((offer) => {
+    const display = offerDisplayService(offer);
+    if (upgrade.service && upgrade.service !== offer.service && upgrade.service !== display) return false;
+    if (listing) return offer.listing_id === listing;
+    // Older single-source upgrades can omit the service. Never guess between listings.
+    return !service || display === service;
+  });
+  return matches.length === 1 ? matches[0] : undefined;
+}
 
 function pageTag(source: SeriesSourceConfig, n: string | number): string {
   return source.season_pages?.[n]?.service || source.service || '';
@@ -630,6 +655,7 @@ export function seriesAvailability(
       addOffer(tag);
     }
 
+    const target = upgradeOffer(upgrade, found, pageTag(u, n));
     // New listings identify exact episode numbers. A season sample or title match
     // cannot supply an episode that was never listed, including on a sibling catalog.
     if (e.episodeNumber !== undefined && hasEpisodeAccess) {
@@ -643,30 +669,17 @@ export function seriesAvailability(
         const code = mapped ?? ('S' + pad(season) + 'E' + pad(e.episodeNumber + (source?.episode_offset ?? 0)));
         const info = row.seasons?.[Number(code.slice(1, code.indexOf('E')))];
         if (info?.access?.[code] !== 'eligible') continue;
-        const service = row.display_service || row.service;
+        const service = offerDisplayService(row);
         const video = info.verified?.[code];
-        offers.set(service, { service, change: undefined, resolution: video?.match(/^[0-9]+p/)?.[0] ?? '', sample: null });
+        const change = row === target && upgrade && !upgrade.running ? upgradeChange(upgrade) : undefined;
+        offers.set(service, { service, change, resolution: video?.match(/^[0-9]+p/)?.[0] ?? '', sample: null });
       }
-    }
-
-    if (upgrade) {
-      const tag = upgrade.service || pageTag(u, n);
-      const list = tag ? catalogs(tag, n, e.id) : [];
-      const upSample: QualitySample = { video: upgrade.better ?? null };
-      const w = cached?.configured_winners?.[n];
-      const wd = w?.service === tag ? w.display_service || w.service || '' : '';
-      const target =
-        list.find((s) => s === upgrade.display_service) ??
-        (wd && list.includes(wd) && sampleHeight(entry.samples.get(wd)) >= sampleHeight(upSample)
-          ? wd
-          : undefined) ??
-        (sampleHeight(upSample)
-          ? list.find((s) => sampleHeight(entry.samples.get(s)) >= sampleHeight(upSample))
-          : undefined) ??
-        list[0];
-      if (target) {
-        addOffer(target, upSample, !upgrade.running && upgradeChange(upgrade));
-      }
+    } else if (upgrade) {
+      const legacy = upgrade.display_service || upgrade.service || pageTag(u, n);
+      const uncached = !upgrade.listing_id && !upgrade.decision?.listing_id &&
+        !found.some((row) => row.service === legacy || offerDisplayService(row) === legacy);
+      const tag = target ? offerDisplayService(target) : uncached && legacy;
+      if (tag) addOffer(tag, { video: upgrade.better ?? null }, !upgrade.running && upgradeChange(upgrade));
     }
 
     episodes.set(e.id, { services: [...offers.values()], upgrade });

@@ -25,8 +25,9 @@ import {
 } from '../../ui/AvailabilityParts';
 import { resetAnnouncer } from '../../ui/index';
 import { MovieDetailScreen } from '../movies/MovieDetailScreen';
-import { seasonLines } from './AvailableServices';
+import { AvailableServices, seasonLines } from './AvailableServices';
 import { EpisodeDetailView } from './EpisodeDetailView';
+import { EpisodeOffers, type EpisodeChoice } from './EpisodeOffers';
 import { SeriesMatchPanel } from './SeriesMatchPanel';
 import { listingEdits, savedListings } from './listingEdits';
 import { orderName } from './seriesHelpers';
@@ -734,6 +735,106 @@ describe('MovieDetailScreen, SeriesOverviewView, and EpisodeDetailView (details2
 });
 
 describe('Available Services', () => {
+  it('restores a sign-in draft once when setup opens on the mounted overview', async () => {
+    const state = makeState();
+    const runtime = makeRuntime(state);
+    const render = (focusServices: boolean) => (
+      <AppRuntimeProvider runtime={runtime}>
+        <AvailableServices
+          state={state}
+          series={SAMPLE_SERIES}
+          config={SAMPLE_CONFIG}
+          tracker={{
+            listing: seriesAvailability(SAMPLE_CONFIG, [], null, null),
+            availability: null,
+            refreshing: false,
+            refresh: vi.fn(),
+            error: '',
+            checking: new Set(),
+            readMainListing: vi.fn(),
+            setUpgrades: vi.fn(),
+            onProbeLoaded: vi.fn(),
+            onProbeChecked: vi.fn(),
+          }}
+          focusServices={focusServices}
+          onSaved={vi.fn()}
+          onSavedForRecheck={vi.fn()}
+        />
+      </AppRuntimeProvider>
+    );
+    const navigate = async (focus: boolean) => {
+      act(() => root?.render(render(focus)));
+      await act(async () => {
+        await new Promise(requestAnimationFrame);
+      });
+    };
+    mount(render(false));
+    const heading = appEl.querySelector('h2');
+    if (heading) heading.scrollIntoView = vi.fn();
+    runtime.drafts.setSetupDraft(900001, { service: 'ATVP', catalog: 'itunes', title: 'Draft URL' });
+    await navigate(true);
+    expect(appEl.querySelector<HTMLInputElement>('[aria-label="Listing URL or ID"]')?.value).toBe('Draft URL');
+    expect(appEl.querySelector('dialog.match-panel')?.textContent).toContain('iTunes');
+    expect(runtime.drafts.getSetupDraft(900001)).toBeNull();
+    fillMap('2: 1');
+    await navigate(false);
+    await navigate(true);
+    expect(appEl.querySelector<HTMLTextAreaElement>('[name="season_map"]')?.value).toBe('2: 1');
+    act(() => appEl.querySelector<HTMLButtonElement>('[data-match-close]')?.click());
+    act(() => appEl.querySelector<HTMLButtonElement>('[data-match-confirm-discard]')?.click());
+    await navigate(false);
+    await navigate(true);
+    expect(appEl.querySelector('dialog.match-panel')).toBeNull();
+  });
+
+  it.each([
+    [{ service: 'ATVP', listing_id: 'owned' }, 'owned'],
+    [{ service: 'ATVP', listing_id: 'removed', display_service: 'ITUNES' }, null],
+    [{ service: 'ATVP', decision: { listing_id: 'owned', comparison: { reason: 'HD', gain: 1 } } }, 'owned'],
+    [{ service: 'ATVP', display_service: 'ITUNES' }, 'owned'],
+    [{ service: 'ITUNES' }, 'owned'],
+    [{ service: 'ATVP' }, 'included'],
+    [{}, null],
+  ] as const)('keeps an upgrade on its own Apple listing for %j', async (upgrade, target) => {
+    const runtime = makeRuntime(makeState());
+    const offer = { service: 'ATVP', code: 'S01E01', video: '2160p' };
+    vi.spyOn(runtime.http, 'request').mockResolvedValue({
+      episode: {
+        state: 'Available',
+        offers: [
+          { ...offer, catalog: 'subscription', listing_id: 'included' },
+          { ...offer, catalog: 'itunes', listing_id: 'owned' },
+        ],
+        failures: [],
+      },
+    });
+    const choices: EpisodeChoice[] = [];
+    mount(
+      <AppRuntimeProvider runtime={runtime}>
+        <EpisodeOffers
+          tvdb={900001}
+          sonarr=""
+          episode={{ id: 1, seasonNumber: 1, episodeNumber: 1, title: 'Pilot', hasFile: true, monitored: true }}
+          upgrade={upgrade}
+          variant="list"
+          onSelect={(choice) => choices.push(choice)}
+        />
+      </AppRuntimeProvider>,
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+    const buttons = appEl.querySelectorAll<HTMLButtonElement>('[data-offer-action]');
+    expect(buttons).toHaveLength(2);
+    for (const button of buttons) button.click();
+    expect(choices).toMatchObject(['included', 'owned'].map((listingId) => ({
+      listingId,
+      tag: 'ATVP',
+      kind: listingId === target ? 'upgrade' : 'replace',
+      upgrade: listingId === target ? upgrade : null,
+    })));
+  });
+
   it('splits estimates at a gap, unknown season or mixed verified quality', () => {
     const hd = { quality: { video: '1080p' } };
     const lines = seasonLines({
@@ -770,6 +871,48 @@ describe('Available Services', () => {
     );
     expect(result.episodes.get(1)?.services.map(s => s.service)).toEqual(['STAN']);
     expect(result.episodes.get(2)?.services).toEqual([]);
+  });
+
+  it('keeps an older single-source upgrade on its configured service when only another service is cached', () => {
+    const result = seriesAvailability(
+      { service: 'STAN' },
+      [{ id: 1, seasonNumber: 1, episodeNumber: 1, hasFile: true }],
+      null,
+      { services: [{ service: 'NF', status: 'found' }] },
+      [{ episodeId: 1, better: '2160p' }],
+    );
+    expect(result.episodes.get(1)?.services.map((offer) => offer.service)).toEqual(['STAN']);
+  });
+
+  it.each([true, false])('keeps a cached iTunes upgrade on its listing with episode access %s', (checked) => {
+    const result = seriesAvailability(
+      { service: 'ATVP' },
+      [{ id: 1, seasonNumber: 1, episodeNumber: 1, hasFile: true }],
+      null,
+      {
+        services: [
+          {
+            service: 'ATVP',
+            status: 'found',
+            catalog: 'subscription',
+            listing_id: 'included',
+            seasons: { 1: checked ? { access: { S01E01: 'denied' } } : {} },
+          },
+          {
+            service: 'ATVP',
+            status: 'found',
+            catalog: 'itunes',
+            display_service: 'ITUNES',
+            listing_id: 'owned',
+            seasons: { 1: checked ? { access: { S01E01: 'eligible' } } : {} },
+          },
+        ],
+      },
+      [{ episodeId: 1, service: 'ATVP', listing_id: 'owned', better: '2160p' }],
+    );
+    expect(result.episodes.get(1)?.services).toEqual([
+      expect.objectContaining({ service: 'ITUNES', change: 'Upgrade to 2160p' }),
+    ]);
   });
 
   it('uses exact catalog numbering, never a sibling sample or title for a missing episode', () => {

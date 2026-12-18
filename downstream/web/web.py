@@ -5033,26 +5033,32 @@ async def _refresh_managed(coord: JobCoordinator):
                 await asyncio.to_thread(_merge_availability_cache, coord, str(tvdb), **update)
 
 
-async def watch_rechecks(coord: JobCoordinator):
-    # Let startup and the initial library read finish. A new management request wakes us immediately.
-    next_managed = time.monotonic() + 60
+async def _watch_managed_refresh(coord: JobCoordinator):
+    delay = 60  # Let the initial library read finish unless a management request wakes us.
     while True:
-        if coord.managed_refresh.is_set() or time.monotonic() >= next_managed:
-            coord.managed_refresh.clear()
-            try:
-                await _refresh_managed(coord)
-            except (OSError, ValueError, ConfigCorruptError, EngineError, web.HTTPException) as exc:
-                print(f"Could not refresh managed series: {type(exc).__name__}", flush=True)
-            next_managed = time.monotonic() + 3600
-        for library in recheck.LIBRARIES:
-            try:
-                settings = await asyncio.to_thread(coord.settings)
-                if _library_connected(library, settings):
-                    await _start_recheck(coord, library, settings)
-            except (OSError, ValueError, ConfigCorruptError) as exc:
-                print(f"Could not schedule {library} rechecks: {type(exc).__name__}", flush=True)
         with suppress(TimeoutError):
-            await asyncio.wait_for(coord.managed_refresh.wait(), timeout=60)
+            async with asyncio.timeout(delay):
+                await coord.managed_refresh.wait()
+        coord.managed_refresh.clear()  # A save during this scan requests one more pass.
+        try:
+            await _refresh_managed(coord)
+        except Exception as exc:
+            print(f"Could not refresh managed series: {type(exc).__name__}", flush=True)
+        delay = 3600
+
+
+async def watch_rechecks(coord: JobCoordinator):
+    async with asyncio.TaskGroup() as tasks:
+        tasks.create_task(_watch_managed_refresh(coord))
+        while True:
+            for library in recheck.LIBRARIES:
+                try:
+                    settings = await asyncio.to_thread(coord.settings)
+                    if _library_connected(library, settings):
+                        await _start_recheck(coord, library, settings)
+                except Exception as exc:
+                    print(f"Could not schedule {library} rechecks: {type(exc).__name__}", flush=True)
+            await asyncio.sleep(60)
 
 
 async def recheck_status(request):
