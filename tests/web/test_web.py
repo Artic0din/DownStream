@@ -1321,6 +1321,81 @@ def test_downloader_yaml_is_checked_kept_and_saved_with_its_permissions(tmp_path
         web.sonarr_sync.set_engine(prev)
 
 
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"audio": "invalid"},
+        {"subtitle": ["invalid"]},
+        {"credentials": "invalid"},
+        {"services": {"EXAMPLE": "invalid"}},
+        {"title_cache_time": None},
+        {"title_cache_max_retention": None},
+        {"decryption": "invalid"},
+        {"tvdb_order": "invalid"},
+        {"tag": False},
+        {"custom": 2**53},
+    ],
+)
+def test_downloader_form_rejects_invalid_edits_and_unchanged_history(fields):
+    import yaml
+    from downstream.web import web
+
+    for source in ("tag: old\n", yaml.safe_dump(fields)):
+        with pytest.raises(web.web.HTTPBadRequest):
+            web._apply_downloader_fields(source, fields)
+
+
+@pytest.mark.parametrize("text", ["- item\n", "custom: 9007199254740992\n", "custom: .nan\n"])
+def test_downloader_form_rejects_unsafe_documents(text):
+    from downstream.web import web
+
+    with pytest.raises(web.web.HTTPBadRequest):
+        web._downloader_fields(text)
+
+
+def test_downloader_form_preserves_dates_and_keys_when_editing_one_alias():
+    import yaml
+    from downstream.web import web
+
+    source = (
+        "first: &shared {name: old, created: 2026-12-10}\n"
+        "second: *shared\n"
+        "custom: {yes: one, false: two, 'off': three, until: 2026-12-11T10:00:00Z}\n"
+    )
+    fields = web._downloader_fields(source)
+    assert fields["first"]["created"] == "2026-12-10"
+    fields["second"]["name"] = "new"
+    fields["custom"]["off"] = "four"
+    expected = yaml.safe_load(source)
+    expected["second"] = {**expected["second"], "name": "new"}
+    expected["custom"]["off"] = "four"
+    assert yaml.safe_load(web._apply_downloader_fields(source, fields)) == expected
+
+
+def test_downloader_form_returns_values_matching_its_revision(tmp_path, monkeypatch):
+    from downstream.downloader.core.engine.types import ReloadResult
+    from downstream.web import web
+
+    path = tmp_path / "downstream.yaml"
+    path.write_text("tag: old\n")
+
+    async def body():
+        return {"base": web.fingerprint(path.read_text()), "fields": {"tag": "first"}}
+
+    async def reload_while_another_tab_saves(*_):
+        path.write_text("tag: second\n")
+        return ReloadResult(applied=True)
+
+    monkeypatch.setattr(web, "cdm_paths", lambda: (path, None, None))
+    monkeypatch.setattr(web, "reauth", AsyncMock())
+    monkeypatch.setattr(web, "_engine", lambda _: FakeEngine())
+    monkeypatch.setattr(web, "_reload_config_async", reload_while_another_tab_saves)
+    monkeypatch.setattr(web, "CONFIG_HISTORY", tmp_path / "history")
+    request = SimpleNamespace(match_info={"action": "apply"}, json=body)
+    saved = json.loads(asyncio.run(web.downloader_yaml(request)).text)
+    assert saved["base"] == web.fingerprint(f"tag: {saved['settings']['tag']}\n")
+
+
 def test_a_broken_downloader_yaml_is_left_intact_and_the_alerts_still_go(tmp_path, monkeypatch):
     import asyncio
     from datetime import datetime, timezone

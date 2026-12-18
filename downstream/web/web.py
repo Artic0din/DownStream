@@ -7636,11 +7636,23 @@ def _downloader_fields(text: str) -> dict:
     """Represent Downloader's settings in a form without exposing the source document."""
     from downstream.downloader.core.config import restore_bool_languages
 
-    def browser_safe_integer(value: str) -> int:
-        number = int(value)
-        if abs(number) > 2**53 - 1:
+    def form_value(value):
+        if isinstance(value, dict):
+            converted = {str(key): form_value(item) for key, item in value.items()}
+            if len(converted) != len(value):
+                raise ValueError
+            return converted
+        if isinstance(value, list):
+            return [form_value(item) for item in value]
+        if isinstance(value, date):
+            return value.isoformat()
+        if isinstance(value, int) and abs(value) > 2**53 - 1:
             raise ValueError
-        return number
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ValueError
+        if value is None or isinstance(value, (str, int, float)):
+            return value
+        raise ValueError
 
     try:
         data = yaml.safe_load(text)
@@ -7648,10 +7660,7 @@ def _downloader_fields(text: str) -> dict:
             return {}
         if not isinstance(data, dict):
             raise ValueError
-        fields = restore_bool_languages(data)
-        if json.loads(json.dumps(fields, allow_nan=False), parse_int=browser_safe_integer) != fields:
-            raise ValueError
-        return fields
+        return restore_bool_languages(form_value(data))
     except (yaml.YAMLError, TypeError, ValueError, RecursionError) as exc:
         raise web.HTTPBadRequest(text="Cannot read these settings safely. Check downstream.yaml on disk.") from exc
 
@@ -7678,9 +7687,14 @@ def _apply_downloader_fields(text: str, fields: dict) -> str:
 
     if not isinstance(fields, dict):
         raise web.HTTPBadRequest(text="Expected a group of settings.")
-    before = _downloader_fields(text)
-    if same(before, fields):
-        return text
+    for name in ("audio", "subtitle", "credentials", "services"):
+        if fields.get(name) is not None and not isinstance(fields[name], dict):
+            raise web.HTTPBadRequest(text=f"{name} must be a group of settings.")
+    if any(not isinstance(entry, dict) for entry in (fields.get("services") or {}).values()):
+        raise web.HTTPBadRequest(text="Each service must be a group of settings.")
+    for name in ("title_cache_time", "title_cache_max_retention"):
+        if name in fields and (type(fields[name]) is not int or fields[name] < 0):
+            raise web.HTTPBadRequest(text=f"{name} must be a non-negative number of seconds.")
     serve = fields.get("serve", {})
     if not isinstance(serve, dict):
         raise web.HTTPBadRequest(text="Serve must be a group of settings.")
@@ -7707,14 +7721,27 @@ def _apply_downloader_fields(text: str, fields: dict) -> str:
             text="Downloader cannot use these settings. Check the field types and values."
         ) from exc
 
+    before = _downloader_fields(text)
+    if same(before, fields):
+        return text
+
     def merge(node, old, new):
+        if same(old, new):
+            return node
+        if isinstance(node, (dict, list)) and node.yaml_anchor():
+            node = copy.deepcopy(node)
         if isinstance(new, dict):
             target = node if isinstance(node, dict) else {}
             previous = old if isinstance(old, dict) else {}
+            keys = {}
             for key in list(target):
-                if str(key) not in new:
+                name = str(key)
+                if type(key) is str and name not in previous and name.lower() in ("yes", "no", "on", "off"):
+                    name = str(yaml.safe_load(name))
+                if name in new:
+                    keys[name] = key
+                else:
                     del target[key]
-            keys = {str(key): key for key in target}
             for name, value in new.items():
                 key = keys[name] if name in keys else _yaml11_safe_str(name)
                 target[key] = merge(target.get(key), previous.get(name), value)
@@ -7729,8 +7756,6 @@ def _apply_downloader_fields(text: str, fields: dict) -> str:
                 else:
                     target.append(merge(None, None, value))
             return target
-        if same(old, new):
-            return node
         return _yaml11_safe_str(new) if isinstance(new, str) else new
 
     rt = YAML(typ="rt")
@@ -7805,7 +7830,7 @@ async def downloader_yaml(request):
         write_path, broken_before, new = saved_file
         outcome = await _reload_config_async(_engine(request), write_path)
         result = _build_yaml_save_response(write_path, new, outcome, broken_before=broken_before)
-    return web.json_response({**(await asyncio.to_thread(_read_downloader_settings, write_path)), **result})
+    return web.json_response({**result, **(await asyncio.to_thread(_read_downloader_settings, write_path))})
 
 
 async def allow_proxies(_):

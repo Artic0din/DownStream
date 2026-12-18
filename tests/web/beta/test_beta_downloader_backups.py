@@ -7,6 +7,7 @@ import yaml
 from playwright.sync_api import Page, expect
 
 from beta_harness import (
+    DASHBOARD_KEY,
     DAV_URL,
     DAV_USER,
     DAV_PASSWORD,
@@ -104,7 +105,7 @@ def test_core_path_downloader_settings_and_backups(downstream, tmp_path, screen:
     saved = yaml.safe_load((tmp_path / YAML_PATH).read_text())["serve"]
     assert saved["api_secret"] == "y"
     assert saved["remote_only"] is True
-    assert "dashboard" in saved
+    assert saved["dashboard"]["key"] == DASHBOARD_KEY
     expect(secret).to_have_count(0)
 
     page.goto(f"{server.url}/#/settings/backups")
