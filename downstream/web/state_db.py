@@ -52,7 +52,7 @@ TMDB_NETWORKS_STORE = "tmdb_networks"
 MOVIES_STORE = "movies"
 INBOX_STORE = "inbox"
 JOBS_STORE = "jobs"
-RUN_OUTCOME_FILTERS = frozenset({"all", "downloaded", "failed", "stopped", "kept", "unavailable"})
+RUN_OUTCOME_FILTERS = frozenset({"all", "attention", "downloaded", "failed", "stopped", "kept", "unavailable"})
 _CACHE_KEY_CHUNK = 500
 _MAX_SQLITE_INT = (1 << 63) - 1
 _MIN_SQLITE_INT = -(1 << 63)
@@ -1758,10 +1758,11 @@ class StateDB:
                 "kept": int(count_row[4]) if count_row else 0,
                 "unavailable": int(count_row[5]) if count_row else 0,
             }
-            total = counts[outcome]
+            total = counts["all"] - counts["downloaded"] if outcome == "attention" else counts[outcome]
 
             where_sql = {
                 "all": f"({v_expr}) != 'running'",
+                "attention": f"({v_expr}) NOT IN ('running', 'downloaded')",
                 "downloaded": f"({v_expr}) = 'downloaded'",
                 "failed": f"({v_expr}) = 'failed'",
                 "stopped": f"({v_expr}) IN ('stopped', 'cancelled', 'interrupted')",
@@ -1832,6 +1833,7 @@ class StateDB:
                     str(c["batch"]) for c in (*items, *([selected] if selected is not None else [])) if c.get("batch")
                 )
             )
+            batch_imports: dict[str, int] = {}
             batch_failures: dict[str, list[int]] = {}
             if page_batches:
                 active_ep_keys: set[tuple[Any, str]] = {
@@ -1885,7 +1887,9 @@ class StateDB:
                     if ep_pair in queued_batch_eps:
                         continue
                     v_out = (row_out or "") if ended_val else ("running" if rid in active_set else "interrupted")
-                    if v_out == "failed" and (tvdb_id, sxxeyy) not in active_ep_keys:
+                    if v_out == "downloaded":
+                        batch_imports[b_val] = batch_imports.get(b_val, 0) + 1
+                    elif v_out == "failed" and (tvdb_id, sxxeyy) not in active_ep_keys:
                         batch_failures.setdefault(b_val, []).append(ep_id)
 
         return {
@@ -1894,6 +1898,7 @@ class StateDB:
             "counts": counts,
             "batch_progress": batch_progress,
             "batch_failures": batch_failures,
+            "batch_imports": batch_imports,
             "total": total,
             "has_more": (int(offset) + len(items)) < total,
         }

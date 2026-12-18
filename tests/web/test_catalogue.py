@@ -256,7 +256,7 @@ async def test_movie_request_rejects_connection_changed_before_shelf_read(db, tm
         lambda: {"art": {}, "movies": []},
         artwork.Artwork(tmp_path),
     )
-    request = SimpleNamespace(app={catalogue.SHELVES: {"movies": shelf}})
+    request = SimpleNamespace(app={catalogue.SHELVES: {"movies": shelf}}, query={})
     monkeypatch.setattr(server.movies, "listing", lambda *args, **kwargs: [])
     with pytest.raises(web.HTTPServiceUnavailable):
         await server.movie_list(request)

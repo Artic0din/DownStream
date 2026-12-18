@@ -82,6 +82,7 @@ export interface PaginatedRunsResponse {
   selected?: DownloadRun | null;
   batch_progress?: Record<string, { done: number; total: number }>;
   batch_failures?: Record<string, number[]>;
+  batch_imports?: Record<string, number>;
 }
 
 export interface LeftoverItem {
@@ -286,6 +287,7 @@ export function extractErrorRef(h: Pick<DownloadRun, 'cause' | 'detail'>): strin
 
 export const HISTORY_FILTERS: readonly HistoryFilterDef[] = [
   { key: 'all', label: 'All', match: () => true },
+  { key: 'attention', label: 'Needs attention', match: (h) => h.outcome !== 'downloaded' },
   { key: 'downloaded', label: 'Imported', match: (h) => h.outcome === 'downloaded' },
   { key: 'failed', label: 'Failed', match: (h) => h.outcome === 'failed' },
   {

@@ -1775,6 +1775,14 @@ def test_query_runs_paginated_filters_virtual_outcomes_progress_and_failures(tmp
         assert page1["batch_progress"] == {"b-paused": {"done": 1, "total": 4}}
         # b-fail retryable failures: ep 201 and 203 (202 is now downloaded; 204 is currently queued).
         assert page1["batch_failures"] == {"b-fail": [201, 203]}
+        assert page1["batch_imports"]["b-fail"] == 1
+
+        attention = db.query_runs_paginated(
+            outcome="attention", active_runs={"20261217-100009-000001-100-S01E09"}, queued_cards=queued
+        )
+        assert attention["total"] == 7
+        assert len(attention["items"]) == 7
+        assert all(row["outcome"] not in ("running", "downloaded") for row in attention["items"])
 
         # Grouped filters: stopped includes interrupted, kept includes import.
         stopped = db.query_runs_paginated(

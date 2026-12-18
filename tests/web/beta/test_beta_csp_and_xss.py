@@ -114,7 +114,6 @@ def test_strict_csp_allows_ui_sse_terminal_ws_pwa_and_blocks_injections(downstre
     expect(page.get_by_role("progressbar", name="Harbor Lights S01E03")).to_be_visible()
 
     page.goto(f"{server.url}/#/downloads/log/{FAILED_RUN}")
-    page.get_by_role("button", name="View Details").click()
     expect(page.locator(f"#log-{FAILED_RUN}")).to_contain_text("session expired")
 
     for route, heading in (

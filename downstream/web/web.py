@@ -2895,8 +2895,9 @@ async def movie_list(request):
     ended = movies.imports_ended
     try:
         shelves = getattr(request, "app", {}).get(catalogue.SHELVES)
-        snapshot = await shelves["movies"].read() if shelves else None
+        snapshot = None
         if shelves:
+            snapshot = await shelves["movies"].read(refresh=request.query.get("refresh") == "1")
             shelf = shelves["movies"]
             if not snapshot or shelf.current["source"] != catalogue.fingerprint((url, key)):
                 raise web.HTTPServiceUnavailable(text="Library connection changed. Reload the page.")
@@ -2907,6 +2908,83 @@ async def movie_list(request):
     except (requests.RequestException, ValueError) as e:
         raise web.HTTPBadGateway(text=radarr.radarr_failure(e))
     return web.json_response({"radarr": True, "movies": found, "ended": ended})
+
+
+async def monitor_title(request):
+    body = await json_object(request)
+    identity, expected, desired = (body.get(field) for field in ("id", "expected", "monitored"))
+    if (
+        set(body) != {"id", "expected", "monitored"}
+        or type(identity) is not int
+        or not 0 < identity <= 2**31 - 1
+        or type(expected) is not bool
+        or type(desired) is not bool
+        or expected == desired
+    ):
+        raise web.HTTPBadRequest(text="Expected a library ID and a change in monitoring")
+    coord = _coordinator(request)
+    movie = "tmdb" in request.match_info
+    external = _parse_positive_int_id(request.match_info["tmdb" if movie else "tvdb"])
+    episode = _parse_positive_int_id(request.match_info["episode_id"]) if "episode_id" in request.match_info else None
+    stale = "This title changed. Reload before changing monitoring."
+
+    shelves = request.app.get(catalogue.SHELVES)
+    shelf = shelves["movies" if movie else "tv"] if shelves else None
+    source = shelf.source() if shelf else ""
+
+    def update_movie():
+        url, key = movies.connected_radarr(coord)
+        row = radarr.radarr_movie(url, key, identity)
+        if (
+            row.get("id") != identity
+            or row.get("tmdbId") != external
+            or row.get("monitored") is not expected
+            or movies.radarr_setup(coord) != (url, key)
+        ):
+            raise web.HTTPConflict(text=stale)
+        return radarr.monitor_movie(url, key, row, desired)
+
+    def update_tv():
+        target = coord.sonarr_target()
+        client = sonarr_sync._sonarr_client(coord)
+        series = client.series(target, identity)
+        if series.get("id") != identity or series.get("tvdbId") != external:
+            raise web.HTTPConflict(text=stale)
+        row = client.episode(target, episode) if episode else series
+        if (
+            (episode and (row.get("id") != episode or row.get("seriesId") != identity))
+            or row.get("monitored") is not expected
+            or coord.sonarr_target().connection_key != target.connection_key
+        ):
+            raise web.HTTPConflict(text=stale)
+        if episode:
+            return client.monitor_episode(target, episode, desired)
+        result = client.update_series(target, identity, {**series, "monitored": desired})
+        client.invalidate_series_cache()
+        return result
+
+    try:
+        try:
+            result = await _movie_call(update_movie) if movie else await asyncio.to_thread(update_tv)
+        except web.HTTPConflict:
+            if episode and (cache := request.app.get(episode_cache.CACHE)):
+                await cache.read(coord.sonarr_target(), identity, refresh=True)
+            elif shelf and shelf.current and shelf.source() == source:
+                await shelf.read(refresh=True)
+            raise
+        if (
+            not isinstance(result, dict)
+            or result.get("id") != (episode or identity)
+            or result.get("monitored") is not desired
+        ):
+            raise web.HTTPBadGateway(text="Monitoring change was not confirmed. Reload and try again.")
+        if episode and (cache := request.app.get(episode_cache.CACHE)):
+            await cache.read(coord.sonarr_target(), identity, refresh=True)
+        elif shelf and not episode:
+            await shelf.set_monitored(source, identity, desired)
+    except sonarr.SONARR_ERRORS as exc:
+        raise web.HTTPBadGateway(text="Could not refresh monitoring. Reload and try again.") from exc
+    return web.json_response({"monitored": desired})
 
 
 async def save_movie(request):
@@ -3151,6 +3229,23 @@ async def download_movie(request):
     upgrade = body.get("profile_upgrade", False)
     if not isinstance(upgrade, bool) or (upgrade and not (replace and service and title and body.get("profile_stamp"))):
         raise web.HTTPBadRequest(text="Select a reviewed movie upgrade")
+    reviewed = body.get("movieFileId")
+    if "movieFileId" in body and (type(reviewed) is not int or reviewed <= 0 or not replace):
+        raise web.HTTPBadRequest(text="Expected the file ID of the reviewed replacement")
+    tracks = body.get("tracks", {})
+    if (
+        not isinstance(tracks, dict)
+        or set(tracks) - {"audio", "subtitles"}
+        or any(
+            not isinstance(value, str)
+            or not (
+                (kind == "subtitles" and value == "off")
+                or (movies.MOVIE_LANGUAGE.fullmatch(value) and movies.movie_language(value))
+            )
+            for kind, value in tracks.items()
+        )
+    ):
+        raise web.HTTPBadRequest(text="Choose an audio or subtitle language listed for this movie")
     await _movie_call(
         movies.download_now,
         tmdb,
@@ -3161,11 +3256,9 @@ async def download_movie(request):
         replace=replace,
         retry=retry,
         **({"profile_upgrade": True} if upgrade else {}),
-        **(
-            {"profile_stamp": body["profile_stamp"], "reviewed_file": body.get("movieFileId")}
-            if body.get("profile_stamp")
-            else {}
-        ),
+        **({"profile_stamp": body["profile_stamp"]} if body.get("profile_stamp") else {}),
+        **({"reviewed_file": reviewed} if reviewed is not None else {}),
+        **({"tracks": tracks} if tracks else {}),
     )
     return web.json_response({"queued": True})
 
@@ -3730,6 +3823,17 @@ def _check_episode(coord, tvdb, episode_id, config, rows):
                 "catalog": sources.listing_key(c["show"])[1],
                 "video": quality.track_label(c["track"]),
                 "code": c["service_sxxeyy"],
+                **{
+                    kind: sorted(
+                        {
+                            t["language"]
+                            for part in c.get("cached_parts") or []
+                            for t in part.get(kind) or []
+                            if t.get("language") and not t.get("forced")
+                        }
+                    )
+                    for kind in ("audio", "subtitles")
+                },
             }
             for c in ranked
         ]
@@ -9257,7 +9361,7 @@ async def episodes(request):
     client = sonarr_sync._sonarr_client(coord)
     try:  # each episode with its file in one answer, not the files asked apart
         if cache := getattr(request, "app", {}).get(episode_cache.CACHE):
-            eps = await cache.read(target, series_id)
+            eps = await cache.read(target, series_id, refresh=request.query.get("refresh") == "1")
         else:
             eps = await asyncio.to_thread(_episode_rows, client, target, series_id)
     except sonarr.SONARR_ERRORS as e:
@@ -15921,6 +16025,7 @@ def _paginated_runs_from_cards(
         "unavailable": lambda c: c.get("outcome") == "unavailable",
     }
     counts = {k: sum(1 for c in history if fn(c)) for k, fn in predicates.items()}
+    predicates["attention"] = lambda c: c.get("outcome") != "downloaded"
     filtered = [c for c in history if predicates[outcome](c)]
     items = filtered[offset : offset + limit]
     selected = None
@@ -15942,6 +16047,7 @@ def _paginated_runs_from_cards(
         for c in cards
         if c.get("waiting") or c.get("outcome") == "running"
     }
+    batch_imports: dict[str, int] = {}
     batch_failures: dict[str, list[int]] = {}
     if page_batches:
         seen_ep: set[tuple[str, int]] = set()
@@ -15955,10 +16061,12 @@ def _paginated_runs_from_cards(
                 continue
             seen_ep.add(pair)
             ep_key = (c.get("tvdbId"), str(c.get("sxxeyy") or ""))
-            if c.get("outcome") == "failed" and ep_key not in active_ep_keys:
+            if c.get("outcome") == "downloaded":
+                batch_imports[str(b_val)] = batch_imports.get(str(b_val), 0) + 1
+            elif c.get("outcome") == "failed" and ep_key not in active_ep_keys:
                 batch_failures.setdefault(str(b_val), []).append(ep_id)
 
-    total = counts[outcome]
+    total = len(filtered)
     return {
         "items": items,
         "selected": selected,
@@ -15966,6 +16074,7 @@ def _paginated_runs_from_cards(
         "counts": counts,
         "batch_progress": batch_progress,
         "batch_failures": batch_failures,
+        "batch_imports": batch_imports,
         "total": total,
         "has_more": (offset + len(items)) < total,
     }
@@ -16006,6 +16115,7 @@ def _paginated_runs(
         "counts": page["counts"],
         "batch_progress": page["batch_progress"],
         "batch_failures": page["batch_failures"],
+        "batch_imports": page["batch_imports"],
         "total": page["total"],
         "has_more": page["has_more"],
     }
@@ -17906,6 +18016,9 @@ UI_ROUTES = [
     web.post("/api/profiles/preview", profile_preview),
     web.get("/api/movies", movie_list),
     web.put(r"/api/movies/{tmdb:\d{1,9}}", save_movie),
+    web.put(r"/api/movies/{tmdb:\d{1,9}}/monitored", monitor_title),
+    web.put(r"/api/series/{tvdb:\d+}/monitored", monitor_title),
+    web.put(r"/api/series/{tvdb:\d+}/episodes/{episode_id:\d+}/monitored", monitor_title),
     web.post(r"/api/movies/{tmdb:\d{1,9}}/search", search_movie),
     web.post(r"/api/movies/{tmdb:\d{1,9}}/download", download_movie),
     web.post("/api/notifications/test", test_notification),

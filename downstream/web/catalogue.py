@@ -101,6 +101,20 @@ class Shelf:
                 self.wake.set()
             return data
 
+    async def set_monitored(self, source, identity, monitored):
+        async with self.lock:
+            if source != self.source():
+                raise web.HTTPConflict(text="Library connection changed. Reload the page.")
+            if not self.current or self.current["source"] != source:
+                self.wake.set()
+                return
+            key = "movies" if self.name == "movies" else "series"
+            data = self.current["data"]
+            rows = [{**row, "monitored": monitored} if row["id"] == identity else row for row in data[key]]
+            record = {"source": source, "data": {**data, key: rows}}
+            await asyncio.to_thread(self.db.set_cache_entry, "catalogue.v1", self.name, record)
+            await self._publish(record)
+
     def import_marker(self):
         if not self.marker:
             return 0

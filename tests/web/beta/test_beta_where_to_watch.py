@@ -291,6 +291,7 @@ def test_episode_winner_and_one_off_do_not_invent_season_coverage(downstream, tm
     expect(dialog.locator("p[role=status]")).to_contain_text("Available · Binge · 1080p")
     expect(dialog.locator("[data-offer-action]")).to_have_count(1)
     dialog.locator('[data-offer-action="BINGE"]').click()
+    dialog.get_by_role("button", name="Review", exact=True).click()
     expect(dialog).to_contain_text("Download preview")
     submitted = []
     screen.route(
@@ -406,8 +407,8 @@ def test_upgrades_shows_target_service_and_targets_each_winning_service(downstre
     assert_accessible(screen)
 
     screen.get_by_role("button", name="Select All of Harbor Lights").click()
-    screen.get_by_role("button", name="Download").click()
-    screen.get_by_role("alertdialog").get_by_role("button", name="Upgrade").click()
+    screen.get_by_role("button", name="Review 2").click()
+    screen.get_by_role("dialog", name="Review selection").get_by_role("button", name="Queue 2").click()
 
     expect(screen.locator("#live")).to_have_text("2 episodes queued")
     assert dl_calls == [
@@ -560,7 +561,7 @@ def test_ambiguous_match_and_unverified_episodes_are_not_offered(downstream, tmp
     dialog = screen.locator("dialog.detail-dialog[open]")
     expect(dialog.locator("p[role=status]")).to_contain_text("Needs Confirmation")
     expect(dialog.locator("[data-offer-action]")).to_have_count(0)
-    expect(dialog.get_by_role("button", name="Check again")).to_be_visible()
+    expect(dialog.get_by_role("button", name="Retry")).to_be_visible()
     screen.wait_for_function("() => document.getAnimations().every(a => a.effect.getTiming().iterations === Infinity)")
     assert_accessible(screen)
 

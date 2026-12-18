@@ -1,3 +1,4 @@
+import { Button } from './journeys/Board';
 import { useState, type ReactNode } from 'react';
 import { codecName } from './codecs';
 import { SafeImage } from './SafeImage';
@@ -942,16 +943,18 @@ export interface ServiceOfferItem {
   readonly actionDisabled?: boolean;
   readonly actionBusy?: boolean;
   readonly actionAriaLabel?: string;
-  readonly onAction?: () => void;
+  readonly onAction?: (() => void) | undefined;
 }
 
 export interface ServiceOfferRowProps {
+  readonly onRetry?: (() => void) | undefined;
   readonly item: ServiceOfferItem;
   readonly variant: ServiceOfferVariant;
   readonly resolveServiceName?: ServiceNameResolver;
 }
 
 export function ServiceOfferRow({
+  onRetry,
   item,
   variant,
   resolveServiceName = identityServiceName,
@@ -998,18 +1001,18 @@ export function ServiceOfferRow({
         {item.extraContent ? <div className="opt24-extra">{item.extraContent}</div> : null}
       </div>
       {item.needsSignIn ? (
-        <button
-          className="btn sm warn-pill"
+        <Button
+          variant="secondary"
           type="button"
           data-signin={item.tag}
           aria-label={`Sign in to ${displayName}`}
           onClick={handleSignIn}
         >
           Sign in
-        </button>
+        </Button>
       ) : (
-        <button
-          className="btn sm primary opt24-cta"
+        <Button
+          className="opt24-cta"
           type="button"
           data-offer-action={item.tag}
           aria-label={
@@ -1020,17 +1023,18 @@ export function ServiceOfferRow({
           aria-busy={item.actionBusy ? 'true' : undefined}
           disabled={Boolean(item.actionDisabled) || Boolean(item.actionBusy)}
           onClick={() => {
-            item.onAction?.();
+            (item.onAction ?? onRetry)?.();
           }}
         >
           {item.actionBusy ? <span className="spin" /> : label}
-        </button>
+        </Button>
       )}
     </div>
   );
 }
 
 export interface ServiceOfferListProps {
+  readonly onRetry?: (() => void) | undefined;
   readonly items: readonly ServiceOfferItem[];
   readonly variant?: ServiceOfferVariant;
   readonly resolveServiceName?: ServiceNameResolver;
@@ -1038,6 +1042,7 @@ export interface ServiceOfferListProps {
 }
 
 export function ServiceOfferList({
+  onRetry,
   items,
   variant = 'cards',
   resolveServiceName = identityServiceName,
@@ -1048,11 +1053,12 @@ export function ServiceOfferList({
   }
   return (
     <div
-      className={variant === 'cards' ? 'panel24 panel24-cards' : 'panel24 panel24-list'}
+      className={`board-card panel24 ${variant === 'cards' ? 'panel24-cards' : 'panel24-list'}`}
       role="list"
     >
       {items.map((item) => (
         <ServiceOfferRow
+          onRetry={onRetry}
           key={item.key}
           item={item}
           variant={variant}

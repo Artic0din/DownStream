@@ -1,3 +1,5 @@
+import { Button } from '../../ui/journeys/Board';
+import type { TrackChoices } from '../../ui/journeys/TrackReview';
 import { useEffect, useState } from 'react';
 import { useAppRuntime, useAppState } from '../../app/index';
 import {
@@ -10,7 +12,8 @@ import {
 import type { UpgradeCandidate } from '../../ui/index';
 import type { AvailabilityResponse, EpisodeCheck, SeriesEpisode } from './types';
 
-export interface EpisodeChoice {
+export interface EpisodeChoice extends TrackChoices {
+  fileId: number | null;
   tag: string;
   listingId: string;
   serviceName: string;
@@ -86,10 +89,13 @@ export function EpisodeOffers({
       serviceName,
       facts: [targetQuality, offer.code],
       actionKind: kind,
-      actionDisabled: Boolean(disabled),
+      actionDisabled: Boolean(disabled || busyTag || (episode.hasFile && !episode.episodeFileId)),
       actionBusy: busyTag === tag,
       onAction: () => {
         onSelect({
+          fileId: episode.episodeFileId ?? null,
+          audio: offer.audio ?? [],
+          subtitles: offer.subtitles ?? [],
           tag,
           serviceName,
           kind,
@@ -118,16 +124,16 @@ export function EpisodeOffers({
           {svc(service)} · {reason}
         </p>
       ))}
-      <button
-        className="btn sm"
+      <Button
+        variant="secondary"
         type="button"
         onClick={() => {
           setReport(null);
           setRetry((n) => n + 1);
         }}
       >
-        Check again
-      </button>
+        {report.failures.length || report.state === 'Check incomplete' ? 'Retry' : 'Check again'}
+      </Button>
     </>
   );
 }

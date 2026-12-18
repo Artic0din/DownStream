@@ -93,6 +93,10 @@ def radarr_movie(url: str, key: str, movie_id: int) -> dict:
     return movie
 
 
+def monitor_movie(url: str, key: str, movie: dict, monitored: bool) -> dict:
+    return _call("PUT", url, key, f"movie/{movie['id']}", json={**movie, "monitored": monitored})
+
+
 def radarr_command(url: str, key: str, command_id: int) -> dict:
     """A command Radarr queued, from /api/v3/command/{id}: its status, and its message when it ended."""
     command = _call("GET", url, key, f"command/{int(command_id)}")

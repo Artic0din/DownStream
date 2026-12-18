@@ -1,3 +1,5 @@
+import { BulkReview, BulkTabs } from '../../ui/journeys/BulkReview';
+import { Button } from '../../ui/journeys/Board';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useAppRuntime, useAppState, useLiveRuns } from '../../app/index';
 import { isManaged } from '../series/seriesHelpers';
@@ -15,7 +17,6 @@ import {
   resolutionOf,
   say,
   upgradeDescription,
-  useConfirm,
   when,
   type DownloadPreviewBody,
   type ProfileDecision,
@@ -66,13 +67,18 @@ interface ProfileReviewPending {
   resolve: (groups: DownloadPreviewBody[]) => void;
 }
 
+function sameOffer(item: UpgradeItem, current: UpgradeItem): boolean {
+  return item.tvdbId === current.tvdbId && item.episodeFileId === current.episodeFileId &&
+    item.service === current.service && item.listing_id === current.listing_id &&
+    item.better === current.better && item.decision?.stamp === current.decision?.stamp;
+}
+
 function asSeriesEntries(raw: unknown): SeriesEntry[] {
   return Array.isArray(raw) ? (raw as SeriesEntry[]) : [];
 }
 
 export function UpgradesScreen() {
   const runtime = useAppRuntime();
-  const confirm = useConfirm();
   const { state: appState, svc } = useAppState();
   const { runs: liveCards } = useLiveRuns();
 
@@ -83,6 +89,8 @@ export function UpgradesScreen() {
   const [picked, setPicked] = useState<Set<number>>(() => new Set());
   const [sent, setSent] = useState<Set<number>>(() => new Set());
   const [busyAction, setBusyAction] = useState<'check' | 'stop' | 'download' | null>(null);
+  const [review, setReview] = useState<UpgradeItem[] | null>(null);
+  const [result, setResult] = useState('');
   const [reviewPending, setReviewPending] = useState<ProfileReviewPending | null>(null);
 
   const mountedRef = useRef(true);
@@ -91,6 +99,7 @@ export function UpgradesScreen() {
   const timerRef = useRef<number | null>(null);
   const dataRef = useRef<UpgradesPayload | null>(null);
   const sentRef = useRef<Set<number>>(new Set());
+  const runningRef = useRef(new Set<number>());
   const prevLiveIdsRef = useRef<string | null>(null);
   const headingRef = useRef<HTMLHeadingElement | null>(null);
 
@@ -217,6 +226,7 @@ export function UpgradesScreen() {
     if (liveCards === null) {
       return;
     }
+    runningRef.current = new Set(liveCards.flatMap((card) => typeof card.episodeId === 'number' ? [card.episodeId] : []));
     const nextIds = liveCards
       .map((c) => c.id)
       .sort()
@@ -310,15 +320,26 @@ export function UpgradesScreen() {
     [busyAction, isMounted, load, runtime.http],
   );
 
-  const handleDownload = useCallback(async () => {
-    if (!data || busyAction !== null || picked.size === 0) {
+  const handleDownload = async (items: UpgradeItem[]) => {
+    if (busyAction !== null || !items.length) return;
+    setReview(null);
+    setBusyAction('download');
+    setRefused('');
+    setResult('');
+    let fresh: UpgradesPayload;
+    try {
+      fresh = await runtime.http.request<UpgradesPayload>('/api/upgrades');
+    } catch (error) {
+      setRefused(error instanceof Error ? error.message : 'Could not verify upgrades.');
+      setBusyAction(null);
       return;
     }
-    const items = data.items;
-    const chosen = items.filter((i) => picked.has(i.episodeId));
-    if (chosen.length === 0) {
-      return;
-    }
+    if (!isMounted()) return;
+    const current = new Map(fresh.items.map((item) => [item.episodeId, item]));
+    const chosen = items.filter((item) => {
+      const latest = current.get(item.episodeId);
+      return latest && !latest.running && !runningRef.current.has(item.episodeId) && !sentRef.current.has(item.episodeId) && sameOffer(item, latest);
+    });
 
     const filesFor = (ids: ReadonlyArray<number | string>): Record<string, number> => {
       const idSet = new Set(ids.map((id) => Number(id)));
@@ -339,18 +360,6 @@ export function UpgradesScreen() {
       groupsMap.set(key, list);
     }
     const groups = [...groupsMap.values()];
-    const names = chosen.map((i) => [i.series, i.sxxeyy, i.title].filter(Boolean).join(' '));
-
-    const accepted = await confirm({
-      title: `Upgrade ${plural(chosen.length, 'Episode')}?`,
-      action: 'Upgrade',
-      text: `Upgrades the file on disk of ${names.join(', ')}.`,
-    });
-    if (!accepted || !isMounted()) {
-      return;
-    }
-
-    setBusyAction('download');
     const queued: number[] = [];
     let refusalMsg = '';
 
@@ -375,6 +384,14 @@ export function UpgradesScreen() {
           break;
         }
         for (const group of sendGroups) {
+          if (!isMounted()) return;
+          if (group.episodeIds.some((id) => {
+            const latest = dataRef.current?.items.find((item) => item.episodeId === Number(id));
+            const reviewed = list.find((item) => item.episodeId === Number(id));
+            return !latest || !reviewed || latest.running || runningRef.current.has(latest.episodeId) || !sameOffer(reviewed, latest);
+          })) {
+            throw new Error('The selected files changed. Review the upgrades again.');
+          }
           group.episodeFileIds = filesFor(group.episodeIds);
           await runtime.http.request('/api/ui/download', {
             method: 'POST',
@@ -396,6 +413,9 @@ export function UpgradesScreen() {
 
     const nextSent = new Set(sentRef.current);
     const nextPicked = new Set(picked);
+    for (const item of items) {
+      if (!chosen.includes(item)) nextPicked.delete(item.episodeId);
+    }
     for (const id of queued) {
       nextSent.add(id);
       nextPicked.delete(id);
@@ -403,6 +423,10 @@ export function UpgradesScreen() {
     sentRef.current = nextSent;
     setSent(nextSent);
     setPicked(nextPicked);
+    const skipped = (review?.length ?? items.length) - chosen.length;
+    if (queued.length || skipped) {
+      setResult(`${String(queued.length)} queued${skipped ? ` · ${String(skipped)} skipped (file changed or already queued)` : ''}`);
+    }
     setRefused(refusalMsg);
     setBusyAction(null);
 
@@ -422,7 +446,7 @@ export function UpgradesScreen() {
       });
     }
     void load();
-  }, [busyAction, confirm, data, hasProfileLadder, isMounted, load, picked, reviewDownload, runtime.http]);
+  };
 
   const backNav = (
     <div className="navrow narrow-only">
@@ -479,7 +503,9 @@ export function UpgradesScreen() {
   const scMax = scTotal || 1;
   const scVal = scTotal ? Math.min(scDone, scTotal) : 0;
 
-  const isFree = (i: UpgradeItem): boolean => !i.running && !sent.has(i.episodeId);
+  const liveIds = new Set(liveCards?.map((card) => card.episodeId));
+  const isFree = (i: UpgradeItem): boolean =>
+    Boolean(i.episodeFileId) && !i.running && !sent.has(i.episodeId) && !liveIds.has(i.episodeId);
 
   const groupedItems = (() => {
     const map = new Map<number, UpgradeItem[]>();
@@ -491,11 +517,15 @@ export function UpgradesScreen() {
     return [...map.values()];
   })();
 
-  const pickedCount = picked.size;
+  const eligible = data.items.filter(isFree);
+  const chosen = eligible.filter((item) => picked.has(item.episodeId));
+  const pickedCount = chosen.length;
 
   return (
-    <>
+    <div className="board-screen">
       {backNav}
+      <BulkTabs tab="Upgrades" />
+      {result && <div role="status" className="board-note">{result}</div>}
       <div className="titlebar pg sub">
         <h1 ref={headingRef} className="large" id="view-h" tabIndex={-1}>
           Upgrades
@@ -550,26 +580,14 @@ export function UpgradesScreen() {
               <span data-count="" role="status">
                 {pickedCount > 0 ? `${String(pickedCount)} Selected` : 'Select Episodes'}
               </span>
-              <button
-                className="btn primary"
-                type="button"
-                data-get=""
-                disabled={pickedCount === 0 && busyAction !== 'download'}
-                aria-busy={busyAction === 'download' ? 'true' : undefined}
-                aria-label={busyAction === 'download' ? 'Downloading' : undefined}
-                onClick={() => {
-                  void handleDownload();
-                }}
-              >
-                {busyAction === 'download' ? (
-                  <span className="spin" />
-                ) : (
-                  <>
-                    <Icon name="down" />
-                    Download
-                  </>
-                )}
-              </button>
+              <Button variant="secondary" disabled={!eligible.length || busyAction !== null}
+                onClick={() => { setPicked(new Set(pickedCount === eligible.length ? [] : eligible.map((row) => row.episodeId))); }}>
+                {pickedCount === eligible.length && pickedCount > 0 ? 'Clear selection' : 'Select eligible'}
+              </Button>
+              <Button data-get="" disabled={pickedCount === 0 || busyAction !== null}
+                aria-busy={busyAction !== null} onClick={() => { setReview(chosen); }}>
+                {busyAction !== null ? 'Queueing…' : `Review ${String(pickedCount)}`}
+              </Button>
             </div>
           ) : null}
         </div>
@@ -789,7 +807,7 @@ export function UpgradesScreen() {
                                 Downloading
                               </span>
                             ) : (
-                              <span className="status">Queued</span>
+                              <span className="status">{item.episodeFileId ? 'Queued' : 'Check file again'}</span>
                             )}
                           </span>
                         </div>
@@ -862,6 +880,16 @@ export function UpgradesScreen() {
         ) : null}
       </div>
 
+      {review && <BulkReview items={review} onBack={() => { setReview(null); }}
+        onQueue={(valid) => { void handleDownload(valid); }}
+        poster={(item) => seriesByTvdb.get(item.tvdbId)?.poster}
+        replacing detail={(item) => [item.file, item.better, item.service && svc(item.service)].filter(Boolean).join(' → ')}
+        skipped={(item) => {
+          const latest = data.items.find((row) => row.episodeId === item.episodeId);
+          if (!latest || !sameOffer(item, latest)) return 'File changed · Skipped';
+          return isFree(latest) && picked.has(item.episodeId) ? null : 'Already queued';
+        }}
+      />}
       <ProfileReviewSheet
         open={reviewPending !== null}
         body={reviewPending?.body ?? null}
@@ -878,6 +906,6 @@ export function UpgradesScreen() {
           pending?.resolve([]);
         }}
       />
-    </>
+    </div>
   );
 }

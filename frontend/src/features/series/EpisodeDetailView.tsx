@@ -1,3 +1,5 @@
+import { MonitorButton } from '../../ui/journeys/MonitorButton';
+import { TrackReview, episodeTrackOptions, type Tracks } from '../../ui/journeys/TrackReview';
 import {
   useCallback,
   useEffect,
@@ -126,9 +128,10 @@ function EpisodeDetailLoaded({
   }, [qt]);
 
   const epUrl = episodesPath(series, config);
-  const fetchEpisodes = useCallback(() => {
+  const fetchEpisodes = useCallback((refresh = false) => {
     const mine = ++episodesSeqRef.current;
-    void runtime.http.request<SeriesEpisode[]>(epUrl).then(
+    const url = refresh ? epUrl + (epUrl.includes('?') ? '&' : '?') + 'refresh=1' : epUrl;
+    void runtime.http.request<SeriesEpisode[]>(url).then(
       (answer) => {
         if (!mountedRef.current || mine !== episodesSeqRef.current) {
           return;
@@ -282,18 +285,23 @@ function EpisodeDetailLoaded({
   const isBusy = Boolean(epTrail) || Boolean(epAvail?.upgrade?.running);
   const isAired = aired(episode);
   const epRel = episode.airDateUtc ? release(state, series.tvdbId, episode.airDateUtc) : null;
-  const handleConfirmOffer = async () => {
+  const handleConfirmOffer = async (tracks: Tracks) => {
     if (!pendingOffer) {
       return;
     }
     const chosen = pendingOffer;
     closePreview();
+    if (isBusy || busyTag || chosen.fileId !== (episode.episodeFileId ?? null)) {
+      setDownloadError('This episode changed. Review it again.');
+      return;
+    }
     setBusyTag(chosen.tag);
     setDownloadError('');
     const isReplace = episode.hasFile;
     const fid = chosen.upgrade?.episodeFileId || episode.episodeFileId;
     const opts: AskDownloadOptions = {
       ...(isReplace ? { replace: true } : {}),
+      ...episodeTrackOptions(tracks),
       service: chosen.tag, listingId: chosen.listingId,
       ...(chosen.upgrade?.decision ? { upgrade: true } : {}),
       ...(isReplace && fid ? { files: () => ({ [String(episode.id)]: fid }) } : {}),
@@ -332,6 +340,8 @@ function EpisodeDetailLoaded({
           <Icon name="back" />
           {`Back to ${series.title}`}
         </a>
+        <MonitorButton key={episode.id} url={`/api/series/${String(series.tvdbId)}/episodes/${String(episode.id)}/monitored`} id={series.id}
+          monitored={episode.monitored} refresh={fetchEpisodes} />
       </div>
 
       <section className="detail-head" aria-labelledby="view-h">
@@ -370,7 +380,7 @@ function EpisodeDetailLoaded({
           ) : null}
         </div>
 
-        <EpisodeOffers key={episode.id} tvdb={series.tvdbId}
+        <EpisodeOffers key={String(episode.id) + '-' + String(episode.episodeFileId)} tvdb={series.tvdbId}
           episode={episode} upgrade={epAvail?.upgrade ?? null} onSelect={setPendingOffer}
           variant="cards" disabled={isBusy || !managed || !isAired} busyTag={busyTag} />
 
@@ -378,6 +388,11 @@ function EpisodeDetailLoaded({
           <p className="fnote bad" role="alert">
             <Icon name="alert" />
             {downloadError}
+            <button type="button" className="btn sm" onClick={() => {
+              setDownloadError('');
+              fetchEpisodes(true);
+              qt.refresh('?cached=1');
+            }}>Review again</button>
           </p>
         ) : null}
       </section>
@@ -393,43 +408,13 @@ function EpisodeDetailLoaded({
         }}
       >
         {pendingOffer ? (
-          <>
-            <header>
-              <div>
-                <h2 id="ep-preview-title">
-                  {`${offerActionLabel(pendingOffer.kind)} preview`}
-                </h2>
-                <span className="detail-dialog-sub">{pendingOffer.serviceName}</span>
-              </div>
-              <button className="btn sm" type="button" onClick={closePreview}>
-                Close
-              </button>
-            </header>
-            <div className="detail-dialog-body">
-              <strong>{series.title}</strong>
-              <span>{`${code(episode)} · ${episode.title}`}</span>
-              <p>
-                {episode.hasFile
-                  ? `Replace ${diskPills.summary || 'file on disk'} with ${pendingOffer.targetQuality}`
-                  : `Download ${pendingOffer.targetQuality}`}
-              </p>
-            </div>
-            <div className="detail-dialog-footer">
-              <button className="btn sm" type="button" onClick={closePreview}>
-                Cancel
-              </button>
-              <button
-                className="btn sm primary"
-                type="button"
-                data-ep-confirm-download=""
-                onClick={() => {
-                  void handleConfirmOffer();
-                }}
-              >
-                {offerActionLabel(pendingOffer.kind)}
-              </button>
-            </div>
-          </>
+          <TrackReview title={episode.title || code(episode)} titleId="ep-preview-title"
+            service={`${pendingOffer.serviceName} · ${pendingOffer.targetQuality}`} choices={pendingOffer}
+            action={offerActionLabel(pendingOffer.kind)} confirmAttr="data-ep-confirm-download"
+            review={<p>{episode.hasFile
+              ? `Replace ${diskPills.summary || 'file on disk'} with ${pendingOffer.targetQuality}`
+              : `Download ${pendingOffer.targetQuality}`}</p>}
+            onBack={closePreview} onClose={closePreview} onQueue={(tracks) => { void handleConfirmOffer(tracks); }} />
         ) : null}
       </dialog>
 

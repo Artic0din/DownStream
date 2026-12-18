@@ -2880,3 +2880,58 @@ def test_movies_sqlite_migration_decoupled_from_jobs_lock_cache_token_and_freshn
         assert movies.read_movie_state(bad_coord, 603)["imported"]["file"] == 1
     finally:
         bad_coord.state_db().close()
+
+
+@responses.activate
+def test_monitor_updates_only_the_current_radarr_title(page):
+    _, run = page
+    path = f"{URL}/api/v3/movie/1"
+    current = {**MATRIX, "qualityProfileId": 8, "tags": [7]}
+    radarr_list([current])
+    responses.get(path, json=current)
+    responses.put(path, json={**current, "monitored": False}, status=202)
+
+    async def steps(_web, browser, _script):
+        await browser.post("/api/login", headers=PAGE, json={"password": "pw-for-tests"})
+        body = {"id": 1, "expected": True, "monitored": False}
+        for tmdb, changes, expected in (
+            (603, {"monitored": 0}, 400),
+            (603, {"path": "/other"}, 400),
+            (603, {"expected": False, "monitored": True}, 409),
+            (1091, {}, 409),
+            (603, {}, 200),
+        ):
+            result = await browser.put(f"/api/movies/{tmdb}/monitored", headers=PAGE, json={**body, **changes})
+            assert result.status == expected, await result.text()
+        assert await result.json() == {"monitored": False}
+
+    run(steps)
+    writes = [json.loads(c.request.body) for c in responses.calls if c.request.method == "PUT"]
+    assert writes == [{**current, "monitored": False}]
+
+
+@responses.activate
+def test_manual_movie_review_checks_the_file_without_a_profile(env, page):
+    _, run = page
+    radarr_list([{**MATRIX, "hasFile": True, "movieFile": {"id": 9}}])
+
+    async def steps(_web, browser, _script):
+        await browser.post("/api/login", headers=PAGE, json={"password": "pw-for-tests"})
+        body = {"service": "RTLP", "title": "m1", "replace": True, "movieFileId": 8}
+        for changes, expected in (({"movieFileId": True}, 400), ({"tracks": {"audio": "--proxy"}}, 400), ({}, 409)):
+            result = await browser.post("/api/movies/603/download", headers=PAGE, json={**body, **changes})
+            assert result.status == expected, await result.text()
+        assert "file" in await result.text()
+
+    run(steps)
+
+
+def test_one_movie_track_selection_preserves_defaults_for_the_next_download(env):
+    sync, movies, downloads, fake, _ = env
+    config = set_config(sync, settings={"movie_audio": "en", "movie_subtitles": "en"})
+    args = ({}, MATRIX, "RTLP", "https://rtl/matrix", config, downloads, fake.sync())
+    chosen = movies.movie_request(*args, tracks={"audio": "es", "subtitles": "off"}).runtime_options()["options"]
+    assert chosen["--a-lang"] == ["es"] and chosen["--no-subs"] is True
+    assert "--s-lang" not in chosen
+    defaults = movies.movie_request(*args).runtime_options()["options"]
+    assert (defaults["--a-lang"], defaults["--s-lang"]) == (["en"], ["en"])

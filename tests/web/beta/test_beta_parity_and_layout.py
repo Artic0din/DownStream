@@ -690,6 +690,7 @@ def test_downloads_live_tracks_idle_collapse_history_filters_and_job_controls(do
         finally:
             page.emulate_media(color_scheme=None)
     stop.click()
+    page.get_by_role("button", name="Cancel job", exact=True).click()
     wait_until(lambda: any("/api/jobs/job-42/stop" in u for u in job_actions))
     assert_accessible(page)
 
@@ -726,7 +727,7 @@ def test_downloads_live_tracks_idle_collapse_history_filters_and_job_controls(do
     page.reload()
     expect(page.get_by_role("heading", name="History")).to_be_visible()
     if page.viewport_size["width"] >= 800:
-        main_box = page.locator("main").bounding_box()
+        main_box = page.locator(".board-screen").bounding_box()
         hist_box = page.locator('[data-key="hist"]').bounding_box()
         assert main_box and hist_box
         # No >40% blank viewport void on left: History uses full width when idle
@@ -760,7 +761,7 @@ def test_downloads_live_tracks_idle_collapse_history_filters_and_job_controls(do
 
 
 @pytest.mark.parametrize("motion", ["reduce", "no-preference"])
-def test_catchup_toggle_stays_in_place_when_the_episode_count_wraps(downstream, tmp_path, screen: Page, motion):
+def test_catchup_toggle_stays_in_place_and_leaves_space_for_the_title(downstream, tmp_path, screen: Page, motion):
     server = downstream(configured(tmp_path))
     server.log_in(screen)
     screen.emulate_media(reduced_motion=motion)
@@ -786,7 +787,8 @@ def test_catchup_toggle_stays_in_place_when_the_episode_count_wraps(downstream, 
         }""")
         assert max(lines) <= card.locator(".sc-acts").bounding_box()["x"]
         if screen.viewport_size["width"] == 390 and not expanded:
-            assert len(lines) == 2
+            title = card.locator(".sc-name .tt")
+            assert title.evaluate("el => el.offsetHeight <= 2 * parseFloat(getComputedStyle(el).lineHeight) + 1")
         return [box["y"] + box["height"] / 2 for box in (toggle.bounding_box(), arrow.bounding_box())]
 
     baseline = centres(False)

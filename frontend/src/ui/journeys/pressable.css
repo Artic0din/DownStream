@@ -1,0 +1,4 @@
+/* React Aria usePress normally inserts this rule inline. DownStream only permits external stylesheets. */
+@layer {
+  [data-react-aria-pressable] { touch-action: pan-x pan-y pinch-zoom; }
+}

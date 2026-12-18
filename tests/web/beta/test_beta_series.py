@@ -243,6 +243,7 @@ def download_episode(page: Page, episode_id: int) -> None:
     dialog = page.locator("dialog.detail-dialog[open]")
     expect(dialog).to_be_visible()
     dialog.locator("[data-offer-action]").first.click()
+    dialog.get_by_role("button", name="Review", exact=True).click()
     dialog.locator("[data-quick-confirm]").click()
 
 
@@ -512,6 +513,7 @@ def test_a_redownload_on_detail_asks_before_replacing_its_file(downstream, tmp_p
     dialog = page.locator("dialog.detail-dialog[open]")
     expect(dialog).to_be_visible()
     dialog.get_by_role("button", name="Replace").click()
+    dialog.get_by_role("button", name="Review", exact=True).click()
     expect(dialog).to_contain_text("Replace preview")
     expect(dialog).to_contain_text("Replace")
     dialog.get_by_role("button", name="Close").click()
@@ -2657,6 +2659,7 @@ def test_series_and_episodes_separate_service_samples_from_disk_and_omit_negativ
     expect(dialog).not_to_contain_text("2160p")
     expect(dialog).not_to_contain_text("Not on")
     dialog.get_by_role("button", name="Replace").click()
+    dialog.get_by_role("button", name="Review", exact=True).click()
     expect(dialog).to_contain_text("Replace preview")
     expect(dialog).to_contain_text("720p")
     expect(dialog).to_contain_text("1080p")
@@ -3003,3 +3006,32 @@ def test_premiere_keeps_failure_cause(downstream, tmp_path, page):
     tile = page.locator('.lib-tile[data-item-key="900001"]')
     expect(tile).to_contain_text("12 Feb 2020")
     expect(tile).to_contain_text("Service unavailable")
+
+
+def test_episode_retries_availability_before_tracks_and_rejects_a_changed_file(downstream, tmp_path, screen):
+    screen.route(
+        re.compile(r"/api/series/900001/availability\?episode=1001$"),
+        lambda route: route.fulfill(status=502, content_type="text/plain", body="Not available"),
+        times=1,
+    )
+    server = opened(downstream, tmp_path, screen, "/900001/episodes/1001")
+    section = screen.get_by_role("region", name="Available On")
+    section.get_by_role("button", name="Retry", exact=True).click()
+    section.get_by_role("button", name="Replace from Apple TV+").click()
+    tracks = screen.get_by_role("dialog", name="Choose tracks")
+    tracks.get_by_label("Audio", exact=True).select_option("en")
+    tracks.get_by_label("Subtitles", exact=True).select_option("off")
+    tracks.get_by_role("button", name="Review", exact=True).click()
+    dialog = screen.get_by_role("dialog", name="Replace preview")
+    expect(dialog).to_contain_text("English")
+    expect(dialog).to_contain_text("Subtitles · Off")
+    server.sonarr.files[1001] = 9101
+    with screen.expect_response("**/api/ui/download") as response:
+        dialog.get_by_role("button", name="Queue replace").click()
+    assert response.value.request.post_data_json["options"] == {"--a-lang": "en", "--no-subs": True}
+    assert response.value.request.post_data_json["episodeFileIds"] == {"1001": 1501}
+    assert response.value.status == 409
+    assert not jobs_for(server, "S01E01")
+    with screen.expect_response("**/episodes?refresh=1") as latest:
+        section.get_by_role("button", name="Review again").click()
+    assert next(row["episodeFileId"] for row in latest.value.json() if row["id"] == 1001) == 9101

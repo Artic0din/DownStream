@@ -6396,8 +6396,14 @@ def test_the_page_style_and_scripts_are_served_like_the_page(tmp_path, monkeypat
             served_assets = web.dist_assets()
             assert set(served_assets) == set(disk_assets)
             for asset_path, file_path in disk_assets.items():
-                assert re.fullmatch(r"/assets/[A-Za-z0-9_.-]+-[A-Za-z0-9_-]{8}\.(?:js|css)", asset_path), asset_path
+                assert re.fullmatch(r"/assets/[A-Za-z0-9_.-]+-[A-Za-z0-9_-]{8}\.(?:js|css|woff2)", asset_path), (
+                    asset_path
+                )
                 assert served_assets[asset_path][0] == file_path.resolve()
+                if file_path.suffix == ".woff2":
+                    font = await client.get(asset_path)
+                    assert font.content_type == "font/woff2"
+                    assert await font.read() == file_path.read_bytes()
             entry_js_body = await (await client.get(entry_js)).read()
             assert (
                 hashlib.sha256(entry_js_body).hexdigest()

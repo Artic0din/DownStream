@@ -311,12 +311,14 @@ def test_season_upgrade_confirms_the_exact_file_and_service_then_shows_queued(do
         dialog = screen.locator("dialog.detail-dialog[open]")
         expect(dialog.locator(f'img[src="/services/{tag}.png"]')).to_have_count(1)
         dialog.locator(f'[data-offer-action="{tag}"]').click()
+        dialog.get_by_role("button", name="Review", exact=True).click()
         expect(dialog).to_contain_text(confirmation)
         dialog.get_by_role("button", name="Close").click()
         expect(dialog).to_have_count(0)
         assert len(calls) == n - 1
         pick.click()
         dialog.locator(f'[data-offer-action="{tag}"]').click()
+        dialog.get_by_role("button", name="Review", exact=True).click()
         dialog.locator("[data-quick-confirm]").click()
         expect(row).to_contain_text("Queued")
         expect(row).not_to_contain_text(label)
@@ -350,6 +352,7 @@ def test_same_resolution_upgrade_names_the_improvement(downstream, tmp_path, pag
     dialog = page.locator("dialog.detail-dialog[open]")
     expect(dialog.get_by_role("img", name="Disney+")).to_be_visible()
     dialog.locator('[data-offer-action="DSNP"]').click()
+    dialog.get_by_role("button", name="Review", exact=True).click()
     expect(dialog).to_contain_text("Upgrade to Dolby Vision on Disney+")
 
 
@@ -414,6 +417,7 @@ def test_offer_changed_while_confirming_queues_nothing(downstream, tmp_path, pag
         page.locator('[data-ep-pick="1001"]').click()
         dialog = page.locator("dialog.detail-dialog[open]")
         dialog.locator('[data-offer-action="ATVP"]').click()
+        dialog.get_by_role("button", name="Review", exact=True).click()
         expect(dialog).to_contain_text("Upgrade to 1080p on Apple TV+")
         items[0]["service"] = "DSNP"
         with page.expect_response(re.compile(r"/api/upgrades\?tvdb=900001")):

@@ -1,4 +1,5 @@
-import { useNavigate } from '@tanstack/react-router';
+import { useQuery } from '@tanstack/react-query';
+import { Button, Card, ProgressTrack, SegmentedControl } from '../../ui/journeys/Board';
 import {
   Fragment,
   useCallback,
@@ -84,6 +85,10 @@ interface RefSheetState {
   text: string;
 }
 
+// Moving between the list and a log can remount the route while a retry is in flight.
+const retryKey = ['downloads', 'retries'] as const;
+type RetryState = Record<number, { origin: string; pending: boolean }>;
+
 interface InPlaceCarryover {
   focusRowId: string;
   paginatedRuns: PaginatedRunsResponse | null;
@@ -126,15 +131,6 @@ function capturePromptAnswers(): Record<string, string> {
     }
   }
   return out;
-}
-
-function isAppNarrow(): boolean {
-  if (typeof document === 'undefined') {
-    return false;
-  }
-  const app = document.getElementById('app');
-  const width = app?.clientWidth ?? window.innerWidth;
-  return width > 0 && width < 800;
 }
 
 function isPaginatedRunsResponse(raw: unknown): raw is PaginatedRunsResponse {
@@ -207,6 +203,7 @@ function omitKey<T>(record: Record<string, T>, key: string): Record<string, T> {
 
 interface BusyButtonProps {
   busyLabel?: string | undefined;
+  cancelTitle?: string;
   className: string;
   children: React.ReactNode;
   onClick: () => void;
@@ -216,6 +213,7 @@ interface BusyButtonProps {
 }
 
 function BusyButton({
+  cancelTitle,
   busyLabel,
   className,
   children,
@@ -225,23 +223,29 @@ function BusyButton({
   type = 'button',
 }: BusyButtonProps) {
   const isBusy = Boolean(busyLabel);
+  const confirm = useConfirm();
   return (
-    <button
+    <Button
+      variant={className.includes('danger') ? 'danger' : className.includes('primary') ? 'primary' : 'secondary'}
       className={className}
       type={type}
+      disabled={isBusy}
       aria-busy={isBusy ? 'true' : undefined}
       aria-label={isBusy ? busyLabel : ariaLabel}
-      onClick={onClick}
+      onClick={() => {
+        if (!cancelTitle) { onClick(); return; }
+        void confirm({ title: `Cancel ${cancelTitle}?`, text: 'Other jobs will continue.',
+          action: 'Cancel job', cancelLabel: 'Keep job', danger: true }).then((yes) => { if (yes) onClick(); });
+      }}
       {...dataAttrs}
     >
       {isBusy ? <span className="spin" /> : children}
-    </button>
+    </Button>
   );
 }
 
 function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
   const runtime = useAppRuntime();
-  const navigate = useNavigate();
   const confirm = useConfirm();
   const { state: appState, svc } = useAppState();
   const { runs: liveCards } = useLiveRuns();
@@ -266,20 +270,22 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
   const [filter, setFilter] = useState<string>(() => carryover?.filter ?? 'all');
   const [limit, setLimit] = useState<number>(() => carryover?.limit ?? PAGE_SIZE);
   const [pausedAll, setPausedAll] = useState(false);
-  const [details, setDetails] = useState('');
+  const { data: retryOrigins } = useQuery<RetryState>({
+    queryKey: retryKey,
+    enabled: false,
+    initialData: {},
+  });
   const [openRun, setOpenRun] = useState<string | null>(run ?? null);
   const [lastRunProp, setLastRunProp] = useState<string | undefined>(run);
   const [localSyncRequested, setLocalSyncRequested] = useState(false);
   const [errMap, setErrMap] = useState<Record<string, string>>({});
   const [busyMap, setBusyMap] = useState<Record<string, string>>({});
-  const [narrow, setNarrow] = useState<boolean>(() => isAppNarrow());
   const [jobOpts, setJobOpts] = useState<JobOptionsState | null>(null);
   const [refSheet, setRefSheet] = useState<RefSheetState | null>(null);
 
   if (run !== lastRunProp) {
     setLastRunProp(run);
     setOpenRun(run ?? null);
-    setDetails('');
     if (run && !collectLoadedRuns(paginatedRuns, rawRuns).some((r) => r.id === run)) {
       setPaginatedRuns(null);
       setRawRuns(null);
@@ -395,25 +401,6 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
     };
   }, [openRun, run]);
 
-  // Track container width < 800px matching legacy narrow().
-  useEffect(() => {
-    const update = () => {
-      setNarrow(isAppNarrow());
-    };
-    update();
-    window.addEventListener('resize', update);
-    const app = document.getElementById('app');
-    let ro: ResizeObserver | null = null;
-    if (app && typeof ResizeObserver !== 'undefined') {
-      ro = new ResizeObserver(update);
-      ro.observe(app);
-    }
-    return () => {
-      window.removeEventListener('resize', update);
-      ro?.disconnect();
-    };
-  }, []);
-
   const refresh = useCallback(
     (overrides?: { filter?: string; limit?: number; runId?: string | null }): Promise<void> => {
       if (overrides?.filter !== undefined) {
@@ -519,6 +506,7 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
         return {
           ...next,
           items: merged,
+          batch_imports: { ...prev.batch_imports, ...next.batch_imports },
           batch_failures: {
             ...(prev.batch_failures ?? {}),
             ...(next.batch_failures ?? {}),
@@ -565,6 +553,17 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
     }
     prevLiveIdsRef.current = nextIds;
   }, [liveCards, liveRuns, refresh]);
+
+  useEffect(() => {
+    const offline = () => { setErrMap((prev) => ({ ...prev, load: 'No connection.' })); };
+    const online = () => { void refresh(); };
+    window.addEventListener('offline', offline);
+    window.addEventListener('online', online);
+    return () => {
+      window.removeEventListener('offline', offline);
+      window.removeEventListener('online', online);
+    };
+  }, [refresh]);
 
   // Periodic 5s refresh while downloads are actively running.
   useEffect(() => {
@@ -618,8 +617,18 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
     return set;
   }, [liveRuns, paginatedRuns, rawRuns]);
 
-  const failuresByBatch = useMemo(() => {
-    const map = new Map<string, number[]>();
+  const retried = useMemo(() => {
+    const ids = new Set<number>();
+    for (const [key, retry] of Object.entries(retryOrigins)) {
+      const id = Number(key);
+      const latest = loadedRuns.find((row) => row.episodeId === id);
+      if (retry.pending || !latest || latest.id === retry.origin) ids.add(id);
+    }
+    return ids;
+  }, [loadedRuns, retryOrigins]);
+
+  const outcomesByBatch = useMemo(() => {
+    const map = new Map<string, { failedIds: number[]; imported: number }>();
     if (!rawRuns) {
       return map;
     }
@@ -636,34 +645,35 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
     for (const [key, items] of byKey.entries()) {
       const seenEp = new Set<number>();
       const failedIds: number[] = [];
+      let imported = 0;
       for (const item of items) {
         if (item.episodeId == null || seenEp.has(item.episodeId)) {
           continue;
         }
         seenEp.add(item.episodeId);
+        if (item.outcome === 'downloaded') imported++;
         if (item.outcome === 'failed' && !activeEpKeys.has(episodeKey(item))) {
           failedIds.push(item.episodeId);
         }
       }
-      map.set(key, failedIds);
+      map.set(key, { failedIds, imported });
     }
     return map;
   }, [rawRuns, activeEpKeys]);
 
   const failedItemsForRun = useCallback(
     (h: DownloadRun): number[] => {
-      if (rawRuns) {
-        return failuresByBatch.get(batchKey(h)) ?? [];
-      }
-      const ids = (h.batch ? paginatedRuns?.batch_failures?.[h.batch] : undefined) ?? [];
-      return ids.filter((id) => !liveRuns.some((c) => c.episodeId === id));
+      const ids = rawRuns
+        ? outcomesByBatch.get(batchKey(h))?.failedIds
+        : h.batch ? paginatedRuns?.batch_failures?.[h.batch] : [];
+      return (ids ?? []).filter((id) => !retried.has(id) && !liveRuns.some((c) => c.episodeId === id));
     },
-    [failuresByBatch, liveRuns, paginatedRuns, rawRuns],
+    [outcomesByBatch, liveRuns, paginatedRuns, rawRuns, retried],
   );
 
   const isFree = useCallback(
-    (h: DownloadRun): boolean => Boolean(h.episodeId) && !activeEpKeys.has(episodeKey(h)),
-    [activeEpKeys],
+    (h: DownloadRun): boolean => !!h.episodeId && !retried.has(h.episodeId) && !activeEpKeys.has(episodeKey(h)),
+    [activeEpKeys, retried],
   );
 
   const canRetry = useCallback(
@@ -709,8 +719,8 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
   );
 
   const handleToggleRow = useCallback(
-    (h: DownloadRun, e: MouseEvent<HTMLAnchorElement>) => {
-      if (!isAppNarrow() && !(e.metaKey || e.ctrlKey || e.shiftKey || e.altKey)) {
+    (h: DownloadRun, e: MouseEvent<HTMLAnchorElement | HTMLButtonElement>) => {
+      if (!(e.metaKey || e.ctrlKey || e.shiftKey || e.altKey)) {
         e.preventDefault();
         const opening = h.id !== openRun;
         const nextHash = opening ? `#/downloads/log/${h.id}` : '#/downloads';
@@ -732,7 +742,6 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
         });
         window.history.replaceState(window.history.state, '', nextHash);
         setOpenRun(opening ? h.id : null);
-        setDetails('');
         e.currentTarget.focus({ preventScroll: true });
       }
     },
@@ -790,7 +799,7 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
         eeSpecs: explicitEmptySpecs(rawDlOpts),
       });
     },
-    [appState, runtime.http],
+    [appState, runtime.http, setJobOpts],
   );
 
   const showReference = useCallback(
@@ -836,7 +845,7 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
           },
         );
     },
-    [runtime.http],
+    [runtime.http, setRefSheet],
   );
 
   const renderNote = (key: string) => {
@@ -854,10 +863,10 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
 
   const renderThumb = (c: { tvdbId?: number | null }) => {
     const a = getArt(c);
-    if (a?.fanart) {
+    if (a?.poster || a?.fanart) {
       return (
         <div className="thumb">
-          <SafeImage src={a.fanart} alt="" decoding="async" loading="lazy" />
+          <SafeImage className={a.poster ? 'board-poster' : ''} src={a.poster || a.fanart} alt="" decoding="async" loading="lazy" />
         </div>
       );
     }
@@ -941,6 +950,40 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
     );
   };
 
+  const requestRetry = async (body: RetryPayload) => {
+    const ids = body.episodeIds;
+    const cache = runtime.queryClient;
+    const previous = cache.getQueryData<RetryState>(retryKey);
+    if (ids.some((id) => previous?.[id]?.pending || retried.has(id))) return;
+    const origins = ids.map((id) => ({ id, origin: loadedRuns.find((row) => row.episodeId === id)?.id ?? '' }));
+    const mark = (phase: 'pending' | 'queued' | 'failed') => {
+      cache.setQueryData<RetryState>(retryKey, (current) => {
+        if (!current) return current;
+        if (phase === 'failed') {
+          return Object.fromEntries(Object.entries(current).filter(([id]) => !ids.includes(Number(id))));
+        }
+        const next = { ...current };
+        for (const { id, origin } of origins) {
+          next[id] = { origin, pending: phase === 'pending' };
+        }
+        return next;
+      });
+    };
+    mark('pending');
+    try {
+      await runtime.http.request('/api/ui/download', { method: 'POST', body: { ...body, retry: true } });
+      mark('queued');
+    } catch (error) {
+      mark('failed');
+      throw error;
+    }
+  };
+
+  const retryFailed = (h: DownloadRun, ids: number[], kind: 'partial' | 'retry') => {
+    void runAction(`${kind}:${h.id}`, 'Retrying', `${kind === 'partial' ? kind : 'h'}:${h.id}`, () =>
+      requestRetry({ episodeIds: ids, ...(h.batch ? { batch: h.batch } : {}) }));
+  };
+
   const renderRetryButton = (h: DownloadRun) => {
     const labelText = `Retry ${runName(h)}`;
     return (
@@ -950,27 +993,7 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
         ariaLabel={labelText}
         dataAttrs={{ 'data-retry': h.id }}
         onClick={() => {
-          const expectedHash = `#/downloads/log/${h.id}`;
-          void runAction(
-            `retry:${h.id}`,
-            'Retrying',
-            `h:${h.id}`,
-            () =>
-              runtime.http.request('/api/ui/download', {
-                method: 'POST',
-                body: {
-                  episodeIds: [h.episodeId],
-                  retry: true,
-                  ...(h.batch ? { batch: h.batch } : {}),
-                },
-              }),
-            () => {
-              if (window.location.hash !== expectedHash || !isAppNarrow()) {
-                return;
-              }
-              void navigate({ to: '/downloads', replace: true });
-            },
-          );
+          if (h.episodeId) retryFailed(h, [h.episodeId], 'retry');
         }}
       >
         <Icon name="retry" />
@@ -1041,6 +1064,7 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
               busyLabel={busyMap[`s:${c.id}`]}
               className="btn"
               ariaLabel={`Stop ${runName(c)}`}
+              cancelTitle={runName(c)}
               dataAttrs={{ 'data-stop': c.id }}
               onClick={() => {
                 void runAction(`s:${c.id}`, 'Stopping', `s:${c.id}`, () =>
@@ -1224,15 +1248,7 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
           </div>
           <div className="s">{epLine(c.sxxeyy, c.title)}</div>
           {moving ? (
-            <progress
-              className="bar"
-              value={p}
-              max={100}
-              aria-label={runName(c)}
-              aria-valuenow={Math.floor(p)}
-              aria-valuemin={0}
-              aria-valuemax={100}
-            />
+            <ProgressTrack percentage={Math.floor(p)} label={runName(c)} />
           ) : (
             <div className="bar busy" role="progressbar" aria-label={runName(c)}>
               <i />
@@ -1288,6 +1304,7 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
               <BusyButton
                 busyLabel={busyMap[`js:${batch}`]}
                 className="btn sm danger"
+                cancelTitle={`${c.series} job`}
                 ariaLabel={`Stop Job, ${c.series}`}
                 dataAttrs={{ 'data-job-stop': batch }}
                 onClick={() => {
@@ -1319,6 +1336,7 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
             busyLabel={busyMap[`s:${c.id}`]}
             className="icon-btn"
             ariaLabel={`Stop ${runName(c)}`}
+            cancelTitle={runName(c)}
             dataAttrs={{ 'data-stop': c.id }}
             onClick={() => {
               void runAction(`s:${c.id}`, 'Stopping', `s:${c.id}`, () =>
@@ -1336,16 +1354,16 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
     );
   };
 
-  const renderLogActs = (h: DownloadRun, showRetry = true) => {
+  const renderLogActs = (h: DownloadRun) => {
     const failedIds = failedItemsForRun(h);
     const errorRef = extractErrorRef(h);
-    const expanded = details === h.id;
     const batch = h.batch ?? '';
     return (
       <>
         <div className="acts">
           {renderRecovery(h)}
-          {showRetry && canRetry(h) ? renderRetryButton(h) : null}
+          {h.episodeId && retried.has(h.episodeId) ? <span role="status">{retryOrigins[h.episodeId]?.pending ? 'Retrying…' : 'Retry queued'}</span> : null}
+          {canRetry(h) ? renderRetryButton(h) : null}
           {h.outcome === 'cancelled' && h.episodeId ? renderRequeueButton(h) : null}
           {canRetry(h) ? (
             <>
@@ -1394,18 +1412,6 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
               Error ref {errorRef}
             </button>
           ) : null}
-          <button
-            className="btn sm"
-            type="button"
-            data-details={h.id}
-            aria-expanded={expanded}
-            aria-controls={`log-${h.id}`}
-            onClick={() => {
-              setDetails((prev) => (prev === h.id ? '' : h.id));
-            }}
-          >
-            {expanded ? 'Hide Details' : 'View Details'}
-          </button>
           <a
             className="btn sm"
             href={`/api/runs/${encodeURIComponent(h.id)}/diagnostic`}
@@ -1443,7 +1449,7 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
   const renderLogBox = (h: DownloadRun) => (
     <RunLogView
       run={h.id}
-      visible={details === h.id}
+      visible
       label={runName(h)}
       serviceName={svc(h.service)}
       fallbackText={outcomeOf(h).text(h)}
@@ -1575,7 +1581,12 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
           {syncErr}
         </p>
       ) : null}
-      {renderNote('load')}
+      {hasData && errMap['load'] && (
+        <div className="board-note" role="alert">
+          Offline · Showing the last queue update. {errMap['load']}
+          <Button variant="secondary" onClick={() => { void refresh(); }}>Reconnect</Button>
+        </div>
+      )}
       {renderNote('clear')}
     </>
   );
@@ -1600,7 +1611,7 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
         {plain.length > 0 ? (
           <div data-key="queued">
             <div className="sec">
-              <h2>Queued</h2>
+              <h2 className="board-heading">Queued</h2>
               {plain.length > 1 ? (
                 <BusyButton
                   busyLabel={busyMap['pa']}
@@ -1627,7 +1638,7 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
               ) : null}
               {renderNote('pa')}
             </div>
-            <div className="jobs">
+            <div className="jobs board-card">
               {plain.map((c) => (
                 <div className="job small" data-key={`w:${c.id}`} key={c.id}>
                   {renderThumb(c)}
@@ -1640,6 +1651,7 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
                     busyLabel={busyMap[`q:${c.id}`]}
                     className="icon-btn"
                     ariaLabel={`Remove ${runName(c)} from the queue`}
+                    cancelTitle={runName(c)}
                     dataAttrs={{ 'data-unqueue': c.id }}
                     onClick={() => {
                       if (c.episodeId == null) {
@@ -1691,7 +1703,7 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
               ) : null}
               {renderNote('ra')}
             </div>
-            <div className="jobs">
+            <div className="jobs board-card">
               {batches.map((batch) => {
                 const cs = held.filter((c) => c.batch === batch);
                 const first = cs[0];
@@ -1755,6 +1767,7 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
                       <BusyButton
                         busyLabel={busyMap[`js:${batch}`]}
                         className="icon-btn"
+                        cancelTitle={`${first.series} job`}
                         ariaLabel={`Stop ${first.series} job`}
                         dataAttrs={{ 'data-job-stop': batch }}
                         onClick={() => {
@@ -1779,6 +1792,20 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
     );
   };
 
+  const changeFilter = (key: string) => {
+    const selected = HISTORY_FILTERS.find((item) => item.key === key);
+    if (!selected || key === filter) return;
+    setFilter(key);
+    setLimit(PAGE_SIZE);
+    const item = findRun(openRun);
+    const nextOpen = item && selected.match(item) ? openRun : null;
+    if (openRun && !nextOpen) {
+      window.history.replaceState(window.history.state, '', '#/downloads');
+      setOpenRun(null);
+    }
+    if (!rawRuns) void refresh({ filter: key, limit: PAGE_SIZE, runId: nextOpen });
+  };
+
   const renderList = (selectedRunId: string | null) => {
     if (!hasData) {
       return (
@@ -1787,9 +1814,9 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
           <div className="dl" aria-hidden="true">
             <div>
               <div className="sec">
-                <h2>Now</h2>
+                <h2>In progress</h2>
               </div>
-              <div className="jobs">
+              <div className="jobs board-card">
                 <div className="job">
                   <div className="thumb" />
                   <div>
@@ -1890,36 +1917,59 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
     }
 
     const hasCards = approvalPairs.length > 0 || asking.length > 0;
-    const idle = !hasCards && now.length === 0 && waiting.length === 0;
+    const partials = new Map<string, { row: DownloadRun; ids: number[]; imported: number }>();
+    for (const row of loadedRuns) {
+      if (!row.batch || row.outcome !== 'failed' || partials.has(row.batch)) continue;
+      const imported = rawRuns
+        ? outcomesByBatch.get(batchKey(row))?.imported
+        : paginatedRuns?.batch_imports?.[row.batch];
+      if (!imported) continue;
+      const ids = failedItemsForRun(row);
+      if (ids.length) partials.set(row.batch, { row, ids, imported });
+    }
 
     return (
       <>
         {renderHead()}
-        <div className={idle ? 'dl idle' : 'dl'} data-key="dl">
+        <fieldset className="dl" data-key="dl" disabled={Boolean(errMap['load'])}>
           <div data-key="leftcol">
-            {hasCards ? (
-              <div data-key="asks">
+            <section data-key="now" aria-labelledby="running-heading">
+              <h2 className="board-heading" id="running-heading">In progress</h2>
+              <Card className="jobs">{now.length ? now.map(renderJobRow) : <div className="board-row">No running jobs</div>}</Card>
+            </section>
+            <section aria-labelledby="input-heading">
+              <h2 className="board-heading" id="input-heading">Waiting for input</h2>
+              {hasCards && <div data-key="asks">
                 {approvalPairs.map(([a, c]) => renderApprovalCard(a, c))}
-                {asking.map((c) => renderAskCard(c))}
-              </div>
-            ) : null}
-            {renderAttention()}
-            {now.length > 0 ? (
-              <div data-key="now">
-                <div className="sec">
-                  <h2>Now</h2>
+                {asking.map(renderAskCard)}
+              </div>}
+              {renderAttention()}
+              {leftovers.length > 0 && renderWaitingRegion(<div className="group">{renderLeftoverRows()}</div>, false)}
+              {renderQueue(waiting.filter((c) => c.paused && c.batch))}
+              {partials.size > 0 && <Card>{[...partials.values()].map(({ row, ids, imported }) => (
+                <div className="board-row" key={batchKey(row)}>
+                  {renderThumb(row)}
+                  <div className="board-copy">
+                    <b>{row.series}</b>
+                    <small>{imported} imported · {ids.length} failed · {svc(row.service)}</small>
+                    {renderNote(`partial:${row.id}`)}
+                  </div>
+                  <Button variant="secondary" disabled={Boolean(busyMap[`partial:${row.id}`])}
+                    onClick={() => { retryFailed(row, ids, 'partial'); }}>Retry failed</Button>
                 </div>
-                <div className="jobs">{now.map((c) => renderJobRow(c))}</div>
-              </div>
-            ) : null}
-            {renderQueue(waiting)}
+              ))}</Card>}
+              {!hasCards && !leftovers.length && !partials.size && !waiting.some((c) => c.paused && c.batch)
+                && <Card><div className="board-row">Nothing waiting</div></Card>}
+            </section>
+            {renderQueue(waiting.filter((c) => !c.paused || !c.batch))}
+            {!waiting.some((c) => !c.paused || !c.batch) && <>
+              <h2 className="board-heading">Queued</h2>
+              <Card><div className="board-row">Queue empty</div></Card>
+            </>}
             {renderTools()}
           </div>
 
           <div data-key="rightcol">
-            {leftovers.length > 0
-              ? renderWaitingRegion(<div className="group">{renderLeftoverRows()}</div>, false)
-              : null}
             {hasAnyHistory ? (
               <section aria-labelledby="hist" data-key="hist">
                 <div className="sec">
@@ -1958,9 +2008,12 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
                 </div>
 
                 <div className="hfilters" role="group" aria-label="Filter history" data-key="hflt">
+                  <SegmentedControl label="History" options={['All', 'Needs attention'] as const}
+                    value={filter === 'all' || filter === 'downloaded' ? 'All' : 'Needs attention'}
+                    onChange={(value) => { changeFilter(value === 'All' ? 'all' : 'attention'); }} />
                   {HISTORY_FILTERS.map((f) => {
                     const count = counts[f.key] ?? 0;
-                    if (count === 0 && f.key !== 'all') {
+                    if (count === 0 || f.key === 'all' || f.key === 'attention') {
                       return null;
                     }
                     const active = filter === f.key;
@@ -1971,30 +2024,7 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
                         type="button"
                         data-hfilter={f.key}
                         aria-pressed={active}
-                        onClick={() => {
-                          setFilter(f.key);
-                          setLimit(PAGE_SIZE);
-                          let nextOpen = openRun;
-                          if (openRun) {
-                            const openItem = findRun(openRun);
-                            if (!openItem || !f.match(openItem)) {
-                              window.history.replaceState(
-                                window.history.state,
-                                '',
-                                '#/downloads',
-                              );
-                              setOpenRun(null);
-                              nextOpen = null;
-                            }
-                          }
-                          if (!rawRuns) {
-                            void refresh({
-                              filter: f.key,
-                              limit: PAGE_SIZE,
-                              runId: nextOpen,
-                            });
-                          }
-                        }}
+                        onClick={() => { changeFilter(f.key); }}
                       >
                         {f.label}
                         {f.key === 'all' ? null : (
@@ -2008,7 +2038,7 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
                   })}
                 </div>
 
-                <div className="group">
+                <div className="group board-card">
                   {shownPage.length > 0 ? (
                     shownPage.map((h) => {
                       const meta = outcomeOf(h);
@@ -2038,6 +2068,8 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
                               className="t"
                               href={`#/downloads/log/${h.id}`}
                               aria-current={sel ? 'true' : undefined}
+                              aria-expanded={sel}
+                              aria-controls={sel ? `log-${h.id}` : undefined}
                               onClick={(e) => {
                                 handleToggleRow(h, e);
                               }}
@@ -2051,15 +2083,19 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
                             </a>
                             <div className="trail">
                               {trailNode}
-                              <Icon name="chev" className="chev" />
+                              <button type="button" className="board-log-label"
+                                aria-expanded={sel} aria-controls={sel ? `log-${h.id}` : undefined}
+                                onClick={(event) => { handleToggleRow(h, event); }}>
+                                {sel ? 'Close' : 'Run log'}
+                              </button>
                             </div>
                             {renderNote(`h:${h.id}`)}
                             {renderNote(`rq:${h.id}`)}
                           </div>
                           {sel ? (
                             <div className="logp" data-key={`l:${h.id}`}>
-                              {renderLogActs(h)}
                               {renderLogBox(h)}
+                              {renderLogActs(h)}
                             </div>
                           ) : null}
                         </Fragment>
@@ -2093,56 +2129,7 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
               </section>
             ) : null}
           </div>
-        </div>
-      </>
-    );
-  };
-
-  const renderLogScreen = (h: DownloadRun | undefined) => {
-    if (!h) {
-      return (
-        <>
-          {renderBack()}
-          <div className="titlebar">
-            <h1 className="large" id="view-h" tabIndex={-1}>
-              Log
-            </h1>
-          </div>
-          {hasData ? (
-            <EmptyState
-              icon="down"
-              title="No Log"
-              text="This run is no longer in the history."
-            />
-          ) : (
-            <Skeleton rows={1} />
-          )}
-        </>
-      );
-    }
-    const meta = outcomeOf(h);
-    const stamp = h.ended || h.started;
-    return (
-      <>
-        {renderBack()}
-        <div className="titlebar">
-          <div>
-            <h1 className="large" id="view-h" tabIndex={-1}>
-              {h.series}
-            </h1>
-            <div className={meta.cls ? `status ${meta.cls}` : 'status'}>
-              <Glyph tone={meta.cls || 'neutral'} icon={meta.icon} />
-              {epLine(h.sxxeyy, h.outcome === 'failed' ? 'Failed' : meta.text(h))}
-              {stamp ? ` · ${when(stamp)}` : ''}
-            </div>
-          </div>
-          {canRetry(h) ? renderRetryButton(h) : null}
-        </div>
-        {renderNote(`h:${h.id}`)}
-        <div className="group">
-          {renderLogActs(h, false)}
-          {renderLogBox(h)}
-        </div>
+        </fieldset>
       </>
     );
   };
@@ -2167,8 +2154,7 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
     </>
   );
 
-  const pushedLabel =
-    view === 'waiting' ? 'Ready to Import' : openRun && narrow ? 'Log' : '';
+  const pushedLabel = view === 'waiting' ? 'Ready to Import' : '';
   const matchedRun = openRun ? findRun(openRun) : undefined;
   const loadFailed = !hasData && Boolean(errMap['load']);
 
@@ -2202,10 +2188,14 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
         )
       ) : view === 'waiting' ? (
         renderWaitingScreen()
-      ) : pushedLabel ? (
-        renderLogScreen(matchedRun)
       ) : (
-        renderList(matchedRun?.id ?? null)
+        <div className="board-screen board-downloads">
+          {run && renderBack()}
+          {hasData && openRun && !matchedRun && (
+            <EmptyState icon="down" title="No Log" text="This run log is no longer available." />
+          )}
+          {renderList(matchedRun?.id ?? null)}
+        </div>
       )}
       {jobOpts ? (
         <JobOptionsSheet
@@ -2221,10 +2211,7 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
           }}
           onSave={async (opts) => {
             if (jobOpts.retry) {
-              await runtime.http.request('/api/ui/download', {
-                method: 'POST',
-                body: { ...opts, ...jobOpts.retry, retry: true },
-              });
+              await requestRetry({ ...opts, ...jobOpts.retry });
               say('Retry queued');
               await refresh();
               return;
@@ -2342,7 +2329,7 @@ function ErrorRefDialog({
 }
 
 export function DownloadsScreen({ view, run }: DownloadsScreenProps) {
-  const key = isAppNarrow() ? `${view ?? ''}:${run ?? ''}` : (view ?? '');
+  const key = view ?? '';
   return (
     <DownloadsScreenContent
       key={key}

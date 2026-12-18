@@ -307,8 +307,6 @@ def test_a_log_line_keeps_nothing_of_the_line_it_erased(downstream, tmp_path, wi
     )
     downloads(downstream, tmp_path, wide, f"#/downloads/log/{FAILED_RUN}")
     log = wide.get_by_role("log")
-    expect(log).to_have_count(0)  # folded away until asked for
-    wide.get_by_role("button", name="View Details").click()
     expect(log).to_contain_text("completed")
     assert log.evaluate("e => e.textContent") == "downloading Harbor Lights\ncompleted Harbor Lights\n"
 
@@ -376,10 +374,8 @@ def test_a_wide_window_opens_and_closes_a_log_in_place(downstream, tmp_path, wid
     row.click()
     expect(row).to_be_focused()
     assert wide.evaluate("location.hash") == f"#/downloads/log/{FAILED_RUN}"
-    expect(wide.get_by_role("log")).to_have_count(0)
-    wide.get_by_role("button", name="View Details").click()
     expect(wide.get_by_role("log")).to_be_visible()
-    expect(wide.get_by_role("button", name="Hide Details")).to_have_attribute("aria-expanded", "true")
+    expect(row).to_have_attribute("aria-expanded", "true")
     with wide.context.expect_page() as tab:  # the open row's link is still its log's
         row.click(modifiers=["ControlOrMeta"])
     assert tab.value.url.endswith(f"#/downloads/log/{FAILED_RUN}")
@@ -422,7 +418,7 @@ def test_a_run_whose_episode_is_queued_again_offers_no_retry(downstream, tmp_pat
     }
     answer(screen, "runs", [queued, FAILED])
     downloads(downstream, tmp_path, screen, f"#/downloads/log/{FAILED_RUN}")
-    expect(screen.get_by_role("button", name="View Details")).to_be_visible()
+    expect(screen.get_by_role("log")).to_be_visible()
     expect(screen.get_by_role("button", name="Retry Harbor Lights S01E03")).to_have_count(0)
 
 
@@ -436,20 +432,20 @@ def test_retired_library_log_stays_readable_without_retrying_a_different_show(do
         run["cause"] = "Not on ATVP yet, service unavailable"
     StateDB.for_path(tmp_path / "state.db").upsert_runs([(FAILED_RUN, run)])
     downloads(downstream, tmp_path, screen, f"#/downloads/log/{FAILED_RUN}")
-    expect(screen.get_by_role("button", name="View Details")).to_be_visible()
+    expect(screen.get_by_role("log")).to_be_visible()
     expect(screen.get_by_role("main")).to_contain_text("The Long Field")
     expect(screen.get_by_role("button", name=re.compile(r"^Retry\b"))).to_have_count(0)
 
 
-def test_a_retry_from_a_log_goes_back_to_downloads_on_a_phone_only(downstream, tmp_path, screen):
+def test_retry_keeps_the_inline_log_open_at_both_widths(downstream, tmp_path, screen):
     downloads(downstream, tmp_path, screen, f"#/downloads/log/{FAILED_RUN}", seed=True)
     with screen.expect_response(re.compile(r"/api/ui/download$")) as asked:
         screen.get_by_role("button", name="Retry Harbor Lights S01E03").click()
     assert asked.value.ok  # asked and answered, so the wide log staying open below is after a retry, not instead of one
     expect(screen.get_by_role("button", name="Retrying")).to_have_count(0)  # and the screen read again
     expect(screen.get_by_role("heading", name="Downloads", level=1)).to_be_visible()
-    phone = screen.viewport_size["width"] == 390
-    assert screen.evaluate("location.hash") == ("#/downloads" if phone else f"#/downloads/log/{FAILED_RUN}")
+    expect(screen.get_by_role("log")).to_be_visible()
+    assert screen.evaluate("location.hash") == f"#/downloads/log/{FAILED_RUN}"
 
 
 OTHER = {
@@ -472,7 +468,6 @@ def test_a_retry_answered_after_a_log_was_opened_again_leaves_it_open(downstream
         "link", name="Downloads"
     ).click()  # back, then a log, before the server answers
     page.get_by_role("link", name=re.compile(f"^Harbor Lights {then['sxxeyy']}")).click()
-    page.get_by_role("button", name="View Details").click()
     expect(page.get_by_role("log", name=f"Harbor Lights {then['sxxeyy']} log")).to_be_visible()
     assert held, "the retry was not asked"
     held[0].fulfill(content_type="application/json", body="{}")
@@ -565,10 +560,13 @@ def test_a_retry_refused_after_downloads_was_left_says_nothing_and_leaves_nothin
 
     def back():
         page.evaluate(f"location.hash = '#/downloads/log/{FAILED_RUN}'")
-        expect(page.get_by_role("button", name="Retry Harbor Lights S01E03")).to_be_visible()
+        if back_first:
+            expect(on_screen(page, "Retrying…")).to_be_visible()
+            expect(page.get_by_role("button", name="Retry Harbor Lights S01E03")).to_have_count(0)
 
     for step in (back, refused) if back_first else (refused, back):
         step()
+    expect(page.get_by_role("button", name="Retry Harbor Lights S01E03")).to_be_visible()
     expect(on_screen(page, "Sonarr didn’t answer")).to_have_count(0)  # nor drawn under it
 
 
@@ -766,7 +764,8 @@ def test_a_queued_episode_can_be_taken_out_of_the_queue(downstream, tmp_path, sc
     expect(screen.get_by_role("heading", name="Queued")).to_be_visible()
     assert_accessible(screen)
     screen.get_by_role("button", name="Remove Harbor Lights S02E04 from the queue").click()
-    expect(screen.get_by_role("heading", name="Queued")).to_have_count(0)
+    screen.get_by_role("button", name="Cancel job", exact=True).click()
+    expect(screen.get_by_role("heading", name="No Downloads")).to_be_visible()
     assert [url.split("/api/")[1] for url in asked] == ["queue/2004/remove"]
 
 
@@ -790,15 +789,9 @@ def test_waiting_to_import_sits_where_the_design_puts_it(downstream, tmp_path, s
     streams(screen, [LIVE[0]])
     answer(screen, "runs", [LIVE[0], FAILED])
     downloads(downstream, tmp_path, screen, seed=True)
-    if screen.viewport_size["width"] == 390:  # its link, a section's gap above Now
-        link = screen.get_by_role("link", name=re.compile("^Ready to Import"))
-        assert link.evaluate("a => getComputedStyle(a.parentElement).marginTop") == "32px"
-        assert link.bounding_box()["y"] < screen.get_by_role("heading", name="Now", exact=True).bounding_box()["y"]
-    else:  # beside Now, level with it
-        now, waiting = (
-            screen.get_by_role("heading", name=n, exact=True).bounding_box()["y"] for n in ("Now", "Ready to Import")
-        )
-        assert now == waiting
+    waiting = screen.get_by_text("Ready to Import", exact=False).filter(visible=True).first
+    expect(waiting).to_be_visible()
+    assert waiting.bounding_box()["y"] > screen.get_by_role("heading", name="Waiting for input").bounding_box()["y"]
 
 
 def test_a_question_sits_where_the_design_puts_it(downstream, tmp_path, screen):
@@ -807,13 +800,8 @@ def test_a_question_sits_where_the_design_puts_it(downstream, tmp_path, screen):
     downloads(downstream, tmp_path, screen)
     card = screen.get_by_role("region", name=ASKING["prompt"]["text"])
     expect(card).to_be_visible()
-    gap = card.evaluate(
-        "c => c.getBoundingClientRect().top - document.querySelector('main .titlebar').getBoundingClientRect().bottom"
-    )
-    if screen.viewport_size["width"] == 390:  # 8px below the heading's own space
-        assert gap == 8
-    else:  # beside History, level with it
-        assert card.bounding_box()["y"] == screen.get_by_role("region", name="History").bounding_box()["y"]
+    expect(screen.get_by_role("region", name="Waiting for input")).to_contain_text(ASKING["prompt"]["text"])
+    assert card.bounding_box()["y"] < screen.get_by_role("region", name="History").bounding_box()["y"]
 
 
 def test_the_details_the_design_draws(downstream, tmp_path, wide):
@@ -857,9 +845,8 @@ def test_the_details_the_design_draws(downstream, tmp_path, wide):
     assert note.evaluate("n => getComputedStyle(n).marginTop") == "10px"
     wide.set_viewport_size({"width": 390, "height": 844})
     wide.goto(wide.url.split("#")[0] + f"#/downloads/log/{FAILED_RUN}")
-    status = wide.locator(".titlebar .status")
-    expect(status).to_be_visible()
-    assert status.evaluate("s => getComputedStyle(s).marginTop") == "6px"
+    expect(wide.get_by_role("region", name="History").get_by_role("log")).to_be_visible()
+    expect(wide.locator(".hrow.sel")).to_contain_text("S01E03")
 
 
 @pytest.mark.parametrize("bulk", [False, True])
@@ -924,9 +911,9 @@ def test_a_phone_puts_what_needs_the_user_and_its_tools_above_history(downstream
     downloads(downstream, tmp_path, page, seed=True)
     main = page.get_by_role("main")
     order = [
+        main.get_by_role("heading", name="In progress", exact=True),
         main.get_by_role("region", name=ASKING["prompt"]["text"]),
         main.get_by_role("link", name=re.compile("^Ready to Import")),
-        main.get_by_role("heading", name="Now", exact=True),
         main.get_by_role("heading", name="Queued", exact=True),
         main.get_by_role("link", name="Catch-Up"),
         main.get_by_role("link", name="Languages, 2 need you"),  # in the sidebar's order (#196)
@@ -1041,10 +1028,8 @@ def test_a_run_whose_service_asks_for_a_code_offers_to_enter_it(downstream, tmp_
     downloads(downstream, tmp_path, screen, f"#/downloads/log/{FAILED_RUN}")
     screen.get_by_role("link", name="Enter Code").click()
     expect(screen.get_by_role("textbox", name=ASKING["prompt"]["text"])).to_be_visible()
-    if screen.viewport_size["width"] == 1280:  # the question beside the log: its field takes the focus
-        expect(screen.get_by_role("textbox", name=ASKING["prompt"]["text"])).to_be_focused()
-    else:  # back to Downloads, the question first
-        assert screen.evaluate("location.hash") == "#/downloads"
+    expect(screen.get_by_role("textbox", name=ASKING["prompt"]["text"])).to_be_focused()
+    expect(screen.get_by_role("log")).to_be_visible()
 
 
 def test_storage_failure_and_paused_job_keep_their_direct_recovery_actions(downstream, tmp_path, screen):
@@ -1054,9 +1039,7 @@ def test_storage_failure_and_paused_job_keep_their_direct_recovery_actions(downs
     answer(screen, "runs", [ASKING, *paused_storage, storage_fail])
     downloads(downstream, tmp_path, screen, f"#/downloads/log/{FAILED_RUN}")
     main = screen.get_by_role("main")
-    expect(main.get_by_role("link", name="Review Storage")).to_have_count(
-        2 if screen.viewport_size["width"] == 1280 else 1
-    )
+    expect(main.get_by_role("link", name="Review Storage")).to_have_count(2)
     assert_accessible(screen)
 
 
@@ -1103,9 +1086,14 @@ def test_real_paginated_runs_filter_show_more_and_deep_link(downstream, tmp_path
     expect(wide.locator(".hrow")).to_have_count(35)
     assert any("paginated=1" in u and "offset=20" in u for u in seen_urls)
 
+    wide.get_by_role("radio", name="Needs attention", exact=True).click()
+    expect(wide.locator(".hrow")).to_have_count(7)
+    assert any("outcome=attention" in url for url in seen_urls)
+
     # Outcome filter fetches outcome=failed from server and renders the 7 failed rows.
     wide.get_by_role("button", name=re.compile(r"^Failed\b")).click()
     expect(wide.locator(".hrow")).to_have_count(7)
+    expect(wide.locator('[data-hfilter="failed"]')).to_have_attribute("aria-pressed", "true")
     assert any("paginated=1" in u and "outcome=failed" in u for u in seen_urls)
 
     # Deep-linking to an older downloaded run (outside Failed and outside page 1) fetches run_id and opens it in place.
@@ -1114,3 +1102,41 @@ def test_real_paginated_runs_filter_show_more_and_deep_link(downstream, tmp_path
     expect(wide.locator(f'[data-key="l:{old_id}"]')).to_be_visible()
     assert any(f"run_id={old_id}" in u for u in seen_urls)
     assert_accessible(wide)
+
+
+def test_retry_failed_from_waiting_skips_imports_and_prevents_a_second_retry_in_history(downstream, tmp_path, screen):
+    failed = {**FAILED, "batch": BATCH}
+    imported = {**DONE, "batch": BATCH, "episodeId": 1004}
+    streams(screen, [])
+    answer(screen, "runs", [failed, imported, {**failed, "id": FAILED_RUN + "-older"}])
+    asked = []
+    screen.route(
+        re.compile("/api/ui/download$"),
+        lambda route: (asked.append(route.request.post_data_json), route.fulfill(json={"outcome": "added"})),
+    )
+    downloads(downstream, tmp_path, screen)
+    waiting = screen.get_by_role("region", name="Waiting for input")
+    expect(waiting).to_contain_text("1 imported · 1 failed")
+    waiting.get_by_role("button", name="Retry failed").click()
+    expect(waiting).to_contain_text("Nothing waiting")
+    screen.get_by_role("button", name="Run log").first.click()
+    expect(screen.get_by_role("log")).to_contain_text("This run log is no longer available.")
+    expect(on_screen(screen, "Retry queued")).to_be_visible()
+    expect(screen.get_by_role("button", name=re.compile("^Retry "))).to_have_count(0)
+    screen.get_by_role("button", name="Close", exact=True).click()
+    expect(screen.get_by_role("log")).to_have_count(0)
+    assert asked == [{"episodeIds": [1003], "batch": BATCH, "retry": True}]
+
+
+def test_offline_keeps_the_last_queue_and_disables_job_actions_until_reconnected(downstream, tmp_path, screen):
+    queued = {**OTHER, "outcome": "running", "waiting": True, "batch": BATCH}
+    streams(screen, [])
+    answer(screen, "runs", [queued])
+    downloads(downstream, tmp_path, screen)
+    remove = screen.get_by_role("button", name="Remove Harbor Lights S01E07 from the queue")
+    expect(remove).to_be_enabled()
+    screen.evaluate("window.dispatchEvent(new Event('offline'))")
+    expect(remove).to_be_visible()
+    expect(remove).to_be_disabled()
+    screen.get_by_role("button", name="Reconnect", exact=True).click()
+    expect(remove).to_be_enabled()
