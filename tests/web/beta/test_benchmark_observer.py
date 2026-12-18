@@ -330,3 +330,11 @@ def test_motion_stalls_overflow_and_duplicate_reads(tab: Page):
     else:
         assert sample["long_tasks"] is None
     assert "secret" not in json.dumps(sample)
+
+
+def test_empty_form_live_region_does_not_block_success(tab: Page):
+    tab.evaluate("""() => document.querySelector('main').insertAdjacentHTML(
+        'beforeend', '<p role="alert" class="fnote bad"></p>')""")
+    observer.arm(tab, READY, "click")
+    tab.evaluate("document.querySelector('button').click()")
+    assert observer.finish(tab, timeout_ms=500)["requests"] == 0

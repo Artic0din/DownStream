@@ -4,7 +4,7 @@
   const decoded = new WeakMap();
   const blockers = [
     "[data-lazy-fallback]", ".sk", ".skeleton", ".spin", ".spinner",
-    '[aria-busy="true"]', '[role="alert"]', ".error", ".empty:has(.eicon.bad)",
+    '[aria-busy="true"]', '[role="alert"]:not(:empty)', ".error", ".empty:has(.eicon.bad)",
   ].join(",");
 
   function rendered(element) {
@@ -105,6 +105,14 @@
       }
       dom ??= performance.now();
       const images = artwork();
+      const poster = root.querySelector(".lib-open");
+      if (poster) {
+        const rect = poster.getBoundingClientRect();
+        if (!poster.contains(document.elementFromPoint(rect.left + 10, rect.top + 10))) {
+          visible = upper = settled = null;
+          return;
+        }
+      }
       if (images === null || document.activeViewTransition || document.hidden ||
           !rendered(root) || root.closest("[inert]") || getComputedStyle(root).pointerEvents === "none") {
         visible = upper = settled = null;

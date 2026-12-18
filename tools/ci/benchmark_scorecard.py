@@ -1,0 +1,146 @@
+"""Score one matched interaction at a time. Failed attempts stay in the denominator."""
+
+from __future__ import annotations
+
+import math
+from statistics import median
+
+MINIMUM_SAMPLES = 30
+
+
+def _duration(value):
+    return type(value) in (int, float) and math.isfinite(value) and value >= 0
+
+
+def summarize(samples, metric="visible_ms"):
+    times = sorted(row[metric] for row in samples if row.get("outcome") == "ok" and _duration(row.get(metric)))
+    overflows = [row["overflow_px"] for row in samples if _duration(row.get("overflow_px"))]
+    return {
+        "attempts": len(samples),
+        "failed": len(samples) - len(times),
+        "median": median(times) if times else None,
+        "p95": times[math.ceil(0.95 * len(times)) - 1] if times else None,
+        "worst": max(times, default=None),
+        "overflow_px": max(overflows, default=None) if len(overflows) == len(samples) else None,
+    }
+
+
+def _judge(values, after, budget, frame_ms):
+    before = median(values)
+    noise = max(1.0, frame_ms, max(values) - min(values))
+    if after >= budget:
+        verdict = "fail"
+    elif before >= budget:
+        verdict = "pass" if after * 10 <= before * 3 else "fail"
+    elif len(values) < 5:
+        verdict = "inconclusive"
+    elif after <= before:
+        verdict = "pass"
+    else:
+        verdict = "fail" if after - before > noise else "inconclusive"
+    return {
+        "before": before,
+        "after": after,
+        "improvement_pct": (before - after) * 100 / before if before else None,
+        "noise_ms": noise if len(values) >= 5 else None,
+        "verdict": verdict,
+    }
+
+
+def compare(baselines, after, budget, *, frame_ms=0):
+    """Each input is one summary of a complete run, not a pool of selected samples."""
+    if not baselines or any(
+        row["failed"] or row["attempts"] < MINIMUM_SAMPLES or row["attempts"] != after["attempts"]
+        for row in [*baselines, after]
+    ):
+        return {"verdict": "invalid"}
+    results = {key: _judge([row[key] for row in baselines], after[key], budget, frame_ms) for key in ("median", "p95")}
+    verdicts = {v["verdict"] for v in results.values()}
+    if any(row["overflow_px"] is None for row in [*baselines, after]):
+        verdicts.add("inconclusive")
+    elif after["overflow_px"] > 0:
+        verdicts.add("fail")
+    return {
+        **results,
+        "verdict": next(label for label in ("fail", "inconclusive", "pass") if label in verdicts),
+        "worst_over_budget": after["worst"] >= budget,
+    }
+
+
+def scorecard(before, after):
+    runs = [*before, after]
+    if not before or not after["conditions"] or any(r["conditions"] != after["conditions"] for r in before):
+        raise ValueError("Unmatched benchmark conditions")
+    if len({row["build"] for row in before}) != 1:
+        raise ValueError("Baseline builds must be unchanged")
+    if len(before) > 1 and (
+        not all(row.get("run_id") for row in runs) or len({r["run_id"] for r in runs}) != len(runs)
+    ):
+        raise ValueError("Expected independent runs")
+    names = sorted(set().union(*(r["cells"] for r in runs)))
+    if not names:
+        raise ValueError("No benchmark observations")
+    rows = {}
+    for name in names:
+        if any(name not in run["cells"] for run in runs):
+            rows[name] = {"verdict": "missing"}
+            continue
+        cells = [run["cells"][name] for run in runs]
+        budget = cells[0]["budget_ms"]
+        if not _duration(budget) or not budget or any(cell["budget_ms"] != budget for cell in cells):
+            raise ValueError(f"Changed or invalid budget for {name}")
+        *baseline, current = [summarize(cell["samples"]) for cell in cells]
+        result = compare(baseline, current, budget, frame_ms=cells[0].get("frame_ms", 0))
+        if any(
+            len(cell["samples"]) != run.get("runs", len(cell["samples"])) for cell, run in zip(cells, runs, strict=True)
+        ):
+            result = {"verdict": "invalid"}
+        metrics = (
+            "visible_upper_ms",
+            "dom_ms",
+            "settled_ms",
+            "requests",
+            "duplicate_requests",
+            "failed_requests",
+            "transfer_bytes",
+            "stalls",
+            "max_frame_gap_ms",
+            "long_tasks",
+        )
+        details = {
+            key: [summarize(cell["samples"], key) for cell in cells]
+            for key in metrics
+            if any(key in sample for cell in cells for sample in cell["samples"])
+        }
+        if "visible_upper_ms" in details and result["verdict"] == "pass":
+            upper = details["visible_upper_ms"]
+            if any(row["failed"] for row in upper):
+                result["verdict"] = "invalid"
+            elif any(
+                upper[-1][key] >= budget
+                or (result[key]["before"] >= budget and upper[-1][key] > result[key]["before"] * 0.3)
+                or result[key]["before"] < budget <= median(row[key] for row in upper[:-1])
+                for key in ("median", "p95")
+            ):
+                result["verdict"] = "inconclusive"
+        result["metrics"] = details
+        if "settled_ms" in details:
+            result["settlement_overruns"] = sum(
+                1 for row in cells[-1]["samples"] if _duration(row.get("settled_ms")) and row["settled_ms"] >= budget
+            )
+        rows[name] = {**result, "baseline": baseline, "current": current, "budget_ms": budget}
+    return rows
+
+
+if __name__ == "__main__":
+    import argparse
+    import json
+    from pathlib import Path
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--before", nargs="+", type=Path, required=True)
+    parser.add_argument("--after", type=Path, required=True)
+    args = parser.parse_args()
+    report = scorecard([json.loads(p.read_text()) for p in args.before], json.loads(args.after.read_text()))
+    print(json.dumps(report, indent=2, allow_nan=False))
+    raise SystemExit(int(any(row["verdict"] != "pass" for row in report.values())))

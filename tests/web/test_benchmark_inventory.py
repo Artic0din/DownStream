@@ -62,6 +62,7 @@ def test_router_matches_both_metadata_and_seed_data(manifest, monkeypatch):
         key.replace(seed.FAILED_RUN, run.split("/")[-1]).replace(f"/episodes/{tvdb}", "/episodes/1003")
         for key in expected
     }
+    expected = {url.replace("/profiles/0", "/profiles/1") for url in expected}
     fallback = next(row for row in routes if row["kind"] == "fallback")
     assert fallback["expected_hash"] == "#/"
     assert set(hashes) == expected | {fallback["hash"]}
@@ -74,7 +75,7 @@ def test_router_matches_both_metadata_and_seed_data(manifest, monkeypatch):
     assert unquote(preset.split("/")[-1]) in {p["name"] for p in profiles.templates()["quality_ladders"]}
     assert quality.BUILTIN_LADDERS[0]
     assert profiles.templates()["quality_ladders"][0]["profile"]
-    assert hashes["#/settings/profiles/0"]["requires"] != hashes["#/settings/quality/0"]["requires"]
+    assert hashes["#/settings/profiles/1"]["requires"] != hashes["#/settings/quality/0"]["requires"]
 
 
 def test_all_mounted_families_including_conditional_routes(manifest):

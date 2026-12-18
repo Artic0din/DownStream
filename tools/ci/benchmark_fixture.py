@@ -522,6 +522,9 @@ def _serve(scale: int, seeded: str) -> None:
         web.COORDINATOR.loops.unregister(name)
 
     config = beta.rich(data)
+    profiles = web.stream_profiles.templates()
+    config["quality_ladders"] = [sync.ladders(config)[0], *profiles["quality_ladders"]]
+    config["scoring_rules"] = profiles["scoring_rules"]
     config["settings"].update(
         radarr_url=beta.RADARR_URL,
         radarr_api_key=beta.RADARR_KEY,
@@ -537,6 +540,16 @@ def _serve(scale: int, seeded: str) -> None:
         "changed": beta.NOW.isoformat(),
     }
     web.write_config(config)
+    episode = sonarr.episodes(1)[1]
+    upgrade = web.upgrade_item(
+        sonarr.series(1),
+        config["quality_ladders"][0],
+        episode,
+        {"height": 720, "codec": "AVC"},
+        3,
+        (1, {"height": 1080, "codec": "AVC"}),
+    )
+    web.UPGRADES_FILE.write_text(json.dumps({"checked": beta.NOW.isoformat(), "items": [upgrade]}))
     _seed_activity(beta, web.COORDINATOR.state_db(), data, scale)
     _seed_library(web, data, beta.NOW)
     web.check_health()

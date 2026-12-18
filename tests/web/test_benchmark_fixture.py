@@ -53,6 +53,10 @@ def test_offline_library(data_dir, scale, monkeypatch):
             }
             state = page.request.get(server.url + "/api/state").json()
             shows = state["series"]
+            ladders = state["config"]["quality_ladders"]
+            assert "profile" not in ladders[0] and "profile" in ladders[1]
+            upgrades = page.request.get(server.url + "/api/upgrades").json()
+            assert upgrades["checked"] and upgrades["items"][0]["episodeId"] == 1002
             assert 1 < len(state["config"]["series"]) < len(shows)
             health = page.request.get(server.url + "/api/status").json()
             assert all(health[name]["ok"] for name in ("sonarr", "radarr", "downloader"))

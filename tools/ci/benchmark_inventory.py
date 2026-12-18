@@ -93,7 +93,7 @@ def _registries() -> dict[str, Any]:
     params = {**beta.PARAMS, "episodeId": str(episodes(1)[2]["id"])}
     # The late-answer helper fills both numeric series tokens with the TVDB ID.
     views = [
-        re.sub(r"(?<=/episodes/)\d+$", params["episodeId"], view)
+        re.sub(r"(?<=/episodes/)\d+$", params["episodeId"], view).replace("/profiles/0", "/profiles/1")
         for pattern, _ in beta.ROUTES
         for view in beta.every(pattern)
     ]
@@ -202,7 +202,8 @@ def _routes(frontend: Entry, registries: Entry) -> list[Entry]:
     for name in frontend["children"]:
         spec = frontend["routes"][name]
         pattern = spec["pattern"]
-        path = re.sub(r"\$(\w+)", lambda m: params[m[1]], pattern)
+        values = {**params, "ladder": "1"} if pattern == "/settings/profiles/$ladder" else params
+        path = re.sub(r"\$(\w+)", lambda m, values=values: values[m[1]], pattern)
         fallback = pattern == "$"
         if fallback:
             path = "/benchmark-unknown"
@@ -214,7 +215,7 @@ def _routes(frontend: Entry, registries: Entry) -> list[Entry]:
             label, screen = matches[0]
             label = frontend["settings"].get(path, label)
         requires = {
-            "/settings/profiles/$ladder": "Saved streaming profile at index 0 from profiles.templates()",
+            "/settings/profiles/$ladder": "Saved streaming profile at index 1 from profiles.templates()",
             "/settings/quality/$ladder": "Built-in legacy ladder at index 0",
             "/downloads/log/$run": "Failed run from beta_harness.seed_downloads",
             "/inbox": "Seeded inbox over Home",
