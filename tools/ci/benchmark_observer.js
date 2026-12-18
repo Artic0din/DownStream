@@ -175,12 +175,14 @@
     };
   }
 
-  // Forward only changes so the outgoing document's events survive a navigation.
+  let link;
   function onLink(event) {
-    window.__benchmarkLink(event.type);
+    link[event.type]++;
+    window.__benchmarkLink({ ...link });
   }
 
-  function watchLink() {
+  function watchLink(attempt, incoming) {
+    link = { attempt, incoming, offline: 0, online: 0 };
     window.addEventListener("offline", onLink);
     window.addEventListener("online", onLink);
   }
@@ -196,11 +198,11 @@
       const triggered = Boolean(finish);
       pending = finish = null;
       observer.result = null;
-      return { online_end: navigator.onLine, triggered, ...progress };
+      return { online_end: navigator.onLine, link, triggered, ...progress };
     },
-    arm(trigger, ready) {
+    arm(trigger, ready, attempt) {
       observer.cancel();
-      watchLink();
+      watchLink(attempt, false);
       if (trigger !== "navigation") {
         // document.open() can discard listeners without replacing the window.
         window.addEventListener(trigger, onTrigger, true);
@@ -209,8 +211,9 @@
       return navigator.onLine;
     },
     navigate() {
-      watchLink();
-      finish = measuring(0, window.__benchmarkNavigation, true);
+      const { ready, attempt } = window.__benchmarkNavigation;
+      watchLink(attempt, true);
+      finish = measuring(0, ready, true);
       delete window.__benchmarkNavigation;
     },
   };

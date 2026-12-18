@@ -27,11 +27,16 @@ def connection_failure(row):
 
 
 def summarize(samples, metric="visible_ms", *, api=False):
-    valid = [row for row in samples if row.get("outcome") == "ok" and (api or not connection_failure(row))]
+    valid, excluded = [], []
+    for row in samples:
+        if row.get("outcome") == "ok" and (api or not connection_failure(row)):
+            valid.append(row)
+        else:
+            excluded.append(row)
     times = sorted(row[metric] for row in valid if _duration(row.get(metric)))
     unavailable = sum(metric in OPTIONAL and row.get(metric) is None for row in valid)
     overflows = [row["overflow_px"] for row in valid if _duration(row.get("overflow_px"))]
-    return {
+    summary = {
         "attempts": len(samples),
         "failed": len(samples) - len(times) - unavailable,
         "unavailable": unavailable,
@@ -40,6 +45,13 @@ def summarize(samples, metric="visible_ms", *, api=False):
         "worst": max(times, default=None),
         "overflow_px": max(overflows, default=None) if len(overflows) == len(samples) else None,
     }
+    if metric in ("visible_ms", "http_ms"):
+        summary["failed_requests"] = sum(r["failed_requests"] for r in valid if _duration(r.get("failed_requests")))
+        if not api:
+            counts = [r["failed_requests"] for r in excluded if _duration(r.get("failed_requests"))]
+            summary["excluded_failed_requests"] = sum(counts)
+            summary["excluded_request_counts_missing"] = len(excluded) - len(counts)
+    return summary
 
 
 def _judge(values, after, budget, frame_ms):

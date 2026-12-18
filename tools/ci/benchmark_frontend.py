@@ -38,19 +38,13 @@ PROFILES = {
 }
 
 
-class ActivationError(Exception):
-    def __init__(self, error, evidence):
-        super().__init__(type(error).__name__)
-        self.sample = {**evidence, "outcome": type(error).__name__}
-
-
 def record(cells, name, budget, action):
     cells.send(("start", name, budget))
     try:
         result = action()
     except observer.ObservationTimeout as exc:
         result = {**exc.evidence, "outcome": "TimeoutError"}
-    except ActivationError as exc:
+    except observer.ObservationError as exc:
         result = exc.sample
     except (BrowserError, TimeoutError, AssertionError) as exc:
         result = {"outcome": type(exc).__name__}
@@ -71,7 +65,7 @@ def measure(page, trigger, ready, activate, timeout):
         if isinstance(exc, TimeoutError):
             raise observer.ObservationTimeout(evidence) from None
         if isinstance(exc, (BrowserError, AssertionError)):
-            raise ActivationError(exc, evidence) from None
+            raise observer.ObservationError(type(exc).__name__, evidence) from None
         raise
     observed = observer.finish(page, timeout_ms=timeout)
     return {"outcome": "ok", **observed}
@@ -476,10 +470,9 @@ def main():
     api = args.state == "api"
     for name, cell in report["cells"].items():
         summary = summarize(cell["samples"], "http_ms" if api else "visible_ms", api=api)
-        request_errors = sum(r.get("failed_requests", 0) for r in cell["samples"] if api or not connection_failure(r))
-        print(name, json.dumps({**summary, "failed_requests": request_errors}))
+        print(name, json.dumps(summary))
         failed |= bool(
-            request_errors
+            summary["failed_requests"]
             or summary["failed"]
             or (not api and summary["overflow_px"] != 0)
             or summary["attempts"] != args.runs
