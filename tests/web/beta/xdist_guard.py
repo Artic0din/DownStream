@@ -13,7 +13,8 @@ MIXED_XDIST_MESSAGE = (
     "a worker that runs a beta test leaves an event loop open and later async tests fail with "
     "RuntimeError: Runner.run() cannot be called from a running event loop. "
     "Run tests/web/beta/ in its own pytest process "
-    '(-p no:asyncio -p no:aiohttp -o "pythonpath=. tests/web/beta"), as tools/ci/check_local.py does.'
+    '(-p no:asyncio -p no:aiohttp -o "pythonpath=. tests/web/beta" tests/web/beta), '
+    "as tools/ci/check_local.py does."
 )
 
 
@@ -22,6 +23,17 @@ def xdist_enabled(config: pytest.Config) -> bool:
     if hasattr(config, "workerinput"):
         return True
     return bool(getattr(config.option, "numprocesses", None))
+
+
+def _invocation_dir(config: pytest.Config) -> Path:
+    """Directory pytest resolves relative CLI paths against (may differ from rootpath)."""
+    params = getattr(config, "invocation_params", None)
+    if params is not None and getattr(params, "dir", None) is not None:
+        return Path(params.dir)
+    invocation_dir = getattr(config, "invocation_dir", None)
+    if invocation_dir is not None:
+        return Path(invocation_dir)
+    return Path.cwd()
 
 
 def _arg_path(arg: str, root: Path) -> Path:
@@ -34,7 +46,7 @@ def _arg_path(arg: str, root: Path) -> Path:
 
 def args_include_beta_and_other(config: pytest.Config, *, beta_root: Path = HERE) -> bool:
     """Whether CLI collection args point at both tests/web/beta/ and something outside it."""
-    root = Path(config.rootpath)
+    root = _invocation_dir(config)
     beta_root = beta_root.resolve()
     has_beta = has_other = False
     for arg in config.args:

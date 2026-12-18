@@ -10,6 +10,7 @@ import pytest
 
 GUARD = Path(__file__).resolve().parent / "beta" / "xdist_guard.py"
 HERE = GUARD.parent
+ROOT = HERE.parents[2]
 
 
 def _load_guard():
@@ -36,11 +37,18 @@ def _items() -> list[_Item]:
     ]
 
 
-def _config(*, numprocesses=None, worker: bool = False, args: list[str] | None = None) -> SimpleNamespace:
+def _config(
+    *,
+    numprocesses=None,
+    worker: bool = False,
+    args: list[str] | None = None,
+    invocation_dir: Path | None = None,
+) -> SimpleNamespace:
     config = SimpleNamespace(
         option=SimpleNamespace(numprocesses=numprocesses),
         args=args or [],
-        rootpath=HERE.parents[2],
+        rootpath=ROOT,
+        invocation_params=SimpleNamespace(dir=invocation_dir or ROOT),
     )
     if worker:
         config.workerinput = {"workerid": "gw0"}
@@ -67,8 +75,22 @@ def test_mixed_cli_args_under_xdist_raises_usage_error_on_controller():
             "tests/web/test_catalogue.py",
         ],
     )
-    with pytest.raises(pytest.UsageError, match=r"no:asyncio.*no:aiohttp|own pytest process"):
+    with pytest.raises(pytest.UsageError, match=r'-o "pythonpath=\. tests/web/beta" tests/web/beta'):
         guard.guard_mixed_beta_xdist_args(config)
+
+
+def test_relative_cli_args_use_invocation_dir_not_rootpath(tmp_path):
+    """Relative paths are resolved from the invocation directory, which can differ from rootpath."""
+    config = _config(
+        numprocesses=2,
+        invocation_dir=tmp_path,
+        args=["beta/test_beta_harness.py", "test_catalogue.py"],
+    )
+    (tmp_path / "beta").mkdir()
+    # Paths need not exist on disk; resolution is string-based against invocation_dir.
+    with pytest.raises(pytest.UsageError, match=r"tests/web/beta"):
+        # Point beta_root at tmp_path/beta so the relative args classify correctly.
+        guard.guard_mixed_beta_xdist_args(config, beta_root=tmp_path / "beta")
 
 
 def test_beta_only_cli_args_under_xdist_are_allowed():
@@ -85,3 +107,7 @@ def test_mixed_without_xdist_sorts_beta_last():
     items = _items()
     guard.guard_mixed_beta_xdist(_config(numprocesses=0), items)
     assert [item.path.is_relative_to(HERE) for item in items] == [False, False, True]
+
+
+def test_usage_error_names_positional_beta_path():
+    assert '-o "pythonpath=. tests/web/beta" tests/web/beta)' in guard.MIXED_XDIST_MESSAGE
