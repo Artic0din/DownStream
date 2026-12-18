@@ -2,8 +2,9 @@
 
 import json
 from dataclasses import dataclass
+from urllib.parse import unquote
 
-from tools.ci.benchmark_fixture import catch_up_fanart
+from tools.ci.benchmark_fixture import catch_up_fanart, profile_titles
 
 
 def _catch_up_checks(scale, text):
@@ -39,6 +40,60 @@ def _catch_up_checks(scale, text):
     """
 
 
+def _profile_ready(journey, shell):
+    from downstream.web.profiles import templates
+
+    key = journey.url.rsplit("/", 1)[1]
+    if journey.name == "profile-new":
+        name = unquote(key)
+        heading = journey.text
+        wrong_editor = "form.querySelector('select[name=preset]')?.value !== name"
+    else:
+        # The seeded legacy ladder precedes the saved profiles in the settings array.
+        name = templates()["quality_ladders"][int(key) - 1]["name"]
+        heading = name
+        wrong_editor = f"target.innerText.trim() !== {json.dumps(journey.text)}"
+    titles = profile_titles(journey.scale, radarr_configured=journey.radarr_configured)
+    titles[""] = "Choose a title"
+    return f"""(() => {{
+        const expected = {json.dumps(titles, separators=(",", ":"))};
+        const name = {json.dumps(name)};
+        let checked, valid;
+        const changes = new MutationObserver(() => checked = null);
+        function complete(select) {{
+            if (select.querySelector(':disabled, [hidden], [inert], [aria-disabled="true"]')) return false;
+            const seen = new Set();
+            for (const option of select.options) {{
+                const id = option.value;
+                if (expected[id] !== option.label || seen.has(id)) return false;
+                seen.add(id);
+            }}
+            return true;
+        }}
+        return () => {{
+            {shell}
+            const form = root.querySelector('#f-profile');
+            if (form?.querySelector('input[aria-label="Name"]')?.value !== name || {wrong_editor}) return false;
+            if (root.querySelector('h1')?.innerText.trim() !== {json.dumps(heading)} ||
+                root.querySelector('[data-refused]')?.hasChildNodes()) return false;
+            const select = form.querySelector('select[name=title]');
+            if (!select?.matches(':enabled') || select.closest('[inert], [aria-disabled="true"]') ||
+                !select.offsetWidth || !select.offsetHeight ||
+                !select.checkVisibility({{ opacityProperty: true, visibilityProperty: true }}) ||
+                getComputedStyle(select).pointerEvents === 'none' || select.options.length !== {len(titles)}) return false;
+
+            // A same-count edit can precede the mutation callback in the current task.
+            if (checked !== select || changes.takeRecords().length) {{
+                changes.disconnect();
+                valid = complete(select);
+                checked = select;
+                changes.observe(select, {{ subtree: true, childList: true, attributes: true, characterData: true }});
+            }}
+            return valid;
+        }};
+    }})()"""
+
+
 @dataclass(frozen=True)
 class Journey:
     name: str
@@ -49,21 +104,27 @@ class Journey:
     budget: int
     count: int = 0
     scale: int = 1
+    radarr_configured: bool = True
 
     def ready_js(self):
         # A URL change alone can leave the previous view mounted while a chunk loads.
         expected = json.dumps("#/" if self.name == "fallback" else self.url.split("?")[0])
         selector = json.dumps(self.selector)
-        text = json.dumps(self.text)
-        check = _catch_up_checks(self.scale, text) if self.name == "catch-up" else "return true;"
-        return f"""() => {{
+        shell = f"""
             if ((location.hash || '#/') !== {expected}) return false;
             const target = document.querySelector({selector});
             if (!target?.getClientRects().length) return false;
             const root = target.closest('dialog,main') || target;
+            if (root.querySelector('[data-lazy-fallback], .sk, [aria-busy="true"], .spin')) return false;
+        """
+        if self.name in {"profile-edit", "profile-new"}:
+            return _profile_ready(self, shell)
+        text = json.dumps(self.text)
+        check = _catch_up_checks(self.scale, text) if self.name == "catch-up" else "return true;"
+        return f"""() => {{
+            {shell}
             const content = target.matches('[role="log"]') ? target : root;
             if (!content.innerText.includes({text}) || /Checking…|Checking upcoming releases…|Loading notifications…/.test(root.innerText)) return false;
-            if (root.querySelector('[data-lazy-fallback], .sk, [aria-busy="true"], .spin')) return false;
             if (target.matches('.lib-open')) {{
                 const filter = location.hash === '#/movies' ? 'Filter Movies' : 'Filter TV Shows';
                 if (!root.querySelector('input[aria-label="' + filter + '"]')) return false;

@@ -181,12 +181,41 @@ def _devices(scale: int) -> list[dict]:
     return records
 
 
-def _upstreams(beta, data: Path, scale: int):
+def _added_series(scale: int) -> list[tuple]:
     titles = ("Western Skies", "Under the Bridge", "Valley Stories", "Twilight Drive", "Yellow Creek")
-    beta.SERIES.extend(
+    return [
         (n, 900000 + n, f"{titles[n % len(titles)]} {n:04}", f"https://tv.apple.com/show/series-{n}", 1)
         for n in range(3, BASE["series"] * scale + 1)
-    )
+    ]
+
+
+def _added_movies(scale: int):
+    films = ("Winter Crossing", "Two Islands", "Untold History", "Tomorrow Morning", "Voyagers")
+    for n in range(2, BASE["movies"] * scale + 1):
+        yield {
+            "id": n,
+            "tmdbId": 700000 + n,
+            "title": f"{films[n % len(films)]} {n:04}",
+            "year": 1980 + n % 46,
+            "monitored": n % 5 != 0,
+            "hasFile": n % 3 != 0,
+        }
+
+
+def profile_titles(scale: int, *, radarr_configured: bool) -> dict[str, str]:
+    """Only option values and labels. The two original beta titles are verified in _snapshot."""
+    choices = {"s900001": "Harbor Lights"}
+    for _, tvdb, title, *_ in _added_series(scale)[::4]:
+        choices[f"s{tvdb}"] = title
+    if radarr_configured:
+        choices["m700001"] = "The Long Harbor"
+        for movie in _added_movies(scale):
+            choices[f"m{movie['tmdbId']}"] = movie["title"]
+    return choices
+
+
+def _upstreams(beta, data: Path, scale: int):
+    beta.SERIES.extend(_added_series(scale))
     episodes = {}
     for sid, *_ in beta.SERIES:
         rows = beta.episodes(sid) if sid <= 2 else []
@@ -241,22 +270,9 @@ def _upstreams(beta, data: Path, scale: int):
             return super().answer(method, path, params, body)
 
     sonarr = Library(data / "downloads")
-    films = ("Winter Crossing", "Two Islands", "Untold History", "Tomorrow Morning", "Voyagers")
-    for n in range(1, BASE["movies"] * scale + 1):
-        movie = (
-            beta.FILM
-            if n == 1
-            else {
-                "id": n,
-                "tmdbId": 700000 + n,
-                "title": f"{films[n % len(films)]} {n:04}",
-                "year": 1980 + n % 46,
-                "monitored": n % 5 != 0,
-                "hasFile": n % 3 != 0,
-            }
-        )
+    for movie in (beta.FILM, *_added_movies(scale)):
         if movie["hasFile"]:
-            movie["movieFile"] = {"id": n, "size": 4_800_000_000, "mediaInfo": beta.FILE_MEDIA}
+            movie["movieFile"] = {"id": movie["id"], "size": 4_800_000_000, "mediaInfo": beta.FILE_MEDIA}
         sonarr.radarr.append(
             {
                 **movie,
