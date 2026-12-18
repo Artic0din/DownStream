@@ -2949,11 +2949,11 @@ def test_feature_links_to_the_named_episode(downstream, tmp_path, page):
 
 def test_tv_grid_shows_premiere_and_disk_quality(downstream, tmp_path, page):
     server = signed_in(downstream, tmp_path, page)
-    changed(page, "state", airing(None, firstAired="2020-02-12T23:00:00Z", diskHeights=[720, 1080]))
+    changed(page, "state", airing(None, firstAired="2020-02-12T23:00:00Z", missing=0, diskHeights=[720, 1080]))
     page.goto(f"{server.url}/#/series")
     tile = page.locator(".lib-tile").filter(has_text="Harbor Lights")
     expect(tile).to_contain_text("12 Feb 2020")
-    expect(tile).to_contain_text("720p–1080p")
+    expect(tile.locator(".lib-status-pill")).to_have_text("720p–1080p")
 
 
 def test_matching_does_not_repeat_order(downstream, tmp_path, page):
@@ -2977,7 +2977,10 @@ def test_library_reads_disk_quality_from_the_episode_cache(downstream, tmp_path,
         return rows
 
     monkeypatch.setattr(server.sonarr, "episodes", with_resolution)
-    assert page.request.get(f"{server.url}/api/state").ok
+    premiere = "2020-02-12T23:00:00Z"
+    server.sonarr.changed[1] = {"firstAired": premiere}
+    state = page.request.get(f"{server.url}/api/state").json()
+    assert next(row for row in state["series"] if row["tvdbId"] == 900001)["firstAired"] == premiere
     response = page.request.get(f"{server.url}/api/series/1/episodes")
     assert response.json()[0]["file"]["height"] == 1080
     page.goto(f"{server.url}/#/series")
