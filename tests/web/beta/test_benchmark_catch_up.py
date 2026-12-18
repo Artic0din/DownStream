@@ -69,11 +69,12 @@ def test_wrong_artwork_and_unusable_controls_do_not_qualify(library, catch_up):
         page.goto(server.url + "/" + journey.url, wait_until="commit")
         assert observer.finish(page)["visible_images"] > 0
         for selector, change in (
-            ('.scard[data-tvdb="900001"] .sc-t', "el.textContent = 'Harbor Lights extra'"),
+            (".scard", "el.style.transform = 'translateY(-200%)'"),
+            (journey.selector, "el.textContent += ' extra'"),
             ("#cu-days", "el.disabled = true"),
             ("#cu-days", "el.style.visibility = 'hidden'"),
             ("[data-expand]", "el.style.visibility = 'hidden'"),
-            (".scard", "el.dataset.tvdb = document.querySelectorAll('.scard')[1].dataset.tvdb"),
+            (".scard:nth-child(2)", "el.dataset.tvdb = el.nextElementSibling.dataset.tvdb"),
             ("[data-expand]", "el.disabled = true"),
             (".sc-art img", "el.style.visibility = 'hidden'"),
             (".sc-art img", "el.src = document.querySelectorAll('.sc-art img')[1].src"),
@@ -88,6 +89,19 @@ def test_wrong_artwork_and_unusable_controls_do_not_qualify(library, catch_up):
             }}""")
             assert not page.evaluate(journey.ready_js()), selector
             element.evaluate("el => el.replaceWith(window.saved)")
+
+
+def test_missing_offscreen_card_does_not_qualify(library, catch_up):
+    server, journey = library
+    with catch_up("desktop") as page:
+        observer.arm(page, journey.ready_js(), "navigation")
+        page.goto(server.url + "/" + journey.url, wait_until="commit")
+        assert observer.finish(page)["visible_images"] > 0
+        assert page.evaluate(journey.ready_js())
+        card = page.locator(".scard").nth(-2)
+        expect(card).not_to_be_in_viewport()
+        card.evaluate("el => el.remove()")
+        assert not page.evaluate(journey.ready_js())
 
 
 @pytest.mark.parametrize("case", ["no-art", "empty", "error"])

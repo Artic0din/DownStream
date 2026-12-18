@@ -18,7 +18,7 @@ def _catch_up_checks(scale, text):
         if (cards.length !== {len(fanart)}) return false;
         const expectedArt = {json.dumps(fanart)};
         const seen = new Set();
-        let visible = 0;
+        let targetVisible = false;
         for (const card of cards) {{
             const id = card.dataset.tvdb;
             if (!Object.hasOwn(expectedArt, id) || seen.has(id)) return false;
@@ -33,9 +33,9 @@ def _catch_up_checks(scale, text):
             const art = image.getBoundingClientRect();
             if (!art.width || !art.height || art.bottom <= 0 || art.top >= innerHeight ||
                 art.right <= 0 || art.left >= innerWidth) return false;
-            visible++;
+            if (card.contains(target)) targetVisible = true;
         }}
-        return visible > 0;
+        return targetVisible;
     """
 
 
@@ -109,7 +109,8 @@ def journey_table(run_id, profile_index=1, *, scale=1):
     add(
         "run-log", "/downloads/log/$run", f'pre[role="log"][id="log-{run_id}"]', "Download failed: session expired", 100
     )
-    add("catch-up", "/downloads/catchup", '.scard[data-tvdb="900001"] .sc-t', "Harbor Lights")
+    # Catch-up sorts oldest first. This seeded series leads both fixture sizes.
+    add("catch-up", "/downloads/catchup", '.scard[data-tvdb="900143"] .sc-t', "Twilight Drive 0143")
     add("upgrades", "/downloads/upgrades", ".pickrow", "Upgrades")
     add(
         "statistics",
