@@ -113,6 +113,7 @@ Every change worth knowing, newest first. The format follows
 
 ### Changed
 
+- Replaced the YAML editor with form controls in Settings → Downloader → Advanced Settings. (#506)
 - **CI runs on CircleCI.** The checks and image publishing moved from GitHub Actions to `.circleci/config.yml`.
   The nightly run is gone: release tags still run every suite before publishing.
 - Series and movies now show service logos. Episode rows separate on-disk details from service resolutions and

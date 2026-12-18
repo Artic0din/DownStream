@@ -3,6 +3,7 @@ and refusal as a person sees it. A refusal shows in the server's own words, so e
 
 import re
 
+import yaml
 from playwright.sync_api import Page, expect
 
 from beta_harness import (
@@ -64,7 +65,7 @@ def said(page: Page, server, path: str, body: dict | None = None) -> str:
     return answer.text()
 
 
-def test_core_path_downloader_its_yaml_and_backups(downstream, tmp_path, screen: Page):
+def test_core_path_downloader_settings_and_backups(downstream, tmp_path, screen: Page):
     page = screen
     server = visit(downstream, tmp_path, page, "settings/downloader", backup=True)
     expect(page.get_by_role("heading", name="Downloader", level=1)).to_be_visible()
@@ -80,29 +81,36 @@ def test_core_path_downloader_its_yaml_and_backups(downstream, tmp_path, screen:
     expect(on_screen(page, "No Jobs")).to_be_visible()
     assert server.downloader.jobs["0f1e2d3c4b5a"]["status"] == "cancelled"
 
-    page.get_by_role("link", name="downstream.yaml").click()
-    expect(page.get_by_role("dialog", name="downstream.yaml")).to_be_visible()
+    expect(page.locator('a[href*="/downloader/yaml"]')).to_have_count(0)
+    page.get_by_role("button", name="Advanced Settings").click()
     password(page, "wrong")
     expect(on_screen(page.get_by_role("dialog"), "Wrong password")).to_be_visible()
     password(page)
-    editor = page.get_by_role("textbox", name="downstream.yaml")
-    expect(editor).to_have_value((tmp_path / YAML_PATH).read_text())
-    closed(page)
-    expect(editor).to_be_focused()
+    secret = page.get_by_label("API Secret", exact=True)
+    expect(secret).to_have_attribute("type", "password")
+    expect(secret).to_have_value("x")
+    expect(page.get_by_role("textbox", name="downstream.yaml")).to_have_count(0)
     assert_accessible(page)
-    editor.fill(editor.input_value().replace("api_secret: x", "api_secret: y\n  remote_only: true"))
-    expect(on_screen(page, "Edited", exact=True)).to_be_visible()
-    page.get_by_role("button", name="Save", exact=True).click()
-    sheet = page.get_by_role("dialog", name="Save downstream.yaml")
-    expect(on_screen(sheet, "api_secret: y")).to_be_visible()
+    secret.fill("y")
+    page.get_by_role("button", name="Add setting to Serve").click()
+    sheet = page.get_by_role("dialog")
+    sheet.get_by_label("Name").fill("remote_only")
+    expect(sheet.get_by_label("Type")).to_have_value("Switch")
+    sheet.get_by_role("button", name="Add", exact=True).click()
+    page.get_by_role("switch", name="Remote Only").check()
+    page.get_by_role("button", name="Save Settings").click()
     password(page, action="Save")
-    expect(on_screen(page, re.compile(r"^Saved \d\d:\d\d$"))).to_be_visible()
-    expect(page.get_by_role("button", name="Restart")).to_be_visible()
-    assert "api_secret: y" in (tmp_path / YAML_PATH).read_text()
+    expect(on_screen(page, "Saved. Restart Downloader")).to_be_visible()
+    saved = yaml.safe_load((tmp_path / YAML_PATH).read_text())["serve"]
+    assert saved["api_secret"] == "y"
+    assert saved["remote_only"] is True
+    assert "dashboard" in saved
+    expect(secret).to_have_count(0)
 
     page.goto(f"{server.url}/#/settings/backups")
     expect(page.get_by_role("heading", name="Backups", level=1)).to_be_visible()
     expect(page.get_by_role("button", name=re.compile("^Download the backup of"))).to_be_visible()
+    closed(page)
     assert_accessible(page)
     automatic = page.locator("form[data-auto]")
     automatic.get_by_label("Every").fill("7")
@@ -172,55 +180,76 @@ def test_upkeep_and_a_cache_refused_say_so_on_their_row(downstream, tmp_path, pa
     expect(on_screen(page, "3 errors since serve started")).to_have_count(0)  # Disney+ is not in use here
 
 
-def test_downloader_yaml_refusals_versions_and_a_missing_file(downstream, tmp_path, page: Page):
-    server = visit(downstream, tmp_path, page, "settings/downloader/yaml")
-    password(page)
-    editor = page.get_by_role("textbox", name="downstream.yaml")
-    original = editor.input_value()
-    editor.fill(original + "bad: [\n")
-    page.get_by_role("button", name="Save", exact=True).click()
-    password(page, action="Save")
-    expect(page.get_by_role("alert")).to_contain_text("Not valid YAML, line ")
-    page.get_by_role("button", name=re.compile(r"^Go to Line \d+$")).click()
-    expect(editor).to_be_focused()
-    expect(on_screen(page, re.compile(r"^Line \d+, Column 1$"))).to_be_visible()
+def test_advanced_settings_refuse_invalid_edits_before_writing(downstream, tmp_path, page: Page):
+    server = visit(downstream, tmp_path, page, "settings/downloader")
+    path = tmp_path / YAML_PATH
+    original = path.read_text()
+    endpoint = f"{server.url}/api/downloader/config-file"
+    opened = page.request.post(f"{endpoint}/fields", headers=HEADERS, data={"password": PASSWORD}).json()
+    assert "text" not in opened
+    fields = opened["fields"]
+    assert fields["serve"]["api_secret"] == "x"
+    fields["serve"]["history_limit"] = 0
+    body = {"base": opened["base"], "fields": fields}
+    assert page.request.post(f"{endpoint}/apply", headers=HEADERS, data=body).status == 403
+    rejected = page.request.post(f"{endpoint}/apply", headers=HEADERS, data={**body, "password": PASSWORD})
+    assert rejected.status == 400 and "history_limit" in rejected.text()
+    assert path.read_text() == original
+    assert not list((server.data / "downloader-yaml-history").glob("*.yaml"))
 
-    editor.fill(original + "# kept\n")
-    (tmp_path / YAML_PATH).write_text(original + "# changed elsewhere\n")
-    page.get_by_role("button", name="Save", exact=True).click()
-    password(page, action="Save")
-    expect(on_screen(page, "Changed Since You Opened It", exact=True)).to_be_visible()
-    expect(on_screen(page, "downstream.yaml changed since you opened it")).to_be_visible()
-    page.get_by_role("button", name="Reopen").click()
-    password(page)
-    expect(editor).to_have_value(original + "# changed elsewhere\n")
 
-    editor.fill(original)
-    page.get_by_role("button", name="Save", exact=True).click()
-    password(page, action="Save")
-    expect(on_screen(page, re.compile(r"^Saved \d\d:\d\d$"))).to_be_visible()
-    page.locator(".yv-side [data-version]").click()
-    expect(page.get_by_role("dialog", name="Open This Version")).to_be_visible()
+def test_advanced_settings_conflict_history_and_missing_file(downstream, tmp_path, page: Page):
+    server = visit(downstream, tmp_path, page, "settings/downloader")
+    path = tmp_path / YAML_PATH
+    original = path.read_text()
+    advanced = page.get_by_role("button", name="Advanced Settings")
+    advanced.click()
     password(page)
-    expect(on_screen(page, "Save to put it back.")).to_be_visible()
-    expect(editor).to_have_value(original + "# changed elsewhere\n")
-    assert_accessible(page)
+    secret = page.get_by_label("API Secret", exact=True)
+    secret.fill("new")
+    path.write_text(original + "# changed elsewhere\n")
+    save = page.get_by_role("button", name="Save Settings")
+    save.click()
+    password(page, action="Save")
+    expect(page.get_by_role("alert")).to_contain_text("changed since")
+    assert path.read_text() == original + "# changed elsewhere\n"
+    expect(secret).to_have_value("new")
+    page.get_by_role("button", name="Reload Settings").click()
+    password(page)
+    expect(secret).to_have_value("x")
+    secret.fill("new")
+    save.click()
+    password(page, action="Save")
+    assert "# changed elsewhere" in path.read_text()
+    advanced.click()
+    password(page)
+    expect(secret).to_have_value("new")
+    version = page.get_by_role("button", name=re.compile("^Open version"))
+    version.click()
+    password(page)
+    expect(secret).to_have_value("x")
+    assert "api_secret: new" in path.read_text()
+    save.click()
+    password(page, action="Save")
+    assert path.read_text() == original + "# changed elsewhere\n"
+    advanced.click()
+    password(page)
     for kept in (server.data / "downloader-yaml-history").glob("*.yaml"):
         kept.unlink()
-    page.locator(".yv-side [data-version]").click()
+    version.first.click()
     password(page)
-    expect(on_screen(page, "Version Not Available")).to_be_visible()
-
-    (tmp_path / YAML_PATH).unlink()
+    expect(page.get_by_role("alert")).to_contain_text("no longer available")
+    path.unlink()
     page.reload()
-    password(page)
-    expect(page.get_by_role("heading", name="No downstream.yaml")).to_be_visible()
+    expect(on_screen(page, "No downstream.yaml")).to_be_visible()
 
 
-def test_cancelling_the_password_goes_back_to_downloader(downstream, tmp_path, page: Page):
-    visit(downstream, tmp_path, page, "settings/downloader/yaml")
+def test_cancelling_the_password_keeps_downloader_settings(downstream, tmp_path, page: Page):
+    visit(downstream, tmp_path, page, "settings/downloader")
+    page.get_by_role("button", name="Advanced Settings").click()
     page.get_by_role("dialog").get_by_role("button", name="Cancel").click()
-    expect(page).to_have_url(re.compile(r"#/settings/downloader$"))
+    expect(page.get_by_label("Group Tag", exact=True)).to_be_visible()
+    expect(page.get_by_label("API Secret", exact=True)).to_have_count(0)
 
 
 def test_backups_refusals_a_failed_send_and_none_saved(downstream, tmp_path, page: Page):
@@ -315,35 +344,40 @@ def test_a_number_that_is_not_whole_is_not_saved(downstream, tmp_path, page: Pag
     assert server.config()["settings"]["backup_every_days"] == 7
 
 
-def test_the_password_leaves_the_page_with_its_sheet(downstream, tmp_path, page: Page):
-    visit(downstream, tmp_path, page, "settings/downloader/yaml")
-    sheet = page.get_by_role("dialog")
-    sheet.get_by_label("Password").fill("wrong")
-    sheet.get_by_role("button", name="Open").click()
-    expect(on_screen(sheet, "Wrong password")).to_be_visible()  # the retry draws the typed password back in
+def test_advanced_settings_preserve_types_comments_and_per_service_options(downstream, tmp_path, screen: Page):
+    page = screen
+    visit(downstream, tmp_path, page, "settings/downloader")
+    path = tmp_path / YAML_PATH
+    path.write_text(
+        path.read_text() + "# keep this\ndecryption:\n  default: shaka\n  EXAMPLE: mp4decrypt\n  concurrency: 2\n"
+        "directories:\n  services: [local, other]\noutput_template:\n  folder:\n    movies: old\n"
+        "extras:\n  - enabled: false\n    name: 'no'\n"
+    )
+    page.reload()
+    page.get_by_role("button", name="Advanced Settings").click()
     password(page)
-    assert page.evaluate("document.querySelectorAll('[type=password]').length") == 0
+    expect(page.locator('[name="password"]')).to_have_count(0)
     assert PASSWORD not in page.content()
-
-
-def test_a_leading_blank_line_and_a_save_as_the_design_has_it(downstream, tmp_path, page: Page):
-    visit(downstream, tmp_path, page, "settings/downloader/yaml")
-    yaml = tmp_path / YAML_PATH
-    yaml.write_text("\n" + yaml.read_text())
-    password(page)
-    editor = page.get_by_role("textbox", name="downstream.yaml")
-    expect(editor).to_have_value(yaml.read_text())  # the parser drops a textarea's first newline: not the file's
-    editor.fill(editor.input_value() + "# kept\n")
-    page.get_by_role("button", name="Save", exact=True).click()
-    password(page, action="Save")
-    expect(page.locator("#live")).to_have_text("downstream.yaml saved")
-    expect(editor).to_be_focused()
-    assert yaml.read_text().startswith("\n")
-    editor.fill(editor.input_value() + "# again\n")
-    page.get_by_role("button", name="Save", exact=True).click()
+    page.get_by_label("EXAMPLE", exact=True).select_option("shaka")
+    page.get_by_label("Concurrency", exact=True).fill("3")
+    page.get_by_label("Movies", exact=True).fill("off")
+    page.get_by_role("switch", name="Enabled").check()
+    page.get_by_role("button", name="Remove Services item 2").click()
+    save = page.get_by_role("button", name="Save Settings")
+    save.click()
     page.get_by_role("dialog").get_by_role("button", name="Cancel").click()
     closed(page)
-    expect(page.get_by_role("button", name="Save", exact=True)).to_be_focused()  # cancelled: back where it was asked
+    expect(save).to_be_focused()
+    assert "concurrency: 2" in path.read_text()
+    save.click()
+    password(page, action="Save")
+    text = path.read_text()
+    assert "# keep this" in text
+    data = yaml.safe_load(text)
+    assert data["decryption"] == {"EXAMPLE": "shaka", "concurrency": 3, "default": "shaka"}
+    assert data["output_template"]["folder"]["movies"] == "off"
+    assert data["directories"]["services"] == ["local"]
+    assert data["extras"] == [{"enabled": True, "name": "no"}]
 
 
 def test_a_backups_folder_it_cannot_read_is_said(downstream, tmp_path, page: Page):
