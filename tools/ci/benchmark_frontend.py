@@ -13,7 +13,7 @@ import subprocess
 import sys
 import tempfile
 import uuid
-from contextlib import closing
+from contextlib import closing, suppress
 from pathlib import Path
 
 from playwright.sync_api import Error as BrowserError
@@ -435,17 +435,15 @@ def main():
         finally:
             if "conditions" in report:
                 report["conditions"]["instrumentation"] = identity["instrumentation"]
+            checkout_error = "checkout-unverified"
             try:
-                checkout_error = "checkout-changed" if identity != provenance() else None
-            except (OSError, subprocess.SubprocessError, UnicodeError):
-                checkout_error = "checkout-unverified"
-            if checkout_error:
-                if "aborted" in report:
-                    report["checkout_error"] = checkout_error
-                else:
-                    report["aborted"] = checkout_error
-            report["load_end"] = host_load()
-            json.dump(report, output, indent=2, allow_nan=False)
+                with suppress(OSError, subprocess.SubprocessError, UnicodeError):
+                    checkout_error = "checkout-changed" if identity != provenance() else None
+            finally:
+                if checkout_error:
+                    report["checkout_error" if "aborted" in report else "aborted"] = checkout_error
+                report["load_end"] = host_load()
+                json.dump(report, output, indent=2, allow_nan=False)
     failed = bool(report.get("aborted"))
     for name, cell in report["cells"].items():
         summary = summarize(cell["samples"], "http_ms" if args.state == "api" else "visible_ms")
