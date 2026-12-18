@@ -80,7 +80,6 @@ ALLOWED_DROP_CATEGORIES = frozenset(
 DROPPED_ROUTES: dict[tuple[str, str], str] = {
     ("POST", "/api/language"): "i18n",
     ("GET", "/api/notifications/sent"): "notifications_push_inbox",
-    ("GET", r"/api/suggest/{tmdb_id:\d+}"): "server_dropped",
     # TasteLab schedule27 shows configured service logos instead of TMDB network badges.
     ("GET", "/api/networks"): "tastelab_redesign",
 }

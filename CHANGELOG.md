@@ -97,8 +97,6 @@ Every change worth knowing, newest first. The format follows
   its series listed, and the tracks of its latest episode asked for, through Unshackle only (no download, no licence).
   A stage that fails is told once in the bell, and again when it recovers; a stale sign-in shows as a sign-in failure.
   The last result of each service is in Settings › Services, which also has Check now. (#319)
-- Added Where to Watch to a series' Set-Up in the new interface: the services TMDB lists it on in your countries, each
-  with Use, which fills in the service and its address, and a Region sheet to choose the countries. (#489)
 
 **💾 Saving**
 - **Discard unsaved changes.** The bar at the bottom has a Discard changes button next to Save changes: it puts the
@@ -272,11 +270,7 @@ Every change worth knowing, newest first. The format follows
 - The weekly check also asks the service for one episode of each season, and the season's title shows the best quality there, for example "ABC iview: up to 1080p AVC SDR, AAC 2.0".
 - The weekly check now looks for a season missing from a series' service on every other installed service that can search, and the Episodes tab offers it: "Season 3 is on STAN (8 episodes)" with a button that sets that season's page and service. Nothing changes until you accept it.
 - A season listed as a separate show can now be on another service: a URL on another installed service's site under "Seasons listed as separate shows" (for example `S02 https://www.sbs.com.au/ondemand/tv-series/…` for a series on ABC iview) makes that season download from that service. Its episodes, the Schedule, the CDM checks, cookies and Upgrades all use it.
-- Suggest services now also lists ended series without a service, after the airing ones, so their back catalogue can be set up the same way.
 - Synced the fork with upstream 1.5.0 while retaining its provider-readiness and terminal-disconnect regression coverage.
-- Amazon and Apple Channels (a brand sold inside Prime Video or Apple TV) are never shown: the schedule shows the brand's own logo, or its name when TMDB has none, and the series' suggestions offer only the brand's own service, found by its title or with a "Find it on" button, even when Amazon or Apple itself is not installed. A brand's own row is preferred over its Channel in JustWatch order.
-- Mapped JustWatch's `10play.com.au` links to TEN and normalised them to `10.com.au` show URLs so titles like Fire Country suggest 10 Play, matching JustWatch AU.
-- Suggest scrape follows TMDB/JustWatch sections (Stream / Free / Ads only). Anchor titles mark Channel packaging and Amazon/Apple purchases, which are never offered. Stale suggest cache without `kind` is refreshed.
 - Removed a duplicated test file, an unused constant and several repeated helpers (reading a file with `mkvmerge`, the retried download's numbering and Replace, the HH:MM check, the page's local-date helper), with no change in behaviour.
 - The API document now says what `GET /api/v1/downloads` returns: the queued downloads first, then every other one, running ones included, newest first.
 - **The wording is clearer and consistent across the app.** The Schedule's "Refresh" is "Reload calendar" and its
@@ -381,9 +375,6 @@ Every change worth knowing, newest first. The format follows
 - **Stop works on a Languages check that has only just started.** Clicking Stop while the app was still waiting for
   Sonarr's first answer was forgotten, and the check went through the whole library. The check now ends without
   checking any series and is shown as stopped. (#507)
-- **Where to watch no longer shows the old region's services after a region change.** If TMDB could not be reached
-  just after you changed the where-to-watch countries, a series showed the links found for the old countries. It now
-  shows the error instead, as it does for a series never looked up. (#504)
 - **An upgrade find leaves the list once Sonarr has another file for its episode.** When Sonarr imported a new file
   by itself, or the file was deleted, Upgrades and the series' Episodes tab still listed the find, and Replace could
   download over the new file. Each find now remembers the file it was checked against, for the main Sonarr and any
@@ -572,7 +563,7 @@ Every change worth knowing, newest first. The format follows
   changes" question and leaves it open (it was cancelled by the same key press). Closing a series opened from a Schedule
   card returns to that card even after the Schedule redrew. The browser tab's title names the page, the series or the
   Settings section (and the setup step), in your language. The unshackle.yaml editor says "Esc, then Tab, leaves the
-  editor", and "Find it on" a service says whether its results are open and how many it found. (#280)
+  editor". (#280)
 - **Activity and the first-run setup no longer leave you stranded.** On a phone, a running job's bar has Open series
   next to Pause, Options and Stop, and a finished job keeps its Delete; a download waiting for your OTP code or answer
   says "Waiting for your answer" in a chip, with no running pulse or progress bar; a step of the setup scrolls its card
@@ -591,7 +582,7 @@ Every change worth knowing, newest first. The format follows
 - **Errors are easier to see, and say what is wrong where it is wrong.** The messages in the folder browser, the remote CDM form, a job's options and the change-several-series dialog were grey like the text around them; they now take the error colour and are read out when they appear. A failed lookup (the release group, the library check) is shown as an error with a Try again button. A wrong field in the setup, the quality settings, the cookie and notification dialogs, the download window and the password form is now marked invalid for screen readers and linked to its message, and the setup marks which fields are needed and which are optional. The password strength and match are read out as you type. A refused setup or sign-in now shows the server's reason, not "Unshacklarr answered HTTP 403. Try again." ahead of it, and "Change the password" stays pressable and says on the field what is missing instead of staying dimmed without a reason. (#280)
 - **Deleting now asks first.** Clearing the notifications, deleting a job or a run, deleting the partial downloads and restoring a backup used to act on one click. Each now asks, naming what goes and that it cannot be brought back: the notifications' Clear turns into the question (Escape or a click elsewhere takes it back), and the others ask in a window that keeps Cancel as the default, naming the backup's file when restoring. Their buttons are red like the other deletes, and a screen reader now hears the question when a button turns into one. (#280)
 - **The keyboard no longer loses its place when a list redraws or a view changes.** Activity's live buttons, the Select mode of the series wall, the quality, broadcast and calendar buttons of a series, Notifications' Sends, the CDM devices and Schedule's month days keep their focus when they are redrawn, instead of Tab starting again at the top of the page. A phone's Settings section and Activity download open on their heading and Back returns to the item it came from, the Setup steps focus their first visible field (or heading), Escape on the language menu returns to its button, a series opened from Schedule's popover returns to its card on Escape, and the picked day of the month says it is pressed. (#280)
-- **Controls are named by what they act on, and say their state.** An option's value (and its on box) is named by its flag, and the Upgrades search by what it finds. Each Test, Remove and Download of an address or a saved backup names its own, the app picker no longer reads its badge letters, and a series' suggested services are a group named by the series. The running dot, the picked Activity row and the output toggle (open or closed) are announced, the columns move up and down, not left and right, and a series hidden from the Schedule is named from its visible "In schedule". The selection count is read out, and the Select button keeps one name while it says it is pressed. The language list is a plain button and list, not a menu without its arrow keys, and its button is named in your language. (#280)
+- **Controls are named by what they act on, and say their state.** An option's value (and its on box) is named by its flag, and the Upgrades search by what it finds. Each Test, Remove and Download of an address or a saved backup names its own, and the app picker no longer reads its badge letters. The running dot, the picked Activity row and the output toggle (open or closed) are announced, the columns move up and down, not left and right, and a series hidden from the Schedule is named from its visible "In schedule". The selection count is read out, and the Select button keeps one name while it says it is pressed. The language list is a plain button and list, not a menu without its arrow keys, and its button is named in your language. (#280)
 - **The device menus and the setup pop-up work from the keyboard.** In Settings, CDM, the ⋯ menus (Test, Reprovision,
   Delete), the Change picker and a service's device menu, and in Activity the ⓘ that shows how a download runs, now
   take focus when they open, keep Tab and the arrow keys inside, and give focus back to their button on Escape or
@@ -655,19 +646,8 @@ Every change worth knowing, newest first. The format follows
 - Renaming or removing a Sonarr in Settings no longer makes every later Save fail with "no Sonarr named …": a rename keeps each series' own settings for it (such as switched off), and a removal drops them.
 - Failed downloads now show the provider's final reason instead of a Python traceback in Activity and notifications.
 - Error messages now identify the failing service or server, retain safe upstream details, redact credentials, and give a useful next action.
-- Hayu suggestions now replace an episode-only link with the show's page found by title, so later seasons are included instead of only that episode's season.
 - Change and download's preview no longer shows a season listed as a separate show as missing or as the wrong episode: it numbers the season as its own page does and matches it against that page's titles, as the download already did.
-- A series' suggestions now name each title when one service links several (Netflix's Kath & Kim and its 20th Anniversary Specials): the one with the series' own title comes first, and Suggest services no longer offers the others for the series.
 - The page no longer says Sonarr is unreachable while Sonarr is busy importing a batch of downloads: the series list and the schedule now wait up to 2 minutes, as Unshacklarr's other Sonarr reads already did, instead of 30 seconds. The release check, which runs every 30 seconds, still gives up after 30. A request that takes too long now says how long it waited, not always 30 seconds.
-- A series' suggestions no longer fill in an audio-described or Auslan edition of the show (Binge's `audio-description-…`, SBS's and ABC iview's `…-auslan`): the show itself is found by its title where the service can search, else that service gets a "Find it on" button.
-- ABC iview and 7plus suggestions now link the show's page (`iview.abc.net.au/show/<name>`, `7plus.com.au/<name>` without its `?episode-id=`) instead of one episode, so Unshackle sees every episode; before, a series like Dustfall showed only episode 1 as on iview. Series already set to an episode link need their Series URL replaced once.
-- The schedule now shows a series' network catch-up service (for example 9Now for a Nine Network series) beside TMDB's services, as the series page already suggests it, with that service's own logo. Australia's free-to-air networks are recognised under all the names Sonarr and TMDB use: ABC TV, ABC iview and ABC Kids; Nine, 9 and 9Now; Network 10, 10 and 10 Play; Seven, Seven Network, 7plus and 7mate; SBS and SBS On Demand.
-- A Channel's own Amazon or Apple title is no longer offered as Prime Video when JustWatch also lists it under that name (Stick's free first episode, an Apple TV Amazon Channel title, listed as "Amazon Prime Video"); in the schedule, Prime Video or Apple TV listed only in TMDB's free section beside a Channel they host is that Channel's free episode and is not shown, while an ad-supported tier such as Prime Video with Ads still shows.
-- A brand listed only as an Amazon or Apple Channel (for example Binge Amazon Channel or Paramount+ Amazon Channel) is now routed to that brand's own installed service: its series page is searched there by title and suggested as home, and no Channel chip is shown. If the title search finds nothing, the series page offers to find it on that service. Sonarr country tags such as "(AU)" no longer stop a title search from matching.
-- Series suggestions now include TMDB's own homepage link when it is an installed service, so titles like Paramedics (AU) suggest 9Now instead of only the BINGE Amazon Channel, which Amazon refuses without that add-on. Week-old suggestion caches refresh.
-- Prime Video and Apple TV+ are now treated like any other service in the schedule and the series' suggestions, instead of being hidden as a "storefront" whenever another service carries the show, so Amazon and Apple Originals such as The Rings of Power show Prime Video again. Purchases from Amazon Video and the Apple TV Store are never shown.
-- Mapped JustWatch AU's `9now.app.link` Branch redirects and `9now.com.au` links to NINE, and Nine Network catch-up, so titles like Travel Guides suggest 9Now instead of "no supported service"; week-old suggest caches refresh when those mappings change.
-- A series' own network catch-up service (for example SEVEN or TEN) is now suggested beside the TMDB links, not only when TMDB lists none.
 - Preserved the selected Unshackle backend, Sonarr instance, provider programme, and season page across retries and upgrades.
 - Change and download no longer shows "Seasons listed as separate shows", which changed the series' saved settings instead of only the episodes picked, then made Download ask to save first.
 - A series with a fallback service no longer fails with `UnboundLocalError` when its own service has the episode in none of the accepted audio languages and the fallback service downloads it: the episode is now imported, and no login-fallback profile is tried because of an earlier episode's error.
@@ -694,8 +674,6 @@ Every change worth knowing, newest first. The format follows
 - A single HTTP 500 answer to a download's status check no longer cancels the download: it counts as a miss, like a 502 to 504, and the download is only given up after 12 misses in a row.
 - The diagnostic file no longer keeps the host of a proxy, Sonarr, an Unshackle server or the off-site backup, in the attempt, its command line, its cause or its log.
 - An automatic sync interval that does not divide 24 hours (5 or 23, set through the API or the config file) now ends each day with a sync at midnight instead of running unevenly, and the next sync shown on the page matches it.
-- Opening several series at once no longer loses their cached where-to-watch suggestions: each one stays cached instead of the last to finish replacing the others, so they are not asked from TMDB again.
-- A title linked from amazon.de is now reduced to its Amazon title id like the other Amazon sites, so it no longer shows as a second suggestion next to the same title from amazon.com, amazon.fr or Prime Video.
 - A track at a standard height, such as 1998x1080 or 4096x2160, is now classed by that height in a quality ladder instead of a class that matches no step.
 - A title ending in a spelled-out number ("Part Two") is no longer matched to the same title with another number ("Part 1"); one to twenty, in English.
 - The library folder guess in Settings now works for a Sonarr on Windows: the Sonarr folder it proposes keeps the drive letter and backslashes (`D:\TV`), so it matches the paths that Sonarr reports.
@@ -770,7 +748,6 @@ Every change worth knowing, newest first. The format follows
 - The library-path check in Settings no longer shows an old result ("Not found here" for `/mnt/t` after you typed `/mnt/tv`): only the newest check's answer is drawn. (#246)
 - Hiding the browser tab with the serve log open and coming back no longer replaces the log with the output of a run opened earlier. (#242)
 - The Schedule no longer shows seven empty "Nothing that day." columns when a late logo download finishes while a new week or month is still loading: the spinner stays until the shows arrive. (#244)
-- Closing and quickly reopening "Suggest services" no longer leaves the first run's workers asking TMDB alongside the new ones or overwriting the progress count. (#254)
 - Episodes, Catch up and Upgrades no longer say Sonarr "did not answer" when it takes between 30 seconds and 2 minutes: they wait as long as the Schedule and the server do, and the series search on a service waits 70 seconds instead of 30. (#222)
 - An episode that aired just after midnight on 1 January is no longer refused as a year too early: the programme's year is now Sonarr's own air date, or the UTC time converted to your time zone.
 - One series with an unreadable start date no longer stops the automatic sync of every series after it, nor makes the missing list fail: Save now refuses a start date that is not a date, and one already stored that way counts as no start date.
@@ -783,6 +760,7 @@ Every change worth knowing, newest first. The format follows
 
 ### Removed
 
+- Removed Where to Watch. DownStream checks episode availability directly with the services you configured. (#511)
 - **Features the new interface leaves out.** The notification inbox and push notifications, the home-screen web app
   (its manifest), the eight languages other than English, What's New, clearing or deleting the run history, a run's
   diagnostic, options for a single job, series titles in your region's language, the suggested release time, the

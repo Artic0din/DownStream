@@ -92,7 +92,6 @@ class Server:
     data: Path
     web: ModuleType  # downstream.web.web as this test loaded it
     sonarr: harness.FakeSonarr
-    tmdb: harness.FakeTMDB
     downloader: harness.FakeDownloader
 
     def config(self) -> dict:
@@ -181,9 +180,8 @@ def downstream(tmp_path, monkeypatch, request):
             monkeypatch.delenv(name, raising=False)
         for name, value in (env or {}).items():
             monkeypatch.setenv(name, value)
-        tmdb = harness.FakeTMDB()
         sonarr, downloader = (
-            harness.FakeSonarr(tmp_path / "downloads", tmdb),
+            harness.FakeSonarr(tmp_path / "downloads"),
             harness.FakeDownloader(tmp_path),
         )
         monkeypatch.setattr(requests.Session, "request", sonarr.request)
@@ -207,7 +205,7 @@ def downstream(tmp_path, monkeypatch, request):
             web.write_config({**config, "auth": auth})
         url, stop = serve(web.app)
         stops.append(stop)
-        servers.append(Server(url, tmp_path, web, sonarr, tmdb, downloader))
+        servers.append(Server(url, tmp_path, web, sonarr, downloader))
         return servers[-1]
 
     def idle(server: Server) -> bool:
