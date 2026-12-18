@@ -28,6 +28,7 @@ import downstream.web.web as web_mod
 from beta_harness import (
     edit_listing,
     searchable_services,
+    FILM,
     HEADERS,
     NOW,
     PASSWORD,
@@ -39,6 +40,7 @@ from beta_harness import (
     devised,
     on_screen,
     wait_until,
+    with_radarr,
 )
 
 ROOT = Path(downstream.web.__file__).resolve().parent
@@ -314,15 +316,31 @@ def test_hero_banners_full_bleed_no_veil_no_split_slab(downstream, tmp_path, scr
     _assert_artwork_fits(page, ".sc-art")
 
 
-def test_failed_poster_keeps_its_frame(downstream, tmp_path, screen: Page):
-    server = downstream(configured(tmp_path))
-    _with_fanart(server, "/services/missing-artwork.png")
+@pytest.mark.parametrize(
+    "route,initials",
+    [("series/900001", "HL"), ("series/900001/episodes/1001", "HL"), (f"movies/{FILM['tmdbId']}", "TL")],
+)
+@pytest.mark.parametrize("missing", [False, True])
+def test_detail_poster_uses_its_image_or_initials(downstream, tmp_path, screen: Page, route, initials, missing):
+    server = downstream(with_radarr(tmp_path))
+    url = "/services/missing-artwork.png" if missing else "/services/DSNP.png"
+    images = [{"coverType": "poster", "remoteUrl": url}, {"coverType": "fanart", "remoteUrl": "/services/ATVP.png"}]
+    server.sonarr.changed[1] = {"images": images}
+    server.sonarr.radarr = [{**FILM, "images": images}]
     server.log_in(screen)
-    with screen.expect_response("**/services/missing-artwork.png") as missing:
-        screen.goto(f"{server.url}/#/series/900001")
-    assert missing.value.status == 404
+
+    detail = f"{server.url}/#/{route}"
     poster = screen.locator(".detail-poster")
-    expect(poster).to_have_text("HL")
+    if not missing:
+        screen.goto(detail)
+        expect(poster.locator("img")).to_have_attribute("src", url)
+        _assert_artwork_fits(screen, ".detail-poster")
+        return
+
+    with screen.expect_response("**" + url) as response:
+        screen.goto(detail)
+    assert response.value.status == 404
+    expect(poster).to_have_text(initials)
     rect = poster.bounding_box()
     assert rect["height"] == pytest.approx(rect["width"] * 1.5, abs=0.5)
 
