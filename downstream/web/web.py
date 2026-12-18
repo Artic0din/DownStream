@@ -15095,18 +15095,14 @@ async def _movie_upgrade_items(request: web.Request, stored: list[dict]) -> list
     if not url:
         return []
     shelves = getattr(request, "app", {}).get(catalogue.SHELVES) or {}
-    if shelf := shelves.get("movies"):
-        snapshot = await shelf.read(cached_only=True)
-        if not snapshot or shelf.current["source"] != catalogue.fingerprint((url, key)):
-            shelf.wake.set()
-            return []
-        library = snapshot["movies"]
-    else:
-        try:
-            library = await asyncio.to_thread(radarr.radarr_movies, url, key)
-        except (requests.RequestException, ValueError):
-            return []
-    return await _run_ui_sync(movies.upgrade_listing, coord, library, stored, url)
+    shelf = shelves.get("movies")
+    if not shelf:
+        return []
+    snapshot = await shelf.read(cached_only=True)
+    if not snapshot or shelf.current["source"] != catalogue.fingerprint((url, key)):
+        shelf.wake.set()
+        return []
+    return await _run_ui_sync(movies.upgrade_listing, coord, snapshot["movies"], stored, url)
 
 
 async def upgrades(request):

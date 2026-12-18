@@ -490,6 +490,7 @@ class MovieCandidate:
     track_error: str = ""  # why its tracks are unknown, or outside the ladder
     display_service: str = ""
     catalog: str = ""
+    probe_failed: bool = False
 
     decision: dict | None = None
 
@@ -528,6 +529,8 @@ class MovieCandidate:
             del public["display_service"]
         if not self.catalog:
             del public["catalog"]
+        if not self.probe_failed:
+            del public["probe_failed"]
         if self.decision is None:
             public.pop("decision")
         return {**public, "title": public.pop("title_id"), "quality": self.quality_label}
@@ -694,7 +697,7 @@ def search_service(
                     deadline=deadline if deadline is not None else time.monotonic() + SEARCH_TIMEOUT,
                 )
             except EngineError as e:
-                return replace(film, ladder_fit=not ladder, track_error=no_credentials(e))
+                return replace(film, ladder_fit=not ladder, track_error=no_credentials(e), probe_failed=True)
             dv = bool(ladder) and sonarr_sync.generate_dv_of(show, config, engine=_engine_within(engine, deadline))
             result = judged(film, ladder, parts, dv, request)
             if result.decision and ladder and movie.get("hasFile"):
@@ -722,6 +725,7 @@ def search_service(
                         track_error=str(e) or f"No answer within {SEARCH_TIMEOUT} s",
                         display_service=display.tag if display else "",
                         catalog=sources.offer_catalog(service, display),
+                        probe_failed=True,
                     )
                 )
         return judged_matches
@@ -837,8 +841,21 @@ def _search_signatures(movie: dict, entry: dict, config: dict, services: list[st
     }
 
 
-def _failed_match(row: dict) -> bool:
-    return bool(row.get("track_error")) and not row["track_error"].startswith("Outside quality ladder ")
+_COMPLETED_TRACK_ERRORS = (
+    "Needs confirmation: access unknown",
+    "Payment required",
+    "Access denied",
+    "The service listed no video",
+)
+
+
+def _failed_match(row: Mapping) -> bool:
+    if "probe_failed" in row:
+        return bool(row["probe_failed"])
+    error = row.get("track_error")
+    if not error or row.get("decision") or error in _COMPLETED_TRACK_ERRORS:
+        return False
+    return not str(error).startswith("Outside quality ladder ")
 
 
 def search_incomplete(report: Mapping) -> bool:
@@ -1583,7 +1600,22 @@ def upgrade_eligible(movie: Mapping, entry: Mapping, config: Mapping, configured
         return False
     ladder = movie_ladder(entry, config)
     if ladder and "profile" in ladder:
-        return bool(ladder["profile"].get("upgrades"))
+        policy = ladder["profile"]
+        if not policy.get("upgrades"):
+            return False
+        target_tier, target_score = policy.get("target_tier"), policy.get("target_score")
+        if target_tier or target_score is not None:
+            current = profiles.disk(ladder, file)
+            score, tier = current.get("score"), current.get("tier")
+            missing = current.get("missing_audio") or current.get("missing_subs")
+            if (
+                score is not None
+                and not missing
+                and (not target_tier or (tier is not None and tier <= target_tier))
+                and (target_score is None or score >= target_score)
+            ):
+                return False
+        return True
     track = movie_file_track(file)
     if not ladder:
         return quality.eq_height(track) > 0
@@ -1678,11 +1710,20 @@ def upgrade_from_report(
     return None
 
 
+def _checked_timestamp(value: object) -> float:
+    if not isinstance(value, str) or not value:
+        return 0.0
+    try:
+        return datetime.fromisoformat(value).timestamp()
+    except ValueError:
+        return 0.0
+
+
 def upgrade_listing(coord: JobCoordinator, library: list[dict], stored: list[dict], url: str) -> list[dict]:
     """A newer complete search replaces a stored finding, even when it finds no upgrade."""
     config = sonarr_sync.read_file(coord)
     entries, state = movie_entries(config), read_state(coord)
-    saved = {item["tmdbId"]: item for item in stored if item.get("kind") == "movie"}
+    saved = {item["tmdbId"]: item for item in stored if item.get("kind") == "movie" and type(item.get("tmdbId")) is int}
     busy, downloads = active_movies(coord), coord.downloads_dir()
     out = []
     for movie in library:
@@ -1704,16 +1745,17 @@ def upgrade_listing(coord: JobCoordinator, library: list[dict], stored: list[dic
                 item = None
         report = last_search(own, entry, config, movie)
         if report and (
-            not item
-            or not item.get("checked")
-            or _latest_search(report) >= datetime.fromisoformat(item["checked"]).timestamp()
+            not item or not item.get("checked") or _latest_search(report) >= _checked_timestamp(item["checked"])
         ):
-            fresh = upgrade_from_report(movie, report, entry, config)
+            try:
+                fresh = upgrade_from_report(movie, report, entry, config)
+            except (KeyError, TypeError, ValueError):
+                fresh = None
             if fresh or not search_incomplete(report):
                 item = fresh
         if not item:
             continue
-        checked_at = datetime.fromisoformat(item["checked"]).timestamp() if item.get("checked") else 0.0
+        checked_at = _checked_timestamp(item.get("checked"))
         if (
             imported.get("file") is not None
             and imported["file"] != file.get("id")
@@ -1729,7 +1771,7 @@ def upgrade_listing(coord: JobCoordinator, library: list[dict], stored: list[dic
                 "running": where(movie, own, busy, downloads, url=url)[0] == "downloading",
             }
         )
-    return sorted(out, key=lambda item: (item["title"].casefold(), item["tmdbId"]))
+    return sorted(out, key=lambda item: (str(item.get("title") or "").casefold(), item["tmdbId"]))
 
 
 def _file_summary(file: dict) -> dict | None:

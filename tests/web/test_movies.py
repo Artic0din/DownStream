@@ -3093,3 +3093,90 @@ def test_stored_movie_find_requires_the_reviewed_radarr_file_and_preferences(env
     movies.change_state(coord, 603, imported=None)
     set_config(sync, settings={"service_priority": ["AA"]})
     assert listed() == []
+
+
+@responses.activate
+def test_movie_scan_treats_profile_and_access_rejections_as_complete(page, env, monkeypatch):
+    web, _ = page
+    sync, movies, _, fake, _ = env
+    monkeypatch.delenv("SONARR_URL", raising=False)
+    monkeypatch.setattr(sync, "SONARR", "")
+    monkeypatch.setattr(web, "UPGRADE_PAUSE", 0)
+    profile = {
+        "name": "Strict 1080p",
+        "steps": [{"tier": 1, "codec": "HEVC", "range": "SDR", "min": 1080, "max": 1080}],
+        "profile": {
+            "order": "quality",
+            "rules": ["hevc"],
+            "min_score": 500,
+            "upgrades": True,
+            "target_tier": 1,
+            "target_score": 100,
+            "min_gain": 1,
+        },
+    }
+    rules = [{"id": "hevc", "name": "HEVC", "field": "codec", "value": "HEVC", "points": 100}]
+    config = set_config(
+        sync,
+        settings={"radarr_url": URL, "radarr_api_key": KEY, "movie_quality_ladder": profile["name"]},
+        quality_ladders=[profile],
+        scoring_rules=rules,
+    )
+    on_services(fake, {"NF": [video(1080)], "BB": [video(1080)]})
+    fake.catalogue.titles[("NF", "NF-603")][0]["availability"] = {"access": "unknown"}
+    fake.catalogue.tracks[("BB", "BB-603")] = {
+        "video": [{"height": 1080, "codec": "HEVC", "range": "SDR", "bitrate": 5000}],
+        "audio": [{"codec": "EC3", "channels": "5.1", "language": "en"}],
+        "subtitles": [],
+    }
+    movie = matrix_on_disk()
+    radarr_list([movie])
+    assert web.scan_upgrades()
+    assert web.upgrade_scan["errors"] == 0
+    saved = json.loads(web.UPGRADES_FILE.read_text())
+    assert saved["checked"] and saved["items"] == []
+
+    before = len(fake.recorded("catalogue.search"))
+    assert web.scan_upgrades()
+    assert len(fake.recorded("catalogue.search")) == before
+
+    at_target = {
+        **movie,
+        "movieFile": {
+            "id": 50,
+            "mediaInfo": {
+                "resolution": "1920x1080",
+                "videoCodec": "HEVC",
+                "videoDynamicRangeType": "SDR",
+                "videoBitrate": 5000000,
+                "audioStreams": [{"codec": "EAC3", "channels": 6, "language": "en"}],
+            },
+        },
+    }
+    assert not movies.upgrade_eligible(at_target, {}, config, ["NF", "BB"])
+
+
+def test_movie_upgrade_listing_skips_malformed_stored_rows(env):
+    sync, movies, _, _, _ = env
+    coord = sync.COORDINATOR
+    movie = matrix_on_disk()
+    bad_stored = {
+        "kind": "movie",
+        "tmdbId": 603,
+        "movieFileId": 42,
+        "profile_stamp": "",
+        "checked": "not-a-timestamp",
+    }
+    movies.change_state(
+        coord,
+        603,
+        search={
+            "ladder_name": "",
+            "ladder_stamp": "",
+            "searched": ["AA"],
+            "searched_at": time.time(),
+            "matches": [{"ladder_fit": True, "height": 2160}],
+            "failures": [],
+        },
+    )
+    assert movies.upgrade_listing(coord, [movie], [bad_stored], URL) == []
