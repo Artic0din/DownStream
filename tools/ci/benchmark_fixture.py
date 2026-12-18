@@ -203,7 +203,6 @@ def _added_movies(scale: int):
 
 
 def profile_titles(scale: int, *, radarr_configured: bool) -> dict[str, str]:
-    """Only option values and labels. The two original beta titles are verified in _snapshot."""
     choices = {"s900001": "Harbor Lights"}
     for _, tvdb, title, *_ in _added_series(scale)[::4]:
         choices[f"s{tvdb}"] = title

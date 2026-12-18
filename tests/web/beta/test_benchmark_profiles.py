@@ -1,5 +1,3 @@
-"""Profile completion requires the seeded Test title choices, including the separate movie response."""
-
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -114,7 +112,6 @@ def test_recheck_the_editor_after_mutations(browser, editor):
         observer.arm(page, journey.ready_js(), "hashchange")
         page.evaluate("url => { location.hash = url; }", journey.url)
         observer.finish(page, timeout_ms=15000)
-        # Reuse one predicate and the same select, just as the observer does on successive frames.
         ready = page.evaluate_handle(f"() => ({journey.ready_js()})")
         changes = [
             ('input[aria-label="Name"]', {"value": "Wrong profile"}),

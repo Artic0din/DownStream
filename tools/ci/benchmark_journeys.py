@@ -49,8 +49,9 @@ def _profile_ready(journey, shell):
         heading = journey.text
         wrong_editor = "form.querySelector('select[name=preset]')?.value !== name"
     else:
-        # The seeded legacy ladder precedes the saved profiles in the settings array.
-        name = templates()["quality_ladders"][int(key) - 1]["name"]
+        legacy_ladder_count = 1
+        template_index = int(key) - legacy_ladder_count
+        name = templates()["quality_ladders"][template_index]["name"]
         heading = name
         wrong_editor = f"target.innerText.trim() !== {json.dumps(journey.text)}"
     titles = profile_titles(journey.scale, radarr_configured=journey.radarr_configured)
