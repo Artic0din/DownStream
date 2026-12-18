@@ -3069,8 +3069,8 @@ def test_matching_does_not_repeat_order(downstream, tmp_path, page):
     server = signed_in(downstream, tmp_path, page)
     changed(page, "state", airing(None, orders={"official": "Aired Order"}))
     page.goto(f"{server.url}/#/series/900001")
-    dialog = open_match(page)
-    expect(dialog).to_contain_text("Aired order")
+    dialog = edit_listing(page)
+    expect(dialog).to_contain_text("Sonarr · aired order")
     expect(dialog).not_to_contain_text(re.compile("order order", re.I))
 
 
