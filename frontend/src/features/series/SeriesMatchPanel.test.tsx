@@ -761,6 +761,17 @@ describe('Available Services', () => {
     expect(lines[4]?.verified).toEqual({ S07E01: '1080p', S07E02: '720p' });
   });
 
+  it('keeps legacy episode matches for included services when another is excluded', () => {
+    const result = seriesAvailability(
+      { service: 'STAN' },
+      [{ id: 1, seasonNumber: 1, episodeNumber: 1 }, { id: 2, seasonNumber: 1, episodeNumber: 2 }],
+      { available: { 1: { source: 'STAN' }, 2: { source: 'NF' } } },
+      { services: [{ service: 'NF', status: 'found', excluded: true }] },
+    );
+    expect(result.episodes.get(1)?.services.map(s => s.service)).toEqual(['STAN']);
+    expect(result.episodes.get(2)?.services).toEqual([]);
+  });
+
   it('uses exact catalog numbering, never a sibling sample or title for a missing episode', () => {
     const result = seriesAvailability(
       {

@@ -278,6 +278,14 @@ export function seriesAvailability(
   const catalogEps = new Map<string, Set<number>>();
   const found = (cached?.services ?? []).filter((r) => r.status === 'found' && !r.excluded);
 
+  const excluded = new Set(
+    (cached?.services ?? []).filter(row => row.excluded)
+      .flatMap(row => [row.service, row.display_service || row.service]),
+  );
+  const hasEpisodeAccess = found.some(row =>
+    Object.values(row.seasons ?? {}).some(season => season?.access && Object.keys(season.access).length > 0),
+  );
+
   const catalogs = (tag: string, n: number, epId?: number): string[] => {
     const rows = found.filter((r) => r.service === tag);
     const seasonRows = rows.filter((r) => Boolean(r.seasons?.[n]));
@@ -563,6 +571,7 @@ export function seriesAvailability(
       confirmedSample?: QualitySample | null,
       change?: string | false,
     ): void => {
+      if (excluded.has(service)) return;
       addSeason(n, service);
       const sample = entry.samples.get(service);
       const res = Math.max(sampleHeight(confirmedSample), sampleHeight(sample));
@@ -623,8 +632,7 @@ export function seriesAvailability(
 
     // New listings identify exact episode numbers. A season sample or title match
     // cannot supply an episode that was never listed, including on a sibling catalog.
-    if (e.episodeNumber !== undefined && cached?.services?.some(row => row.excluded ||
-      Object.values(row.seasons ?? {}).some(season => season?.access))) {
+    if (e.episodeNumber !== undefined && hasEpisodeAccess) {
       offers.clear();
       for (const row of found) {
         const source = configs.find(c => c.service === row.service && String(c.title) === row.url &&

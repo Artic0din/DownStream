@@ -447,3 +447,16 @@ def test_a_positive_probe_must_name_the_listed_episode(access):
     assert sources.checked_episode_access(listed, [{"availability": access}]) == "needs_confirmation"
     assert sources.checked_episode_access(listed, [{"title": episode(1, **access)}]) == "eligible"
     assert sources.checked_episode_access(listed, [{"title": episode(1, 2, **access)}]) == "needs_confirmation"
+
+
+def test_newer_service_discovery_wins_over_inflight_episode_check(tmp_path, monkeypatch):
+    from test_multi_service_sync import _reload
+
+    sync, web = _reload(tmp_path, monkeypatch)
+    coord = sync.current_coordinator()
+    row = {"service": "STAN", "url": "show", "status": "empty", "seasons": {}}
+    entry = {"services": [row], "service_probe_started": {"STAN": 200}}
+    web._write_availability_entry(coord, "911", entry)
+    candidate = {"show": {"service": "STAN", "title": "show"}, "service_sxxeyy": "S01E01", "track": {}}
+    sync._keep_verified(coord, {"series": SERIE}, [candidate], 100)
+    assert web._read_availability_entry(coord, "911")["services"] == [row]

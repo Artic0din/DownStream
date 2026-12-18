@@ -7494,7 +7494,7 @@ def _listed_episode(page: dict, code: str, config: dict, engine: SyncEngine) -> 
     ]
 
 
-def _keep_verified(coord: JobCoordinator, ep: dict, candidates: list[dict]) -> None:
+def _keep_verified(coord: JobCoordinator, ep: dict, candidates: list[dict], probe_started: int) -> None:
     """Retain only display facts for checked episodes, never track payloads or account details."""
     tvdb = str(ep["series"]["tvdbId"])
     store = state_db.AVAILABILITY_STORE
@@ -7505,7 +7505,12 @@ def _keep_verified(coord: JobCoordinator, ep: dict, candidates: list[dict]) -> N
         if not entry:
             return
         changed = False
+        started = entry.get("service_probe_started") or {}
+        now = time.time_ns()
         for row in entry.get("services", ()):
+            latest = started.get(row.get("service"), entry.get("probe_started"))
+            if isinstance(latest, int) and probe_started < latest <= now:
+                continue
             if not (candidate := by_listing.get(sources.listing_key(row))):
                 continue
             code = candidate["service_sxxeyy"]
@@ -7574,6 +7579,7 @@ def _probe_and_rank_episode_sources(
     Returns ``(ranked_candidates, probe_errors, absent_services, all_probed_cleanly)``.
     """
     coord = current_coordinator(coordinator)
+    probe_started = time.time_ns()
     priority_ordered = sources.ordered_sources(show, config)
     target = target_service.strip() if isinstance(target_service, str) else ""
     resolved_pairs = [
@@ -7850,7 +7856,7 @@ def _probe_and_rank_episode_sources(
             ranked = preferred + [c for c in ranked if c["service"] != target]
     if show.get("_selection") and ranked:
         with contextlib.suppress(OSError):
-            _keep_verified(coord, ep, ranked)
+            _keep_verified(coord, ep, ranked, probe_started)
     all_probed_cleanly = (not transient_probe_error) and (len(ordered_pairs) == len(resolved_pairs))
     return ranked, probe_errors, absent_services, all_probed_cleanly
 
