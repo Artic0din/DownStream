@@ -16105,13 +16105,7 @@ def test_sonarr_classifier_handles_bad_gzip_non_dict_json_unicode_key_and_named_
     assert web.sonarr_answered(unicode_err) is False
     assert "Can't reach Sonarr" in web.sonarr_failure(unicode_err)
 
-    # Named Sonarr (?sonarr=cinema) returning 401 names "Sonarr cinema" across episodes, missing, probe, v1 download, and CDM check
-    monkeypatch.setattr(web.sonarr_sync, "no_cdm", lambda svc, cfg: "No CDM configured")
-    responses.get("http://cinema:8989/api/v5/episode", status=401)
-    responses.get("http://cinema:8989/api/v5/episode/1", status=401)
-    responses.get("http://cinema:8989/api/v5/series", status=401)
-    responses.get("http://cinema:8989/api/v5/wanted/missing", status=401)
-
+    # Old clients must not send a different library's episode IDs to the configured Sonarr.
     async def go():
         async with TestClient(TestServer(web.app)) as client:
             page = {"X-DownStream": "1"}
@@ -16148,11 +16142,9 @@ def test_sonarr_classifier_handles_bad_gzip_non_dict_json_unicode_key_and_named_
                 (r_cdm.status, await r_cdm.text()),
             )
 
-    for status, text in asyncio.run(go()):
-        assert status == 502 and "Sonarr cinema refused the API key" in text, (
-            status,
-            text,
-        )
+    for code, message in asyncio.run(go()):
+        assert code == 400, (code, message)
+    assert all("cinema:8989" not in call.request.url for call in responses.calls)
 
 
 @responses.activate
