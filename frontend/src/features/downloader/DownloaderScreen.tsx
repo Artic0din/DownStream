@@ -1,14 +1,12 @@
-import { Link, useNavigate } from '@tanstack/react-router';
+import { Link } from '@tanstack/react-router';
 import {
   useCallback,
   useEffect,
   useRef,
   useState,
-  type ReactNode,
   type SyntheticEvent,
 } from 'react';
-import { HttpError } from '../../api/index';
-import { useAppRuntime, useAppState, type AppRuntime } from '../../app/index';
+import { useAppRuntime, useAppState } from '../../app/index';
 import {
   Banner,
   EmptyState,
@@ -16,48 +14,14 @@ import {
   Field,
   Glyph,
   Icon,
-  PasswordSheet,
   ProgressBar,
-  Sheet,
   Skeleton,
   say,
   size,
-  time,
   useConfirm,
   when,
 } from '../../ui/index';
-
-export interface DownloaderScreenProps {
-  view?: 'yaml';
-}
-
-/* ---------- Per-runtime restartNext flag ---------- */
-
-const restartNextMap = new WeakMap<AppRuntime, { pending: boolean }>();
-
-function getRestartFlag(runtime: AppRuntime): { pending: boolean } {
-  const existing = restartNextMap.get(runtime);
-  if (existing) {
-    return existing;
-  }
-  const created = { pending: false };
-  restartNextMap.set(runtime, created);
-  runtime.registerResetHook(() => {
-    created.pending = false;
-  });
-  return created;
-}
-
-function consumeRestartPending(runtime: AppRuntime): boolean {
-  const flag = getRestartFlag(runtime);
-  const was = flag.pending;
-  flag.pending = false;
-  return was;
-}
-
-function markRestartPending(runtime: AppRuntime): void {
-  getRestartFlag(runtime).pending = true;
-}
+import { AdvancedSettings } from './AdvancedSettings';
 
 function toStr(value: unknown, fallback = ''): string {
   if (typeof value === 'string') {
@@ -106,7 +70,7 @@ interface DownloaderStatus {
   errors?: Record<string, number>;
 }
 
-interface DownloaderSettingsPayload {
+export interface DownloaderSettingsPayload {
   exists?: boolean;
   read_only?: boolean;
   base?: string;
@@ -185,12 +149,9 @@ function DownloaderSettingsForm({ ds, note, onSaved, onError }: DownloaderSettin
   const [debugKeys, setDebugKeys] = useState(Boolean(s['debug_keys']));
   const [debugRequests, setDebugRequests] = useState(Boolean(s['debug_requests']));
   const [saving, setSaving] = useState(false);
+  const [advanced, setAdvanced] = useState(false);
 
-  const handleSubmit = async (event: SyntheticEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    if (saving) {
-      return;
-    }
+  const changes = () => {
     const nextSettings: Record<string, unknown> = {
       tag,
       tag_group_name: tagGroupName,
@@ -228,6 +189,14 @@ function DownloaderSettingsForm({ ds, note, onSaved, onError }: DownloaderSettin
       }
     }
 
+    return { settings: settingsDiff, serve: serveDiff };
+  };
+
+  const handleSubmit = async (event: SyntheticEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (saving) {
+      return;
+    }
     setSaving(true);
     try {
       const res = await runtime.http.request<DownloaderSettingsPayload>(
@@ -235,8 +204,7 @@ function DownloaderSettingsForm({ ds, note, onSaved, onError }: DownloaderSettin
         {
           method: 'PUT',
           body: {
-            settings: settingsDiff,
-            serve: serveDiff,
+            ...changes(),
             ...(ds.base ? { base: ds.base } : {}),
           },
         },
@@ -257,10 +225,37 @@ function DownloaderSettingsForm({ ds, note, onSaved, onError }: DownloaderSettin
     }
   };
 
+  const openAdvanced = () => {
+    const { settings, serve } = changes();
+    if (Object.keys(settings).length || Object.keys(serve).length) {
+      onError({ bad: true, text: 'Save your changes before opening Advanced Settings.' });
+      return;
+    }
+    setAdvanced(true);
+  };
+
+  if (advanced) {
+    return (
+      <AdvancedSettings
+        onClose={() => { setAdvanced(false); }}
+        onSaved={(next) => {
+          setAdvanced(false);
+          onSaved(next, {
+            bad: false,
+            text: next.restart ? 'Saved. Restart Downloader to apply changes.' : 'Saved and applied.',
+          });
+        }}
+      />
+    );
+  }
+
   return (
     <section aria-labelledby="un-s">
       <div className="sec">
         <h2 id="un-s">Downloader Settings</h2>
+        <button className="btn sm" type="button" disabled={saving} onClick={openAdvanced}>
+          Advanced Settings
+        </button>
       </div>
       <form
         id="f-dlset"
@@ -307,16 +302,13 @@ function DownloaderSettingsForm({ ds, note, onSaved, onError }: DownloaderSettin
           />
         </label>
         {adv.has('decryption') ? (
-          <Link className="cell go" to="/settings/downloader/yaml">
-            <div>
-              <div className="t">Decryption</div>
-              <div className="s">Per-service map in downstream.yaml</div>
-            </div>
+          <button className="cell go" type="button" disabled={saving} onClick={openAdvanced}>
+            <span>Decryption</span>
             <span className="trail">
-              Edit YAML
+              Per Service
               <Icon name="chev" className="chev" />
             </span>
-          </Link>
+          </button>
         ) : (
           <div className="fcell">
             <label htmlFor="ds-decryption">Decryption</label>
@@ -554,7 +546,7 @@ function DownloaderSettingsForm({ ds, note, onSaved, onError }: DownloaderSettin
 
 /* ---------- Tools View ---------- */
 
-function DownloaderToolsView() {
+export function DownloaderScreen() {
   const runtime = useAppRuntime();
   const { svc } = useAppState();
   const svcRef = useRef(svc);
@@ -623,7 +615,6 @@ function DownloaderToolsView() {
   }, [confirm, runtime]);
 
   const load = useCallback(async () => {
-    const askRestart = consumeRestartPending(runtime);
     try {
       const [status, logs, cookies, dlset] = await Promise.all([
         runtime.http.request<{ downloader: DownloaderStatus }>('/api/status?full=1'),
@@ -656,10 +647,6 @@ function DownloaderToolsView() {
       setUsedServices(sortedUsed);
       setLoadError(null);
       setLoading(false);
-
-      if (askRestart && nextDl.mode === 'local' && nextDl.ok) {
-        void triggerRestart();
-      }
     } catch (caught: unknown) {
       if (!mountedRef.current) {
         return;
@@ -667,7 +654,7 @@ function DownloaderToolsView() {
       setLoading(false);
       setLoadError(caught instanceof Error ? caught.message : String(caught));
     }
-  }, [runtime, triggerRestart]);
+  }, [runtime]);
 
   useEffect(() => {
     let cancelled = false;
@@ -952,12 +939,6 @@ function DownloaderToolsView() {
               <span>Services</span>
               <span className="trail num">{dl.services ?? 0}</span>
             </div>
-            <Link className="cell go" to="/settings/downloader/yaml">
-              <span>downstream.yaml</span>
-              <span className="trail">
-                <Icon name="chev" className="chev" />
-              </span>
-            </Link>
           </div>
 
           {ds && ds.exists && !ds.read_only ? (
@@ -973,7 +954,11 @@ function DownloaderToolsView() {
                 setDsNote(nextNote);
               }}
             />
-          ) : null}
+          ) : (
+            <p className="fnote bad" role="alert">
+              {ds?.exists === false ? 'No downstream.yaml' : 'Cannot read Downloader settings. Check downstream.yaml on disk.'}
+            </p>
+          )}
 
           <section aria-labelledby="un-j">
             <div className="sec">
@@ -1173,12 +1158,6 @@ function DownloaderToolsView() {
                   <Icon name="alert" />
                   <span>{logError}</span>
                 </div>
-                <Link className="cell go" to="/settings/downloader/yaml">
-                  <span>Open downstream.yaml</span>
-                  <span className="trail">
-                    <Icon name="chev" className="chev" />
-                  </span>
-                </Link>
               </div>
             ) : (
               <div className="group">
@@ -1249,604 +1228,4 @@ function DownloaderToolsView() {
       </div>
     </>
   );
-}
-
-/* ---------- YAML Diff Helper ---------- */
-
-const DIFF_MAX = 6;
-
-function YamlDiff({ before, after }: { before: string; after: string }) {
-  const a = before.split('\n');
-  const b = after.split('\n');
-  let start = 0;
-  let end = 0;
-  while (start < a.length && start < b.length && a[start] === b[start]) {
-    start += 1;
-  }
-  while (
-    end < a.length - start &&
-    end < b.length - start &&
-    a[a.length - 1 - end] === b[b.length - 1 - end]
-  ) {
-    end += 1;
-  }
-  const was = a.slice(start, a.length - end);
-  const now = b.slice(start, b.length - end);
-
-  if (was.length === 0 && now.length === 0) {
-    return (
-      <>
-        <h3 className="subh">Changes</h3>
-        <div className="group">
-          <div className="cell">
-            <span className="quiet">Same as the saved file</span>
-          </div>
-        </div>
-      </>
-    );
-  }
-
-  const count = Math.max(was.length, now.length);
-  const more = (n: number) => `${String(n)} more ${n === 1 ? 'line' : 'lines'}`;
-  const renderBlock = (label: string, lines: string[]) => (
-    <div className="cell">
-      <div>
-        <div className="s">{label}</div>
-        <div className="mt diffl">
-          {lines.length > 0 ? (
-            lines.slice(0, DIFF_MAX).join('\n')
-          ) : (
-            <span className="quiet">Nothing</span>
-          )}
-        </div>
-        {lines.length > DIFF_MAX ? <div className="s">and {more(lines.length - DIFF_MAX)}</div> : null}
-      </div>
-    </div>
-  );
-
-  return (
-    <>
-      <h3 className="subh">
-        Changes ·{' '}
-        {count > 1
-          ? `Lines ${String(start + 1)}–${String(start + count)}`
-          : `Line ${String(start + 1)}`}
-      </h3>
-      <div className="group">
-        {renderBlock('Was', was)}
-        {renderBlock('Now', now)}
-      </div>
-    </>
-  );
-}
-
-/* ---------- YAML Editor View ---------- */
-
-interface YamlVersion {
-  id: string;
-  at: string;
-  size: number;
-}
-
-interface YamlFileState {
-  path: string;
-  text: string;
-  base: string;
-  versions: YamlVersion[];
-}
-
-interface YamlNote {
-  state?: 'invalid' | 'conflict' | 'gone' | 'large' | 'saved';
-  msg?: string;
-  at?: number;
-  restart?: boolean;
-}
-
-type YamlPrompt =
-  | { kind: 'open' }
-  | { kind: 'save'; typed: string }
-  | { kind: 'version'; version: YamlVersion };
-
-function DownloaderYamlView() {
-  const runtime = useAppRuntime();
-  const navigate = useNavigate();
-  const { state: appState } = useAppState();
-
-  const [file, setFile] = useState<YamlFileState | null>(null);
-  const [missingMsg, setMissingMsg] = useState<string | null>(null);
-  const [shownVersion, setShownVersion] = useState<(YamlVersion & { text: string }) | null>(null);
-  const [text, setText] = useState('');
-  const [note, setNote] = useState<YamlNote>({});
-  const [caretText, setCaretText] = useState('Line 1, Column 1');
-  const [prompt, setPrompt] = useState<YamlPrompt | null>({ kind: 'open' });
-  const [mobileVersionsOpen, setMobileVersionsOpen] = useState(false);
-
-  const mountedRef = useRef(true);
-  const editorRef = useRef<HTMLTextAreaElement | null>(null);
-  const bannerHostRef = useRef<HTMLDivElement | null>(null);
-  const openerElRef = useRef<HTMLElement | null>(null);
-  const promptAcceptedRef = useRef(false);
-  const pendingFocusRef = useRef<{ accepted: boolean; nextNote: YamlNote } | null>(null);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
-
-  useEffect(() => {
-    if (prompt !== null || !pendingFocusRef.current) {
-      return;
-    }
-    const pending = pendingFocusRef.current;
-    pendingFocusRef.current = null;
-    if (pending.accepted) {
-      if (pending.nextNote.state && pending.nextNote.state !== 'saved') {
-        bannerHostRef.current?.querySelector<HTMLElement>('.callout')?.focus();
-      } else {
-        editorRef.current?.focus();
-      }
-    } else {
-      openerElRef.current?.focus();
-    }
-  }, [prompt]);
-
-  const updateCaret = (ed: HTMLTextAreaElement) => {
-    const before = ed.value.slice(0, ed.selectionStart).split('\n');
-    const col = (before.at(-1)?.length ?? 0) + 1;
-    setCaretText(`Line ${String(before.length)}, Column ${String(col)}`);
-  };
-
-  const goLine = (lineNum: number) => {
-    const ed = editorRef.current;
-    if (!ed) {
-      return;
-    }
-    const lines = ed.value.split('\n');
-    const at = lines.slice(0, lineNum - 1).join('\n').length + (lineNum > 1 ? 1 : 0);
-    ed.focus();
-    ed.setSelectionRange(at, at);
-    const lineHeight = Number.parseFloat(getComputedStyle(ed).lineHeight) || 20;
-    ed.scrollTop = (lineNum - 1) * lineHeight - ed.clientHeight / 3;
-    updateCaret(ed);
-  };
-
-  const openPrompt = (next: YamlPrompt) => {
-    openerElRef.current =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    promptAcceptedRef.current = false;
-    pendingFocusRef.current = null;
-    setPrompt(next);
-  };
-
-  const focusAfterPrompt = (accepted: boolean, nextNote: YamlNote) => {
-    pendingFocusRef.current = { accepted, nextNote };
-  };
-
-  const handlePromptConfirm = async (password: string) => {
-    if (!prompt) {
-      return;
-    }
-    if (prompt.kind === 'open') {
-      try {
-        const opened = await runtime.http.request<YamlFileState>(
-          '/api/downloader/config-file/open',
-          {
-            method: 'POST',
-            body: { password },
-          },
-        );
-        if (!mountedRef.current) {
-          return;
-        }
-        promptAcceptedRef.current = true;
-        setMissingMsg(null);
-        setFile(opened);
-        setText(opened.text);
-        setShownVersion(null);
-        setNote({});
-        setCaretText('Line 1, Column 1');
-        focusAfterPrompt(true, {});
-      } catch (caught: unknown) {
-        if (caught instanceof HttpError && caught.status === 404 && mountedRef.current) {
-          promptAcceptedRef.current = true;
-          setFile(null);
-          setMissingMsg(caught.message);
-          return;
-        }
-        throw caught;
-      }
-      return;
-    }
-
-    if (prompt.kind === 'version') {
-      try {
-        const ans = await runtime.http.request<{ text: string }>(
-          '/api/downloader/config-file/version',
-          {
-            method: 'POST',
-            body: { password, id: prompt.version.id },
-          },
-        );
-        if (!mountedRef.current) {
-          return;
-        }
-        promptAcceptedRef.current = true;
-        setShownVersion({ ...prompt.version, text: ans.text });
-        setText(ans.text);
-        setNote({});
-        setCaretText('Line 1, Column 1');
-        focusAfterPrompt(true, {});
-      } catch (caught: unknown) {
-        if (caught instanceof HttpError && caught.status === 404 && mountedRef.current) {
-          promptAcceptedRef.current = true;
-          const nextNote: YamlNote = { state: 'gone', msg: caught.message };
-          setShownVersion(null);
-          setNote(nextNote);
-          focusAfterPrompt(true, nextNote);
-          return;
-        }
-        throw caught;
-      }
-      return;
-    }
-
-    // prompt.kind === 'save'
-    if (!file) {
-      return;
-    }
-    try {
-      const ans = await runtime.http.request<{
-        base: string;
-        versions: YamlVersion[];
-        restart?: boolean;
-      }>('/api/downloader/config-file/save', {
-        method: 'POST',
-        body: { password, text: prompt.typed, base: file.base },
-      });
-      if (!mountedRef.current) {
-        return;
-      }
-      promptAcceptedRef.current = true;
-      setFile({
-        ...file,
-        text: prompt.typed,
-        base: ans.base,
-        versions: ans.versions,
-      });
-      setText(prompt.typed);
-      setShownVersion(null);
-      const nextNote: YamlNote = {
-        state: 'saved',
-        at: Date.now(),
-        ...(ans.restart !== undefined ? { restart: ans.restart } : {}),
-      };
-      setNote(nextNote);
-      say('downstream.yaml saved');
-      focusAfterPrompt(true, nextNote);
-    } catch (caught: unknown) {
-      if (
-        caught instanceof HttpError &&
-        (caught.status === 400 || caught.status === 409) &&
-        mountedRef.current
-      ) {
-        promptAcceptedRef.current = true;
-        const nextNote: YamlNote = {
-          state:
-            caught.status === 409
-              ? 'conflict'
-              : /too large/.test(caught.message)
-                ? 'large'
-                : 'invalid',
-          msg: caught.message,
-        };
-        setText(prompt.typed);
-        setNote(nextNote);
-        focusAfterPrompt(true, nextNote);
-        return;
-      }
-      throw caught;
-    }
-  };
-
-  const handlePromptClose = () => {
-    if (!mountedRef.current) {
-      return;
-    }
-    const wasOpen = prompt?.kind === 'open';
-    const accepted = promptAcceptedRef.current;
-    setPrompt(null);
-    if (wasOpen && !accepted && !file && missingMsg === null) {
-      void navigate({ to: '/settings/downloader' });
-      return;
-    }
-    if (!accepted) {
-      focusAfterPrompt(false, note);
-    }
-  };
-
-  const backNav = (
-    <div className="navrow">
-      <Link className="back" to="/settings/downloader">
-        <Icon name="back" />
-        Downloader
-      </Link>
-    </div>
-  );
-
-  if (missingMsg !== null) {
-    return (
-      <>
-        {backNav}
-        <div className="titlebar pg">
-          <h1 className="large" id="view-h" tabIndex={-1}>
-            downstream.yaml
-          </h1>
-        </div>
-        <EmptyState icon="file" title="No downstream.yaml" text={missingMsg} />
-      </>
-    );
-  }
-
-  const locked = !file;
-  const dirty = !locked && (text !== file.text || Boolean(shownVersion));
-  const isLocal = appState?.config?.settings?.['downloader_mode'] === 'local';
-
-  let bannerNode: ReactNode = null;
-  if (note.state === 'invalid') {
-    const lineMatch = /line (\d+)/.exec(note.msg ?? '');
-    const lineNum = lineMatch?.[1] ? Number(lineMatch[1]) : null;
-    bannerNode = (
-      <Banner
-        tone="bad"
-        icon="x"
-        title="Not Saved"
-        text={note.msg ?? ''}
-        action={
-          lineNum ? (
-            <button
-              type="button"
-              className="btn sm"
-              data-line={String(lineNum)}
-              onClick={() => {
-                goLine(lineNum);
-              }}
-            >
-              Go to Line {lineNum}
-            </button>
-          ) : undefined
-        }
-      />
-    );
-  } else if (note.state === 'conflict' || note.state === 'gone') {
-    bannerNode = (
-      <Banner
-        tone="warn"
-        icon="bang"
-        title={
-          note.state === 'conflict'
-            ? 'Changed Since You Opened It'
-            : 'Version Not Available'
-        }
-        text={note.msg ?? ''}
-        action={
-          <button
-            type="button"
-            className="btn sm"
-            data-open=""
-            onClick={() => {
-              openPrompt({ kind: 'open' });
-            }}
-          >
-            Reopen
-          </button>
-        }
-      />
-    );
-  } else if (note.state === 'large') {
-    bannerNode = <Banner tone="bad" icon="x" title="Not Saved" text={note.msg ?? ''} />;
-  } else if (note.state === 'saved' && note.at !== undefined) {
-    bannerNode = (
-      <Banner
-        tone="ok"
-        icon="check"
-        title={`Saved ${time(note.at)}`}
-        text={
-          note.restart && !isLocal
-            ? 'Restart Downloader where it runs to use the new serve: settings.'
-            : undefined
-        }
-        action={
-          note.restart && isLocal ? (
-            <button
-              type="button"
-              className="btn sm"
-              data-restart=""
-              onClick={() => {
-                markRestartPending(runtime);
-                void navigate({ to: '/settings/downloader' });
-              }}
-            >
-              Restart
-            </button>
-          ) : undefined
-        }
-      />
-    );
-  } else if (shownVersion) {
-    bannerNode = (
-      <Banner
-        tone="neutral"
-        icon="clock"
-        title={`Version of ${when(shownVersion.at)}`}
-        text="Save to put it back."
-        action={
-          <button
-            type="button"
-            className="btn sm"
-            data-open=""
-            onClick={() => {
-              openPrompt({ kind: 'open' });
-            }}
-          >
-            Current
-          </button>
-        }
-      />
-    );
-  }
-
-  const renderVersionsList = () => {
-    if (!file) {
-      return <Skeleton rows={3} />;
-    }
-    return (
-      <div className="group" role="group" aria-label="Earlier versions">
-        {file.versions.map((v) => {
-          const isCurrent = shownVersion?.id === v.id;
-          return (
-            <button
-              type="button"
-              key={v.id}
-              className={`cell lead vrow${isCurrent ? ' on' : ''}`}
-              data-version={v.id}
-              aria-current={isCurrent ? 'true' : undefined}
-              onClick={() => {
-                setMobileVersionsOpen(false);
-                openPrompt({ kind: 'version', version: v });
-              }}
-            >
-              <Icon name="clock" />
-              <div>
-                <div className="t num">{when(v.at)}</div>
-                <div className="s">{size(v.size)}</div>
-              </div>
-            </button>
-          );
-        })}
-      </div>
-    );
-  };
-
-  return (
-    <>
-      {backNav}
-      <div className="titlebar pg">
-        <h1 className="large" id="view-h" tabIndex={-1}>
-          downstream.yaml
-        </h1>
-        <div className="tb-acts">
-          <button
-            type="button"
-            className="btn yv-btn"
-            data-versions=""
-            disabled={locked}
-            onClick={() => {
-              setMobileVersionsOpen(true);
-            }}
-          >
-            Versions
-          </button>
-          <button
-            type="button"
-            className="btn primary"
-            data-save=""
-            disabled={!dirty}
-            onClick={() => {
-              openPrompt({ kind: 'save', typed: text });
-            }}
-          >
-            Save
-          </button>
-        </div>
-      </div>
-
-      <div ref={bannerHostRef}>{bannerNode}</div>
-
-      <div className="yaml">
-        <div>
-          {locked ? (
-            <div className="group sk editor-sk" aria-hidden="true" />
-          ) : (
-            <div className="group edwrap">
-              <textarea
-                ref={editorRef}
-                className="field mt editor"
-                id="yaml-ed"
-                spellCheck={false}
-                autoCapitalize="off"
-                autoCorrect="off"
-                autoComplete="off"
-                wrap="off"
-                aria-label="downstream.yaml"
-                aria-invalid={note.state === 'invalid' ? 'true' : undefined}
-                value={text}
-                onChange={(e) => {
-                  setText(e.target.value);
-                  updateCaret(e.target);
-                }}
-                onKeyUp={(e) => {
-                  updateCaret(e.currentTarget);
-                }}
-                onClick={(e) => {
-                  updateCaret(e.currentTarget);
-                }}
-              />
-              <div className="edbar">
-                <span className="mt ell">{file.path}</span>
-                <span className="num" data-caret="">
-                  {caretText}
-                </span>
-                <span className="edited" hidden={text === file.text}>
-                  Edited
-                </span>
-              </div>
-            </div>
-          )}
-        </div>
-        <aside className="yv-side" aria-labelledby="yv-h">
-          <div className="sec">
-            <h2 id="yv-h">Versions</h2>
-          </div>
-          {renderVersionsList()}
-        </aside>
-      </div>
-
-      <Sheet
-        open={mobileVersionsOpen}
-        title="Versions"
-        onClose={() => {
-          setMobileVersionsOpen(false);
-        }}
-      >
-        {renderVersionsList()}
-      </Sheet>
-
-      <PasswordSheet
-        open={prompt !== null}
-        title={
-          prompt?.kind === 'save'
-            ? 'Save downstream.yaml'
-            : prompt?.kind === 'version'
-              ? 'Open This Version'
-              : 'downstream.yaml'
-        }
-        action={prompt?.kind === 'save' ? 'Save' : 'Open'}
-        before={
-          prompt?.kind === 'save' && file ? (
-            <YamlDiff before={file.text} after={prompt.typed} />
-          ) : undefined
-        }
-        onConfirm={handlePromptConfirm}
-        onClose={handlePromptClose}
-      />
-    </>
-  );
-}
-
-/* ---------- Exported Screen ---------- */
-
-export function DownloaderScreen({ view }: DownloaderScreenProps) {
-  return view === 'yaml' ? <DownloaderYamlView /> : <DownloaderToolsView />;
 }

@@ -689,7 +689,6 @@
 }
 
 [data-screen~="downloader"] {
-  /* Downloader and its downstream.yaml: only what the kit doesn't draw */
   .titlebar.pg { flex-wrap: wrap; align-items: flex-end; }  /* the heading first; actions that don't fit wrap under it */
   .titlebar.pg > h1 { flex: 1 1 auto; }
   .titlebar.pg > .tb-acts { margin-left: 0; flex-wrap: wrap; }
@@ -701,27 +700,14 @@
   .ulog-sk { width: auto; height: 220px; }
   .ok-t { color: var(--ok) !important; }
 
-  .yaml { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s5); }
-  .yaml .sec { margin-top: 0; }
-  .edwrap { display: grid; grid-template-columns: minmax(0, 1fr); }
-  textarea.editor { min-height: max(420px, 60dvh); border-radius: 0; box-shadow: none; background: var(--surface); padding: var(--s4); font: 13px/1.6 var(--mono);
-    white-space: pre; overflow: auto; tab-size: 2; resize: none; }
-  @container main (width < 760px) { textarea.editor { font-size: 16px; } }  /* 16 px on a phone, so iOS doesn't zoom into the editor */
-  & .editor:focus-visible { outline-offset: -2px; box-shadow: none; }
-  .edbar { display: flex; align-items: center; gap: var(--s3); min-height: 40px; padding: 0 var(--s4); border-top: 0.5px solid var(--sep);
-    font: 500 var(--t-foot)/1.2 var(--font); color: var(--label-2); }
-  .edbar .mt { flex: 1; min-width: 0; }
-  @container main (width < 560px) { .edbar { flex-wrap: wrap; row-gap: 2px; padding-block: var(--s2); } .edbar .mt { flex-basis: 100%; } }
-  .edited { font-weight: 700; color: var(--label); }
-  .editor-sk { width: auto; height: max(420px, 60dvh); }
-  .vrow.on { background: var(--control-2); }
-  .vrow .t { font-weight: 600; }
-  @container main (min-width: 760px) { .yaml { grid-template-columns: minmax(0, 1fr) 248px; align-items: start; } .yv-btn { display: none; } }
-  @container main (width < 760px) { .yv-side { display: none; } }
-  /* The save sheet's changes, read back before the password */
-  .subh { margin: var(--s5) 0 var(--s2) var(--s4); font: 600 var(--t-foot)/1.2 var(--font); color: var(--label-2); }
-  .subh:first-of-type { margin-top: 0; }
-  .diffl { margin-top: 2px; font-size: var(--t-foot); line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .setting-group { padding: var(--s3) var(--s4); }
+  .setting-group .setting-group { padding-inline: 0; margin-top: var(--s3); border-top: 0.5px solid var(--sep); }
+  .setting-group .setting-group .setting-group { padding-block-end: 0; margin-inline-start: var(--s3); }
+  .setting-row { display: flex; align-items: center; gap: var(--s3); }
+  .setting-row > :first-child { flex: 1; min-width: 0; padding-inline: 0; overflow-wrap: anywhere; }
+  .setting-row > .fcell + button { margin-top: var(--s4); }
+  .setting-row > .btn { flex: none; }
+  .setting-actions { display: flex; gap: var(--s2); flex-wrap: wrap; justify-content: flex-end; padding: var(--s3); }
 }
 
 [data-screen~="backups"] {

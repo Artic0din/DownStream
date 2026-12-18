@@ -1321,9 +1321,106 @@ def test_downloader_yaml_is_checked_kept_and_saved_with_its_permissions(tmp_path
         web.sonarr_sync.set_engine(prev)
 
 
-def test_a_broken_downloader_yaml_still_opens_and_saves_in_its_editor_and_the_alerts_still_go(tmp_path, monkeypatch):
-    """A syntax error in downstream.yaml answered 500 from the editor, the one tool that fixes it, and stopped the hourly
-    check before the disk alert went out."""
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"audio": "invalid"},
+        {"subtitle": ["invalid"]},
+        {"credentials": "invalid"},
+        {"services": {"EXAMPLE": "invalid"}},
+        {"title_cache_time": None},
+        {"title_cache_max_retention": None},
+        {"decryption": "invalid"},
+        {"tvdb_order": "invalid"},
+        {"tag": False},
+        {"custom": 2**53},
+    ],
+)
+def test_downloader_form_rejects_invalid_edits_and_unchanged_history(fields):
+    import yaml
+    from downstream.web import web
+
+    for source in ("tag: old\n", yaml.safe_dump(fields)):
+        with pytest.raises(web.web.HTTPBadRequest):
+            web._apply_downloader_fields(source, fields)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "- item\n",
+        "custom: 9007199254740992\n",
+        "custom: .nan\n",
+        "custom: {1: first, '1': second}\n",
+        "custom: {true: first, 'True': second}\n",
+    ],
+)
+def test_downloader_form_rejects_unsafe_documents(text):
+    from downstream.web import web
+
+    with pytest.raises(web.web.HTTPBadRequest):
+        web._downloader_fields(text)
+
+
+def test_downloader_form_preserves_a_nested_list_edit_when_its_parent_moves():
+    import yaml
+    from downstream.web import web
+
+    source = "groups:\n  - items: []\n  - items: [{name: remove}, {name: keep, created: 2026-12-10}]\n"
+    fields = web._downloader_fields(source)
+    items = fields["groups"][1]["items"]
+    del items[0]
+    items[0]["name"] = "edited"
+    del fields["groups"][0]
+    saved = web._apply_downloader_fields(source, fields, removed=[["groups", "1", "items", "0"], ["groups", "0"]])
+    survivor = yaml.safe_load(source)["groups"][1]["items"][1]
+    assert yaml.safe_load(saved) == {"groups": [{"items": [{**survivor, "name": "edited"}]}]}
+
+
+def test_downloader_form_preserves_dates_and_keys_when_editing_one_alias():
+    import yaml
+    from downstream.web import web
+
+    source = (
+        "first: &shared {name: old, created: 2026-12-10}\n"
+        "second: *shared\n"
+        "custom: {yes: one, false: two, 'off': three, until: 2026-12-11T10:00:00Z}\n"
+    )
+    fields = web._downloader_fields(source)
+    assert fields["first"]["created"] == "2026-12-10"
+    fields["second"]["name"] = "new"
+    fields["custom"]["off"] = "four"
+    expected = yaml.safe_load(source)
+    expected["second"] = {**expected["second"], "name": "new"}
+    expected["custom"]["off"] = "four"
+    assert yaml.safe_load(web._apply_downloader_fields(source, fields)) == expected
+
+
+def test_downloader_form_returns_values_matching_its_revision(tmp_path, monkeypatch):
+    from downstream.downloader.core.engine.types import ReloadResult
+    from downstream.web import web
+
+    path = tmp_path / "downstream.yaml"
+    path.write_text("tag: old\n")
+
+    async def body():
+        return {"base": web.fingerprint(path.read_text()), "fields": {"tag": "first"}}
+
+    async def reload_while_another_tab_saves(*_):
+        path.write_text("tag: second\n")
+        return ReloadResult(applied=True)
+
+    monkeypatch.setattr(web, "cdm_paths", lambda: (path, None, None))
+    monkeypatch.setattr(web, "reauth", AsyncMock())
+    monkeypatch.setattr(web, "_engine", lambda _: FakeEngine())
+    monkeypatch.setattr(web, "_reload_config_async", reload_while_another_tab_saves)
+    monkeypatch.setattr(web, "CONFIG_HISTORY", tmp_path / "history")
+    request = SimpleNamespace(match_info={"action": "apply"}, json=body)
+    saved = json.loads(asyncio.run(web.downloader_yaml(request)).text)
+    assert saved["base"] == web.fingerprint(f"tag: {saved['settings']['tag']}\n")
+
+
+def test_a_broken_downloader_yaml_is_left_intact_and_the_alerts_still_go(tmp_path, monkeypatch):
     import asyncio
     from datetime import datetime, timezone
     from aiohttp.test_utils import TestClient, TestServer
@@ -1372,23 +1469,17 @@ def test_a_broken_downloader_yaml_still_opens_and_saves_in_its_editor_and_the_al
                 )
                 return answer.status, await answer.text()
 
-            opened = await ask("open")
-            saved = await ask(
-                "save",
-                text="dl:\n  sub_format: srt\n",
-                base=json.loads(opened[1])["base"],
-            )
-            conf.write_text("directories:\n  wvds: ..\n")  # not a folder next to the file
-            return opened, saved, await ask("open")
+            for action in ("open", "version", "save"):
+                assert (await ask(action))[0] == 404
+            refused, message = await ask("fields")
+            assert refused == 400 and "downstream.yaml" in message
+            assert conf.read_text() == broken
+            assert not web.config_versions()
+            conf.write_text("directories:\n  wvds: ..\n")
+            bad_folder, message = await ask("fields")
+            assert bad_folder == 400 and "is not a folder next to it" in message
 
-    opened, saved, bad_folder = asyncio.run(go())
-    assert opened[0] == 200 and json.loads(opened[1])["text"] == broken
-    assert saved[0] == 200 and json.loads(saved[1])["saved"] is True
-    assert json.loads(saved[1])["restart"] is True  # what serve runs with was unknown: a restart is asked for
-    assert bad_folder[0] == 400 and "is not a folder next to it" in bad_folder[1]
-    assert [f.read_text() for f in (tmp_path / "history").glob("*.yaml")] == [
-        broken
-    ]  # the broken file kept in the history
+    asyncio.run(go())
 
 
 def test_every_icon_the_page_names_is_served_before_login(tmp_path, monkeypatch):
@@ -16332,7 +16423,6 @@ def test_a_proxy_list_that_trusted_no_one_stays_so_through_an_unrelated_save(tmp
 
 
 def test_a_broken_downloader_yaml_is_named_in_the_cookies_and_devices_panes(tmp_path, monkeypatch):
-    # A syntax error in downstream.yaml: the panes say so (not a bare 500), and the editor still opens it to fix
     web = reloaded_web(tmp_path, monkeypatch)
     folder = tmp_path / "downloader"
     folder.mkdir()
@@ -16356,9 +16446,9 @@ def test_a_broken_downloader_yaml_is_named_in_the_cookies_and_devices_panes(tmp_
         assert "downstream.yaml" in json.loads(asyncio.run(handler(None)).text)["error"]
     with pytest.raises(web.web.HTTPBadRequest) as refused:
         asyncio.run(web.cdm_action(Request("remote-delete", {"name": "x"})))
-    assert refused.value.text == "downstream.yaml has a syntax error at line 2: fix it in Settings or in the file"
-    opened = json.loads(asyncio.run(web.downloader_yaml(Request("open"))).text)
-    assert opened["text"] == "directories: [cookies: x\n"
+    assert refused.value.text == "downstream.yaml has a syntax error at line 2: check the file on disk"
+    with pytest.raises(web.web.HTTPBadRequest):
+        asyncio.run(web.downloader_yaml(Request("fields")))
 
 
 @pytest.mark.parametrize("broken", [False, True])
@@ -16386,7 +16476,7 @@ def test_mounted_multi_document_cdm_config_is_read_only(tmp_path, monkeypatch, b
             assert state.status == 200
             inventory = await state.json()
             if broken:
-                error = "downstream.yaml has a syntax error at line 4: fix it in Settings or in the file"
+                error = "downstream.yaml has a syntax error at line 4: check the file on disk"
                 assert routes.status == 400 and await routes.text() == error
                 assert inventory["error"] == error
             else:
@@ -20286,8 +20376,7 @@ def test_cdm_routes_api_reads_and_saves_only_route_and_device_metadata(tmp_path,
     asyncio.run(go())
 
 
-@pytest.mark.parametrize("action", ["raw"])
-def test_downloader_yaml_writers_read_after_acquiring_the_route_lock(tmp_path, monkeypatch, action):
+def test_downloader_settings_read_after_acquiring_the_route_lock(tmp_path, monkeypatch):
     from aiohttp.web import HTTPConflict
     from downstream.web import cdm, web
 
@@ -20311,7 +20400,7 @@ def test_downloader_yaml_writers_read_after_acquiring_the_route_lock(tmp_path, m
             lock.release()
 
     async def body():
-        return {"base": web.fingerprint(before), "text": "cdm: {}\n"}
+        return {"base": web.fingerprint(before), "fields": {"cdm": {}}}
 
     async def reauth(*_):
         pass
@@ -20320,14 +20409,14 @@ def test_downloader_yaml_writers_read_after_acquiring_the_route_lock(tmp_path, m
     monkeypatch.setattr(web, "cdm_paths", lambda: paths)
     monkeypatch.setattr(web, "reauth", reauth)
     monkeypatch.setattr(web, "keep_downloader_yaml", history.append)
-    request = SimpleNamespace(match_info={"action": "save"}, json=body, app={})
+    request = SimpleNamespace(match_info={"action": "apply"}, json=body, app={})
     with pytest.raises(HTTPConflict):
         asyncio.run(web.downloader_yaml(request))
     assert conf.read_text() == intervening
     assert not history
 
 
-def test_cdm_action_resolves_directories_after_raw_yaml_save(tmp_path, monkeypatch):
+def test_cdm_action_resolves_directories_after_settings_save(tmp_path, monkeypatch):
     from downstream.web import cdm, web
 
     conf = tmp_path / "downstream.yaml"
@@ -20336,10 +20425,10 @@ def test_cdm_action_resolves_directories_after_raw_yaml_save(tmp_path, monkeypat
     conf.write_text(before)
     cdm.add(conf, tmp_path / "new_devices", tmp_path / "PRDs", "new.wvd", b"WVD")
     lock = cdm.ROUTE_LOCK
-    raw_saved = False
+    settings_saved = False
 
-    async def raw_body():
-        return {"base": web.fingerprint(before), "text": intervening}
+    async def settings_body():
+        return {"base": web.fingerprint(before), "fields": web._downloader_fields(intervening)}
 
     async def route_body():
         return {"service": "NF", "widevine": "new"}
@@ -20347,19 +20436,19 @@ def test_cdm_action_resolves_directories_after_raw_yaml_save(tmp_path, monkeypat
     async def reauth(*_):
         pass
 
-    class RawSaveGoesFirst:
+    class SettingsSaveGoesFirst:
         def __enter__(self):
-            nonlocal raw_saved
-            if not raw_saved:
-                raw_saved = True
-                request = SimpleNamespace(match_info={"action": "save"}, json=raw_body, app={})
+            nonlocal settings_saved
+            if not settings_saved:
+                settings_saved = True
+                request = SimpleNamespace(match_info={"action": "apply"}, json=settings_body, app={})
                 assert json.loads(asyncio.run(web.downloader_yaml(request)).text)["saved"]
             lock.acquire()
 
         def __exit__(self, *_):
             lock.release()
 
-    monkeypatch.setattr(cdm, "ROUTE_LOCK", RawSaveGoesFirst())
+    monkeypatch.setattr(cdm, "ROUTE_LOCK", SettingsSaveGoesFirst())
     monkeypatch.setattr(web, "cdm_paths", lambda: (conf, *cdm.folders(conf)))
     monkeypatch.setattr(web, "reauth", reauth)
     monkeypatch.setattr(web, "keep_downloader_yaml", lambda _: None)
@@ -20372,7 +20461,7 @@ def test_cdm_action_resolves_directories_after_raw_yaml_save(tmp_path, monkeypat
 
 
 @pytest.mark.parametrize("symlink", [True, False], ids=["symlink", "missing"])
-def test_raw_yaml_save_reports_file_errors_after_lock_acquisition(tmp_path, monkeypatch, symlink):
+def test_settings_save_reports_file_errors_after_lock_acquisition(tmp_path, monkeypatch, symlink):
     from aiohttp import web as aiohttp_web
     from downstream.web import cdm, web
 
@@ -20393,7 +20482,7 @@ def test_raw_yaml_save_reports_file_errors_after_lock_acquisition(tmp_path, monk
             lock.release()
 
     async def body():
-        return {"base": web.fingerprint(original), "text": "cdm: {NF: new}\n"}
+        return {"base": web.fingerprint(original), "fields": {"cdm": {"NF": "new"}}}
 
     async def reauth(*_):
         pass
@@ -20401,7 +20490,7 @@ def test_raw_yaml_save_reports_file_errors_after_lock_acquisition(tmp_path, monk
     monkeypatch.setattr(cdm, "ROUTE_LOCK", ReplaceFileBeforeSave())
     monkeypatch.setattr(web, "cdm_paths", lambda: (conf, *cdm.folders(conf)))
     monkeypatch.setattr(web, "reauth", reauth)
-    request = SimpleNamespace(match_info={"action": "save"}, json=body)
+    request = SimpleNamespace(match_info={"action": "apply"}, json=body)
     with pytest.raises(aiohttp_web.HTTPBadRequest if symlink else aiohttp_web.HTTPNotFound):
         asyncio.run(web.downloader_yaml(request))
     assert target.read_text() == original
@@ -20837,7 +20926,7 @@ def test_cdm_remote_save_error_masks_credential_name_and_unsupported_type(tmp_pa
 
     with pytest.raises(aiohttp_web.HTTPBadRequest) as error:
         asyncio.run(web.cdm_action(SimpleNamespace(match_info={"action": "remote-save"}, json=body)))
-    assert error.value.text == "*** is a custom remote CDM: change it in downstream.yaml"
+    assert error.value.text == "*** is a custom remote CDM: change it in Downloader’s Advanced Settings"
     assert conf.read_text() == source
 
 
@@ -21357,7 +21446,7 @@ def test_cdm_test_and_reprovision_target_mounted_cdm_paths(tmp_path, monkeypatch
 
             # Broken mounted YAML must fail instead of falling back to the live Engine's directories
             def _broken_paths():
-                raise cdm.BrokenYaml("downstream.yaml has a syntax error: fix it in Settings or in the file")
+                raise cdm.BrokenYaml("downstream.yaml has a syntax error: check the file on disk")
 
             monkeypatch.setattr(web, "cdm_paths", _broken_paths)
             r_test_bad = await client.post("/api/cdm/test", json={"kind": "PlayReady", "name": "tv"})

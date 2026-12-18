@@ -70,7 +70,6 @@ describe('TanStack hash router routes', () => {
     { path: '/settings/audio', expectedPath: '/settings/audio', expectedScreen: 'audio', expectedLabel: 'Audio' },
     { path: '/settings/options', expectedPath: '/settings/options', expectedScreen: 'options', expectedLabel: 'Options' },
     { path: '/settings/downloader', expectedPath: '/settings/downloader', expectedScreen: 'downloader', expectedLabel: 'Downloader' },
-    { path: '/settings/downloader/yaml', expectedPath: '/settings/downloader/yaml', expectedScreen: 'downloader', expectedLabel: 'Downloader' },
     { path: '/settings/backups', expectedPath: '/settings/backups', expectedScreen: 'backups', expectedLabel: 'Backups' },
     { path: '/settings/notifications', expectedPath: '/settings/notifications', expectedScreen: 'notifications', expectedLabel: 'Notifications' },
     { path: '/inbox', expectedPath: '/inbox', expectedScreen: 'inbox', expectedLabel: 'Inbox' },
@@ -106,11 +105,12 @@ describe('TanStack hash router routes', () => {
     );
   });
 
-  it('redirects unknown catch-all routes to Home (/)', async () => {
-    const history = createMemoryHistory({ initialEntries: ['/unknown/route'] });
+  it.each(['/unknown/route', '/settings/downloader/yaml'])('redirects %s to Home', async (path) => {
+    const history = createMemoryHistory({ initialEntries: [path] });
     const router = createAppRouter({ history });
     await router.load();
     expect(router.state.location.pathname).toBe('/');
+    expect(resolveRouteMeta(path).screen).toBe('home');
   });
 
   it.each([

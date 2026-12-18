@@ -2142,8 +2142,8 @@ async def test_ui_http_handlers_first_cdm_service_dirs_and_malformed_cdm_save(
 ):
     """Regression coverage for autoreview R1 findings against real HTTP handlers:
     1. First CDM upload + choose + tag edit applies live and never blocks Restart.
-    2. Editing directories.services via YAML editor flags restart: True, and Restart loads the service.
-    3. Saving malformed ``cdm: [x]`` returns HTTP 200 with saved: True, reloaded: False, reload_error (never 500).
+    2. Editing directories.services in Advanced Settings flags restart: True, and Restart loads the service.
+    3. The form rejects a malformed device group before writing it.
     """
     import base64
 
@@ -2216,7 +2216,7 @@ async def test_ui_http_handlers_first_cdm_service_dirs_and_malformed_cdm_save(
             login = await client.post("/api/login", json={"password": "pw-r1-test"}, headers=headers)
             assert login.status == 200
 
-            # 1. Upload first WVD, choose it as default, then edit tag via YAML editor:
+            # 1. Upload first WVD, choose it as default, then edit tag in Advanced Settings:
             #    first upload notifies once (`restart: True`), while subsequent unrelated edits apply cleanly
             #    (`reloaded: True, restart: False`) instead of nagging on every future save.
             wvd_b64 = base64.b64encode(b"WVD\x02\x02\x01" + b"\x00" * 40).decode("ascii")
@@ -2238,11 +2238,13 @@ async def test_ui_http_handlers_first_cdm_service_dirs_and_malformed_cdm_save(
             assert core_config_mod.config.cdm.get("default") == "one"
 
             opened = await (
-                await client.post("/api/downloader/config-file/open", json={"password": "pw-r1-test"}, headers=headers)
+                await client.post(
+                    "/api/downloader/config-file/fields", json={"password": "pw-r1-test"}, headers=headers
+                )
             ).json()
             tag_save_r = await client.post(
-                "/api/downloader/config-file/save",
-                json={"password": "pw-r1-test", "base": opened["base"], "text": opened["text"] + "\ntag: ABC\n"},
+                "/api/downloader/config-file/apply",
+                json={"password": "pw-r1-test", "base": opened["base"], "fields": {**opened["fields"], "tag": "ABC"}},
                 headers=headers,
             )
             assert tag_save_r.status == 200, await tag_save_r.text()
@@ -2252,12 +2254,12 @@ async def test_ui_http_handlers_first_cdm_service_dirs_and_malformed_cdm_save(
             assert tag_save["restart"] is False
             assert core_config_mod.config.tag == "ABC"
 
-            # 2. Editing directories.services via YAML editor flags restart: True, and Restart loads the service.
+            # 2. Editing directories.services in Advanced Settings flags restart: True, and Restart loads the service.
             doc = yaml.safe_load(cfg_file.read_text(encoding="utf-8"))
             doc["directories"]["services"] = [str(extra_svc_root)]
             svc_save_r = await client.post(
-                "/api/downloader/config-file/save",
-                json={"password": "pw-r1-test", "base": tag_save["base"], "text": yaml.safe_dump(doc)},
+                "/api/downloader/config-file/apply",
+                json={"password": "pw-r1-test", "base": tag_save["base"], "fields": doc},
                 headers=headers,
             )
             assert svc_save_r.status == 200, await svc_save_r.text()
@@ -2299,22 +2301,23 @@ async def test_ui_http_handlers_first_cdm_service_dirs_and_malformed_cdm_save(
             assert conc_body["restart"] is True
             assert mgr.max_concurrent_downloads != 6
 
-            # 4. Saving malformed `cdm: [x]` returns HTTP 200 with saved: True, reloaded: False, reload_error (never 500).
             opened_after_settings = await (
-                await client.post("/api/downloader/config-file/open", json={"password": "pw-r1-test"}, headers=headers)
+                await client.post(
+                    "/api/downloader/config-file/fields", json={"password": "pw-r1-test"}, headers=headers
+                )
             ).json()
+            before = cfg_file.read_bytes()
             bad_save_r = await client.post(
-                "/api/downloader/config-file/save",
-                json={"password": "pw-r1-test", "base": opened_after_settings["base"], "text": "cdm:\n  - x\n"},
+                "/api/downloader/config-file/apply",
+                json={
+                    "password": "pw-r1-test",
+                    "base": opened_after_settings["base"],
+                    "fields": {**opened_after_settings["fields"], "cdm": ["x"]},
+                },
                 headers=headers,
             )
-            assert bad_save_r.status == 200, await bad_save_r.text()
-            bad_save = await bad_save_r.json()
-            assert bad_save["saved"] is True
-            assert bad_save["reloaded"] is False
-            assert bad_save["restart"] is True
-            assert bad_save["base"] != opened_after_settings["base"]
-            assert "cdm must be a mapping" in (bad_save.get("reload_error") or "")
+            assert bad_save_r.status == 400, await bad_save_r.text()
+            assert cfg_file.read_bytes() == before
     finally:
         services_mod.SERVICES[:] = orig_services
         services_mod.MODULES.clear()
