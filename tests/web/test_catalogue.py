@@ -308,3 +308,21 @@ async def test_refresh_callback_failure_keeps_catalogue_available(db, tmp_path, 
     assert shelf.published == (0 if restore else 1)
     assert await shelf.read() == data
     assert "ValueError" in caplog.text
+
+
+async def test_cached_only_read_does_not_wait_on_locked_cold_refresh(db, tmp_path):
+    started, release = threading.Event(), threading.Event()
+
+    def fetch():
+        started.set()
+        release.wait(timeout=2)
+        return {"art": {}, "movies": [{"tmdbId": 603}]}
+
+    shelf = catalogue.Shelf(db, "movies", lambda: "one", fetch, artwork.Artwork(tmp_path))
+    refreshing = asyncio.create_task(shelf.read(refresh=True))
+    try:
+        assert await asyncio.to_thread(started.wait, 2)
+        assert await asyncio.wait_for(shelf.read(cached_only=True), 1) is None
+    finally:
+        release.set()
+    assert await refreshing == {"art": {}, "movies": [{"tmdbId": 603}]}

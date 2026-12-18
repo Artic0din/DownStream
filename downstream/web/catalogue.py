@@ -59,7 +59,7 @@ class Shelf:
                 # A secondary cache can retry on the next sync without blocking browsing.
                 LOG.warning("Could not notify %s catalogue subscriber (%s)", self.name, type(exc).__name__)
 
-    async def read(self, *, refresh=False):
+    async def read(self, *, refresh: bool = False, cached_only: bool = False) -> dict | None:
         source = self.source()
         if not source:
             await self._publish(None)
@@ -68,6 +68,8 @@ class Shelf:
             await self._publish(None)
         if self.current and not refresh:
             return self.current["data"]
+        if cached_only and self.lock.locked():
+            return None
         async with self.lock:
             if self.source() != source:
                 raise web.HTTPServiceUnavailable(text="Library connection changed. Reload the page.")
@@ -78,6 +80,8 @@ class Shelf:
                     self._notify_refresh(saved["data"])
             if self.current and not refresh:
                 return self.current["data"]
+            if cached_only:
+                return None
             marker = self.marker() if self.marker else 0
             data = await asyncio.to_thread(self.fetch)
             if self.source() != source:

@@ -3148,6 +3148,8 @@ async def download_movie(request):
         raise web.HTTPBadRequest(text=f"The title of movie {tmdb} is not valid")
     if title and not service:
         raise web.HTTPBadRequest(text="Pick the service this title is on")
+    if "movieFileId" in body and type(body["movieFileId"]) is not int:
+        raise web.HTTPBadRequest(text="movieFileId must be an integer")
     upgrade = body.get("profile_upgrade", False)
     if not isinstance(upgrade, bool) or (upgrade and not (replace and service and title and body.get("profile_stamp"))):
         raise web.HTTPBadRequest(text="Select a reviewed movie upgrade")
@@ -3161,11 +3163,8 @@ async def download_movie(request):
         replace=replace,
         retry=retry,
         **({"profile_upgrade": True} if upgrade else {}),
-        **(
-            {"profile_stamp": body["profile_stamp"], "reviewed_file": body.get("movieFileId")}
-            if body.get("profile_stamp")
-            else {}
-        ),
+        **({"profile_stamp": body["profile_stamp"]} if body.get("profile_stamp") else {}),
+        **({"reviewed_file": body["movieFileId"]} if "movieFileId" in body else {}),
     )
     return web.json_response({"queued": True})
 
@@ -13769,10 +13768,12 @@ def upgrade_candidates(
     """Every file of a series with a ladder that is not on its first step, or, with upgrade_other_groups, from another
     release group than the series' downloads carry: (series, show, ladder, episode, track, step). track["ours"] is that
     group, track["group"] the file's other one. only: just those series (tvdb ids); the others' files aren't asked of Sonarr."""
-    other_groups = bool(sonarr_sync.SETTINGS.get("upgrade_other_groups"))
-    shows = {int(k): v for k, v in (config.get("series") or {}).items() if sources.managed(v)}
     client = sonarr_sync._sonarr_client()
     target = sonarr_sync.sonarr_target()
+    if not target.url and isinstance(client, sonarr.HttpSonarrClient):
+        return []
+    other_groups = bool(sonarr_sync.SETTINGS.get("upgrade_other_groups"))
+    shows = {int(k): v for k, v in (config.get("series") or {}).items() if sources.managed(v)}
     work: list[tuple] = []
     for tvdb, serie in client.series_by_tvdb(target, set(shows)).items():
         if only and tvdb not in only:
@@ -14069,17 +14070,17 @@ def _selection_upgrade(serie, show, ladder, ep, track, step, config):
     return None, complete
 
 
-def scan_upgrades(only: set | None = None) -> bool:
-    """Refresh upgrade candidates for all series or the selected TVDB IDs.
+class _EpisodeUpgrades(NamedTuple):
+    scanned: set[int]
+    items: list[dict]
+    keep: set[int]
+    reused: dict[int, str]
+    incomplete: bool
 
-    Reuse recent answers for unchanged files. Return False to retry a failed check next hour.
-    """
-    global upgrade_errors
-    config, found, failed, reused = sonarr_sync.read_file(), [], set(), {}
-    upgrade_scan.update(running=True, done=0, total=0, series="", errors=0, stop=False)
-    now = datetime.now(timezone.utc)
-    other_groups = bool(sonarr_sync.SETTINGS.get("upgrade_other_groups"))
-    keep_days = float(sonarr_sync.SETTINGS.get("upgrade_recheck_days", 30) or 0)
+
+def _scan_episode_upgrades(only: set | None, config: dict, keep_days: float, now: datetime) -> _EpisodeUpgrades | None:
+    found, failed, reused = [], set(), {}
+    other_groups = bool(sonarr_sync.current_coordinator().settings().get("upgrade_other_groups"))
     seen = read_json(upgrades_seen_file(), {})
     judged, elsewhere = (
         {k: v.get("ladder") for k, v in seen.items()},
@@ -14550,14 +14551,103 @@ def scan_upgrades(only: set | None = None) -> bool:
                 if v.get("download") and v.get("checked", "") > (seen.get(k) or {}).get("checked", ""):
                     seen[k] = v
             write_atomic(upgrades_seen_file(), json.dumps(seen))
+        return _EpisodeUpgrades({w[0]["tvdbId"] for w in work}, found, failed - elsewhere, reused, bool(failed))
+    except sonarr.SONARR_ERRORS as err:
+        upgrade_scan["errors"] += 1
+        print(f"Upgrades: {sonarr_failure(err)}", flush=True)
+        return None
+
+
+def _scan_movie_upgrades(
+    config: dict, coord: JobCoordinator, keep_days: float, now: datetime
+) -> tuple[list[dict], set[int], set[int]]:
+    """Reuse the Movies page's searches, retaining the search date on every result."""
+    url, key = movies.radarr_setup(coord)
+    if not url:
+        return [], set(), set()
+    library = radarr.radarr_movies(url, key)
+    entries = movies.movie_entries(config)
+    state = movies.read_state(coord)
+    configured = movies.configured_services(config, coord)
+    work = []
+    for movie in library:
+        if type(tmdb := movie.get("tmdbId")) is not int:
+            continue
+        entry = entries.get(tmdb, {})
+        if movies.upgrade_eligible(movie, entry, config, configured):
+            work.append((movie, entry))
+    upgrade_scan["total"] += len(work)
+    found, failed, visited = [], set(), set()
+    for movie, entry in work:
+        if upgrade_scan["stop"]:
+            break
+        tmdb = movie["tmdbId"]
+        visited.add(tmdb)
+        upgrade_scan["series"] = movie.get("title") or ""
+        try:
+            own = state.get(str(tmdb), {})
+            report = movies.last_search(own, entry, config, movie) if keep_days > 0 else None
+            if not (
+                report
+                and not movies.search_incomplete(report)
+                and movies.search_matches_services(report, movie, entry, config, configured, coord)
+                and now.timestamp() - report.get("searched_at", 0) < kept_days(f"movie-{tmdb}", keep_days) * 86400
+            ):
+                try:
+                    report = movies.search_movie(tmdb, coord, movie=movie).to_public()
+                finally:
+                    if UPGRADE_PAUSE > 0:
+                        time.sleep(UPGRADE_PAUSE)
+            if movies.search_incomplete(report):
+                failed.add(tmdb)
+            if item := movies.upgrade_from_report(movie, report, entry, config):
+                found.append(item)
+        except Exception as err:
+            failed.add(tmdb)
+            print(f"Upgrades: movie {tmdb}: {type(err).__name__}", flush=True)
+        if tmdb in failed:
+            upgrade_scan["errors"] += 1
+        upgrade_scan["done"] += 1
+    return found, failed, visited
+
+
+def scan_upgrades(only: set | None = None) -> bool:
+    """Keep each library's last findings when it is offline. Incomplete checks stay due."""
+    global upgrade_errors
+    upgrade_scan.update(running=True, done=0, total=0, series="", errors=0, stop=False)
+    try:
+        now = datetime.now(timezone.utc)
+        config = sonarr_sync.read_file()
+        coord = sonarr_sync.current_coordinator()
+        keep_days = float(coord.settings().get("upgrade_recheck_days", 30) or 0)
+        episodes = _scan_episode_upgrades(only, config, keep_days, now)
+        if episodes is None and only:
+            return False
+        movie_items: list[dict] = []
+        failed_movies: set[int] = set()
+        visited_movies: set[int] = set()
+        radarr_failed = False
+        if not only and not upgrade_scan["stop"]:
+            try:
+                movie_items, failed_movies, visited_movies = _scan_movie_upgrades(config, coord, keep_days, now)
+            except (requests.RequestException, ValueError, EngineError, OSError) as err:
+                upgrade_scan["errors"] += 1
+                radarr_failed = True
+                print(f"Upgrades: {radarr.radarr_failure(err)}", flush=True)
+        stopped = bool(upgrade_scan["stop"])
+        incomplete = episodes is None or episodes.incomplete or radarr_failed or bool(failed_movies) or stopped
+        found = episodes.items if episodes else []
         with sonarr_sync.upgrades_lock:  # with drop_upgrade_find: a replace that ended during the check stays done
             last = read_json(UPGRADES_FILE, {})
-            before = last if only else {}
-            if only:  # the checked series replace their own finds; the rest, and when it was checked, stay
+            before = last if only or episodes is None else {}
+            if episodes is None:
+                found = [i for i in last.get("items") or [] if i.get("kind") != "movie"]
+            elif only:  # the checked series replace their own finds; the rest, and when it was checked, stay
                 found = [i for i in before.get("items") or [] if i.get("tvdbId") not in only] + found
-            elif failed:  # a full check a service failed keeps the last date below: what it asked is dated by this
+            elif incomplete:  # a full check a service failed keeps the last date below: what it asked is dated by this
                 # check, an answer it reused by the check that made it
-                found = [{**i, "checked": reused.get(i["episodeId"], now.isoformat())} for i in found]
+                found = [{**i, "checked": episodes.reused.get(i["episodeId"], now.isoformat())} for i in found]
+            keep_episodes = episodes.keep if episodes else set()
             got = {i.get("episodeId") for i in found}
             # a find kept as its service failed keeps the date of the check that made it: Upgrades judges it by that
             dated = last.get("series_checked") or {}
@@ -14567,8 +14657,19 @@ def scan_upgrades(only: set | None = None) -> bool:
                     "checked": i.get("checked") or dated.get(str(i.get("tvdbId"))) or last.get("checked"),
                 }
                 for i in last.get("items") or []
-                if i.get("episodeId") in failed - elsewhere and i.get("episodeId") not in got
+                if i.get("episodeId") in keep_episodes and i.get("episodeId") not in got
             ]
+            if not only:
+                got_movies = {i["tmdbId"] for i in movie_items}
+                keep_movies = failed_movies - got_movies
+                found.extend(movie_items)
+                found.extend(
+                    i
+                    for i in last.get("items") or []
+                    if i.get("kind") == "movie"
+                    and i.get("tmdbId") not in got_movies
+                    and (radarr_failed or i["tmdbId"] in keep_movies or (stopped and i["tmdbId"] not in visited_movies))
+                )
             # a series checked on its own keeps its own date, shown on its card; a full check starts them afresh
             alone = (
                 {
@@ -14576,14 +14677,14 @@ def scan_upgrades(only: set | None = None) -> bool:
                     **{str(t): now.isoformat() for t in only},
                 }
                 if only
-                else {}
+                else before.get("series_checked") or {}
             )
             # the series checked (those with a file the ladder could better): Episodes then goes by what was found for them
-            scanned = sorted({w[0]["tvdbId"] for w in work} | (set(before.get("scanned") or []) if only else set()))
+            scanned = sorted((episodes.scanned if episodes else set()) | set(before.get("scanned") or []))
             # a full check is dated from its start: a replace that ended during it is hidden as done. One a service
             # failed keeps the last date, so the scheduled check tries again at the next hourly look. A series checked
             # on its own never dates it (None until a full check), else the scheduler would think the rest were checked
-            checked = full_check_date(last) if only or failed else now.isoformat()
+            checked = full_check_date(last) if only or incomplete else now.isoformat()
             write_atomic(
                 UPGRADES_FILE,
                 json.dumps(
@@ -14596,11 +14697,7 @@ def scan_upgrades(only: set | None = None) -> bool:
                     }
                 ),
             )
-        return not failed
-    except sonarr.SONARR_ERRORS as err:
-        upgrade_scan["errors"] += 1
-        print(f"Upgrades: {sonarr_failure(err)}", flush=True)
-        return False
+        return not incomplete
     finally:
         upgrade_errors = upgrade_scan["errors"]
         upgrade_scan.update(running=False, series="")
@@ -14997,6 +15094,22 @@ def files_now(finds: list[dict]) -> dict[int, int | None]:
     return files
 
 
+async def _movie_upgrade_items(request: web.Request, stored: list[dict]) -> list[dict]:
+    coord = _coordinator(request)
+    url, key = movies.radarr_setup(coord)
+    if not url:
+        return []
+    shelves = getattr(request, "app", {}).get(catalogue.SHELVES) or {}
+    shelf = shelves.get("movies")
+    if not shelf:
+        return []
+    snapshot = await shelf.read(cached_only=True)
+    if not snapshot or shelf.current["source"] != catalogue.fingerprint((url, key)):
+        shelf.wake.set()
+        return []
+    return await _run_ui_sync(movies.upgrade_listing, coord, snapshot["movies"], stored, url)
+
+
 async def upgrades(request):
     """Show the last completed check and the progress of any current check."""
     _reject_sonarr_selector(request.query)
@@ -15017,7 +15130,7 @@ async def upgrades(request):
     items = [
         {**i, "running": (i["tvdbId"], i["sxxeyy"]) in busy}
         for i in last.get("items") or []
-        if ended.get((i["tvdbId"], i["sxxeyy"]), "") <= since(i)
+        if i.get("kind") != "movie" and ended.get((i["tvdbId"], i["sxxeyy"]), "") <= since(i)
     ]
     if any(i.get("decision") for i in items):
         config = read_config()
@@ -15050,6 +15163,7 @@ async def upgrades(request):
                 "scanned": tvdb in (last.get("scanned") or []) or str(tvdb) in (last.get("series_checked") or {}),
             }
         )
+    items.extend(await _movie_upgrade_items(request, last.get("items") or []))
     if upgrade_scan["running"]:  # and one started since is said, else the page would stop reading
         scan = dict(upgrade_scan)
     return web.json_response(
@@ -15085,6 +15199,9 @@ async def upgrades_action(request):
             _reject_sonarr_selector(body)
             listed = body.get("series") if isinstance(body.get("series"), list) else []
             only = {int(x) for x in listed if re.fullmatch(r"\d{1,9}", str(x))}  # "²" is a digit int() refuses
+            shelves = getattr(request, "app", {}).get(catalogue.SHELVES) or {}
+            if not only and (shelf := shelves.get("movies")):
+                shelf.wake.set()
             upgrade_scan["running"] = True  # at once: a second click before the thread starts is not a second check
             threading.Thread(
                 target=scan_upgrades,
@@ -15123,7 +15240,10 @@ def run_scheduled_upgrades(now: datetime) -> None:
         if upgrade_scan["running"]:
             return
         upgrade_scan["running"] = True
-    print("Upgrades: a scheduled check of Sonarr" + (f", {len(only)} series just set up" if only else ""), flush=True)
+    print(
+        "Upgrades: a scheduled check of the library" + (f", {len(only)} series just set up" if only else ""),
+        flush=True,
+    )
     if scan_upgrades(only or None) is not False and not upgrade_scan["stop"]:
         upgrade_pending.difference_update(pending)
 
@@ -15133,7 +15253,12 @@ async def watch_upgrade_checks():
     while True:
         await asyncio.sleep(300)  # not at start: Sonarr and the services settle first
         try:
-            if await asyncio.to_thread(read_auth) and sonarr_sync.SONARR and not upgrade_scan["running"]:
+            coord = sonarr_sync.current_coordinator()
+            if (
+                await asyncio.to_thread(read_auth)
+                and (coord.settings_snapshot().sonarr_url or movies.radarr_setup(coord)[0])
+                and not upgrade_scan["running"]
+            ):
                 await _run_ui_sync(run_scheduled_upgrades, datetime.now(timezone.utc))
         except Exception as e:
             print(f"Scheduled upgrades check: {type(e).__name__}: {e}", flush=True)

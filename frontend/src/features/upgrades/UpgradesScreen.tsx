@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useAppRuntime, useAppState, useLiveRuns } from '../../app/index';
+import { endedMarker } from '../movies/movieHelpers';
 import { isManaged } from '../series/seriesHelpers';
 import type { SeriesConfigEntry } from '../series/types';
 import {
@@ -23,16 +24,42 @@ import {
   type UpgradeCandidate,
 } from '../../ui/index';
 
-interface UpgradeItem extends Omit<UpgradeCandidate, 'decision'> {
+interface UpgradeBase extends Omit<UpgradeCandidate, 'decision' | 'episodeId' | 'episodeFileId'> {
+  ladder?: string;
+  decision?: ProfileDecision | null;
+}
+
+interface EpisodeUpgradeItem extends UpgradeBase {
+  kind?: 'episode';
   tvdbId: number;
   series: string;
   episodeId: number;
   episodeFileId?: number | null;
   sxxeyy: string;
   title?: string | null;
-  ladder?: string;
-  running?: boolean;
-  decision?: ProfileDecision | null;
+}
+
+interface MovieUpgradeItem extends UpgradeBase {
+  kind: 'movie';
+  tmdbId: number;
+  title: string;
+  year?: number | null;
+  movieFileId: number;
+  service: string;
+  title_id: string;
+  catalog?: string;
+  fanart?: string | null;
+  poster?: string | null;
+}
+
+type UpgradeItem = EpisodeUpgradeItem | MovieUpgradeItem;
+
+function itemKey(item: UpgradeItem): string {
+  return item.kind === 'movie' ? `movie:${String(item.tmdbId)}` : `ep:${String(item.episodeId)}`;
+}
+
+function movieTitle(item: MovieUpgradeItem): string {
+  return item.year ? `${item.title} (${String(item.year)})` : item.title;
 }
 
 interface UpgradeScanState {
@@ -74,14 +101,14 @@ export function UpgradesScreen() {
   const runtime = useAppRuntime();
   const confirm = useConfirm();
   const { state: appState, svc } = useAppState();
-  const { runs: liveCards } = useLiveRuns();
+  const { runs: liveCards, queue } = useLiveRuns();
 
   const [data, setData] = useState<UpgradesPayload | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [err, setErr] = useState('');
   const [refused, setRefused] = useState('');
-  const [picked, setPicked] = useState<Set<number>>(() => new Set());
-  const [sent, setSent] = useState<Set<number>>(() => new Set());
+  const [picked, setPicked] = useState<Set<string>>(() => new Set());
+  const [sent, setSent] = useState<Set<string>>(() => new Set());
   const [busyAction, setBusyAction] = useState<'check' | 'stop' | 'download' | null>(null);
   const [reviewPending, setReviewPending] = useState<ProfileReviewPending | null>(null);
 
@@ -90,7 +117,7 @@ export function UpgradesScreen() {
   const askedRef = useRef(0);
   const timerRef = useRef<number | null>(null);
   const dataRef = useRef<UpgradesPayload | null>(null);
-  const sentRef = useRef<Set<number>>(new Set());
+  const sentRef = useRef<Set<string>>(new Set());
   const prevLiveIdsRef = useRef<string | null>(null);
   const headingRef = useRef<HTMLHeadingElement | null>(null);
 
@@ -132,17 +159,14 @@ export function UpgradesScreen() {
       setLoadError(null);
       setErr('');
 
-      const runningIds = new Set(answer.items.filter((i) => i.running).map((i) => i.episodeId));
-      const nextSent = new Set(sentRef.current);
-      for (const id of runningIds) {
-        nextSent.delete(id);
-      }
+      const runningIds = new Set(answer.items.filter((i) => i.running).map(itemKey));
+      const itemIds = new Set(answer.items.map(itemKey));
+      const nextSent = new Set([...sentRef.current].filter((id) => itemIds.has(id) && !runningIds.has(id)));
       sentRef.current = nextSent;
       setSent(nextSent);
 
-      const itemIds = new Set(answer.items.map((i) => i.episodeId));
       setPicked((prev) => {
-        const next = new Set<number>();
+        const next = new Set<string>();
         for (const id of prev) {
           if (itemIds.has(id) && !runningIds.has(id) && !nextSent.has(id)) {
             next.add(id);
@@ -212,20 +236,18 @@ export function UpgradesScreen() {
     };
   }, [isMounted, runtime.http]);
 
-  // Reload whenever live download run IDs change.
+  // A movie can finish importing after its download leaves the live runs.
   useEffect(() => {
     if (liveCards === null) {
       return;
     }
-    const nextIds = liveCards
-      .map((c) => c.id)
-      .sort()
-      .join(',');
+    const ids = liveCards.map((c) => c.id).sort().join(',');
+    const nextIds = `${ids}~${String(endedMarker(queue))}`;
     if (prevLiveIdsRef.current !== null && nextIds !== prevLiveIdsRef.current) {
       void load();
     }
     prevLiveIdsRef.current = nextIds;
-  }, [liveCards, load]);
+  }, [liveCards, load, queue]);
 
   const seriesList = useMemo(() => asSeriesEntries(appState?.series), [appState?.series]);
   const seriesByTvdb = useMemo(() => {
@@ -314,16 +336,18 @@ export function UpgradesScreen() {
     if (!data || busyAction !== null || picked.size === 0) {
       return;
     }
-    const items = data.items;
-    const chosen = items.filter((i) => picked.has(i.episodeId));
+    const chosen = data.items.filter((i) => picked.has(itemKey(i)));
     if (chosen.length === 0) {
       return;
     }
 
+    const episodes = chosen.filter((item) => item.kind !== 'movie');
+    const movies = chosen.filter((item) => item.kind === 'movie');
+    const unit = movies.length === 0 ? 'Episode' : episodes.length === 0 ? 'Movie' : 'Item';
     const filesFor = (ids: ReadonlyArray<number | string>): Record<string, number> => {
       const idSet = new Set(ids.map((id) => Number(id)));
       const out: Record<string, number> = {};
-      for (const i of items) {
+      for (const i of episodes) {
         if (i.episodeFileId && idSet.has(i.episodeId)) {
           out[String(i.episodeId)] = i.episodeFileId;
         }
@@ -331,18 +355,20 @@ export function UpgradesScreen() {
       return out;
     };
 
-    const groupsMap = new Map<string, UpgradeItem[]>();
-    for (const item of chosen) {
+    const groupsMap = new Map<string, EpisodeUpgradeItem[]>();
+    for (const item of episodes) {
       const key = `${String(item.tvdbId)}\0${item.decision ? 'profile' : item.listing_id || item.service || ''}`;
       const list = groupsMap.get(key) ?? [];
       list.push(item);
       groupsMap.set(key, list);
     }
     const groups = [...groupsMap.values()];
-    const names = chosen.map((i) => [i.series, i.sxxeyy, i.title].filter(Boolean).join(' '));
+    const names = chosen.map((i) =>
+      i.kind === 'movie' ? movieTitle(i) : [i.series, i.sxxeyy, i.title].filter(Boolean).join(' '),
+    );
 
     const accepted = await confirm({
-      title: `Upgrade ${plural(chosen.length, 'Episode')}?`,
+      title: `Upgrade ${plural(chosen.length, unit)}?`,
       action: 'Upgrade',
       text: `Upgrades the file on disk of ${names.join(', ')}.`,
     });
@@ -351,8 +377,8 @@ export function UpgradesScreen() {
     }
 
     setBusyAction('download');
-    const queued: number[] = [];
-    let refusalMsg = '';
+    const queued = new Set<string>();
+    const refusals: string[] = [];
 
     for (const list of groups) {
       const first = list[0];
@@ -381,12 +407,35 @@ export function UpgradesScreen() {
             body: group,
           });
           for (const id of group.episodeIds) {
-            queued.push(Number(id));
+            queued.add(`ep:${String(id)}`);
           }
         }
       } catch (caught: unknown) {
-        refusalMsg = caught instanceof Error ? caught.message : String(caught);
-        break;
+        const reason = caught instanceof Error ? caught.message : String(caught);
+        refusals.push(movies.length ? `${first.series} · ${reason}` : reason);
+        if (!movies.length) {
+          break;
+        }
+      }
+    }
+
+    for (const movie of movies) {
+      try {
+        await runtime.http.request(`/api/movies/${String(movie.tmdbId)}/download`, {
+          method: 'POST',
+          body: {
+            service: movie.service,
+            title: movie.title_id,
+            ...(movie.catalog ? { catalog: movie.catalog } : {}),
+            replace: true,
+            movieFileId: movie.movieFileId,
+            ...(movie.decision ? { profile_stamp: movie.decision.stamp, profile_upgrade: true } : {}),
+          },
+        });
+        queued.add(itemKey(movie));
+      } catch (caught: unknown) {
+        const reason = caught instanceof Error ? caught.message : String(caught);
+        refusals.push(movies.length > 1 ? `${movieTitle(movie)} · ${reason}` : reason);
       }
     }
 
@@ -403,13 +452,13 @@ export function UpgradesScreen() {
     sentRef.current = nextSent;
     setSent(nextSent);
     setPicked(nextPicked);
+    const refusalMsg = refusals.join(' ');
     setRefused(refusalMsg);
     setBusyAction(null);
 
-    const announcement = [
-      queued.length ? `${plural(queued.length, 'episode')} queued` : '',
-      refusalMsg,
-    ]
+    const queuedMovies = movies.filter((movie) => queued.has(itemKey(movie))).length;
+    const noun = queuedMovies === 0 ? 'episode' : queuedMovies === queued.size ? 'movie' : 'upgrade';
+    const announcement = [queued.size ? `${plural(queued.size, noun)} queued` : '', refusalMsg]
       .filter(Boolean)
       .join('. ');
     if (announcement) {
@@ -479,18 +528,22 @@ export function UpgradesScreen() {
   const scMax = scTotal || 1;
   const scVal = scTotal ? Math.min(scDone, scTotal) : 0;
 
-  const isFree = (i: UpgradeItem): boolean => !i.running && !sent.has(i.episodeId);
+  const isFree = (i: UpgradeItem): boolean => !i.running && !sent.has(itemKey(i));
 
   const groupedItems = (() => {
-    const map = new Map<number, UpgradeItem[]>();
+    const map = new Map<string, UpgradeItem[]>();
     for (const item of data.items) {
-      const list = map.get(item.tvdbId) ?? [];
+      const key = item.kind === 'movie' ? itemKey(item) : `series:${String(item.tvdbId)}`;
+      const list = map.get(key) ?? [];
       list.push(item);
-      map.set(item.tvdbId, list);
+      map.set(key, list);
     }
     return [...map.values()];
   })();
 
+  const hasMovies = data.items.some((item) => item.kind === 'movie');
+  const hasEpisodes = data.items.some((item) => item.kind !== 'movie');
+  const selectLabel = !hasMovies ? 'Select Episodes' : hasEpisodes ? 'Select Upgrades' : 'Select Movies';
   const pickedCount = picked.size;
 
   return (
@@ -548,7 +601,7 @@ export function UpgradesScreen() {
           {data.items.length > 0 ? (
             <div className="selbar material" role="toolbar" aria-label="Selection">
               <span data-count="" role="status">
-                {pickedCount > 0 ? `${String(pickedCount)} Selected` : 'Select Episodes'}
+                {pickedCount > 0 ? `${String(pickedCount)} Selected` : selectLabel}
               </span>
               <button
                 className="btn primary"
@@ -608,7 +661,11 @@ export function UpgradesScreen() {
             {data.errors ? (
               <p className="fnote bad stamp">
                 <Icon name="alert" />
-                Some episodes couldn’t be checked.
+                {!hasMovies
+                  ? 'Some episodes couldn’t be checked.'
+                  : hasEpisodes
+                    ? 'Some items couldn’t be checked.'
+                    : 'Some movies couldn’t be checked.'}
               </p>
             ) : null}
             {data.checked ? (
@@ -643,51 +700,55 @@ export function UpgradesScreen() {
               if (!first) {
                 return null;
               }
-              const s = seriesByTvdb.get(first.tvdbId);
-              const art = Boolean(s?.fanart);
-              const id = `up-${String(first.tvdbId)}`;
+              const isMovie = first.kind === 'movie';
+              const series = isMovie ? undefined : seriesByTvdb.get(first.tvdbId);
+              const title = isMovie ? movieTitle(first) : first.series;
+              const fanart = isMovie ? first.fanart : series?.fanart;
+              const id = isMovie ? `up-movie-${String(first.tmdbId)}` : `up-${String(first.tvdbId)}`;
               const freeItems = list.filter(isFree);
               const allChecked =
-                freeItems.length > 0 && freeItems.every((i) => picked.has(i.episodeId));
+                freeItems.length > 0 && freeItems.every((i) => picked.has(itemKey(i)));
               const ladders = [
                 ...new Set(list.map((i) => i.ladder).filter((x): x is string => Boolean(x))),
               ].join(', ');
-              const backdrop = s?.fanart || s?.poster || null;
               return (
-                <section className="scard" aria-labelledby={id} key={first.tvdbId}>
-                  <div className={`${art ? 'stage' : 'noart'} sc-h`}>
-                    {art ? (
+                <section className="scard" aria-labelledby={id} key={id}>
+                  <div className={`${fanart ? 'stage' : 'noart'} sc-h`}>
+                    {fanart ? (
                       <>
-                        {backdrop ? (
-                          <div className="amb" aria-hidden="true">
-                            <SafeImage src={backdrop} alt="" />
-                          </div>
-                        ) : null}
+                        <div className="amb" aria-hidden="true">
+                          <SafeImage src={fanart} alt="" />
+                        </div>
                         <div className="sc-art">
-                          <SafeImage src={s?.fanart} alt="" />
+                          <SafeImage src={fanart} alt="" />
                         </div>
                       </>
                     ) : null}
                     <div className="sc-in">
-                      {!art ? (
-                        <span className="thumb mini none sc-ph" aria-hidden="true">
-                          <Icon name="series" />
-                        </span>
+                      {!fanart ? (
+                        isMovie && first.poster ? (
+                          <span className="thumb mini sc-ph" aria-hidden="true">
+                            <SafeImage src={first.poster} alt="" />
+                          </span>
+                        ) : (
+                          <span className="thumb mini none sc-ph" aria-hidden="true">
+                            <Icon name={isMovie ? 'play' : 'series'} />
+                          </span>
+                        )
                       ) : null}
                       <div className="sc-name">
                         <h2 className="sc-t" id={id}>
-                          {s?.clearlogo ? (
-                            <SafeImage src={s.clearlogo} alt={first.series} />
+                          {series?.clearlogo ? (
+                            <SafeImage src={series.clearlogo} alt={title} />
                           ) : (
-                            <span className="tt">{first.series}</span>
+                            <span className="tt">{title}</span>
                           )}
                         </h2>
                         <div className="sc-n">
-                          {plural(list.length, 'Episode')}
-                          {ladders ? ` · ${ladders}` : ''}
+                          {[isMovie ? 'Movie' : plural(list.length, 'Episode'), ladders].filter(Boolean).join(' · ')}
                         </div>
                       </div>
-                      {freeItems.length > 1 ? (
+                      {!isMovie && freeItems.length > 1 ? (
                         <button
                           className="btn sm"
                           type="button"
@@ -698,9 +759,9 @@ export function UpgradesScreen() {
                             const turnOn = !allChecked;
                             for (const item of freeItems) {
                               if (turnOn) {
-                                next.add(item.episodeId);
+                                next.add(itemKey(item));
                               } else {
-                                next.delete(item.episodeId);
+                                next.delete(itemKey(item));
                               }
                             }
                             setPicked(next);
@@ -715,6 +776,7 @@ export function UpgradesScreen() {
 
                   <div className="sc-rows">
                     {list.map((item) => {
+                      const key = itemKey(item);
                       const candidate: UpgradeCandidate = {
                         ...item,
                         decision:
@@ -731,14 +793,23 @@ export function UpgradesScreen() {
                       const disk = resolutionOf(item.file);
                       const rowBody = (
                         <div>
-                          <div className="t">
-                            <span className="sr">{item.series} </span>
-                            {item.title || item.sxxeyy}
-                          </div>
-                          <div className="s">
-                            {item.sxxeyy}
-                            {disk ? ` · ${disk} on disk` : ''}
-                          </div>
+                          {item.kind === 'movie' ? (
+                            <div className="t">
+                              <span className="sr">{title} </span>
+                              {disk ? `${disk} on disk` : 'On disk'}
+                            </div>
+                          ) : (
+                            <>
+                              <div className="t">
+                                <span className="sr">{item.series} </span>
+                                {item.title || item.sxxeyy}
+                              </div>
+                              <div className="s">
+                                {item.sxxeyy}
+                                {disk ? ` · ${disk} on disk` : ''}
+                              </div>
+                            </>
+                          )}
                           <div className="up">
                             <span>{label}</span>
                           </div>
@@ -753,20 +824,20 @@ export function UpgradesScreen() {
 
                       if (isFree(item)) {
                         return (
-                          <label className="cell lead pickrow" key={item.episodeId}>
+                          <label className="cell lead pickrow" key={key}>
                             <input
                               className="tick"
                               type="checkbox"
-                              value={String(item.episodeId)}
-                              checked={picked.has(item.episodeId)}
+                              value={item.kind === 'movie' ? key : String(item.episodeId)}
+                              checked={picked.has(key)}
                               onChange={(e) => {
                                 const on = e.target.checked;
                                 setPicked((prev) => {
                                   const next = new Set(prev);
                                   if (on) {
-                                    next.add(item.episodeId);
+                                    next.add(key);
                                   } else {
-                                    next.delete(item.episodeId);
+                                    next.delete(key);
                                   }
                                   return next;
                                 });
@@ -779,7 +850,7 @@ export function UpgradesScreen() {
                       }
 
                       return (
-                        <div className="cell lead pickrow" key={item.episodeId}>
+                        <div className="cell lead pickrow" key={key}>
                           <span className="tick-ph" />
                           {rowBody}
                           <span className="trail">
