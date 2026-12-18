@@ -266,20 +266,15 @@ def _with_fanart(server, fanart_url: str) -> None:
         )
 
 
-def _banner_boxes(page: Page, card: str, art: str):
-    # A redraw can detach the visible element before a second call measures it.
-    # Wait only for layout. Compare the actual dimensions outside the wait.
-    return page.wait_for_function(
-        """([card, art]) => {
-            const cards = document.querySelectorAll(card);
-            if (cards.length !== 1) return false;
-            const images = cards[0].querySelectorAll(art);
-            if (images.length !== 1 || getComputedStyle(images[0]).visibility !== 'visible') return false;
-            const boxes = [cards[0], images[0]].map(el => el.getBoundingClientRect().toJSON());
-            return boxes.every(box => box.width > 0 && box.height > 0) && boxes;
-        }""",
-        arg=[card, art],
-    ).json_value()
+def _assert_artwork_fits(page: Page, selector: str) -> None:
+    image = page.locator(f"{selector} img").first
+    expect(image).to_be_visible()
+    width, height, ratio = image.evaluate("""async img => {
+        await img.decode();
+        const box = img.parentElement.getBoundingClientRect();
+        return [box.width, box.height, img.naturalWidth / img.naturalHeight];
+    }""")
+    assert height == pytest.approx(width / ratio, abs=0.5), selector
 
 
 def _assert_accessible_settled(page: Page) -> None:
@@ -293,17 +288,23 @@ def test_hero_banners_full_bleed_no_veil_no_split_slab(downstream, tmp_path, scr
     server = downstream(configured(tmp_path))
     _with_fanart(server, fanart)
     server.log_in(page)
+    page.goto(server.url)
+    _assert_artwork_fits(page, ".home-hero-bg")
+
     page.goto(f"{server.url}/#/series")
     expect(page.get_by_role("heading", name="Library", level=1)).to_be_visible()
     expect(page.locator(".veil")).to_have_count(0)
     expect(page.locator("article").first).to_be_visible()
+    _assert_artwork_fits(page, ".lib-poster")
+    _assert_accessible_settled(page)
+    page.get_by_role("button", name="List view").click()
+    _assert_artwork_fits(page, ".lib-row-poster")
     _assert_accessible_settled(page)
 
     page.goto(f"{server.url}/#/series/900001")
     expect(page.locator(".detail-head.series-head")).to_be_visible()
     expect(page.locator(".detail-head .veil")).to_have_count(0)
-    poster_img = page.locator(".detail-head .detail-poster img")
-    expect(poster_img).to_be_visible()
+    _assert_artwork_fits(page, ".detail-head .detail-poster")
     _assert_accessible_settled(page)
 
 

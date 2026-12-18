@@ -313,6 +313,22 @@ def test_a_log_line_keeps_nothing_of_the_line_it_erased(downstream, tmp_path, wi
     assert log.evaluate("e => e.textContent") == "downloading Harbor Lights\ncompleted Harbor Lights\n"
 
 
+def test_square_fanart_sizes_the_prompt_and_job_thumbnail(downstream, tmp_path, screen):
+    cards = [ASKING, LIVE[1]]
+    streams(screen, cards)
+    answer(screen, "runs", cards)
+    series = {"tvdbId": 900001, "title": "Harbor Lights", "fanart": "/apple-touch-icon.png"}
+    answer(screen, "state", {"series": [series]})
+    downloads(downstream, tmp_path, screen)
+
+    for selector in (".ask .band", ".job .thumb"):
+        box = screen.locator(selector).first
+        box.locator("img").evaluate("img => img.decode()")
+        rect = box.bounding_box()
+        assert rect["width"] > 0
+        assert rect["height"] == pytest.approx(rect["width"], abs=0.5), selector
+
+
 def test_artwork_arriving_keeps_a_typed_answer_and_focus(downstream, tmp_path, wide):
     held = []
     streams(wide, [ASKING])
