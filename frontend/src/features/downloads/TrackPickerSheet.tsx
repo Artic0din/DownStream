@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useAppRuntime, useAppState } from '../../app/index';
+import { codecName } from '../../ui/codecs';
 import { Icon, attachSheetDrag, plural, say, seat, unseatFrom } from '../../ui/index';
 
 export interface SelectableEpisode {
@@ -523,6 +524,7 @@ function videoHaystack(t: TrackVideoItem): string {
     t.resolution,
     t.codec,
     t.codec_display,
+    codecName(t.codec_display || t.codec),
     t.range,
     t.range_display,
     ...(t.range_badges ?? []),
@@ -539,6 +541,7 @@ function audioHaystack(t: TrackAudioItem): string {
     t.language_name,
     t.codec,
     t.codec_display,
+    codecName(t.codec_display || t.codec),
     t.channels != null ? String(t.channels) : '',
     t.atmos ? 'atmos' : '',
     t.descriptive ? 'ad descriptive' : '',
@@ -977,7 +980,7 @@ function TrackPickerContent({
             </span>
             <span className="trk-badges">
               {v.codec_display || v.codec ? (
-                <span className="trk-badge">{v.codec_display ?? v.codec}</span>
+                <span className="trk-badge">{codecName(v.codec_display || v.codec)}</span>
               ) : null}
               {rangeBadges.map((b, idx) => (
                 <span className={`trk-badge ${rangeCls(b)}`.trim()} key={`${b}-${String(idx)}`}>
@@ -1035,7 +1038,7 @@ function TrackPickerContent({
             <span className="trk-badges">
               {a.codec_display || a.codec ? (
                 <span className={`trk-badge${a.atmos ? ' trk-b-dv' : ''}`}>
-                  {a.codec_display ?? a.codec}
+                  {codecName(a.codec_display || a.codec)}
                 </span>
               ) : null}
               {a.channels ? <span className="trk-badge">{String(a.channels)}</span> : null}
@@ -1054,7 +1057,7 @@ function TrackPickerContent({
     const checked = currentSeason.sel.subtitles.has(sub.id);
     const kind = sub.kind ?? 'Subtitle';
     const kCls = sub.forced ? ' trk-b-hdr' : sub.sdh || sub.cc ? ' trk-b-dv' : '';
-    const meta = [sub.language ?? '', sub.codec ?? '', sub.track_name ?? '']
+    const meta = [sub.language ?? '', codecName(sub.codec), sub.track_name ?? '']
       .filter(Boolean)
       .join(' · ');
     return (

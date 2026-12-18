@@ -100,13 +100,13 @@ def test_try_profile_and_save(downstream, tmp_path, screen):
     server = server_with_tracks(downstream, tmp_path, page, "settings/quality/new")
     page.get_by_label("Start from").select_option(label="1080p Quality HDR")
     expect(page.get_by_role("button", name="Test Profile", exact=True)).to_be_disabled()
-    page.get_by_label("HEVC points", exact=True).fill("150")
+    page.get_by_label("H.265 points", exact=True).fill("150")
     page.get_by_label("Test title").select_option(label="Harbor Lights")
     page.get_by_label("Test episode").select_option(value="1003")
     page.get_by_role("button", name="Test Profile").click()
     expect(on_screen(page, "1,650 points", exact=False)).to_be_visible()
     expect(page.get_by_role("button", name="Test Profile", exact=True)).to_be_enabled()
-    page.get_by_label("HEVC points", exact=True).fill("100")
+    page.get_by_label("H.265 points", exact=True).fill("100")
     page.get_by_role("button", name="Test Profile", exact=True).click()
     expect(on_screen(page, "1,600 points", exact=False)).to_be_visible()
     assert not server.downloader.jobs and not server.config().get("scoring_rules")
@@ -117,13 +117,46 @@ def test_try_profile_and_save(downstream, tmp_path, screen):
     wait_until(lambda: server.config()["settings"].get("movie_quality_ladder") == "1080p Quality HDR")
 
 
+def test_editing_profile_points_preserves_the_exact_audio_codec(downstream, tmp_path, page):
+    cfg = {**configured(tmp_path), **templates()}
+    rule = next(r for r in cfg["scoring_rules"] if r["id"] == "plus")
+    rule.update(name="Custom DD mix", value="E-AC-3")
+    server = downstream(cfg)
+    server.log_in(page)
+    page.goto(f"{server.url}/#/settings/profiles")
+    profile = page.get_by_role("region", name="Saved Profiles").get_by_role("link", name="1080p Balanced")
+    profile.click()
+    video = page.get_by_role("listitem").filter(has=page.get_by_label("H.265 points"))
+    video.get_by_text("Shared rule settings").click()
+    expect(video.get_by_label("Rule name")).to_have_value("H.265")
+    row = page.get_by_role("listitem").filter(has=page.get_by_label("Custom DD mix points"))
+    row.get_by_text("Shared rule settings").click()
+    expect(row.get_by_label("Value", exact=True)).to_have_value("Dolby Digital+")
+    row.get_by_label("Custom DD mix points").fill("250")
+    page.get_by_role("button", name="Save", exact=True).click()
+    wait_until(lambda: any(r["id"] == "plus" and r["points"] == 250 for r in server.config()["scoring_rules"]))
+    assert next(r for r in server.config()["scoring_rules"] if r["id"] == "plus") == {**rule, "points": 250}
+    assert next(r["name"] for r in server.config()["scoring_rules"] if r["id"] == "hevc") == "HEVC"
+
+    profile.click()
+    row.get_by_text("Shared rule settings").click()
+    row.get_by_label("Value", exact=True).fill("Dolby Digital")
+    row.get_by_label("Rule name").fill("Dolby Digital")
+    page.get_by_role("button", name="Save", exact=True).click()
+    wait_until(lambda: any(r["id"] == "plus" and r["value"] == "AC3" for r in server.config()["scoring_rules"]))
+    assert next(r["name"] for r in server.config()["scoring_rules"] if r["id"] == "plus") == "Dolby Digital"
+
+
 def test_preview_and_queue_agree(downstream, tmp_path, page):
     server = server_with_tracks(downstream, tmp_path, page, "series/900001/episodes", active=True)
     page.locator('.tick[value="1003"]').check()
     page.locator("[data-get]").click()
     dialog = page.get_by_role("dialog", name="Review Download")
     expect(dialog.get_by_text("1,600 points", exact=False)).to_be_visible()
-    expect(dialog.get_by_text("EC3", exact=False)).to_be_visible()
+    expect(dialog).to_contain_text("H.265")
+    expect(dialog).to_contain_text("Dolby Digital+ 5.1 Atmos")
+    expect(dialog).not_to_contain_text("EC3")
+    expect(dialog).not_to_contain_text("HEVC")
     assert not server.downloader.jobs
     dialog.get_by_role("button", name="Download", exact=True).click()
     wait_until(lambda: jobs_for(server, "S01E03"), 15)

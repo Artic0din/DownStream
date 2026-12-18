@@ -40,6 +40,8 @@ import {
   useConfirm,
   when,
 } from '../../ui/index';
+import { codecName } from '../../ui/codecs';
+import { explicitEmptySpecs, type OptionSpec } from '../options/explicitEmpty';
 import { JobOptionsSheet, type RetryPayload } from './JobOptionsSheet';
 import { RunLogView } from './RunLogView';
 import {
@@ -48,7 +50,6 @@ import {
   PAGE_SIZE,
   batchKey,
   episodeKey,
-  explicitEmptySpecs,
   extractErrorRef,
   gb,
   outcomeOf,
@@ -57,7 +58,6 @@ import {
   retriesAt,
   runName,
   videoTag,
-  type DlOptionSpec,
   type DownloadRun,
   type LeftoverItem,
   type PaginatedRunsResponse,
@@ -75,7 +75,7 @@ interface JobOptionsState {
   retry: RetryPayload | null;
   options: Record<string, unknown>;
   serviceOptions: Record<string, unknown>;
-  eeSpecs: DlOptionSpec[];
+  eeSpecs: OptionSpec[];
 }
 
 interface RefSheetState {
@@ -1252,7 +1252,7 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
             <div className="tracks">
               {tracks.map((t, idx) => (
                 <span className="trk" key={`${t.label}-${String(idx)}`}>
-                  {t.label}
+                  {codecName(t.label)}
                   {t.progress != null && t.progress < 100
                     ? ` · ${String(Math.floor(t.progress))}%`
                     : ''}

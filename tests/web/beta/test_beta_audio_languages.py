@@ -51,10 +51,6 @@ def box(page: Page, name: str):
     return page.get_by_role("textbox", name=name, exact=True)
 
 
-def downloads_link(page: Page):
-    return page.get_by_role("navigation", name="DownStream").get_by_role("link", name=re.compile(r"^Downloads\b"))
-
-
 def scan(**found) -> dict:
     """GET /api/languages: a check that ran, with what it found."""
     return {
@@ -67,7 +63,9 @@ def scan(**found) -> dict:
 
 
 def test_8_audio_and_languages(downstream, tmp_path, screen):
-    server = open_at(downstream, tmp_path, screen, "settings/downloads")
+    server = downstream(configured(tmp_path), sweep=False)  # The hourly sweep also takes S01E04.
+    server.log_in(screen)
+    screen.goto(f"{server.url}/#/settings/downloads")
     ask_audio(1004, watched=True)
     screen.get_by_role("main").get_by_role("link", name=re.compile(r"^Audio\b")).click()
     expect(screen.get_by_role("heading", name="Audio", exact=True)).to_be_visible()
@@ -89,15 +87,15 @@ def test_8_audio_and_languages(downstream, tmp_path, screen):
 
     screen.goto(f"{server.url}/#/downloads/languages")  # the ways in to it are the navigation's (#488)
     expect(screen.get_by_role("heading", name="Not Checked Yet")).to_be_visible()
-    expect(downloads_link(screen)).to_have_accessible_name(re.compile("1 needs you"))
+    nav = screen.get_by_role("navigation", name="DownStream")
+    settings = nav.get_by_role("link", name=re.compile(r"^Settings\b"))
+    expect(settings).to_have_accessible_name("Settings, 1 needs you")
     question = screen.get_by_role("region", name=QUESTION)
     expect(question).to_contain_text("Harbor Lights · S01E04")
     assert_accessible(screen)
     question.get_by_role("button", name="Download Again, Harbor Lights S01E04").click()
     expect(question).to_have_count(0)
-    expect(downloads_link(screen)).not_to_have_accessible_name(
-        re.compile("needs you")
-    )  # the badge falls with the answer
+    expect(settings).to_have_accessible_name("Settings")
 
     screen.get_by_role("button", name="Check Languages").click()
     expect(screen.get_by_role("heading", name="Without French 1")).to_be_visible()
