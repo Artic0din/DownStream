@@ -195,7 +195,6 @@ def test_service_sites_come_from_url_and_help_and_survive_odd_urls(tmp_path, mon
     domains = web.service_domains()
     assert domains["crave.ca"] == "CRAVE" and domains["help.crave.ca"] == "CRAVE"
     assert "example.com" not in domains
-    assert web.service_for("https://www.crave.ca/fr/series/x", domains) == "CRAVE"
 
 
 def test_a_lost_password_is_replaced_and_sessions_end(tmp_path, monkeypatch):
@@ -1140,27 +1139,6 @@ def test_push_devices_come_and_go(tmp_path, monkeypatch):
         "https://push.example/a",
     ]  # only the gone one is dropped
     assert p.last_error == "push.example refused it: HTTP 500: The push service refused the message"
-
-
-def test_crave_series_from_the_sitemap(monkeypatch):
-    from types import SimpleNamespace
-    from downstream.web import web
-
-    pages = {
-        "https://www.crave.ca/sitemap.xml": "<loc>https://www.crave.ca/crave-content-sitemap-1.xml</loc><loc>https://www.crave.ca/crave-media-sitemap-1.xml</loc>",
-        "https://www.crave.ca/crave-media-sitemap-1.xml": "<loc>https://www.crave.ca/en/series/the-rainmaker-58525</loc><loc>https://www.crave.ca/en/movie/weapons-58903</loc>",
-    }
-    monkeypatch.setattr(web, "crave_ids", {})
-    monkeypatch.setattr(
-        web.requests,
-        "get",
-        lambda url, **kw: SimpleNamespace(text=pages[url], raise_for_status=lambda: None),
-    )
-    assert (
-        web.crave_series("https://www.crave.ca/fr/play/the-rainmaker/episode-1-s1e1-3162951")
-        == "https://www.crave.ca/fr/series/the-rainmaker-58525"
-    )
-    assert web.crave_series("https://www.crave.ca/en/play/weapons/weapons-1") is None  # a movie, not a series
 
 
 def test_a_saved_key_never_follows_a_new_url(tmp_path, monkeypatch):
@@ -3818,32 +3796,22 @@ def test_tens_season_and_episode_ahead_of_each_title_is_dropped():
     assert usable_title("Sea Change") == "sea change" and usable_title("S Club 7") == "s club 7"
 
 
-def test_a_series_network_says_its_country(tmp_path, monkeypatch):
-    monkeypatch.setenv("DOWNSTREAM_DATA", str(tmp_path))
-    import downstream.web.sync
-    import downstream.web.web
+@responses.activate
+def test_series_network_fetches_only_broadcaster_metadata(tmp_path, monkeypatch):
+    web = reloaded_web(tmp_path, monkeypatch)
+    monkeypatch.setattr(web, "tmdb_key", lambda: "test-key")
+    url = "https://api.themoviedb.org/3/tv/1"
+    responses.get(url, json={"networks": [{"name": "M6", "logo_path": "/m6.png", "origin_country": "FR"}]})
 
-    importlib.reload(downstream.web.sync)
-    web = importlib.reload(downstream.web.web)
-    answer = {
-        "networks": [{"name": "M6", "logo_path": "/m6.png", "origin_country": "FR"}],
-        "watch/providers": {"results": {}},
+    reply = asyncio.run(web.networks(SimpleNamespace(query={"tmdb": "1"})))
+
+    assert [call.request.url for call in responses.calls] == [f"{url}?api_key=test-key"]
+    assert json.loads(reply.text)["1"] == {
+        "name": "M6",
+        "logo": "https://image.tmdb.org/t/p/w92/m6.png",
+        "network_country": "FR",
+        "country": web.sonarr_sync.current_coordinator().settings()["country"],
     }
-    monkeypatch.setattr(
-        web.requests,
-        "get",
-        lambda *a, **k: type(
-            "R",
-            (),
-            {"raise_for_status": lambda self: None, "json": lambda self: answer},
-        )(),
-    )
-    found = web.tmdb_network(1)
-    assert (found["name"], found["network_country"], found["providers"]) == (
-        "M6",
-        "FR",
-        {},
-    )
 
 
 def test_the_api_key_opens_api_v1_only_and_its_answers_keep_their_shape(tmp_path, monkeypatch):
@@ -6110,7 +6078,7 @@ def test_a_streaming_site_maps_to_the_code_this_downloader_has_for_it(tmp_path, 
 
     assert installed("HMAX", "ATVP")["hbomax.com"] == "HMAX" and installed("HMAX", "ATVP")["tv.apple.com"] == "ATVP"
     assert installed("MAX", "HMAX")["hbomax.com"] == "MAX"  # both: the first the table names
-    assert "hbomax.com" not in installed("DSNP")  # none installed: never a suggestion Downloader cannot take
+    assert "hbomax.com" not in installed("DSNP")
     assert installed("MAX", help_site="https://www.hbomax.com")["hbomax.com"] == "HBO"  # a service naming the site wins
     assert "hbomax.com" in installed(help_site="https://www.hbomax.com") and "hbomax.com)." not in installed(
         help_site="https://www.hbomax.com"
@@ -6123,7 +6091,6 @@ def test_a_streaming_site_maps_to_the_code_this_downloader_has_for_it(tmp_path, 
         == "https://play.hbomax.com/show/8931dfbf-d113-43de-8ee2-43bb594330d1"
     )
 
-    # Fire Country on JustWatch AU links 10play.com.au; TEN only speaks 10.com.au.
     assert installed("TEN")["10play.com.au"] == "TEN"
     assert (
         web.series_title("https://10play.com.au/fire-country/episodes/season-2/episode-6/tpv241203imzjy")
@@ -6162,566 +6129,9 @@ def test_a_streaming_site_maps_to_the_code_this_downloader_has_for_it(tmp_path, 
         web.series_title("https://10.com.au/show/sh100000exa/video/tpv123")
         == "https://10.com.au/show/sh100000exa/video/tpv123"
     )
-    assert (
-        web.service_for(
-            "https://10play.com.au/fire-country/episodes/season-2/episode-6/tpv241203imzjy",
-            installed("TEN"),
-        )
-        == "TEN"
-    )
-
-    # Travel Guides on JustWatch AU wraps 9now.com.au behind 9now.app.link Branch params.
-    desktop = "https://9now.app.link/?$desktop_url=https%3A%2F%2Fwww.9now.com.au%2Ftravel-guides%2Fseason-1"
-    assert web.unwrap(desktop) == "https://www.9now.com.au/travel-guides/season-1"
-    # Desktop wins over a different canonical (Branch sometimes points canonical at an app-only path).
-    both = (
-        "https://9now.app.link/?$canonical_url=https%3A%2F%2Fwww.9now.com.au%2Ftravel-guides%2Fseason-9%2Fepisode-10"
-        "&$desktop_url=https%3A%2F%2Fwww.9now.com.au%2Ftravel-guides%2Fseason-1"
-    )
-    assert web.unwrap(both) == "https://www.9now.com.au/travel-guides/season-1"
-    assert web.series_title(web.unwrap(desktop)) == "https://www.9now.com.au/travel-guides"
+    assert web.series_title("https://www.9now.com.au/travel-guides/season-1") == "https://www.9now.com.au/travel-guides"
     assert installed("NINE")["9now.com.au"] == "NINE"
-    assert web.service_for(web.unwrap(desktop), installed("NINE")) == "NINE"
     assert web.service_for_network("Nine Network", {"NINE"}) == "NINE"
-
-    # Suggestions kept under MAX show under the code installed now, and go when no service takes their site
-    kept = [
-        {
-            "service": "MAX",
-            "url": "https://play.hbomax.com/show/x",
-            "country": "AU",
-            "site": "play.hbomax.com",
-        },
-        {
-            "service": "ATV",
-            "url": "umc.cmc.show",
-            "country": "AU",
-            "site": "tv.apple.com",
-        },
-    ]
-    installed("HMAX", "ATVP")
-    assert [l["service"] for l in web.installed_links(kept)] == ["HMAX", "ATVP"]
-    installed("DSNP")
-    assert web.installed_links(kept) == []
-
-    def down():
-        raise _engine_error("unreachable")
-
-    monkeypatch.setattr(web, "service_domains", down)
-    assert web.installed_links(kept) == kept  # Downloader out of reach: as kept
-    assert web.TMDB_HEADERS["User-Agent"].startswith("DownStream/")  # TMDB's site refuses a fake browser (PR #2)
-
-
-def test_prime_video_and_apple_tv_are_ordinary_services_and_purchases_never_show(tmp_path, monkeypatch):
-    """Prime Video and Apple TV+ subscriptions rank like any service; Amazon Video and Apple TV Store purchases
-    never appear; a Channel row stays labelled and gives way to its brand's own row."""
-    monkeypatch.setenv("DOWNSTREAM_DATA", str(tmp_path))
-    import downstream.web.sync
-    import downstream.web.web
-
-    importlib.reload(downstream.web.sync)
-    web = importlib.reload(downstream.web.web)
-
-    assert web.provider_kind("Paramount Plus") == "native"
-    assert web.provider_kind("Paramount+ Amazon Channel") == "channel"
-    assert web.provider_kind("Paramount Plus Apple TV channel") == "channel"
-    for name in (
-        "Amazon Prime Video",
-        "Amazon Prime Video with Ads",
-        "Amazon Prime Video Free with Ads",
-        "Amazon MX Player",
-        "Apple TV",
-        "Apple TV Plus",
-    ):
-        assert web.provider_kind(name) == "native", name
-    for name in ("Amazon Video", "Apple TV Store", "iTunes"):
-        assert web.provider_kind(name) == "purchase", name
-    assert web.provider_brand("Paramount Plus") == web.provider_brand("Paramount+ Amazon Channel")
-    assert {web.provider_brand(n) for n in ("Apple TV", "Apple TV+", "Apple TV Plus", "Apple TV Amazon Channel")} == {
-        "appletv"
-    }
-
-    # Calendar: Prime Video and Apple TV keep their TMDB place among the services; a purchase row never shows.
-    ranked = web.rank_watch_providers(
-        [
-            {"name": "Paramount+ Amazon Channel", "logo": "ch"},
-            {"name": "Paramount Plus", "logo": "home"},
-            {"name": "Amazon Prime Video", "logo": "amzn"},
-            {"name": "Amazon Video", "logo": "buy"},
-            {"name": "BINGE", "logo": "binge"},
-            {"name": "Apple TV", "logo": "atv"},
-        ]
-    )
-    assert [p["name"] for p in ranked] == [
-        "Paramount Plus",
-        "Amazon Prime Video",
-        "BINGE",
-        "Apple TV",
-    ]
-
-    # Apple TV's own Channel row gives way to Apple TV, as any brand's does (both once had an empty brand key).
-    assert [
-        p["name"]
-        for p in web.rank_watch_providers(
-            [
-                {"name": "Apple TV Amazon Channel", "logo": "ch"},
-                {"name": "Apple TV", "logo": "atv"},
-            ]
-        )
-    ] == ["Apple TV"]
-
-    # Suggestions: AMZN and ATVP stay beside another home service; purchases are dropped even if listed.
-    links = web.prefer_download_links(
-        [
-            {
-                "service": "NINE",
-                "url": "https://www.9now.com.au/x",
-                "country": "AU",
-                "kind": "native",
-            },
-            {"service": "AMZN", "url": "amzn1.dv.gti.rop", "country": "AU"},
-            {"service": "ATVP", "url": "umc.cmc.x", "country": "AU"},
-            {
-                "service": "AMZN",
-                "url": "amzn1.dv.gti.buy",
-                "country": "AU",
-                "kind": "purchase",
-            },
-        ]
-    )
-    assert [(l["service"], l["url"], l["kind"]) for l in links] == [
-        ("NINE", "https://www.9now.com.au/x", "native"),
-        ("AMZN", "amzn1.dv.gti.rop", "native"),
-        ("ATVP", "umc.cmc.x", "native"),
-    ]
-
-    # Channel chips still hide beside a usable home (Fire Country keeps NF/PMTP/TEN only).
-    with_channel = web.prefer_download_links(
-        [
-            {
-                "service": "PMTP",
-                "url": "https://www.paramountplus.com/shows/x/",
-                "country": "AU",
-                "kind": "native",
-            },
-            {
-                "service": "AMZN",
-                "url": "amzn1.dv.gti.channel",
-                "country": "AU",
-                "kind": "channel",
-            },
-        ]
-    )
-    assert [(l["service"], l["kind"]) for l in with_channel] == [("PMTP", "native")]
-
-    # Stable sort keeps first-country / scrape order (TEN before NF), not alphabetical service tags.
-    ordered = web.prefer_download_links(
-        [
-            {
-                "service": "TEN",
-                "url": "https://10.com.au/x",
-                "country": "AU",
-                "kind": "native",
-            },
-            {
-                "service": "NF",
-                "url": "https://www.netflix.com/title/1",
-                "country": "GB",
-                "kind": "native",
-            },
-        ]
-    )
-    assert [l["service"] for l in ordered] == ["TEN", "NF"]
-
-
-def test_tmdb_watch_scrape_keeps_stream_channels_and_skips_buy(tmp_path, monkeypatch):
-    """TMDB's JustWatch embed splits Stream/Ads from Buy; titles label Channel vs home."""
-    monkeypatch.setenv("DOWNSTREAM_DATA", str(tmp_path))
-    import downstream.web.sync
-    import downstream.web.web
-
-    importlib.reload(downstream.web.sync)
-    web = importlib.reload(downstream.web.web)
-
-    html = """
-    <div class="ott_provider"><h3>Stream</h3><ul class="providers">
-      <li><a title="Watch Fire Country on Paramount Plus"
-          href="https://click.justwatch.com/a?r=https%3A%2F%2Fwww.paramountplus.com%2Fshows%2Ffire-country%2F"></a>
-          <span class="wrapper flatrate"></span></li>
-      <li><a title="Watch Fire Country on Paramount+ Amazon Channel"
-          href="https://click.justwatch.com/a?r=https%3A%2F%2Fapp.primevideo.com%2Fdetail%3Fgti%3Damzn1.dv.gti.channel"></a>
-          <span class="wrapper flatrate"></span></li>
-      <li><a title="Watch Fire Country on Amazon Prime Video Free with Ads"
-          href="https://click.justwatch.com/a?r=https%3A%2F%2Fwatch.amazon.de%2Fdetail%3Fgti%3Damzn1.dv.gti.ads"></a>
-          <span class="wrapper flatrate"></span></li>
-      <li><a title="Watch Fire Country on Amazon MX Player"
-          href="https://click.justwatch.com/a?r=https%3A%2F%2Fwww.amazon.de%2Fgp%2Fvideo%2Fdetail%3Fgti%3Damzn1.dv.gti.mx"></a>
-          <span class="wrapper flatrate"></span></li>
-      <li><a title="Watch Fire Country on Paramount Plus Apple TV channel"
-          href="https://click.justwatch.com/a?r=https%3A%2F%2Ftv.apple.com"></a>
-          <span class="wrapper flatrate"></span></li>
-      <li><a title="Watch Fire Country on Netflix"
-          href="https://click.justwatch.com/a?r=https%3A%2F%2Fwww.netflix.com%2Ftitle%2F81640603"></a>
-          <span class="wrapper flatrate"></span></li>
-    </ul></div>
-    <div class="ott_provider"><h3>Ads</h3><ul class="providers">
-      <li><a title="Watch Fire Country on 10"
-          href="https://click.justwatch.com/a?r=https%3A%2F%2F10play.com.au%2Ffire-country%2Fepisodes%2Fs1%2Fe1"></a>
-          <span class="wrapper ads"></span></li>
-    </ul></div>
-    <div class="ott_provider"><h3>Buy</h3><ul class="providers">
-      <li><a title="Buy Fire Country on Apple TV Store"
-          href="https://click.justwatch.com/a?r=https%3A%2F%2Ftv.apple.com%2Fau%2Fshow%2Ffire-country%2Fumc.cmc.buy"></a>
-          <span class="wrapper buy"></span></li>
-      <li><a title="Buy Fire Country on Amazon Video"
-          href="https://click.justwatch.com/a?r=https%3A%2F%2Fapp.primevideo.com%2Fdetail%3Fgti%3Damzn1.dv.gti.buy"></a>
-          <span class="wrapper buy"></span></li>
-    </ul></div>
-    """
-
-    class FakeResp:
-        text = html
-
-    monkeypatch.setattr(web, "tmdb_page", lambda *a, **k: FakeResp())
-    web.sonarr_sync.set_engine(
-        FakeEngine(
-            services=[
-                {"tag": "PMTP", "url": "", "help": "https://www.paramountplus.com"},
-                {"tag": "AMZN", "url": "", "help": "https://www.primevideo.com"},
-                {"tag": "ATVP", "url": "", "help": "https://tv.apple.com"},
-                {"tag": "NF", "url": "", "help": "https://www.netflix.com"},
-                {"tag": "TEN", "url": "", "help": "https://10.com.au"},
-            ]
-        )
-    )
-    domains = web.service_domains()
-    found = web.tmdb_links(202297, "AU", domains)
-    by_kind = {(l["service"], l["kind"]): l for l in found}
-    assert {l["service"] for l in found if l["kind"] != "channel"} == {
-        "PMTP",
-        "AMZN",
-        "NF",
-        "TEN",
-    }  # Buy gone
-    # Channel rows stay for routing to their brand, the bare tv.apple.com one included; they are never offered.
-    assert {l["provider"] for l in found if l["kind"] == "channel"} == {
-        "Paramount+ Amazon Channel",
-        "Paramount Plus Apple TV channel",
-    }
-    assert by_kind[("PMTP", "native")]["url"].startswith("https://www.paramountplus.com/")
-    assert by_kind[("NF", "native")]
-    assert by_kind[("TEN", "native")]["url"] == "https://10.com.au/fire-country"
-    assert by_kind[("AMZN", "channel")]  # title names Paramount+ Amazon Channel
-    assert by_kind[("AMZN", "native")]  # Free with Ads / MX Player are Prime Video, an ordinary service
-    assert web.offer_provider_name("Watch Fire Country on Paramount+ Amazon Channel") == "Paramount+ Amazon Channel"
-    preferred = web.prefer_download_links(found)
-    assert {l["service"] for l in preferred} == {
-        "PMTP",
-        "NF",
-        "TEN",
-        "AMZN",
-    }  # Channel AMZN hidden; Prime Video stays
-    assert web.usable_title_url("https://tv.apple.com") is False
-    assert web.usable_title_url("https://app.primevideo.com/detail?gti=x") is True
-
-
-def test_tmdb_homepage_is_a_home_link_when_justwatch_lists_only_channels(tmp_path, monkeypatch):
-    """Paramedics (AU): JustWatch has Foxtel Now and the BINGE Amazon Channel; TMDB's homepage is 9now.com.au."""
-    monkeypatch.setenv("DOWNSTREAM_DATA", str(tmp_path))
-    import downstream.web.sync
-    import downstream.web.web
-
-    importlib.reload(downstream.web.sync)
-    web = importlib.reload(downstream.web.web)
-
-    html = """
-    <div class="ott_provider"><h3>Stream</h3><ul class="providers">
-      <li><a title="Watch Paramedics on Foxtel Now"
-          href="https://click.justwatch.com/a?r=https%3A%2F%2Fwww.foxtel.com.au%2Fwatch%2Ftv-shows%2Fparamedics.html"></a></li>
-      <li><a title="Watch Paramedics on Binge Amazon Channel"
-          href="https://click.justwatch.com/a?r=https%3A%2F%2Fapp.primevideo.com%2Fdetail%3Fgti%3Damzn1.dv.gti.46b0"></a></li>
-    </ul></div>
-    <div class="homepage">
-      <a class="social_link" title="Visit JustWatch" href="https://www.justwatch.com/au/tv-show/paramedics"></a>
-    </div>
-    <div class="homepage">
-      <a class="social_link" title="Visit Homepage" href="https://www.9now.com.au/paramedics" target="_blank"></a>
-    </div>
-    """
-
-    class FakeResp:
-        text = html
-
-    monkeypatch.setattr(web, "tmdb_page", lambda *a, **k: FakeResp())
-    web.sonarr_sync.set_engine(
-        FakeEngine(
-            services=[
-                {"tag": "AMZN", "url": "", "help": "https://www.primevideo.com"},
-                {"tag": "NINE", "url": "", "help": "https://www.9now.com.au"},
-            ]
-        )
-    )
-    found = web.tmdb_links(102348, "AU", web.service_domains())
-    assert [(l["service"], l["kind"], l["url"]) for l in found] == [
-        ("AMZN", "channel", "amzn1.dv.gti.46b0"),
-        ("NINE", "native", "https://www.9now.com.au/paramedics"),
-    ]
-    assert found[1]["found_by"] == "homepage"
-    # The network's home URL hides the BINGE Amazon Channel chip (Amazon refuses it without that add-on).
-    assert [l["service"] for l in web.prefer_download_links(found, network="Nine Network")] == ["NINE"]
-    # Another network's series: the homepage is not trusted, and the Channel is never offered either.
-    assert web.prefer_download_links(found, network="Prime Video") == []
-    assert web.prefer_download_links(found) == []
-
-    # A homepage on a service JustWatch already links adds no second chip.
-    web.sonarr_sync.set_engine(
-        FakeEngine(
-            services=[
-                {"tag": "AMZN", "url": "", "help": "https://www.primevideo.com"},
-                {"tag": "NINE", "url": "", "help": "https://www.9now.com.au"},
-                {"tag": "FOXTEL", "url": "", "help": "https://www.foxtel.com.au"},
-            ]
-        )
-    )
-    FakeResp.text = html.replace("www.9now.com.au/paramedics", "www.foxtel.com.au/paramedics")
-    found = web.tmdb_links(102348, "AU", web.service_domains())
-    assert [l["service"] for l in found] == ["FOXTEL", "AMZN"]
-
-    # A homepage TMDB's users typed badly is ignored, not fatal to the lookup.
-    FakeResp.text = html.replace("https://www.9now.com.au/paramedics", "http://[9now")
-    assert [l["service"] for l in web.tmdb_links(102348, "AU", web.service_domains())] == ["FOXTEL", "AMZN"]
-
-    # A homepage that opens one episode is marked like any episode link.
-    web.sonarr_sync.set_engine(FakeEngine(services=[{"tag": "HMAX", "url": "", "help": "https://play.hbomax.com"}]))
-    FakeResp.text = html.replace(
-        "https://www.9now.com.au/paramedics",
-        "https://play.hbomax.com/video/watch/abc-1",
-    )
-    homepage = web.tmdb_links(102348, "AU", web.service_domains())[-1]
-    assert (homepage["service"], homepage["found_by"], homepage.get("episode")) == (
-        "HMAX",
-        "homepage",
-        True,
-    )
-
-    # Before the network check, a homepage does not stand in for the series: the episode link stays to be searched.
-    episode = {
-        "service": "NINE",
-        "url": "https://www.9now.com.au/x/season-1/episode-1",
-        "country": "AU",
-        "episode": True,
-    }
-    home = {
-        "service": "NINE",
-        "url": "https://www.9now.com.au/x",
-        "country": "AU",
-        "found_by": "homepage",
-    }
-    direct = {"service": "NINE", "url": "https://www.9now.com.au/x", "country": "AU"}
-    assert web.without_covered_episodes([episode, home]) == [episode, home]
-    assert web.without_covered_episodes([episode, direct]) == [direct]
-    # A trusted homepage then replaces that service's episode link; an untrusted one leaves it.
-    assert [l.get("found_by") for l in web.prefer_download_links([episode, home], network="Nine Network")] == [
-        "homepage"
-    ]
-    assert [l.get("episode") for l in web.prefer_download_links([episode, home], network="Prime Video")] == [True]
-
-
-def test_an_episode_link_is_still_searched_beside_a_homepage_of_its_service(tmp_path, monkeypatch):
-    """A homepage is trusted only after the network check, so it must not stop the title search."""
-    monkeypatch.setenv("DOWNSTREAM_DATA", str(tmp_path))
-    import downstream.web.sync
-    import downstream.web.web
-
-    importlib.reload(downstream.web.sync)
-    web = importlib.reload(downstream.web.web)
-    episode = {
-        "service": "TEN",
-        "url": "https://10.com.au/x/episodes/s1/e1",
-        "country": "AU",
-        "episode": True,
-    }
-    home = {
-        "service": "TEN",
-        "url": "https://10.com.au/press/x",
-        "country": "AU",
-        "found_by": "homepage",
-    }
-
-    web.sonarr_sync.set_engine(
-        FakeEngine(search_results={("TEN", "*"): [{"title": "FBI True", "url": "https://10.com.au/fbi-true"}]})
-    )
-    monkeypatch.setattr(web, "sonarr_series", lambda: [{"tmdbId": 7, "title": "FBI True"}])
-    links = web.searched_in_place([episode, home], 7)
-    assert [(l["service"], l["url"], l.get("found_by")) for l in links] == [
-        ("TEN", "https://10.com.au/press/x", "homepage"),
-        ("TEN", "https://10.com.au/fbi-true", "search"),
-    ]
-
-
-def test_country_merge_keeps_justwatch_provenance_over_a_homepage(tmp_path, monkeypatch):
-    """AU contributes only TMDB's homepage; GB's JustWatch lists the same link: the merged link is JustWatch's,
-    so the homepage network check cannot drop an independently listed offer."""
-    monkeypatch.setenv("DOWNSTREAM_DATA", str(tmp_path))
-    import downstream.web.sync
-    import downstream.web.web
-
-    importlib.reload(downstream.web.sync)
-    web = importlib.reload(downstream.web.web)
-    url = "https://www.bbc.co.uk/iplayer/episodes/x"
-    au = [
-        {
-            "service": "iP",
-            "url": url,
-            "country": "AU",
-            "kind": "native",
-            "found_by": "homepage",
-        }
-    ]
-    gb = [{"service": "iP", "url": url, "country": "GB", "kind": "native"}]
-    merged = web.merge_countries([au, gb])
-    assert [(l["country"], l.get("found_by")) for l in merged] == [("AU, GB", None)]
-    # JustWatch's whole row wins, not just its provenance: a Channel stays a Channel, an episode an episode.
-    gb_channel = [{**gb[0], "kind": "channel", "episode": True}]
-    assert [(l["kind"], l.get("episode"), l.get("found_by")) for l in web.merge_countries([au, gb_channel])] == [
-        ("channel", True, None)
-    ]
-    assert [l["service"] for l in web.prefer_download_links(merged, network="PBS")] == ["iP"]
-
-
-def test_suggest_network_falls_back_to_the_cached_tmdb_network(tmp_path, monkeypatch):
-    monkeypatch.setenv("DOWNSTREAM_DATA", str(tmp_path))
-    import downstream.web.sync
-    import downstream.web.web
-
-    importlib.reload(downstream.web.sync)
-    web = importlib.reload(downstream.web.web)
-    web.NETWORKS_CACHE.write_text(json.dumps({"102348": {"name": "Nine Network"}}))
-    assert web.series_network("102348", "Seven Network") == "Seven Network"  # Sonarr's network wins
-    assert web.series_network("102348", "") == "Nine Network"
-    assert web.series_network("1", "") == ""
-
-
-def suggest_module(tmp_path, monkeypatch):
-    monkeypatch.setenv("DOWNSTREAM_DATA", str(tmp_path))
-    import downstream.web.sync
-    import downstream.web.web
-
-    importlib.reload(downstream.web.sync)
-    web = importlib.reload(downstream.web.web)
-    monkeypatch.setattr(web, "service_domains", lambda: {})
-    monkeypatch.setattr(web, "searched_in_place", lambda links, tmdb_id: links)
-    monkeypatch.setattr(web, "named_titles", lambda links, tmdb_id: links)
-    return web
-
-
-def ask_suggest(web, tmdb_id):
-    from types import SimpleNamespace
-
-    return web.suggest(SimpleNamespace(match_info={"tmdb_id": str(tmdb_id)}, query={}))
-
-
-def test_suggestions_looked_up_at_once_all_stay_cached(tmp_path, monkeypatch):
-    import threading
-
-    web = suggest_module(tmp_path, monkeypatch)
-    both_asking = threading.Barrier(2, timeout=5)  # each waits inside its TMDB request for the other
-
-    def tmdb_links(tmdb_id, country, domains):
-        both_asking.wait()
-        return [
-            {
-                "service": "TEN",
-                "url": f"https://10.com.au/{tmdb_id}",
-                "country": country,
-                "kind": "native",
-            }
-        ]
-
-    monkeypatch.setattr(web, "tmdb_links", tmdb_links)
-    monkeypatch.setattr(web, "read_config", lambda: {"tmdb_countries": ["AU"]})
-
-    async def go():
-        await asyncio.gather(ask_suggest(web, 1), ask_suggest(web, 2))
-
-    asyncio.run(go())
-    assert sorted(web._read_tmdb_suggests()) == ["1", "2"]
-
-
-def test_a_failed_suggestion_lookup_keeps_the_cached_entry(tmp_path, monkeypatch):
-    web = suggest_module(tmp_path, monkeypatch)
-    old = {
-        "countries": ["AU"],
-        "checked": "2020-01-01T00:00:00+00:00",
-        "map": web.SUGGEST_MAP,
-        "links": [
-            {
-                "service": "TEN",
-                "url": "https://10.com.au/1",
-                "country": "AU",
-                "kind": "native",
-            }
-        ],
-    }
-    web.TMDB_CACHE.write_text(json.dumps({"1": old}))
-    monkeypatch.setattr(web, "read_config", lambda: {"tmdb_countries": ["AU"]})
-
-    def tmdb_links(tmdb_id, country, domains):
-        raise web.requests.ConnectionError("down")
-
-    monkeypatch.setattr(web, "tmdb_links", tmdb_links)
-    reply = asyncio.run(ask_suggest(web, 1))
-    assert json.loads(reply.text)["checked"] == old["checked"]
-    assert web._read_tmdb_suggests() == {"1": old}
-
-
-@pytest.mark.parametrize("failure", ["tmdb", "downloader"])
-def test_a_failed_lookup_for_new_countries_does_not_show_the_old_regions_links(tmp_path, monkeypatch, failure):
-    web = suggest_module(tmp_path, monkeypatch)
-    old = {
-        "countries": ["AU"],
-        "checked": "2020-01-01T00:00:00+00:00",
-        "map": web.SUGGEST_MAP,
-        "links": [
-            {
-                "service": "TEN",
-                "url": "https://10.com.au/1",
-                "country": "AU",
-                "kind": "native",
-            }
-        ],
-    }
-    web.TMDB_CACHE.write_text(json.dumps({"1": old}))
-    monkeypatch.setattr(web, "read_config", lambda: {"tmdb_countries": ["GB"]})
-    error = web.requests.ConnectionError("down") if failure == "tmdb" else _engine_error("no services")
-
-    def tmdb_links(tmdb_id, country, domains):
-        raise error
-
-    monkeypatch.setattr(web, "tmdb_links", tmdb_links)
-    with pytest.raises(web.web.HTTPBadGateway) as refused:
-        asyncio.run(ask_suggest(web, 1))
-    assert refused.value.text == (web.tmdb_error(error) if failure == "tmdb" else web.no_credentials(error))
-    assert web._read_tmdb_suggests() == {"1": old}
-    with pytest.raises(web.web.HTTPBadGateway):  # nothing cached: refused as before
-        asyncio.run(ask_suggest(web, 2))
-
-    monkeypatch.setattr(
-        web,
-        "tmdb_links",
-        lambda tmdb_id, country, domains: [
-            {
-                "service": "iP",
-                "url": "https://bbc.co.uk/iplayer/1",
-                "country": country,
-                "kind": "native",
-            }
-        ],
-    )
-    reply = json.loads(asyncio.run(ask_suggest(web, 1)).text)
-    fresh = web._read_tmdb_suggest("1")
-    assert reply["checked"] == fresh["checked"] != old["checked"] and fresh["countries"] == ["GB"]
-    assert [l["url"] for l in fresh["links"]] == ["https://bbc.co.uk/iplayer/1"]
 
 
 def test_accepted_audio_languages_are_language_codes(tmp_path, monkeypatch):
@@ -8404,13 +7814,13 @@ def test_episode_links_are_taken_back_to_their_series(tmp_path, monkeypatch):
         "https://www.paramountplus.com/shows/mobland/video/abc/x": "https://www.paramountplus.com/shows/mobland/",
         "https://www.sbs.com.au/ondemand/tv-series/blue-lights/season-1/x": "https://www.sbs.com.au/ondemand/tv-series/blue-lights",
         "https://u.co.uk/shows/blue-lights/watch-online/6388360695112": "https://u.co.uk/shows/blue-lights/watch-online",
-        # Dustfall: JustWatch links episode 1; AUBC lists only that video unless given the show page
+        # AUBC lists only one video unless given the show page.
         "https://iview.abc.net.au/show/dustfall/series/1/video/DR2501Q001S00": "https://iview.abc.net.au/show/dustfall",
         "https://iview.abc.net.au/show/bad-company": "https://iview.abc.net.au/show/bad-company",
         # 7plus: SEVEN fetches just the ?episode-id= episode; the show is the path
         "https://7plus.com.au/9-1-1?episode-id=NINO09-001": "https://7plus.com.au/9-1-1",
         "https://7plus.com.au/highway-patrol": "https://7plus.com.au/highway-patrol",
-        # Amazon's sites all reduce to the title id, so one title found on two of them is one suggestion
+        # Amazon's sites all use the same title ID.
         "https://www.amazon.de/gp/video/detail?gti=amzn1.dv.gti.x": "amzn1.dv.gti.x",
         "https://www.amazon.com/gp/video/detail?gti=amzn1.dv.gti.x": "amzn1.dv.gti.x",
         "https://www.amazon.fr/gp/video/detail?gti=amzn1.dv.gti.x": "amzn1.dv.gti.x",
@@ -8418,16 +7828,6 @@ def test_episode_links_are_taken_back_to_their_series(tmp_path, monkeypatch):
     }
     for given, series in cases.items():
         assert web.series_title(given) == series, given
-    de, com = (
-        {
-            "service": "AMZN",
-            "url": web.series_title(f"https://www.amazon.{tld}/gp/video/detail?gti=amzn1.dv.gti.x"),
-            "country": country,
-            "kind": "native",
-        }
-        for tld, country in (("de", "DE"), ("com", "US"))
-    )
-    assert len(web.merge_countries([[de], [com]])) == 1
 
     class Page:
         def __init__(self, data):
@@ -8461,11 +7861,6 @@ def test_episode_links_are_taken_back_to_their_series(tmp_path, monkeypatch):
     assert (
         kept == "https://www.bbc.co.uk/iplayer/episode/b0abc123" and "b0abc123" not in web.bbc_programmes
     )  # asked again next time
-    assert web.episode_link(kept)  # still one episode: a series link of the same service is preferred
-    assert web.episode_link("https://play.hbomax.com/video/watch/7656258d-aaaa/x") and web.episode_link(
-        "https://www.bbc.co.uk/iplayer/episode/b0abc123"
-    )
-    assert not web.episode_link("https://play.hbomax.com/show/86bc816f-aaaa")
 
 
 def test_news_seen_is_kept_for_the_account_and_a_new_install_starts_with_none(tmp_path, monkeypatch):
@@ -8619,335 +8014,12 @@ def test_the_page_files_come_compressed_and_kept_for_good(tmp_path, monkeypatch)
     assert encoding == "gzip" and "immutable" in versioned and page_cache_hdr == "no-cache"
 
 
-def test_an_episode_only_link_gives_way_to_the_series_found_by_its_title(tmp_path, monkeypatch):
-    monkeypatch.setenv("DOWNSTREAM_DATA", str(tmp_path))
-    import downstream.web.sync
-    import downstream.web.web
-
-    importlib.reload(downstream.web.sync)
-    web = importlib.reload(downstream.web.web)
-    episode = {
-        "service": "HMAX",
-        "url": "https://play.hbomax.com/video/watch/4d269596-6871/x",
-        "country": "US",
-        "site": "play.hbomax.com",
-        "episode": True,
-    }
-
-    def make_engine(results=None, error=None):
-        asked = []
-        fake = FakeEngine(config=EngineConfig(dl={}))
-
-        def search(service, query, options=None, **_):
-            asked.append({"service": service, "query": query, **(options or {})})
-            if error:
-                raise error
-            items = list(results or [])
-            return SearchResult(results=items, count=len(items))
-
-        fake.on_call("catalogue.search", search)
-        fake.asked = asked
-        return fake
-
-    def use(engine):
-        monkeypatch.setattr(
-            web,
-            "sonarr_series",
-            lambda: [{"tmdbId": 55, "title": "WAR (2026)", "year": 2026}],
-        )
-        web.sonarr_sync.set_engine(engine)
-
-    engine = make_engine(
-        [
-            {"title": "War", "url": "/show/abc-123"},
-            {"title": "War of the Worlds", "url": "/show/zzz"},
-        ]
-    )
-    use(engine)
-    links = web.searched_in_place([episode, {"service": "ATV", "url": "umc.cmc.x", "country": "US"}], 55)
-    assert engine.asked[0]["query"] == "WAR" and engine.asked[0]["service"] == "HMAX"
-    hmax = [link for link in links if link["service"] == "HMAX"]
-    assert hmax == [
-        {
-            "service": "HMAX",
-            "url": "/show/abc-123",
-            "country": "US",
-            "site": "play.hbomax.com",
-            "found_by": "search",
-        }
-    ]
-    assert any(link["service"] == "ATV" for link in links)
-
-    # the episode link stays without exactly one result of that title
-    for engine in (
-        make_engine([{"title": "War", "url": "/show/a"}, {"title": "WAR", "url": "/show/b"}]),  # two of that title
-        make_engine([{"title": "War Games", "url": "/show/c"}]),  # none
-        make_engine(error=_engine_error("HMAX can't be searched")),
-    ):
-        use(engine)
-        assert web.searched_in_place([episode], 55) == [episode]
-    series_link = {
-        "service": "HMAX",
-        "url": "https://play.hbomax.com/show/x",
-        "country": "AU",
-    }
-    use(make_engine([{"title": "War", "url": "/show/abc"}]))
-    assert web.searched_in_place([series_link], 55) == [series_link]  # a series link already: nothing searched
-
-
-def test_a_hayu_episode_link_gives_way_to_the_show_found_by_its_title(tmp_path, monkeypatch):
-    monkeypatch.setenv("DOWNSTREAM_DATA", str(tmp_path))
-    import downstream.web.sync
-    import downstream.web.web
-
-    importlib.reload(downstream.web.sync)
-    web = importlib.reload(downstream.web.web)
-
-    class Response:
-        text = """
-        <div class="ott_provider"><h3>Stream</h3><ul class="providers">
-          <li><a title="Watch The Real Housewives of London on Hayu"
-              href="https://click.justwatch.com/a?r=https%3A%2F%2Fwww.hayu.com%2Fshow%2Fepisode%2F630032936136"></a></li>
-        </ul></div>
-        """
-
-    monkeypatch.setattr(web, "tmdb_page", lambda *a, **k: Response())
-    monkeypatch.setattr(
-        web,
-        "sonarr_series",
-        lambda: [{"tmdbId": 55, "title": "The Real Housewives of London"}],
-    )
-    web.sonarr_sync.set_engine(
-        FakeEngine(
-            search_results={
-                ("HAYU", "*"): [
-                    {
-                        "title": "The Real Housewives of London",
-                        "url": "https://www.hayu.com/show/630020136307",
-                    }
-                ]
-            }
-        )
-    )
-
-    links = web.tmdb_links(55, "AU", {"hayu.com": "HAYU"})
-    links.append(
-        {
-            **links[0],
-            "url": "https://www.hayu.com/show/episode/630032936137",
-            "country": "GB",
-        }
-    )
-    assert web.searched_in_place(links, 55) == [
-        {
-            "service": "HAYU",
-            "url": "https://www.hayu.com/show/630020136307",
-            "country": "AU, GB",
-            "provider": "Hayu",
-            "site": "www.hayu.com",
-            "kind": "native",
-            "section": "stream",
-            "found_by": "search",
-        }
-    ]
-
-
-def test_a_channel_listing_routes_to_the_brands_own_service(tmp_path, monkeypatch):
-    """Paramedics (AU): JustWatch has only the Binge Amazon Channel. Any brand's Channel row names its own service,
-    found by the brand's site among the installed services, and its series URL is searched there by title."""
-    monkeypatch.setenv("DOWNSTREAM_DATA", str(tmp_path))
-    import downstream.web.sync
-    import downstream.web.web
-
-    importlib.reload(downstream.web.sync)
-    web = importlib.reload(downstream.web.web)
-
-    domains = {
-        "primevideo.com": "AMZN",
-        "tv.apple.com": "ATVP",
-        "binge.com.au": "BINGE",
-        "foxtel.com.au": "FOXTEL",
-        "paramountplus.com": "PMTP",
-        "max.com": "MAX",
-        "10.com.au": "TEN",
-    }
-    assert web.service_for_brand("Binge Amazon Channel", domains) == (
-        "BINGE",
-        "binge.com.au",
-    )
-    assert web.service_for_brand("Paramount+ Amazon Channel", domains) == (
-        "PMTP",
-        "paramountplus.com",
-    )
-    assert web.service_for_brand("Paramount Plus Apple TV channel", domains) == (
-        "PMTP",
-        "paramountplus.com",
-    )
-    assert web.service_for_brand("Max Amazon Channel", domains) == ("MAX", "max.com")
-    assert web.service_for_brand("Foxtel Now", domains) == (
-        "FOXTEL",
-        "foxtel.com.au",
-    )  # brand name longer than its site
-    assert web.service_for_brand("Apple TV Amazon Channel", domains) == (
-        "ATVP",
-        "tv.apple.com",
-    )  # Apple TV+ on Prime
-    assert web.service_for_brand("Hayu Amazon Channel", domains) is None  # not installed
-    # Only a site's own name counts, never a subdomain (play., video., plus.) or what is left of "Apple TV+".
-    subdomains = {
-        "plus.rtl.de": "RTLP",
-        "video.sky.it": "SKY",
-        "play.stan.com.au": "STAN",
-    }
-    assert web.service_for_brand("Apple TV Plus Amazon Channel", subdomains) is None
-    assert web.service_for_brand("Videoland Amazon Channel", subdomains) is None
-    assert web.service_for_brand("Playkids Amazon Channel", subdomains) is None
-    assert web.service_for_brand("Stan Amazon Channel", subdomains) == (
-        "STAN",
-        "play.stan.com.au",
-    )
-    assert web.service_for_brand("RTL+ Amazon Channel", subdomains) == (
-        "RTLP",
-        "plus.rtl.de",
-    )
-
-    html = """
-    <div class="ott_provider"><h3>Stream</h3><ul class="providers">
-      <li><a title="Watch Paramedics on Binge Amazon Channel"
-          href="https://click.justwatch.com/a?r=https%3A%2F%2Fapp.primevideo.com%2Fdetail%3Fgti%3Damzn1.dv.gti.46b0"></a></li>
-    </ul></div>
-    """
-
-    class FakeResp:
-        text = html
-
-    monkeypatch.setattr(web, "tmdb_page", lambda *a, **k: FakeResp())
-    channel = web.tmdb_links(102348, "AU", {"primevideo.com": "AMZN", "binge.com.au": "BINGE"})[0]
-    assert (channel["kind"], channel["brand_service"], channel["brand_site"]) == (
-        "channel",
-        "BINGE",
-        "binge.com.au",
-    )
-
-    fake = FakeEngine(
-        search_results={("BINGE", "*"): [{"title": "Paramedics", "url": "https://binge.com.au/shows/paramedics"}]}
-    )
-    monkeypatch.setattr(web, "sonarr_series", lambda: [{"tmdbId": 102348, "title": "Paramedics (AU)"}])
-    web.sonarr_sync.set_engine(fake)
-    links = web.searched_in_place([channel], 102348)
-    assert fake.recorded("catalogue.search")[0][0] == (
-        "BINGE",
-        "Paramedics",
-    )  # Sonarr's "(AU)" off
-    assert links[1] == {
-        "service": "BINGE",
-        "url": "https://binge.com.au/shows/paramedics",
-        "country": "AU",
-        "site": "binge.com.au",
-        "kind": "native",
-        "found_by": "search",
-        "via": "Binge Amazon Channel",
-    }
-    # Found on the brand's own service: the Channel chip (Amazon refuses it without that add-on) gives way.
-    assert [l["service"] for l in web.prefer_download_links(links)] == ["BINGE"]
-
-    # Another country's show of the same name is not this one.
-    web.sonarr_sync.set_engine(
-        FakeEngine(search_results={("BINGE", "*"): [{"title": "Paramedics (UK)", "url": "/uk"}]})
-    )
-    assert web.searched_in_place([channel], 102348) == [channel]
-    # Not found by its title: the Channel row stays, still naming the brand service for a "Find it on" button.
-    web.sonarr_sync.set_engine(FakeEngine(search_results={("BINGE", "*"): []}))
-    assert web.searched_in_place([channel], 102348) == [channel]
-    # The brand already linked directly: nothing searched.
-    direct = {
-        "service": "BINGE",
-        "url": "https://binge.com.au/shows/x",
-        "country": "AU",
-        "kind": "native",
-    }
-    monkeypatch.setattr(web, "sonarr_series", lambda: pytest.fail("searched"))
-    assert web.searched_in_place([channel, direct], 102348) == [channel, direct]
-
-
-def test_audio_described_and_auslan_editions_are_never_filled_in(tmp_path, monkeypatch):
-    """Binge's "audio-description-strife" and SBS's "code-of-silence-auslan" are other editions of the show, not it:
-    never offered as its link, only searched by title or offered to find on that service."""
-    monkeypatch.setenv("DOWNSTREAM_DATA", str(tmp_path))
-    import downstream.web.sync
-    import downstream.web.web
-
-    importlib.reload(downstream.web.sync)
-    web = importlib.reload(downstream.web.web)
-    from urllib.parse import quote
-
-    jw = lambda url: (
-        '<li><a title="Watch it on X" href="https://click.justwatch.com/a?r=' + quote(url, safe="") + '"></a></li>'
-    )
-    edition_urls = [
-        "https://binge.com.au/en-AU/show-detail/audio-description-strife/ArticleId:c0z81/c0z81",
-        "https://www.sbs.com.au/ondemand/tv-series/code-of-silence-auslan",
-        "https://iview.abc.net.au/show/bluey-auslan/series/1/video/CZ1702Q001S00",
-    ]
-    html = '<div class="ott_provider"><h3>Stream</h3><ul>' + "".join(map(jw, edition_urls)) + "</ul></div>"
-
-    class FakeResp:
-        text = html
-
-    monkeypatch.setattr(web, "tmdb_page", lambda *a, **k: FakeResp())
-    domains = {"binge.com.au": "BINGE", "sbs.com.au": "SBS", "iview.abc.net.au": "AUBC"}
-    found = web.tmdb_links(1, "AU", domains)
-    assert [(l["service"], l.get("edition"), l.get("episode")) for l in found] == [
-        ("BINGE", True, True),
-        ("SBS", True, True),
-        ("AUBC", True, True),
-    ]
-    # Never a chip, so never filled in; each service is offered to find the show by hand instead.
-    assert web.prefer_download_links(found) == []
-    assert web.brand_fallbacks(found, [], domains) == ["AUBC", "BINGE", "SBS"]
-    # The same service linking the show itself covers it: no edition kept, nothing extra to find.
-    main = {
-        "service": "SBS",
-        "url": "https://www.sbs.com.au/ondemand/tv-series/code-of-silence",
-        "country": "AU",
-        "kind": "native",
-    }
-    kept = web.without_covered_episodes([found[1], main])
-    assert kept == [main] and web.brand_fallbacks(kept, kept, domains) == []
-
-    # A service that can search finds the show itself by its title: that link is shown, as a normal suggestion.
-    monkeypatch.setattr(web, "sonarr_series", lambda: [{"tmdbId": 1, "title": "Strife"}])
-    web.sonarr_sync.set_engine(
-        FakeEngine(
-            search_results={
-                ("BINGE", "*"): [
-                    {
-                        "title": "Strife",
-                        "url": "https://binge.com.au/en-AU/show-detail/strife/ArticleId:9/9",
-                    }
-                ]
-            }
-        )
-    )
-    searched = web.searched_in_place([{**found[0], "needs_series_url": True}], 1)
-    assert [
-        (l["url"], l.get("edition"), l.get("needs_series_url"), l.get("found_by"))
-        for l in web.prefer_download_links(searched)
-    ] == [
-        (
-            "https://binge.com.au/en-AU/show-detail/strife/ArticleId:9/9",
-            None,
-            None,
-            "search",
-        )
-    ]
+def test_series_search_skips_audio_described_and_auslan_editions(tmp_path, monkeypatch):
+    web = reloaded_web(tmp_path, monkeypatch)
     # Words that only contain the edition's name are not it: a show called "Auslander", "padded" slugs.
     assert not web.accessible_edition("https://www.sbs.com.au/ondemand/tv-series/auslander")
     assert web.accessible_edition("https://binge.com.au/en-AU/show-detail/audio-described-x/ArticleId:1/1")
     assert web.accessible_edition("https://example.com/show/bluey_auslan.html")
-    # A cache written before editions were flagged, served while TMDB is down: still never shown, still offered to find.
-    old = {k: v for k, v in found[0].items() if k not in ("edition", "episode")}
-    assert web.prefer_download_links([old]) == [] and web.brand_fallbacks([old], [], domains) == ["BINGE"]
     assert web.accessible_edition("https://binge.com.au/en-AU/show-detail/audio%2Ddescription-strife/ArticleId:1/1")
 
     # A title search that also finds the edition under the same title still picks the show itself.
@@ -8970,335 +8042,8 @@ def test_audio_described_and_auslan_editions_are_never_filled_in(tmp_path, monke
     assert web.search_series_url("BINGE", "Strife") == "https://binge.com.au/en-AU/show-detail/strife/A:9/9"
 
 
-def test_channels_never_show_only_their_brand(tmp_path, monkeypatch):
-    """A Channel (a brand sold inside Amazon or Apple) is never offered or shown: only its brand is."""
-    monkeypatch.setenv("DOWNSTREAM_DATA", str(tmp_path))
-    import downstream.web.sync
-    import downstream.web.web
-
-    importlib.reload(downstream.web.sync)
-    web = importlib.reload(downstream.web.web)
-
-    html = """
-    <div class="ott_provider"><h3>Stream</h3><ul class="providers">
-      <li><a title="Watch Paramedics on Binge Amazon Channel"
-          href="https://click.justwatch.com/a?r=https%3A%2F%2Fapp.primevideo.com%2Fdetail%3Fgti%3Damzn1.dv.gti.46b0"></a></li>
-      <li><a title="Watch Paramedics on Paramount Plus Apple TV channel"
-          href="https://click.justwatch.com/a?r=https%3A%2F%2Ftv.apple.com"></a></li>
-    </ul></div>
-    """
-
-    class FakeResp:
-        text = html
-
-    monkeypatch.setattr(web, "tmdb_page", lambda *a, **k: FakeResp())
-    # Neither host (Amazon, Apple) is installed, and Apple's row links only tv.apple.com: both brands are still kept.
-    found = web.tmdb_links(102348, "AU", {"binge.com.au": "BINGE", "paramountplus.com": "PMTP"})
-    assert [(l["kind"], l["provider"], l.get("brand_service")) for l in found] == [
-        ("channel", "Binge Amazon Channel", "BINGE"),
-        ("channel", "Paramount Plus Apple TV channel", "PMTP"),
-    ]
-
-    # Two Channels on one bare link stay two brands through the country merge.
-    apple = [
-        {
-            "service": None,
-            "url": "https://tv.apple.com",
-            "country": "AU",
-            "kind": "channel",
-            "provider": p,
-        }
-        for p in ("Paramount Plus Apple TV channel", "Stan Apple TV channel")
-    ]
-    assert web.brand_fallbacks(
-        web.merge_countries([apple]),
-        [],
-        {"paramountplus.com": "PMTP", "stan.com.au": "STAN"},
-    ) == ["PMTP", "STAN"]
-
-    # Suggestions: a Channel chip never shows, home link or not.
-    channel = {
-        "service": "AMZN",
-        "url": "amzn1.dv.gti.46b0",
-        "country": "AU",
-        "kind": "channel",
-        "provider": "Binge Amazon Channel",
-    }
-    nine = {
-        "service": "NINE",
-        "url": "https://www.9now.com.au/paramedics",
-        "country": "AU",
-        "kind": "native",
-    }
-    assert web.prefer_download_links([channel]) == []
-    assert [l["service"] for l in web.prefer_download_links([channel, nine])] == ["NINE"]
-    # Its brand is offered to find on its own service, resolved against what is installed now, unless already shown.
-    domains = {"binge.com.au": "BINGE", "9now.com.au": "NINE"}
-    assert web.brand_fallbacks([channel, nine], [nine], domains) == ["BINGE"]
-    assert web.brand_fallbacks([channel], [{**nine, "service": "BINGE"}], domains) == []
-    assert web.brand_fallbacks([channel], [], {"9now.com.au": "NINE"}) == []  # brand not installed: nothing to offer
-
-    # Schedule: a Channel-only brand shows as the brand, with its own TMDB logo or its name.
-    logos = {
-        "paramountplus": {"name": "Paramount Plus", "logo": "pp"},
-        "appletv": {"name": "Apple TV", "logo": "atv"},
-    }
-    ranked = web.rank_watch_providers(
-        [
-            {"name": "Paramount+ Amazon Channel", "logo": "ch"},
-            {"name": "Hayu Amazon Channel", "logo": "ch2"},
-            {"name": "Apple TV Amazon Channel", "logo": "ch3"},
-            {"name": "9Now", "logo": "nine"},
-        ],
-        logos,
-    )
-    assert ranked == [
-        {"name": "9Now", "logo": "nine"},
-        {"name": "Paramount Plus", "logo": "pp"},
-        {"name": "Hayu", "logo": None},
-        {"name": "Apple TV", "logo": "atv"},
-    ]
-    assert web.rank_watch_providers([{"name": "Paramount+ Amazon Channel", "logo": "ch"}]) == [
-        {"name": "Paramount+", "logo": None}
-    ]  # no TMDB logo known: the brand's name, never the Channel's logo
-    assert web.rank_watch_providers(
-        [
-            {"name": "Apple TV Amazon Channel", "logo": "ch"},
-            {"name": "Apple TV", "logo": "a"},
-        ],
-        logos,
-    ) == [{"name": "Apple TV", "logo": "a"}]
-    assert web.provider_logos(
-        [
-            {"provider_name": "Paramount Plus", "logo_path": "/pp.jpg"},
-            {"provider_name": "Paramount+ Amazon Channel", "logo_path": "/ch.jpg"},
-            {"provider_name": "Amazon Video", "logo_path": "/buy.jpg"},
-        ]
-    ) == {"paramountplus": {"name": "Paramount Plus", "logo": web.logo_url("/pp.jpg")}}
-
-
-def test_brand_logos_are_asked_once_a_week_per_country(tmp_path, monkeypatch):
-    monkeypatch.setenv("DOWNSTREAM_DATA", str(tmp_path))
-    import downstream.web.sync
-    import downstream.web.web
-
-    importlib.reload(downstream.web.sync)
-    web = importlib.reload(downstream.web.web)
-    asked = []
-
-    class Resp:
-        def raise_for_status(self):
-            pass
-
-        def json(self):
-            return {"results": [{"provider_name": "Paramount Plus", "logo_path": "/pp.jpg"}]}
-
-    def get(url, params=None, **_):
-        asked.append(params["watch_region"])
-        return Resp()
-
-    monkeypatch.setattr(web.requests, "get", get)
-    monkeypatch.setattr(web, "tmdb_key", lambda: "k")
-    assert web.brand_logos("AU") == {"paramountplus": {"name": "Paramount Plus", "logo": web.logo_url("/pp.jpg")}}
-    assert web.brand_logos("AU")["paramountplus"]["name"] == "Paramount Plus" and asked == ["AU"]  # cached
-
-    def down(*a, **k):
-        raise web.requests.ConnectionError("down")
-
-    monkeypatch.setattr(web.requests, "get", down)
-    assert web.brand_logos("GB") == {}  # TMDB unreachable, nothing cached: names only
-
-
-def test_a_channel_title_listed_as_prime_video_is_still_the_channel(tmp_path, monkeypatch):
-    """Stick: JustWatch lists the Apple TV Amazon Channel title, and the same Amazon title's free episode as plain
-    "Amazon Prime Video". It is the Channel, so it never shows as Prime Video."""
-    monkeypatch.setenv("DOWNSTREAM_DATA", str(tmp_path))
-    import downstream.web.sync
-    import downstream.web.web
-
-    importlib.reload(downstream.web.sync)
-    web = importlib.reload(downstream.web.web)
-    from urllib.parse import quote
-
-    nothing = ""  # quote() keeps no character unescaped; a name, as f-strings before 3.12 cannot reuse their quote
-
-    def page(*rows):  # a TMDB watch page: (section, provider, url)
-        html = "".join(
-            f'<div class="ott_provider"><h3>{sec}</h3><ul class="providers">'
-            f'<li><a title="Watch Stick on {name}" '
-            f'href="https://click.justwatch.com/a?r={quote(url, safe=nothing)}"></a></li></ul></div>'
-            for sec, name, url in rows
-        )
-        return type("Page", (), {"text": html})()
-
-    domains = {"primevideo.com": "AMZN", "tv.apple.com": "ATVP"}
-    stick = "https://app.primevideo.com/detail?gti=amzn1.dv.gti.b2472cf3"
-    apple = "https://tv.apple.com/au/show/stick/umc.cmc.52w04"
-    monkeypatch.setattr(
-        web,
-        "tmdb_page",
-        lambda *a, **k: page(
-            ("Stream", "Apple TV", apple),
-            ("Stream", "Apple TV Amazon Channel", stick),
-            ("Free", "Amazon Prime Video", stick),
-        ),
-    )
-    found = web.tmdb_links(248830, "AU", domains)
-    assert [l["service"] for l in web.prefer_download_links(found)] == ["ATVP"]
-    assert "AMZN" not in web.series_linked(found)  # nothing left that could hide an AMZN episode link
-
-    # Cross, Fargo, Chicago P.D.: the same Amazon title is included with Prime (Stream) and sold as a Channel.
-    cross = "https://app.primevideo.com/detail?gti=amzn1.dv.gti.cross"
-    monkeypatch.setattr(
-        web,
-        "tmdb_page",
-        lambda *a, **k: page(
-            ("Stream", "Paramount+ Amazon Channel", cross),
-            ("Stream", "Amazon Prime Video", cross),
-            ("Free", "Amazon Prime Video", cross),
-        ),
-    )
-    assert [(l["service"], l["url"]) for l in web.prefer_download_links(web.tmdb_links(1, "AU", domains))] == [
-        ("AMZN", "amzn1.dv.gti.cross")
-    ]
-
-    # Dexter: Resurrection: the free episode is another Amazon title than the Channel's, still the Channel's promo.
-    monkeypatch.setattr(
-        web,
-        "tmdb_page",
-        lambda *a, **k: page(
-            (
-                "Stream",
-                "Paramount+ Amazon Channel",
-                "https://app.primevideo.com/detail?gti=amzn1.dv.gti.s1",
-            ),
-            (
-                "Free",
-                "Amazon Prime Video",
-                "https://app.primevideo.com/detail?gti=amzn1.dv.gti.s2",
-            ),
-        ),
-    )
-    assert web.prefer_download_links(web.tmdb_links(2, "AU", domains)) == []
-
-    # Judged per title: Prime's own title in Stream stays, the Channel's other title listed only in Free does not.
-    monkeypatch.setattr(
-        web,
-        "tmdb_page",
-        lambda *a, **k: page(
-            (
-                "Stream",
-                "Paramount+ Amazon Channel",
-                "https://app.primevideo.com/detail?gti=amzn1.dv.gti.s1",
-            ),
-            (
-                "Stream",
-                "Amazon Prime Video",
-                "https://app.primevideo.com/detail?gti=amzn1.dv.gti.own",
-            ),
-            (
-                "Free",
-                "Amazon Prime Video",
-                "https://app.primevideo.com/detail?gti=amzn1.dv.gti.s2",
-            ),
-        ),
-    )
-    assert [l["url"] for l in web.prefer_download_links(web.tmdb_links(3, "AU", domains))] == ["amzn1.dv.gti.own"]
-
-    # Each country is judged on its own page before merging: an AU promo cannot pass for GB's subscription.
-    gb = [
-        {
-            "service": "AMZN",
-            "url": "amzn1.dv.gti.b2472cf3",
-            "country": "GB",
-            "kind": "native",
-        }
-    ]
-    merged = web.merge_countries([found, gb])
-    assert [(l["service"], l["country"]) for l in web.prefer_download_links(merged)] == [("ATVP", "AU"), ("AMZN", "GB")]
-
-    # Schedule (TMDB's API has no links): Prime Video only free beside an Amazon Channel is that Channel's promo.
-    stick = [
-        {"name": "Apple TV", "logo": "atv"},
-        {"name": "Apple TV Amazon Channel", "logo": "ch"},
-        {"name": "Amazon Prime Video", "logo": "pv", "section": "free"},
-        {"name": "Apple TV", "logo": "atv", "section": "free"},
-    ]
-    assert [p["name"] for p in web.rank_watch_providers(stick)] == ["Apple TV"]
-    # Prime Video as a subscription, or free with no Amazon Channel beside it, is Prime Video.
-    assert [
-        p["name"] for p in web.rank_watch_providers([{"name": "Amazon Prime Video"}, {"name": "Binge Amazon Channel"}])
-    ] == ["Amazon Prime Video", "Binge"]
-    assert [p["name"] for p in web.rank_watch_providers([{"name": "Amazon Prime Video", "section": "free"}])] == [
-        "Amazon Prime Video"
-    ]
-    # Prime Video's own ad-supported tier beside a Channel (Fire Country) is Prime Video, not a promo.
-    assert [
-        p["name"]
-        for p in web.rank_watch_providers(
-            [
-                {"name": "Paramount+ Amazon Channel"},
-                {"name": "Amazon Prime Video with Ads", "section": "ads"},
-            ]
-        )
-    ] == ["Amazon Prime Video with Ads", "Paramount+"]
-
-    class Resp:
-        def raise_for_status(self):
-            pass
-
-        def json(self):
-            return {
-                "networks": [],
-                "watch/providers": {
-                    "results": {
-                        "AU": {
-                            "flatrate": [{"provider_name": "Apple TV"}],
-                            "free": [{"provider_name": "Amazon Prime Video"}],
-                        }
-                    }
-                },
-            }
-
-    monkeypatch.setattr(web.requests, "get", lambda *a, **k: Resp())
-    au = web.tmdb_network(248830)["providers"]["AU"]
-    assert [(p["name"], p["section"]) for p in au] == [
-        ("Apple TV", "flatrate"),
-        ("Amazon Prime Video", "free"),
-    ]
-
-
-def test_schedule_shows_the_networks_own_catch_up_service(tmp_path, monkeypatch):
-    """Paramedics (AU): TMDB lists Foxtel Now and the Binge Channel; its network, Nine, streams it on 9Now. The
-    schedule shows 9Now too, as the series page does, with 9Now's own logo found by its site, not by a list."""
-    monkeypatch.setenv("DOWNSTREAM_DATA", str(tmp_path))
-    import downstream.web.sync
-    import downstream.web.web
-
-    importlib.reload(downstream.web.sync)
-    web = importlib.reload(downstream.web.web)
-    logos = {
-        "9now": {"name": "9Now", "logo": "nine"},
-        "abciview": {"name": "ABC iview", "logo": "iv"},
-        "binge": {"name": "BINGE", "logo": "binge"},
-    }
-    domains = {
-        "9now.com.au": "NINE",
-        "iview.abc.net.au": "AUBC",
-        "binge.com.au": "BINGE",
-    }
-    shown = [{"name": "Foxtel Now", "logo": "fox"}, {"name": "BINGE", "logo": "binge"}]
-    assert web.with_network_service(shown, "Nine Network", logos, domains) == [
-        {"name": "9Now", "logo": "nine"},
-        *shown,
-    ]
-    # ABC News shares only the generic "abc" label; ABC iview matches the longer "iview": iview wins in either order.
-    for first in ({"abcnews": {"name": "ABC News", "logo": "news"}}, {}):
-        assert web.with_network_service([], "ABC (AU)", {**first, **logos}, domains) == [
-            {"name": "ABC iview", "logo": "iv"}
-        ]
-    # TVDB's name for the Australian ABC
-    assert web.with_network_service([], "ABC TV", logos, domains) == [{"name": "ABC iview", "logo": "iv"}]
+def test_network_names_map_to_catch_up_services(tmp_path, monkeypatch):
+    web = reloaded_web(tmp_path, monkeypatch)
     # Each network under both names: Sonarr's "Seven" and TMDB's "Seven Network", Sonarr's "Network 10" and TMDB's "10".
     names = {
         "SEVEN": ("Seven", "Seven Network", "7plus", "7mate"),
@@ -9321,15 +8066,6 @@ def test_schedule_shows_the_networks_own_catch_up_service(tmp_path, monkeypatch)
         ("BBC One (UK)", "iP"),
     ):
         assert tag in web.network_services(name), name
-    # Without ABC iview's logo, ABC News (the bare "abc" at the front) is not taken for the catch-up service.
-    assert web.with_network_service([], "ABC TV", {"abcnews": {"name": "ABC News", "logo": "news"}}, domains) == []
-    # Already listed, not installed, a network with no catch-up rule, or no logo known: unchanged.
-    assert web.with_network_service([{"name": "9Now", "logo": "n"}], "Nine Network", logos, domains) == [
-        {"name": "9Now", "logo": "n"}
-    ]
-    assert web.with_network_service(shown, "Nine Network", logos, {"binge.com.au": "BINGE"}) == shown
-    assert web.with_network_service(shown, "Prime Video", logos, domains) == shown
-    assert web.with_network_service(shown, "Nine Network", {}, domains) == shown
 
 
 def test_health_answers_without_login_and_says_only_yes_or_no(tmp_path, monkeypatch):
@@ -14409,98 +13145,6 @@ def test_sonarr_reads_wait_as_long_as_a_busy_sonarr_answers(tmp_path, monkeypatc
         {**nine_eps[-1], "airDateUtc": "2026-11-05T11:00:00Z"},
     )
     assert 409 in web.due_in((ep9_slot + web.timedelta(minutes=1)).astimezone(timezone.utc), None)
-
-
-def test_a_service_linking_several_titles_names_each(tmp_path, monkeypatch):
-    """Kath & Kim: TMDB links two Netflix titles, the series and its 20th Anniversary Specials. Each is named from
-    the service; the one with the series' own title comes first, the other is marked as another title."""
-    monkeypatch.setenv("DOWNSTREAM_DATA", str(tmp_path))
-    import downstream.web.sync
-    import downstream.web.web
-
-    importlib.reload(downstream.web.sync)
-    web = importlib.reload(downstream.web.web)
-    names = {
-        "https://www.netflix.com/title/81014647": "Kath and Kim",
-        "https://www.netflix.com/title/81663074": "Kath & Kim: 20th Anniversary Specials",
-    }
-    asked = []
-
-    def list_titles(show):
-        asked.append(show["title"])
-        return [{"type": "episode", "series_title": names[show["title"]]}]
-
-    monkeypatch.setattr(web, "list_titles", list_titles)
-    monkeypatch.setattr(web, "sonarr_series", lambda: [{"tmdbId": 7, "title": "Kath & Kim"}])
-    link = lambda url, service="NF": {
-        "service": service,
-        "url": url,
-        "country": "AU",
-        "kind": "native",
-    }
-    specials, series = (
-        link("https://www.netflix.com/title/81663074"),
-        link("https://www.netflix.com/title/81014647"),
-    )
-    iview = link("https://iview.abc.net.au/show/kath-and-kim", "AUBC")
-    # Listed specials first: the series' own title comes first and the specials right after it, both named.
-    assert web.named_titles([specials, iview, series], 7) == [
-        {**series, "name": "Kath and Kim"},
-        {
-            **specials,
-            "name": "Kath & Kim: 20th Anniversary Specials",
-            "other_title": True,
-        },
-        iview,
-    ]
-    assert "AUBC" not in str(asked)  # one link on its service: nothing asked
-    # A TMDB homepage link (shown only for the network's own service) is not one of the service's titles to name.
-    asked.clear()
-    assert web.named_titles([series, {**specials, "found_by": "homepage"}], 7) == [
-        series,
-        {**specials, "found_by": "homepage"},
-    ]
-    assert asked == []
-    # No title matches Sonarr's: named, nothing marked, order kept.
-    monkeypatch.setattr(web, "sonarr_series", lambda: [{"tmdbId": 7, "title": "Something Else"}])
-    assert [l.get("other_title") for l in web.named_titles([specials, series], 7)] == [
-        None,
-        None,
-    ]
-    # A special the service lists as a film is named by the film's own name.
-    names["https://www.netflix.com/title/81663074"] = None
-    monkeypatch.setattr(web, "sonarr_series", lambda: [{"tmdbId": 7, "title": "Kath & Kim"}])
-    monkeypatch.setattr(
-        web,
-        "list_titles",
-        lambda show: (
-            [{"type": "movie", "name": "Kath & Kim: Specials"}]
-            if show["title"].endswith("81663074")
-            else list_titles(show)
-        ),
-    )
-    assert [(l.get("name"), l.get("other_title")) for l in web.named_titles([specials, series], 7)] == [
-        ("Kath and Kim", None),
-        ("Kath & Kim: Specials", True),
-    ]
-
-    # The service can't be asked: as it was, marked to be asked again soon rather than kept a week.
-    def refused(show):
-        raise _engine_error("no credentials")
-
-    monkeypatch.setattr(web, "list_titles", refused)
-    assert web.named_titles([specials, series, iview], 7) == [
-        {**specials, "naming_retry": True},
-        {**series, "naming_retry": True},
-        iview,
-    ]
-    # An answer without a list of titles fails the same way, not the whole suggestion.
-    monkeypatch.setattr(web, "list_titles", lambda show: None)
-    assert web.named_titles([specials, series], 7) == [
-        {**specials, "naming_retry": True},
-        {**series, "naming_retry": True},
-    ]
-    assert web.title_key("Kath & Kim") == web.title_key("Kath and Kim")
 
 
 def test_two_logouts_at_once_both_stay_logged_out(tmp_path, monkeypatch):
@@ -24682,7 +23326,7 @@ def test_service_lists_sqlite_migration_lock_order_isolation_and_route_validatio
     assert st_pad == 200 and " 042 " not in web._read_service_lists()
 
 
-def test_tmdb_caches_sqlite_migration_coordinator_isolation_batch_reads_and_validation(tmp_path, monkeypatch):
+def test_tmdb_network_cache_migration_coordinator_isolation_batch_reads_and_validation(tmp_path, monkeypatch):
     from contextlib import asynccontextmanager
     from types import SimpleNamespace
 
@@ -24699,40 +23343,20 @@ def test_tmdb_caches_sqlite_migration_coordinator_isolation_batch_reads_and_vali
         }
     )
 
-    # 1. One-time migration of tmdb_networks.json, tmdb_providers.json, and tmdb_cache.json -> *.migrated.
+    # 1. Migrate the legacy network cache once.
     web.NETWORKS_CACHE.write_text(
         json.dumps(
             {
                 "101": {"name": "HBO", "network_country": "US", "providers": {"AU": []}, "checked": now_iso},
-                "202": {"name": "BBC", "network_country": "GB", "providers": {"AU": []}, "checked": now_iso},
-            }
-        ),
-        encoding="utf-8",
-    )
-    web.PROVIDERS_CACHE.write_text(
-        json.dumps({"AU": {"checked": now_iso, "logos": {"stan": {"name": "Stan", "logo": None}}}}),
-        encoding="utf-8",
-    )
-    web.TMDB_CACHE.write_text(
-        json.dumps(
-            {
-                "101": {
-                    "countries": web.read_config()["tmdb_countries"],
-                    "checked": now_iso,
-                    "map": web.SUGGEST_MAP,
-                    "links": [{"service": "STAN", "url": "https://stan/101", "country": "AU", "kind": "native"}],
-                }
+                "202": {"name": "BBC", "network_country": "GB", "checked": now_iso},
             }
         ),
         encoding="utf-8",
     )
     sync.current_coordinator().state_db().migrate_all()
-    for name in ("tmdb_networks.json", "tmdb_providers.json", "tmdb_cache.json"):
-        assert not (tmp_path / name).exists()
-        assert (tmp_path / f"{name}.migrated").is_file()
+    assert not web.NETWORKS_CACHE.exists()
+    assert (tmp_path / "tmdb_networks.json.migrated").is_file()
     assert web._read_tmdb_network("101")["name"] == "HBO"
-    assert web._read_tmdb_provider("AU")["logos"]["stan"]["name"] == "Stan"
-    assert web._read_tmdb_suggest("101")["links"][0]["service"] == "STAN"
 
     # 2. GET /api/networks?tmdb=101 uses WHERE key IN (...) batch read (not full-store scan).
     db = sync.current_coordinator().state_db()
@@ -24747,9 +23371,10 @@ def test_tmdb_caches_sqlite_migration_coordinator_isolation_batch_reads_and_vali
     orig_tmdb_key = web.tmdb_key
     monkeypatch.setattr(db, "get_cache_entries", spy_get_entries)
     monkeypatch.setattr(web, "tmdb_key", lambda: "")
-    monkeypatch.setattr(web, "service_domains", lambda: {})
     resp = asyncio.run(web.networks(SimpleNamespace(query={"tmdb": "101"})))
-    assert resp.status == 200 and list(json.loads(resp.text)) == ["101"]
+    assert resp.status == 200 and json.loads(resp.text) == {
+        "101": {"name": "HBO", "logo": None, "country": "AU", "network_country": "US"}
+    }
     assert seen_keys == [["101"]]
     monkeypatch.setattr(db, "get_cache_entries", orig_get_entries)
     monkeypatch.setattr(web, "tmdb_key", orig_tmdb_key)
@@ -24775,11 +23400,11 @@ def test_tmdb_caches_sqlite_migration_coordinator_isolation_batch_reads_and_vali
             app_b = {"_coordinator": coord_b}
             async with asynccontextmanager(web.flush_networks_on_cleanup)(app_b):
                 lb = web._get_network_lookups(loop, coord_b, create=True)
-                lb.pending["1"] = {"name": "NetB", "network_country": "GB", "providers": {}, "checked": now_iso}
+                lb.pending["1"] = {"name": "NetB", "network_country": "GB", "checked": now_iso}
                 async with asynccontextmanager(web.flush_networks_on_cleanup)(app_a):
                     la = web._get_network_lookups(loop, coord_a, create=True)
                     assert la is not lb
-                    la.pending["1"] = {"name": "NetA", "network_country": "US", "providers": {}, "checked": now_iso}
+                    la.pending["1"] = {"name": "NetA", "network_country": "US", "checked": now_iso}
                     assert (await la.read_cache(["1"]))["1"]["name"] == "NetA"
                     assert (await lb.read_cache(["1"]))["1"]["name"] == "NetB"
                 # Exiting app_a flushed ONLY coord_a; coord_b remains pending and unpersisted.
@@ -24793,10 +23418,9 @@ def test_tmdb_caches_sqlite_migration_coordinator_isolation_batch_reads_and_vali
 
                 def fake_tmdb_net(tid):
                     seen_keys_used.append(web.tmdb_key())
-                    return {"name": "BBC Two", "network_country": "GB", "providers": {"GB": []}}
+                    return {"name": "BBC Two", "network_country": "GB"}
 
                 monkeypatch.setattr(web, "tmdb_network", fake_tmdb_net)
-                monkeypatch.setattr(web, "brand_logos", lambda c: {})
                 req_b = SimpleNamespace(app=app_b, query={"tmdb": "77"})
                 resp_b = await web.networks(req_b)
                 body_b = json.loads(resp_b.text)
@@ -24842,16 +23466,14 @@ def test_tmdb_caches_sqlite_migration_coordinator_isolation_batch_reads_and_vali
     finally:
         bad_coord.state_db().close()
 
-    # 5. Route validation rejects 0, non-numeric, and 64-bit overflow IDs on /api/suggest and /api/networks.
+    # 5. Reject zero, non-numeric and oversized TMDB IDs.
     async def check_routes():
         h = {"X-DownStream": "1"}
         async with TestClient(TestServer(web.app)) as client:
             await client.post("/api/login", json={"password": "pw"}, headers=h)
-            r_s0 = await client.get("/api/suggest/0", headers=h)
-            r_sbig = await client.get(f"/api/suggest/{(1 << 63) + 1}", headers=h)
             r_n0 = await client.get("/api/networks?tmdb=0", headers=h)
             r_nabc = await client.get("/api/networks?tmdb=abc", headers=h)
             r_nbig = await client.get(f"/api/networks?tmdb={(1 << 63) + 1}", headers=h)
-            return r_s0.status, r_sbig.status, r_n0.status, r_nabc.status, r_nbig.status
+            return r_n0.status, r_nabc.status, r_nbig.status
 
-    assert asyncio.run(check_routes()) == (400, 400, 400, 400, 400)
+    assert asyncio.run(check_routes()) == (400, 400, 400)
