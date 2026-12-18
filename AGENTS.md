@@ -6,6 +6,10 @@ Netflix TV pairing, PlayReady SL3000 licensing, Apple TV+ QR pairing, Netflix pl
 
 Stan Android TV service discovery or device-pairing QR: read `docs/reference/stan-androidtv-contract.md` before changing the Stan adapter.
 
+Any text a failure shows: follow `docs/error-messages.md`.
+
+Opening a pull request: follow `CONTRIBUTING.md`. The release writes `CHANGELOG.md` and the version from the pull request's title and `## Release Notes`, so leave both alone. Before changing `.github/workflows/release.yml` or `tools/ci/release.py`, read `docs/releasing.md`.
+
 ## Local checks
 
 Use this hook only in trusted clones. It runs code from the checkout with your local file permissions. Review unfamiliar changes in an isolated environment before pushing them.
@@ -22,7 +26,7 @@ Push from a clean checkout with every outgoing branch and tag pointing to `HEAD`
 
 The hook lints the files changed since the previous remote tip: Ruff, Bandit, mypy for the downloader, the frontend typecheck and ESLint. For a new branch, it compares with the common ancestor of the main or integration branch. Tests run in CI, not before a push.
 
-Each PR runs every Python unit test and the browser tests for the screens it changes. Run `python3 tools/ci/check_local.py --list` to preview those browser tests; `--base <commit>` sets the comparison point. Pushes to main publish the image without re-running tests. CircleCI (`.circleci/config.yml`) runs the full Chromium suite on release tags. Keep pre-publish security and image checks enabled.
+Each PR runs every Python unit test and the browser tests for the screens it changes. Run `python3 tools/ci/check_local.py --list` to preview those browser tests; `--base <commit>` sets the comparison point. Pushes to main publish the image without re-running tests. CircleCI (`.circleci/config.yml`) runs the full Chromium suite on release tags. Keep pre-publish security and image checks enabled. `docs/ci-checks.md` lists every check and the settings kept outside Git.
 
 ## Agent skills
 

@@ -6,6 +6,15 @@ Every change worth knowing, newest first. The format follows
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-19
+
+DownStream is now one app in one container, with a rebuilt web interface, movies through Radarr and a library that
+keeps working while Sonarr or Radarr is down.
+
+Before you update from 1.6.0: DownStream needs Sonarr 5 and uses one Sonarr, so check its address in Settings ›
+Connections › Sonarr. A script that sends `sonarr` to the API must leave it out. The command, image and settings are now
+named DownStream, and `docs/DEPLOYMENT.md` lists the old and new names. The page and its notifications are in English only.
+
 ### Security
 
 - **Stricter browser script policy and escaped UI fields.** The web interface now blocks inline scripts, `eval`, and
@@ -35,6 +44,8 @@ Every change worth knowing, newest first. The format follows
 
 ### Added
 
+- **Releases.** Each change you would notice is now published on GitHub by itself, with its notes and its own image,
+  such as `ghcr.io/threadalus/downstream:2.0.0`.
 - Cached episode details locally and refreshed changed series in the background.
 - **Local Library browsing.** DownStream saved TV and movie listings and supported artwork locally so you could
   keep browsing during a Sonarr or Radarr outage while background updates retried. (#495)
@@ -110,6 +121,30 @@ Every change worth knowing, newest first. The format follows
   yours: its episodes then match the service's better.
 - **Episode order.** A series Sonarr numbers in another order (DVD, Netflix…) says so in its Numbering; when that
   order changes, its new episodes wait until you confirm the numbering.
+- DownStream now runs its web interface and downloader API inside a single Python server process with isolated authentication boundaries and secret-free backups. (#88)
+- Completed Shelf web UI parity and desktop layout fixes, added full GUI editing for downloader settings, dual-DRM device routing, and download options, and enabled immediate in-process downloader config reload without restarting. (#141)
+- Retry Later on Downloads now waits an hour before trying the episode again and shows when the retry will run. (#224)
+- Reloading `downstream.yaml` from the dashboard now validates server accounts against newly added or stale Git service repos and loads the same revision it validated. (#223)
+- Series setup now goes step by step, asks how seasons are numbered before saving, and confirms before replacing episode files already on disk. (#240)
+- Settings has a Radarr section for connecting and testing one Radarr instance. (#241)
+- Upgrades and Languages now ask before downloading episodes again over the files on disk. (#263)
+- Movies in Radarr now search across all connected and local free services, show each service's detected quality ranked by your quality ladder, and download only when you choose from the Movies screen. (#275)
+- Series availability refreshes now only re-probe newly added, changed, or expired services and seasons, and individual services can be retried or refreshed directly from Series Setup. (#287)
+- Redesigned the Series All Episodes screen with compact rows, search and range expressions, status filters, collapsible seasons, bulk Select All/Invert/Clear controls, and an optional per-season Choose Tracks picker. (#292)
+- Added digital movie releases to Schedule and theatrical, digital and physical dates to movie details. (#394)
+- Added an Availability section in Settings to schedule and force full or partial streaming-availability rechecks independently for Movies and TV Shows. (#398)
+- Separated purchased iTunes search results from Apple TV+ with a dedicated iTunes logo alongside Apple TV+ while keeping a single `ATVP` adapter. (#400)
+- Moved cached streaming service listings into SQLite so checking or updating one series no longer rewrites the entire service-lists file. (#469)
+- Moved TMDB network, provider, and suggestion caches into SQLite so network lookups read only requested series and batch-save without rewriting the full cache file. (#470)
+- Moved movie state and search reports into SQLite and decoupled movie updates from the TV download queue lock. (#472)
+- Migrated notification inbox storage to SQLite with indexed unread and audio-question badge counts. (#473)
+- Migrated durable job queue storage (`jobs.json`) to SQLite with incremental row writes, anti-resurrection recovery guards, and rollback export support. (#475)
+- Added SQL-backed pagination and outcome filtering to `/api/runs` for Downloads and batch-scoped polling for Catch-Up, cutting initial Downloads payload size by over 95%. (#478)
+- Rebuilt the web interface on React 19 with faster screen transitions and removed the legacy frontend scripts. (#484)
+- Redesigned the DownStream web interface with a compact adaptive sidebar and mobile tab bar, a top-right Notification Bell and Global Search, a new Home overview, a unified Library toolbar and poster grid for TV Shows and Movies, direct per-service download actions on Details, a slide-over Series matching panel, a Day/Week Schedule with recoverable Radarr outages, and a 5-step guided Setup flow. (#485)
+- TV shows now picked the best eligible service for each episode using your quality and service preferences. (#503)
+- Added Radarr movie upgrades alongside TV episodes in Downloads → Upgrades and scheduled upgrade checks. (#529)
+- Added track and replacement reviews, monitoring controls, grouped downloads, inline logs and a final review for Catch-up and Upgrades. (#530)
 
 ### Changed
 
@@ -282,6 +317,9 @@ Every change worth knowing, newest first. The format follows
   a paused job and the country pickers no longer use emoji, the series page says a failure once (with its fix) and
   hides the empty "Missing, available on …" choice, a phone's Back is named for the page it returns to, and the
   audio-upgrade explainer is easier to read. The translation catalogues are back in step with the page. (#280)
+- Downloads with both a language rule and a quality ladder now sign in to the service once per attempt instead of twice. (#239)
+- Reduced background disk I/O and UI stalls by caching job store snapshots, pruning old completed jobs, caching unchanged run history cards, and moving blocking file, git, and reload operations off the event loop. (#331)
+- Improved navigation speed across Settings and media screens and reduced backend CPU and disk work across web APIs, sync progress writes, and core downloader subsystems. (#410)
 
 ### Fixed
 
@@ -761,6 +799,40 @@ Every change worth knowing, newest first. The format follows
 - A sign-in question in the bell is now crossed off when the service asks a new one ("wrong code, try again"), and when the download fails or is stopped while it was asking, instead of staying open.
 - Quiet hours typed by hand without quotes (`from: 23:00`, which the settings file reads as a number) no longer break every notification and the check that sends the held summary; a time that cannot be read now means no quiet hours.
 - The summary of messages held during the quiet hours is no longer lost when every address fails as they end: it is kept and tried again the next minute, and messages that arrived while it was going out are kept too.
+- Fixed Hayu sign-in failing with an HTTP 404 error when a stored TV device pairing expires, so DownStream now automatically starts a fresh pairing flow. (#93)
+- Fixed web UI service Sign In so cookie- and credential-backed services such as Netflix load and persist the server's own cookies and credentials instead of failing with `Application`. (#94)
+- Replacing a pending download submission now invalidates results from the earlier submission. (#207)
+- A sync that asks for several video ranges or codecs at once now falls back to the listed ladder step when the service has none of them. (#208)
+- Hayu now switches to a fresh browser-cookie token when a saved TV pairing is rejected during sign-in, instead of reusing the rejected pairing's token. (#213)
+- Licence requests for a track ID shared by two episodes in one session now use the most recently loaded episode. (#215)
+- A paused sync no longer forgets a known episode-number mismatch when the service listing can't be reloaded after resuming. (#209)
+- Push notifications now refuse device endpoints that point at private, local or cloud-metadata addresses. (#210)
+- Keep-both downloads now number subtitle and track files together with their video, and retrying a download whose file move failed now downloads it again instead of skipping it. (#214)
+- The unified server now refuses an API key whose `serve` rate limit or policy is invalid instead of serving it without limits, and restarting the Downloader reloads edited or previously broken local services. (#225)
+- Dolby Vision HLS downloads now keep their dvhe/dvh1 sample entry and Dolby Vision configuration box when segments are merged. (#245)
+- A `serve.users` grant that is not `true`, `false` or a list of service tags now stops `serve` on load or reload, and the key is refused instead of being given wider access. (#264)
+- Radarr movie sync no longer downloads a film again after it was just imported, retries the next sync after a brief service error, and uses the `dl:` defaults from `downstream.yaml`. (#260)
+- Signing out now tells you when DownStream couldn't save the sign-out, so other copies of that sign-in may still work until they expire. (#261)
+- The Movies screens now show a movie as On Disk or Failed as soon as Radarr's import ends. (#262)
+- Movies now shows Failed with the reason and a Retry when a download fails, and movie setup accepts language exclusions such as `all, -es`. (#270)
+- Movies whose Radarr import was still running when Radarr briefly dropped out now show Downloading instead of Failed. (#269)
+- Fixed resumed multipart Sonarr imports, per-run proxy overrides over `no_proxy`, worker reservation ownership across concurrent resumes, and injected-engine job retries. (#278)
+- Fixed stalled downloads that were resubmitted to another streaming service resuming against the previous service's page after a restart. (#285)
+- Fixed multi-source episode numbering on fallback-profile retries, per-source proxy overrides over shared `--no-proxy` options, and season-override service detection during upgrade scans. (#284)
+- Fixed Prime Video movie and episode track listings failing with an SDR-only error when a quality ladder includes an any-range or multi-codec step. (#290)
+- Fixed Network 10 (`TEN`) search, show listing, and movie lookup after 10.com.au migrated to its new Next.js frontend. (#291)
+- Fixed nested `cfg` writes wiping sibling keys, hardened `setup` archive extraction and config permissions with pinned tool SHA-256 verification, and fixed FFmpeg/FFprobe path escaping and timeouts for filenames with special characters. (#320)
+- Hardened streaming service adapters against untrusted licence/bundle redirects, URL parameter injection, cross-domain cookies, Windows session-file crashes, and multi-thread authentication and licensing races. (#321)
+- Fixed web UI log lag and selection resets during downloads, redundant background refreshes, non-Melbourne timezone drift, non-`Sxx` probe crashes, stale modal/timer races on navigation, and unversioned Movies stylesheet imports. (#322)
+- Hardened live terminal log streaming to reject malformed combined query parameters, disconnect promptly when a session is revoked, and read log files off the web server event loop. (#327)
+- Fixed streaming service adapter edge cases covering pagination caps, malformed provider payloads, session cleanup, and playback lease timeouts. (#328)
+- Fixed server-device sessions leaking cookies to remote clients, replaced unsafe `jsonpickle` local cache loading with verified standard JSON (note: newly written cache files are not backwards-readable by older builds, and creating brand-new SQL vault tables now requires standard identifier characters), fixed read-only SQLite vault lookups, handled MySQL 8+ role grants, and stopped API vault retry storms on non-retryable HTTP errors. (#329)
+- Fixed Gluetun container tracking and file-descriptor cleanup, closed leaked HTTP/vault/multiprocessing resources across download and licensing flows, hardened subprocess and reverse-tunnel timeouts, and added tini PID 1 handling and container sandboxing to Docker deployments. (#333)
+- Moved movie audio and subtitle languages to Settings → Downloads so one choice applies to every movie. (#395)
+- Shutting the server down on Python 3.14 no longer fails when the download manager was created on an earlier event loop. (#486)
+- Restored TV poster details, direct episode links and sync times, and clarified episode counts and numbering. (#502)
+- Fixed Stan's **Sign In** flow so revoked paired sessions are detected and the `stan.com.au/activate` pairing prompt is shown even when `STAN.txt` cookies exist. (#505)
+- Allowed saving and editing PlayReady remote CDM entries in the Devices screen with any HTTP(S) base URL, including servers that do not mount under `/playready`. (#561)
 
 ### Removed
 

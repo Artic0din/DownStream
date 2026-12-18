@@ -1,0 +1,120 @@
+name: Release
+
+# Releases main once CircleCI has passed on it. See docs/releasing.md.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# One release at a time. GitHub keeps only the newest waiting run, which releases every merge before it.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+  IMAGE: ghcr.io/threadalus/downstream
+
+jobs:
+  tag:
+    name: Tag the version
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    # Only main can use this environment, so no other branch can read the deploy key.
+    environment: release
+    permissions:
+      contents: read
+      pull-requests: read # each merged pull request's release notes
+      statuses: read # CircleCI's results
+    outputs:
+      version: ${{ steps.push.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          # CircleCI can refuse its registry token to a bot's push. GitHub credits a push with this key to the
+          # person who added it, and one with github.token to a bot.
+          ssh-key: ${{ secrets.RELEASE_DEPLOY_KEY }}
+
+      - name: Choose the version and write the changelog
+        id: next
+        run: python3 tools/ci/release.py prepare | tee -a "$GITHUB_OUTPUT"
+
+      - name: Wait for CircleCI to pass on this commit
+        if: steps.next.outputs.version
+        run: |
+          while true; do
+            states="$(gh api "repos/$GH_REPO/commits/$GITHUB_SHA/status?per_page=100" \
+              --jq '.statuses[] | select(.context | startswith("ci/circleci: ")) | "\(.context) \(.state)"')" || states=""
+            if grep -qx 'ci/circleci: docker-publish success' <<< "$states"; then break; fi
+            if grep -E ' (failure|error)$' <<< "$states"; then
+              echo "::error::CircleCI failed on $GITHUB_SHA, so nothing was released."
+              exit 1
+            fi
+            sleep 30
+          done
+
+      - name: Push the release commit and its tag
+        id: push
+        if: steps.next.outputs.version
+        env:
+          VERSION: ${{ steps.next.outputs.version }}
+        run: |
+          refs=("refs/tags/v$VERSION")
+          if ! git diff --quiet; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit --quiet --all --message "chore(release): v$VERSION"
+            refs+=("HEAD:refs/heads/main")
+          fi
+          git tag "v$VERSION"
+          if git push --atomic origin "${refs[@]}"; then
+            echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git fetch --quiet origin main
+          if [[ "$(git rev-parse origin/main)" == "$GITHUB_SHA" ]]; then
+            echo "::error::Could not push v$VERSION."
+            exit 1
+          fi
+          echo "::notice::main moved on. The run for its newest commit releases this one too."
+
+  publish:
+    name: Publish the GitHub Release
+    needs: tag
+    if: needs.tag.outputs.version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: write # create the release
+    env:
+      VERSION: ${{ needs.tag.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: v${{ needs.tag.outputs.version }}
+          persist-credentials: false
+
+      - name: Wait for CircleCI to publish the image
+        run: |
+          until docker buildx imagetools inspect "$IMAGE:$VERSION" > /dev/null 2>&1; do sleep 60; done
+
+      - name: Publish the release
+        run: |
+          {
+            python3 tools/ci/release.py notes "$VERSION"
+            echo
+            echo "Image: \`$IMAGE:$VERSION\`. To update, see [Deploying DownStream](https://github.com/$GH_REPO/blob/v$VERSION/docs/DEPLOYMENT.md#updating--pinning-by-digest)."
+          } > "$RUNNER_TEMP/notes.md"
+          gh release view "v$VERSION" > /dev/null 2>&1 ||
+            gh release create "v$VERSION" --verify-tag --title "DownStream $VERSION" --notes-file "$RUNNER_TEMP/notes.md"

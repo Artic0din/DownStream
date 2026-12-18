@@ -1,0 +1,12 @@
+# Groups the notes from GitHub's "Generate release notes" button by pull request label.
+# The Release workflow writes its notes with tools/ci/release.py instead. See docs/releasing.md.
+changelog:
+  categories:
+    - title: Added
+      labels: [enhancement]
+    - title: Fixed
+      labels: [bug]
+    - title: Documentation
+      labels: [documentation]
+    - title: Other changes
+      labels: ["*"]

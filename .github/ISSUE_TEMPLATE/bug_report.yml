@@ -1,0 +1,88 @@
+name: Bug report
+description: Report something broken in DownStream
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Report one problem you reproduced yourself. If an open issue already covers it, add what is new there.
+
+        This repository is public. Remove passwords, API keys, cookies, tokens, licence keys, e-mail addresses and private server addresses from everything you paste, and mark where you did.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you saw, including the exact error message and how often it happens, such as 3 of 3 tries.
+    validations:
+      required: true
+  - type: textarea
+    id: steps-to-reproduce
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1.
+        2.
+        3.
+    validations:
+      required: true
+  - type: textarea
+    id: expected-behaviour
+    attributes:
+      label: Expected behaviour
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Where it happens
+      multiple: true
+      options:
+        - Web page
+        - Downloading from a service
+        - Sonarr or Radarr
+        - Command line
+        - REST API
+        - Installing or updating
+    validations:
+      required: true
+  - type: input
+    id: service
+    attributes:
+      label: Streaming service
+      description: If the problem is with one service.
+      placeholder: STAN
+  - type: input
+    id: version
+    attributes:
+      label: DownStream version
+      description: Open **What’s New** in Settings. For a `latest` or `sha-` image, add its digest or commit.
+      placeholder: "2.0.0"
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Host system, Docker or source install, browser, and Sonarr or Radarr version.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or diagnostic report
+      description: For a failed download, open its log under Downloads and choose **Download Diagnostic Report**. Otherwise paste the relevant lines of the container log. Check either for private details first.
+      render: text
+  - type: textarea
+    id: technical-notes
+    attributes:
+      label: Technical notes
+      description: A suspected cause, kept apart from what you saw.
+  - type: checkboxes
+    id: confirmations
+    attributes:
+      label: Confirmations
+      options:
+        - label: I searched open and closed issues and this is not already reported.
+          required: true
+        - label: I removed secrets and private details.
+          required: true
