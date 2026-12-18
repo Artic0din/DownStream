@@ -1437,8 +1437,6 @@ def remote_save(yaml_file: Path, form: dict, was: str | None) -> str | None:
             host = old_host
         if kind != "decrypt_labs" and not re.fullmatch(r"https?://\S+", host):
             raise CdmError("Its address: http(s)://…")
-        if kind == "playready" and not host.rstrip("/").endswith("/playready"):
-            raise CdmError("A PlayReady remote CDM's address ends in /playready")
         secret = str(form.get("secret") or "")
         if not secret and old is not None:  # kept only for the same server: a saved key never follows a new address
             if host.rstrip("/") != str(field(old, "host") or "").rstrip("/") or kind != remote_kind(old):

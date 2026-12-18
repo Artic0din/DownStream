@@ -354,12 +354,11 @@ remote_cdm:
     device_name: mydevice_sl3
 ```
 
-!!! warning "The `host` must end in `/playready`"
-    For a PlayReady remote CDM the `host` URL has to include the trailing
-    `/playready` path segment (e.g. `https://cdm.example.com/playready`). pyplayready's
-    `RemoteCdm` treats `host` as a base and appends its own endpoint paths on top of it,
-    so a host without the suffix points the requests at the wrong location. The symptom
-    is `404` responses from the server rather than an obvious configuration error.
+!!! note "PlayReady `host` base path"
+    pyplayready's `RemoteCdm` treats `host` as a base URL and appends `/{device_name}/...`
+    directly. DownStream's own `serve` server mounts PlayReady under `/playready` (e.g.
+    `https://cdm.example.com/playready`), where omitting the suffix returns `404`. Other
+    remote CDM servers mount PlayReady at their own base URL (e.g. `https://api.unidlapp.com/cdm`).
 
 A pywidevine or pyplayready serve API can operate behind a reverse proxy or a CDN. Refer to
 [Serve APIs behind a proxy](../reference/configuration/drm.md#remote_cdm).
