@@ -1,5 +1,9 @@
 """Each interaction must pass on its own, with no hidden failed or mismatched attempts."""
 
+import json
+import subprocess
+import sys
+
 import pytest
 
 from tools.ci.benchmark_scorecard import compare, summarize
@@ -18,6 +22,18 @@ def sample(ms, **fields):
         "dom_ms": ms,
         "settled_ms": ms,
         "requests": 1,
+        "resource_entries": 1,
+        "matched_entries": 1,
+        "untimed_requests": 0,
+        "boundary_requests": 0,
+        "completed_requests": 1,
+        "pending_requests": 0,
+        "open_streams": 0,
+        "transport_failures": 0,
+        "cached_entries": 0,
+        "unknown_transfer_entries": 0,
+        "known_transfer_bytes": 800,
+        "transfer_bytes": 800,
         "duplicate_requests": 0,
         "failed_requests": 0,
         "stalls": 0,
@@ -168,7 +184,6 @@ def browser_run(build, value, **fields):
             "dom_ms": value,
             "settled_ms": value,
             "requests": 1,
-            "transfer_bytes": 1,
             "duplicate_requests": 0,
             "failed_requests": 0,
             "stalls": 0,
@@ -301,6 +316,17 @@ def test_failed_network_is_never_masked_by_an_uncertain_interval():
     assert scorecard([before], after)["cold/home"]["verdict"] == "fail"
 
 
+def test_one_failed_baseline_request_blocks_a_win_even_with_complete_transfer_counts():
+    from tools.ci.benchmark_scorecard import scorecard
+
+    before = browser_run("old", 500)
+    before["cells"]["cold/home"]["samples"][0]["failed_requests"] = 1
+    row = scorecard([before], browser_run("new", 100))["cold/home"]
+    assert row["baseline"][0]["incomplete_network_attempts"] == 0
+    assert row["baseline"][0]["failed_requests"] == 1
+    assert row["verdict"] == "inconclusive"
+
+
 @pytest.mark.parametrize("dirty", [True, None, 0])
 def test_an_unverified_checkout_cannot_support_a_comparison(dirty):
     from tools.ci.benchmark_scorecard import scorecard
@@ -370,3 +396,71 @@ def test_noise_calibration_is_required_per_fast_statistic():
     assert row["median"]["verdict"] == "inconclusive"
     assert row["p95"]["verdict"] == "pass"
     assert row["verdict"] == "inconclusive"
+
+
+def test_scorecard_cli_rejects_legacy_network_totals_without_losing_latency(tmp_path):
+    before = browser_run("old", 500)
+    after = browser_run("new", 100)
+    for run, count in [(before, 1), (after, 2)]:
+        row = run["cells"]["cold/home"]["samples"][0]
+        del row["completed_requests"]
+        row.update(resource_entries=count, untimed_requests=1, boundary_requests=0, transfer_bytes=999)
+        (tmp_path / run["build"]).write_text(json.dumps(run))
+    result = subprocess.run(
+        [sys.executable, "tools/ci/benchmark_scorecard.py", "--before", tmp_path / "old", "--after", tmp_path / "new"],
+        capture_output=True,
+        text=True,
+    )
+    cell = json.loads(result.stdout)["cold/home"]
+    assert result.returncode == 1 and cell["verdict"] == "inconclusive"
+    assert cell["median"]["improvement_pct"] == 80
+    for metric, worst in [("resource_entries", [1, 2]), ("untimed_requests", [1, 1]), ("boundary_requests", [0, 0])]:
+        assert [s["worst"] for s in cell["metrics"][metric]] == worst
+    for summary in cell["metrics"]["transfer_bytes"]:
+        assert summary["unavailable"] == 1 and summary["worst"] == 800
+
+
+@pytest.mark.parametrize("side", ["baseline", "current"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"untimed_requests": 1},
+        {"boundary_requests": 1},
+        {"resource_entries": 2},
+        {"matched_entries": 0},
+        {"completed_requests": None},
+        {"completed_requests": True},
+        {"requests": 2},
+        {"requests": 2, "pending_requests": 1},
+        {"requests": 2, "transport_failures": 1, "failed_requests": 1},
+        {"cached_entries": None, "known_transfer_bytes": 0, "transfer_bytes": 0},
+        {"unknown_transfer_entries": 1},
+        {"transfer_bytes": None},
+        {"known_transfer_bytes": None},
+    ],
+)
+def test_one_uncertain_visit_on_either_side_prevents_a_win(side, change):
+    from tools.ci.benchmark_scorecard import scorecard
+
+    before = browser_run("old", 500)
+    after = browser_run("new", 100)
+    run = before if side == "baseline" else after
+    run["cells"]["cold/home"]["samples"][0].update(change)
+    row = scorecard([before], after)["cold/home"]
+    assert row["verdict"] == ("fail" if side == "current" and change.get("failed_requests") else "inconclusive")
+    summary = row["baseline"][0] if side == "baseline" else row["current"]
+    assert summary["incomplete_network_attempts"] == 1
+    assert summary["failed"] == 0
+    assert row["median"]["before"] == 500 and row["median"]["after"] == 100
+
+
+def test_confirmed_stream_and_reported_cache_hit_explain_request_and_byte_differences():
+    from tools.ci.benchmark_scorecard import scorecard
+
+    before = browser_run("old", 500, requests=2, open_streams=1)
+    after = browser_run("new", 100, known_transfer_bytes=0, transfer_bytes=0, cached_entries=1)
+    row = scorecard([before], after)["cold/home"]
+    assert row["verdict"] == "pass"
+    assert [s["median"] for s in row["metrics"]["open_streams"]] == [1, 0]
+    assert [s["median"] for s in row["metrics"]["cached_entries"]] == [0, 1]
+    assert [s["median"] for s in row["metrics"]["transfer_bytes"]] == [800, 0]

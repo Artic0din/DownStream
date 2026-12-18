@@ -50,6 +50,16 @@ The observer checks populated content, visible image decoding and blocking motio
 
 A rejected, incomplete or interrupted run cannot establish improvement. The runner saves partial results when its browser worker times out. Inspect failed requests even if another source populated the screen. A successful collection exit alone does not mean the timings passed.
 
+## Check network coverage
+
+Read `incomplete_network_attempts` alongside each interaction's latency. The collection CLI sums the counters across included visits. A missing value makes that total unavailable. The scorecard also shows the distribution and unavailable count for each metric on each side. One incomplete visit on either side prevents a pass, even when the latency improves. Older reports lack the evidence to establish coverage.
+
+- `requests` counts Playwright page requests, including uncertain starts. `untimed_requests` counts starts without a usable timestamp. The network and document clocks round independently, so `boundary_requests` counts every start up to 1 ms outside either end of the window. Either kind of uncertainty leaves the transfer total unknown, even when the entry counts agree.
+- `completed_requests` counts observed finishes, including completed HTTP error responses. `transport_failures` counts failed transfers. `failed_requests` includes both kinds of error and counts each request once.
+- `open_streams` counts established EventSource responses still open at observation. The observer never waits for them. Other unfinished work, including background artwork, counts as `pending_requests` and leaves coverage incomplete.
+- `resource_entries` counts browser timing entries through frame confirmation, including navigation. `matched_entries` counts entries paired with completed requests by URL and multiplicity. The observer discards the URLs before returning a sample. A decoded image reused without a request or timing entry adds neither.
+- `known_transfer_bytes` sums reported sizes, including estimated headers. `cached_entries` counts explicit browser cache reports. Missing sizes and unexplained zeros count as `unknown_transfer_entries`. Unsupported diagnostics are null. Only `transfer_bytes` represents a reconciled total for completed transfers. It excludes live streams.
+
 ## Investigate an interrupted browser attempt
 
 Use `attempt_start_ms` and `attempt_end_ms` to locate an attempt within the supervisor run. These offsets include driver overhead. Use `visible_ms` and `visible_upper_ms` to bound the wait for the first usable frame.

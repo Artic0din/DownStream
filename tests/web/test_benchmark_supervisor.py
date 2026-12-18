@@ -10,9 +10,50 @@ import pytest
 from playwright.sync_api import Error as BrowserError
 
 from tools.ci import benchmark_frontend as runner
-from tools.ci.benchmark_scorecard import scorecard
+from tools.ci import benchmark_observer as observer
+from tools.ci.benchmark_scorecard import scorecard, transfer_total
 
 CONNECTED = {"online_start": True, "online_end": True, "offline_events": 0, "online_events": 0}
+
+
+@pytest.mark.parametrize("stamp, uncertain", [(98, False), (99.6, True), (120.4, True), (122, False)])
+@pytest.mark.parametrize("pending", [True, False])
+def test_clock_edge_cannot_hide_a_pending_or_repeated_request(stamp, uncertain, pending):
+    visit = observer._Sample()
+    url = "https://example.invalid/art"
+    edge = Mock(timing={"startTime": stamp}, url=url, method="GET", failure=None)
+    visit.request(edge)
+    entries = []
+    if not pending:
+        second = Mock(timing={"startTime": 110}, url=url, method="GET", failure=None)
+        visit.request(second)
+        visit.request_finished(edge)
+        visit.request_finished(second)
+        entries.append(url)
+
+    counts = visit.network(100, 120, entries)
+    known = 812 * len(entries)
+    row = dict(counts, resource_entries=len(entries), unknown_transfer_entries=0, known_transfer_bytes=known)
+    assert counts["boundary_requests"] == int(uncertain)
+    assert counts["requests"] == len(entries) + int(uncertain)
+    assert counts["pending_requests"] == int(uncertain and pending)
+    assert counts["duplicate_requests"] == int(uncertain and not pending)
+    assert transfer_total(row) == (None if uncertain else known)
+
+
+@pytest.mark.parametrize("stamp, untimed, total", [(0, 1, None), (-1, 1, None), (110, 0, 812)])
+def test_completed_request_needs_a_usable_start_time_for_verified_bytes(stamp, untimed, total):
+    visit = observer._Sample()
+    request = Mock(timing={"startTime": stamp}, url="https://example.invalid/art", method="GET", failure=None)
+    visit.request(request)
+    visit.request_finished(request)
+
+    counts = visit.network(100, 120, [request.url])
+    assert counts["requests"] == counts["completed_requests"] == counts["matched_entries"] == 1
+    assert counts["untimed_requests"] == untimed
+    assert counts["boundary_requests"] == 0
+    row = dict(counts, resource_entries=1, unknown_transfer_entries=0, known_transfer_bytes=812)
+    assert transfer_total(row) == total
 
 
 @pytest.fixture
@@ -70,6 +111,7 @@ def test_cli_separates_excluded_request_errors_from_valid_visits(browser_cli, mo
 
     def collect(args, folder, report):
         good = {"outcome": "ok", "visible_ms": 20, "overflow_px": 0, "failed_requests": 1, **CONNECTED}
+        good.update(resource_entries=4, untimed_requests=3, boundary_requests=2, known_transfer_bytes=500)
         report["cells"]["cold/movies"] = {
             "samples": [
                 good,
@@ -85,6 +127,12 @@ def test_cli_separates_excluded_request_errors_from_valid_visits(browser_cli, mo
     monkeypatch.setattr(runner, "benchmark", collect)
     assert runner.main() == 1
     summary = json.loads(capsys.readouterr().out.split(" ", 1)[1])
+    assert summary["resource_entries"] == 4
+    assert summary["untimed_requests"] == 3
+    assert summary["boundary_requests"] == 2
+    assert summary["known_transfer_bytes"] == 500
+    assert summary["transfer_bytes"] is None
+    assert summary["incomplete_network_attempts"] == 1
     assert summary["failed_requests"] == 1
     assert summary["excluded_failed_requests"] == 9
     assert summary["excluded_request_counts_missing"] == 1

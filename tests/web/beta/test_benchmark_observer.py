@@ -19,7 +19,12 @@ DOCUMENT = """<!doctype html><link rel="icon" href="data:,">
 
 
 @pytest.fixture
-def site():
+def hits():
+    return []
+
+
+@pytest.fixture
+def site(hits):
     async def index(request):
         return web.Response(
             text=DOCUMENT,
@@ -28,8 +33,16 @@ def site():
         )
 
     async def asset(request):
-        if request.path == "/events":
-            stream = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+        hits.append(request.path)
+        if request.path == "/broken":
+            broken = web.StreamResponse(headers={"Content-Length": "100"})
+            await broken.prepare(request)
+            await broken.write(b"short")
+            request.transport.close()
+            return broken
+        if request.path in ("/events", "/held"):
+            mime = "text/event-stream" if request.path == "/events" else "image/png"
+            stream = web.StreamResponse(headers={"Content-Type": mime})
             await stream.prepare(request)
             await stream.write(b"data: ready\n\n")
             await asyncio.Event().wait()
@@ -40,7 +53,7 @@ def site():
         return web.Response(
             text='<svg xmlns="http://www.w3.org/2000/svg" width="20" height="30"><rect width="20" height="30"/></svg>',
             content_type="image/svg+xml",
-            headers={"Cache-Control": "no-store"},
+            headers={"Cache-Control": "public, max-age=3600" if request.path == "/cached" else "no-store"},
         )
 
     app = web.Application()
@@ -442,6 +455,9 @@ def test_open_stream_does_not_block_and_failed_read_is_counted(tab: Page):
     assert sample["requests"] == 2
     assert sample["failed_requests"] == 1
     assert sample["resource_entries"] == 1
+    assert sample["completed_requests"] == 1
+    assert sample["open_streams"] == 1
+    assert sample["pending_requests"] == sample["transport_failures"] == 0
 
 
 def test_immediate_request_survives_document_clock_rounding(tab: Page):
@@ -612,3 +628,132 @@ def test_run_log_waits_for_the_selected_runs_contents(tab: Page):
     assert not tab.evaluate(log.ready_js())
     tab.evaluate("document.getElementById('log-run-1').innerText = 'Download failed: session expired'")
     assert tab.evaluate(log.ready_js())
+
+
+@pytest.mark.parametrize("held", ["artwork", "stream"])
+def test_network_evidence_does_not_wait_for_held_bodies(tab, site, hits, held):
+    observer.arm(tab, "() => window.done === true", "click")
+    tab.evaluate(
+        """async held => {
+        await (await fetch('/failed?before')).text();
+        await new Promise(requestAnimationFrame);
+        document.querySelector('button').click();
+        await new Promise(requestAnimationFrame);
+        await (await fetch('/asset?private')).text();
+        if (held === 'stream') {
+            window.feed = new EventSource('/events');
+            await new Promise(resolve => feed.onmessage = resolve);
+        } else {
+            window.art = await fetch('/held');
+        }
+        window.done = true;
+    }""",
+        held,
+    )
+    sample = observer.finish(tab, timeout_ms=1500)
+    assert hits == ["/failed", "/asset", "/events" if held == "stream" else "/held"]
+    assert sample["requests"] == 2
+    assert sample["completed_requests"] == sample["matched_entries"] == sample["resource_entries"] == 1
+    assert sample["failed_requests"] == sample["transport_failures"] == 0
+    assert sample["open_streams"] == int(held == "stream")
+    assert sample["pending_requests"] == int(held == "artwork")
+    assert sample["known_transfer_bytes"] > 0
+    assert sample["transfer_bytes"] == (sample["known_transfer_bytes"] if held == "stream" else None)
+    assert site not in json.dumps(sample) and "private" not in json.dumps(sample)
+    assert not {"start", "end", "resource_names"} & sample.keys()
+
+
+def start_network_probe(tab, ready="() => window.done === true"):
+    observer.arm(tab, ready, "click")
+    click(tab)
+    # Keep these requests away from the rounded input boundary tested separately.
+    tab.evaluate("() => new Promise(requestAnimationFrame)")
+
+
+def test_transport_failure_is_neither_pending_nor_a_completed_http_error(tab, hits):
+    start_network_probe(tab, "() => window.failed === true")
+    tab.evaluate("fetch('/broken').then(r => r.text()).catch(() => window.failed = true)")
+    sample = observer.finish(tab)
+    assert hits == ["/broken"]
+    assert sample["requests"] == sample["failed_requests"] == sample["transport_failures"] == 1
+    assert sample["pending_requests"] == sample["completed_requests"] == sample["open_streams"] == 0
+    assert sample["transfer_bytes"] is None
+
+
+def test_reusing_decoded_artwork_does_not_invent_another_transfer(tab, hits):
+    for visit in range(2):
+        start_network_probe(tab, "() => document.images.length === 1")
+        tab.evaluate("""async () => {
+            const img = new Image();
+            img.src = '/cached';
+            document.querySelector('main').append(img);
+            await img.decode();
+        }""")
+        sample = observer.finish(tab)
+        assert sample["visible_images"] == 1
+        assert hits == ["/cached"]
+        assert sample["requests"] == sample["completed_requests"] == sample["resource_entries"] == 1 - visit
+        assert sample["cached_entries"] in (0, None)
+        assert (sample["transfer_bytes"] > 0) == (visit == 0)
+        tab.evaluate("document.querySelector('img').remove()")
+
+
+@pytest.mark.parametrize("size", ["undefined", "0"])
+def test_unavailable_or_unexplained_zero_transfer_keeps_only_the_known_bytes(tab, size):
+    tab.evaluate(f"""() => {{
+        const proto = PerformanceResourceTiming.prototype;
+        const read = Object.getOwnPropertyDescriptor(proto, 'transferSize').get;
+        Object.defineProperty(proto, 'transferSize', {{ get() {{
+            return this.name.endsWith('/other') ? {size} : read.call(this);
+        }} }});
+    }}""")
+    start_network_probe(tab)
+    tab.evaluate("""async () => {
+        await (await fetch('/asset')).text();
+        await (await fetch('/other')).text();
+        window.done = true;
+    }""")
+    sample = observer.finish(tab)
+    assert sample["requests"] == sample["completed_requests"] == sample["resource_entries"] == 2
+    assert sample["cached_entries"] in (0, None)
+    assert sample["unknown_transfer_entries"] == 1
+    assert sample["known_transfer_bytes"] > 0
+    assert sample["transfer_bytes"] is None
+
+
+def test_warm_fetch_only_claims_reported_cache_hits(tab, hits, browser_name):
+    tab.evaluate("fetch('/cached').then(r => r.text())")
+    hits.clear()
+    start_network_probe(tab)
+    tab.evaluate("fetch('/cached').then(r => r.text()).then(() => window.done = true)")
+    sample = observer.finish(tab)
+    assert sample["completed_requests"] == sample["resource_entries"] == 1
+    if browser_name == "chromium":
+        assert hits == []
+        assert sample["cached_entries"] == 1
+        assert sample["transfer_bytes"] == 0
+    else:
+        assert hits == ["/cached"]
+        assert sample["cached_entries"] in (0, None)
+        assert sample["transfer_bytes"] > 0
+
+
+@pytest.mark.parametrize("unsupported", [False, True])
+def test_missing_or_unrelated_resource_evidence_cannot_establish_a_total(tab, unsupported):
+    if unsupported:
+        tab.evaluate("void Object.defineProperty(PerformanceObserver, 'supportedEntryTypes', {value: []})")
+    else:
+        tab.evaluate("""Object.defineProperty(PerformanceResourceTiming.prototype, 'name',
+            {get: () => location.origin + '/unrelated'})""")
+    start_network_probe(tab)
+    tab.evaluate("fetch('/asset').then(r => r.text()).then(() => window.done = true)")
+    sample = observer.finish(tab)
+    assert sample["requests"] == sample["completed_requests"] == 1
+    assert sample["transfer_bytes"] is None
+    if unsupported:
+        assert sample["resource_entries"] is sample["matched_entries"] is None
+        assert sample["unknown_transfer_entries"] is sample["known_transfer_bytes"] is sample["cached_entries"] is None
+    else:
+        assert sample["resource_entries"] == 1 and sample["matched_entries"] == 0
+        assert sample["known_transfer_bytes"] > 0
+        assert "unrelated" not in json.dumps(sample)
