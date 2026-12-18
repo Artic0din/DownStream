@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -23,8 +24,8 @@ def hits():
     return []
 
 
-@pytest.fixture
-def site(hits):
+@contextmanager
+def serve_site(hits):
     async def index(request):
         return web.Response(
             text=DOCUMENT,
@@ -71,6 +72,12 @@ def site(hits):
         yield url
     finally:
         stop()
+
+
+@pytest.fixture
+def site(hits):
+    with serve_site(hits) as url:
+        yield url
 
 
 @pytest.fixture
@@ -834,9 +841,10 @@ def test_worker_error_before_trigger_is_retained_only_on_interruption(tab, hits,
     assert attempt(tab, lambda: click(tab))[1]["worker_requests"] == 0
 
 
-def test_page_fetch_of_worker_script_and_other_tabs_are_not_worker_traffic(tab, site, hits):
-    with tab.context.new_page() as other:
-        other.goto(site.replace("127.0.0.1", "localhost"))
+def test_page_fetch_of_worker_script_and_other_tabs_are_not_worker_traffic(tab, hits):
+    with serve_site(hits) as other_site, tab.context.new_page() as other:
+        other.goto(other_site)
+        assert other.evaluate("location.origin") != tab.evaluate("location.origin")
         tab.bring_to_front()
         start_network_probe(tab)
         assert not register_worker(other, fail=True)
