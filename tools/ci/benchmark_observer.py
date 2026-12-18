@@ -59,8 +59,7 @@ def _in_window(stamp: float, start: float, end: float) -> bool:
 class _Sample:
     cleanup: ExitStack = field(init=False)
     requests: list[Request] = field(default_factory=list)
-    # True when only the measured tab could own this worker.
-    worker_requests: dict[Request, bool] = field(default_factory=dict)
+    worker_request_has_unique_client: dict[Request, bool] = field(default_factory=dict)
     errors: set[Request] = field(default_factory=set)
     finished: set[Request] = field(default_factory=set)
     streams: set[Request] = field(default_factory=set)
@@ -108,10 +107,10 @@ class _Sample:
     def worker_counts(self, start: float = 0, end: float = float("inf")) -> dict:
         workers = [
             request
-            for request in self.worker_requests.keys() - self.requests
+            for request in self.worker_request_has_unique_client.keys() - self.requests
             if _in_window(request.timing["startTime"], start, end)
         ]
-        if not all(self.worker_requests[r] for r in workers):
+        if not all(self.worker_request_has_unique_client[r] for r in workers):
             return {"worker_requests": None, "failed_worker_requests": None}
         return {"worker_requests": len(workers), "failed_worker_requests": self.failures(workers)}
 
@@ -211,12 +210,12 @@ def arm(page: Page, ready_js: str, trigger: str) -> None:
             return
         origin = urlsplit(worker.url)[:2]
         if urlsplit(page.url)[:2] == origin:
-            # A worker has no frame. The blank navigation monitor has a different origin.
+            # A worker has no frame.
             clients = [tab for tab in page.context.pages if urlsplit(tab.url)[:2] == origin]
-            sample.worker_requests[request] = clients == [page]
+            sample.worker_request_has_unique_client[request] = clients == [page]
 
     def worker_response(response: Response) -> None:
-        if response.request in sample.worker_requests:
+        if response.request in sample.worker_request_has_unique_client:
             sample.response(response)
 
     with ExitStack() as stack:
