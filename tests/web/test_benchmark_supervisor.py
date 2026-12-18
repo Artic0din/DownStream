@@ -107,6 +107,25 @@ def test_exit_code_keeps_an_earlier_failure_even_when_the_last_cell_passes(brows
     assert cells["cold/movies"]["samples"] == [good]
 
 
+def test_missing_worker_count_cannot_hide_a_known_failure_in_the_same_cell(browser_cli, monkeypatch, capsys):
+    sys.argv.extend(["--state", "cold", "--only", "movies", "--runs", "2"])
+    good = {"outcome": "ok", "visible_ms": 20, "overflow_px": 0, **CONNECTED}
+
+    def collect(args, folder, report):
+        report["cells"]["cold/movies"] = {
+            "samples": [
+                dict(good, worker_requests=1, failed_worker_requests=1),
+                dict(good, worker_requests=None, failed_worker_requests=None),
+            ]
+        }
+
+    monkeypatch.setenv("TZ", "Australia/Melbourne")
+    monkeypatch.setattr(runner, "provenance", lambda: {"instrumentation": "test"})
+    monkeypatch.setattr(runner, "benchmark", collect)
+    assert runner.main() == 1
+    assert json.loads(capsys.readouterr().out.split(" ", 1)[1])["failed_worker_requests"] is None
+
+
 def test_cli_separates_excluded_request_errors_from_valid_visits(browser_cli, monkeypatch, capsys):
     sys.argv.extend(["--state", "cold", "--only", "movies", "--runs", "5"])
 
