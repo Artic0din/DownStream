@@ -277,6 +277,10 @@ def test_a_search_ranks_the_services_that_have_the_movie_and_the_shelf_then_name
     movie_page(server, screen)
     found = screen.get_by_role("region", name="Available On")
     expect(found.get_by_role("heading", name="Not Checked Yet")).to_be_visible()
+    search = found.get_by_role("button", name="Search Services")
+    expect(search).to_have_text("")
+    expect(search.locator('use[href="#i-search"]')).to_be_visible()
+    expect(found.locator('use[href="#i-search"]')).to_have_count(1)
     expect(found.get_by_role("listitem")).to_have_count(0)
     expect(screen.get_by_role("button", name=re.compile("^Download"))).to_have_count(0)
     screen.wait_for_function(SETTLED)
@@ -298,10 +302,25 @@ def test_a_search_ranks_the_services_that_have_the_movie_and_the_shelf_then_name
     expect(found.get_by_role("button", name="Download from Apple TV+")).to_be_enabled()
     again = found.get_by_role("button", name="Check Again")
     expect(again).to_be_enabled()
-    with screen.expect_request(f"**/movies/{FILM['tmdbId']}/search"):
-        again.click()
+    expect(again).to_have_text("")
+    expect(again.locator('use[href="#i-search"]')).to_be_visible()
+
+    held = []
+    screen.route(f"**/movies/{FILM['tmdbId']}/search", lambda route: held.append(route), times=1)
+    again.click()
+    for _ in range(100):
+        if held:
+            break
+        screen.wait_for_timeout(50)
+    assert held, "Expected Check Again to request a movie search"
+    try:
+        checking = found.get_by_role("button", name="Checking")
+        expect(checking).to_have_attribute("aria-busy", "true")
+        expect(checking.locator(".spin")).to_be_visible()
+    finally:
+        held.pop().continue_()
     expect(again).to_be_enabled()
-    expect(found.get_by_role("button", name="Search Services")).to_have_count(0)
+    expect(search).to_have_count(0)
     assert not server.downloader.jobs  # a search alone downloads nothing
     screen.wait_for_function(SETTLED)
     assert_accessible(screen)

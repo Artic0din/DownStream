@@ -643,20 +643,14 @@ export function MovieDetailScreen({ tmdb }: MovieDetailScreenProps) {
         <div className="sec">
           <h2 id="mv-found">Available On</h2>
           <button
-            className="btn sm"
+            className="icon-btn"
             type="button"
             data-search=""
             aria-busy={busyAction === 'search' ? 'true' : undefined}
-            aria-label={busyAction === 'search' ? 'Checking' : undefined}
+            aria-label={busyAction === 'search' ? 'Checking' : search ? 'Check Again' : 'Search Services'}
             onClick={handleSearch}
           >
-            {busyAction === 'search' ? (
-              <span className="spin" />
-            ) : search ? (
-              'Check Again'
-            ) : (
-              'Search Services'
-            )}
+            {busyAction === 'search' ? <span className="spin" /> : <Icon name="search" />}
           </button>
         </div>
 
@@ -664,7 +658,7 @@ export function MovieDetailScreen({ tmdb }: MovieDetailScreenProps) {
           offerItems.length > 0 ? (
             <ServiceOfferList items={offerItems} variant="cards" resolveServiceName={svc} />
           ) : search.searched.length > 0 ? (
-            <EmptyState icon="search" title="Not Found on Configured Services" />
+            <EmptyState icon="tray" title="Not Found on Configured Services" />
           ) : (
             <EmptyState
               icon="key"
@@ -678,20 +672,9 @@ export function MovieDetailScreen({ tmdb }: MovieDetailScreenProps) {
           )
         ) : (
           <EmptyState
-            icon="search"
+            icon="clock"
             title="Not Checked Yet"
             text="Check your connected services to see available versions."
-            action={
-              <button
-                className="btn primary"
-                type="button"
-                aria-busy={busyAction === 'search' ? 'true' : undefined}
-                aria-label={busyAction === 'search' ? 'Checking' : undefined}
-                onClick={handleSearch}
-              >
-                {busyAction === 'search' ? <span className="spin" /> : 'Search Services'}
-              </button>
-            }
           />
         )}
 
