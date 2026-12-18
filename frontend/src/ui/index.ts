@@ -22,6 +22,7 @@ export {
 export { Icon, type IconName, type IconProps } from './Icon';
 export { Glyph, type GlyphProps, type GlyphTone } from './Glyph';
 export { Wordmark, type WordmarkProps } from './Wordmark';
+export { DetailPoster } from './DetailPoster';
 export { SafeImage, type SafeImageProps } from './SafeImage';
 export { EmptyState, type EmptyStateProps } from './EmptyState';
 export { Banner, type BannerProps } from './Banner';

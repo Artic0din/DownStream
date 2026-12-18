@@ -15,12 +15,11 @@ import {
   offerActionLabel,
 } from '../../ui/AvailabilityParts';
 import {
+  DetailPoster,
   Glyph,
   Icon,
-  SafeImage,
   Skeleton,
   plural,
-  posterHue,
   qualityName,
   say,
   seat,
@@ -92,16 +91,6 @@ interface QuickPickerState {
 }
 
 type BatchModalMode = 'closed' | 'all-seasons' | 'review';
-
-function titleInitials(title: string): string {
-  return title
-    .trim()
-    .split(/\s+/)
-    .filter(Boolean)
-    .slice(0, 2)
-    .map((w) => w[0]?.toUpperCase() ?? '')
-    .join('');
-}
 
 function openDialog(dialog: HTMLDialogElement): void {
   if (dialog.open) {
@@ -1021,19 +1010,7 @@ export function SeriesOverviewView({
       </div>
 
       <section className="detail-head series-head" aria-labelledby="view-h">
-        <div className="detail-poster">
-          {series.poster ? (
-            <SafeImage src={series.poster} alt={`${series.title} poster`} />
-          ) : (
-            <div
-              className="detail-poster-faux"
-              data-hue={posterHue(series.tvdbId)}
-              aria-hidden="true"
-            >
-              {titleInitials(series.title)}
-            </div>
-          )}
-        </div>
+        <DetailPoster src={series.poster} title={series.title} titleId={series.tvdbId} />
         <div className="detail-head-body">
           <h1 id="view-h" tabIndex={-1}>
             {series.title}

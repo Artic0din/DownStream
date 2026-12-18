@@ -284,6 +284,7 @@ Every change worth knowing, newest first. The format follows
 
 ### Fixed
 
+- Fixed cropped posters, thumbnails, banners and hero images by keeping each service's original artwork proportions. (#508)
 - Fixed overlapping service logos and sideways scrolling on Home and in the Library, and sped up switching between TV and Movies.
 - Fixed Upgrades staying on Not Checked Yet, or keeping an old list, when a check finished just as the page read it.
 - Replaced codec IDs in download options, track lists and previews with names like H.264, Dolby Digital+ and Atmos. (#510)

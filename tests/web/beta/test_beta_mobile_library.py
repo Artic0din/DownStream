@@ -122,8 +122,21 @@ def test_large_library_defers_distant_posters_and_restores_position(
     expect(links).to_have_count(96)
     links.nth(59).evaluate("el => el.scrollIntoView({block: 'center'})")
     scroll = page.locator(".scroll")
-    halfway = scroll.evaluate("el => el.scrollTop")
-    page.get_by_role("navigation").get_by_role("link", name="Home").click()
+
+    def open_and_record_position(link):
+        # Lazy posters can resize rows between scrollIntoView and the navigation click.
+        position = link.evaluate_handle("""link => {
+            const position = {};
+            link.addEventListener("click", () => {
+                position.top = document.querySelector(".scroll").scrollTop;
+            }, {once: true});
+            return position;
+        }""")
+        link.click()
+        return position.json_value()["top"]
+
+    home = page.get_by_role("navigation").get_by_role("link", name="Home")
+    halfway = open_and_record_position(home)
     expect(page.get_by_role("heading", name="Home", exact=True)).to_be_visible()
     page.go_back()
     expect(scroll).to_have_js_property("scrollTop", halfway)
@@ -137,9 +150,8 @@ def test_large_library_defers_distant_posters_and_restores_position(
     }""")
     expect(last).to_be_in_viewport()
     assert server.url + "/services/ATVP.png?poster=359" in requested
-    top = scroll.evaluate("el => el.scrollTop")
+    top = open_and_record_position(home)
     assert top > 0
-    page.get_by_role("navigation").get_by_role("link", name="Home").click()
     expect(page.get_by_role("heading", name="Home", exact=True)).to_be_visible()
     page.go_back()
     expect(scroll).to_have_js_property("scrollTop", top)
@@ -148,8 +160,7 @@ def test_large_library_defers_distant_posters_and_restores_position(
     if section == "movies":
         title = page.locator('[data-item-key="700162"] .lib-open')
         title.evaluate("el => el.closest('[data-item-key]').scrollIntoView({block: 'center'})")
-        offset = scroll.evaluate("el => el.scrollTop")
-        title.click()
+        offset = open_and_record_position(title)
         expect(page.locator("main h1")).to_have_text("Film 162")
         page.go_back()
         expect(title).to_be_focused()
