@@ -114,6 +114,7 @@ def test_recheck_the_editor_after_mutations(browser, editor):
         observer.finish(page, timeout_ms=15000)
         ready = page.evaluate_handle(f"() => ({journey.ready_js()})")
         changes = [
+            ("h1", {"textContent": "Wrong editor"}),
             ('input[aria-label="Name"]', {"value": "Wrong profile"}),
             ("select[name=title]", {"disabled": True}),
             ("select[name=title]", {"inert": True}),
@@ -132,7 +133,7 @@ def test_recheck_the_editor_after_mutations(browser, editor):
         for change in changes:
             result = ready.evaluate(
                 """async (ready, [selector, props]) => {
-                    const el = document.querySelector('#f-profile ' + selector);
+                    const el = document.querySelector('main ' + selector);
                     const old = Object.fromEntries(Object.keys(props).map(key => [key, el[key]]));
                     const before = ready();
                     Object.assign(el, props);
