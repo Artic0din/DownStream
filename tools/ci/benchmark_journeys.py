@@ -24,7 +24,8 @@ class Journey:
             const target = document.querySelector({selector});
             if (!target?.getClientRects().length) return false;
             const root = target.closest('dialog,main') || target;
-            if (!root.innerText.includes({text}) || /Checking…|Checking upcoming releases…|Loading notifications…/.test(root.innerText)) return false;
+            const content = target.matches('[role="log"]') ? target : root;
+            if (!content.innerText.includes({text}) || /Checking…|Checking upcoming releases…|Loading notifications…/.test(root.innerText)) return false;
             if (root.querySelector('[data-lazy-fallback], .sk, [aria-busy="true"], .spin')) return false;
             if (target.matches('.lib-open')) {{
                 const filter = location.hash === '#/movies' ? 'Filter Movies' : 'Filter TV Shows';
@@ -68,7 +69,9 @@ def journey_table(run_id, profile_index=1, *, scale=1):
     add("schedule", "/schedule", "[data-schedule-key]", "Schedule")
     add("downloads", "/downloads", ".hfilters", "Downloads")
     add("waiting", "/downloads/waiting", ".leftrow", "Ready to Import")
-    add("run-log", "/downloads/log/$run", f'button[data-details="{run_id}"]', "Harbor Lights", 100)
+    add(
+        "run-log", "/downloads/log/$run", f'pre[role="log"][id="log-{run_id}"]', "Download failed: session expired", 100
+    )
     add("catch-up", "/downloads/catchup", ".sc-name", "Harbor Lights")
     add("upgrades", "/downloads/upgrades", ".pickrow", "Upgrades")
     add(

@@ -348,11 +348,28 @@ def test_library_contract_checks_the_populated_shelf_and_exact_count(tab: Page):
         location.hash = '#/movies';
         document.querySelector('main').innerHTML = `
           <input aria-label="Filter Movies">
-          ${'<a class="lib-open"><img alt="">Movies</a>'.repeat(48)}
+          ${'<a class="lib-open"><img alt="" src="/poster">Movies</a>'.repeat(48)}
           <small class="lib-pos-text">Title 1 of 1</small>`;
     }""")
+    tab.evaluate("() => Promise.all([...document.images].map(img => img.decode()))")
     assert not tab.evaluate(movies.ready_js())
     tab.evaluate("""document.querySelector('.lib-pos-text').innerText = 'Title 1 of 1101'""")
     assert tab.evaluate(movies.ready_js())
     tab.evaluate("document.querySelector('.lib-open').remove()")
     assert not tab.evaluate(movies.ready_js())
+
+
+def test_run_log_waits_for_the_selected_runs_contents(tab: Page):
+    from tools.ci.benchmark_journeys import journey_table
+
+    log = next(j for j in journey_table("run-1") if j.name == "run-log")
+    tab.evaluate("""() => {
+        location.hash = '#/downloads/log/run-1';
+        document.querySelector('main').innerHTML = `
+          <button data-details="run-1">Harbor Lights</button>
+          <pre id="log-other" role="log">Download failed: session expired</pre>
+          <pre id="log-run-1" role="log"></pre>`;
+    }""")
+    assert not tab.evaluate(log.ready_js())
+    tab.evaluate("document.getElementById('log-run-1').innerText = 'Download failed: session expired'")
+    assert tab.evaluate(log.ready_js())
