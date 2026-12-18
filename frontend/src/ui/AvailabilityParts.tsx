@@ -1,4 +1,5 @@
 import { useState, type ReactNode } from 'react';
+import { codecName } from './codecs';
 import { SafeImage } from './SafeImage';
 
 export type ServiceNameResolver = (tag: string) => string;
@@ -183,12 +184,7 @@ function pageTag(source: SeriesSourceConfig, n: string | number): string {
 }
 
 export function qualityName(text: string | null | undefined = ''): string {
-  return (text ?? '')
-    .replace(/\b(?:AVC|H264)\b/gi, 'H.264')
-    .replace(/\b(?:HEVC|H265)\b/gi, 'H.265')
-    .replace(/\b(?:E-?AC-?3|EC-?3|DDP)\b|\bDD\+/gi, 'Dolby Digital+')
-    .replace(/\bAC-?3\b|\bDD\b/gi, 'Dolby Digital')
-    .replace(/\batmos\b/gi, 'ATMOS')
+  return codecName(text)
     .replace(/\bDV\b/g, 'Dolby Vision')
     .replace(/\bHDR10P\b/g, 'HDR10+');
 }
@@ -246,7 +242,7 @@ function upgradeChange(up: UpgradeCandidate): string {
   }
   const current = qualityName(up.file).split(' from ')[0] ?? '';
   const extras =
-    qualityName(up.better).match(/Dolby Vision|HDR10\+?|HLG|ATMOS|H\.26[45]|AV1/g) ?? [];
+    qualityName(up.better).match(/Dolby Vision|HDR10\+?|HLG|Atmos|H\.26[45]|AV1/g) ?? [];
   let extra: string | undefined;
   for (let i = extras.length - 1; i >= 0; i -= 1) {
     const candidate = extras[i];

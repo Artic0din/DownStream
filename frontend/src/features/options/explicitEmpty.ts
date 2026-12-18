@@ -1,3 +1,5 @@
+import { codecId, codecName } from '../../ui/codecs';
+
 export interface OptionSpec {
   flag: string;
   kind?: string;
@@ -13,10 +15,14 @@ export interface ExplicitEmptyEntry {
 
 export type ExplicitEmptyMap = Record<string, ExplicitEmptyEntry>;
 
+function isCodecPriority(flag: string): boolean {
+  return flag === '--vcodec-priority' || flag === '--acodec-priority';
+}
+
 export const CLEAR_META: Record<string, readonly [string, string]> = {
   '--range-priority': ['Range Priority', 'DV,HDR10,SDR'],
-  '--vcodec-priority': ['Video Codec Priority', 'HEVC,AVC,OTHER'],
-  '--acodec-priority': ['Audio Codec Priority', 'ATMOS,EC3,AC3,AAC'],
+  '--vcodec-priority': ['Video Codec Priority', codecName('HEVC, AVC, OTHER')],
+  '--acodec-priority': ['Audio Codec Priority', codecName('ATMOS, EC3, AC3, AAC')],
   '--audio-quality-priority': ['Channel Priority', '7.1,5.1,2.0'],
   '--sub-track-name-template': ['Subtitle Track Template', '{name} [{variant}]'],
   '--sub-file-name-template': ['Subtitle File Template', '{base}.{tag}{flag}'],
@@ -113,9 +119,12 @@ export function eeStateFromOptions(
           ? raw.trim() !== ''
           : raw !== undefined && raw !== null && raw !== false
     ) {
+      const value = Array.isArray(raw) ? raw.map(String).join(',') : String(raw);
       out[spec.flag] = {
         mode: 'custom',
-        val: Array.isArray(raw) ? raw.map((x) => String(x)).join(',') : String(raw),
+        val: isCodecPriority(spec.flag)
+          ? value.split(',').map((v) => codecName(v.trim())).join(', ')
+          : value,
       };
     } else {
       out[spec.flag] = { mode: 'inherit', val: '' };
@@ -151,7 +160,9 @@ export function mergeOpts(
       if (!trimmed || emptyList) {
         invalid(`${eeLabel(spec.flag)} needs a value, or choose Clear (empty)`, spec.flag);
       } else {
-        parsed[spec.flag] = trimmed;
+        parsed[spec.flag] = isCodecPriority(spec.flag)
+          ? trimmed.split(',').map(codecId).join(',')
+          : trimmed;
       }
     }
   }
