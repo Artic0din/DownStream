@@ -708,7 +708,6 @@ def test_rejects_invalid_legacy_queue(raw: bytes | str | Mapping[str, object]) -
         {"kind": ""},
         {"replace": 1},
         {"sonarr": False},
-        {"sonarr": "old-library"},
         {"options": []},
         {"service_options": False},
         {"proxy": ""},
@@ -739,6 +738,18 @@ def test_rejects_invalid_legacy_queue(raw: bytes | str | Mapping[str, object]) -
 def test_rejects_damaged_legacy_options(fields: dict[str, object]) -> None:
     with pytest.raises(jobs.LegacyQueueConversionError):
         jobs.convert_legacy_queue({BATCH: {"episodes": [3], **fields}})
+
+
+def test_legacy_queue_restores_only_the_configured_library(source: Path, store: jobs.JobStore) -> None:
+    retired = {"sonarr": "old-library", "episodes": [3, 9], "paused": True}
+    current = {"episodes": [3], "sonarr": ""}
+    original = json.dumps({BATCH: [retired, current], LATER_BATCH: retired})
+    source.write_text(original)
+    store.migrate_legacy_queue(source)
+    (restored,) = store.load()
+    assert restored.id == BATCH and restored.state == "waiting"
+    assert [child.request.id for child in restored.children] == ["sonarr:3"]
+    assert source.read_text() == original
 
 
 def test_file_staging_reconciles_the_whole_snapshot(source: Path, store: jobs.JobStore) -> None:

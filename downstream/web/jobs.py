@@ -3209,7 +3209,6 @@ def _episode_map(raw: object) -> dict[str, str]:
 
 
 def _sync_options(entry: Mapping[str, object]) -> dict[str, object]:
-    _require(entry.get("sonarr", "") == "", "Episode IDs belong to another library")
     texts = {key: _expect(entry[key], str) for key in ("proxy", "audio", "kind") if key in entry}
     _require(
         all(value.strip() for value in texts.values()),
@@ -3253,10 +3252,14 @@ def _batch_request(entries: Sequence[Mapping[str, object]]) -> NormalizedJobRequ
     return NormalizedJobRequest(None, None, tuple(items.values()), effective)
 
 
-def _convert_batch(batch: str, value: object, updated: datetime | None) -> DownstreamJob:
+def _convert_batch(batch: str, value: object, updated: datetime | None) -> DownstreamJob | None:
     _require(bool(BATCH_ID_PATTERN.fullmatch(batch)), "Invalid legacy batch ID")
     entries = [_object(value)] if isinstance(value, Mapping) else list(map(_object, _sequence(value)))
     _require(bool(entries), "Expected one or more legacy syncs")
+    # A legacy batch may mix libraries whose episode IDs overlap.
+    entries = [entry for entry in entries if not _expect(entry.get("sonarr", ""), str)]
+    if not entries:
+        return None
     paused = [_expect(entry.get("paused", False), bool) for entry in entries]
     state: JobState = "paused" if any(paused) else "waiting"
     try:
@@ -3281,7 +3284,11 @@ def convert_legacy_queue(
             "Expected a timezone-aware datetime",
         )
         updated = converted_at.astimezone(timezone.utc) if converted_at is not None else None
-        return tuple(_convert_batch(batch, value, updated) for batch, value in sorted(_object(payload).items()))
+        return tuple(
+            job
+            for batch, value in sorted(_object(payload).items())
+            if (job := _convert_batch(batch, value, updated)) is not None
+        )
     except (ValueError, TypeError, KeyError, RecursionError, OverflowError) as error:
         raise LegacyQueueConversionError("Invalid legacy queue") from error
 

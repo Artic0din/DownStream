@@ -17650,7 +17650,8 @@ def test_due_put_off_episodes_are_retried_once_and_the_rest_wait(tmp_path, monke
     busy = {"episode": 8, "batch": "", "at": 100.0}
     broken = {"episode": 9, "batch": "", "at": 100.0}
     later = {"episode": 10, "batch": "", "at": 300.0}
-    web._keep_deferred(None, lambda e: True, [due, busy, broken, later])
+    retired = {**due, "sonarr": "old-library"}
+    web._keep_deferred(None, lambda e: True, [due, retired, busy, broken, later])
     asked = []
 
     async def submit(coord, body):
@@ -22800,7 +22801,7 @@ def test_service_lists_sqlite_migration_lock_order_isolation_and_route_validatio
     for i in range(8):
         assert web._read_service_list_entry(1000 + i)["available"] == {str(i): {"service": "S01E01"}}
 
-    # 3. Coordinator isolation: refresh_service_lists and scan_upgrades_in read alt_coord.state_db(), not SERVICE_LISTS.
+    # 3. Coordinator isolation: refresh_service_lists and scan_upgrades read alt_coord.state_db(), not SERVICE_LISTS.
     alt_dir = tmp_path / "alt-coord"
     alt_coord = web.JobCoordinator(
         data_dir=alt_dir,
