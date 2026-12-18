@@ -313,6 +313,30 @@ def test_a_log_line_keeps_nothing_of_the_line_it_erased(downstream, tmp_path, wi
     assert log.evaluate("e => e.textContent") == "downloading Harbor Lights\ncompleted Harbor Lights\n"
 
 
+@pytest.mark.parametrize("art", ["/apple-touch-icon.png", "/services/missing-artwork.png"])
+def test_prompt_and_job_thumbnail_use_fanart_or_a_placeholder(downstream, tmp_path, screen, art):
+    cards = [ASKING, LIVE[1]]
+    streams(screen, cards)
+    answer(screen, "runs", cards)
+    series = {"tvdbId": 900001, "title": "Harbor Lights", "fanart": art}
+    answer(screen, "state", {"series": [series]})
+    downloads(downstream, tmp_path, screen)
+
+    for selector in (".ask .band", ".job .thumb"):
+        box = screen.locator(selector).first
+        image = box.locator("img")
+        expect(image).to_have_js_property("complete", True)
+        if art == "/apple-touch-icon.png":
+            image.evaluate("img => img.decode()")
+            ratio = 1
+        else:
+            expect(image).to_have_js_property("naturalWidth", 0)
+            ratio = 16 / 9
+        rect = box.bounding_box()
+        assert rect["width"] > 0
+        assert rect["height"] == pytest.approx(rect["width"] / ratio, abs=0.5), selector
+
+
 def test_artwork_arriving_keeps_a_typed_answer_and_focus(downstream, tmp_path, wide):
     held = []
     streams(wide, [ASKING])

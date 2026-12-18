@@ -7,7 +7,6 @@ import {
   EmptyState,
   FailedScreen,
   Icon,
-  SafeImage,
   ServiceLogos,
   Skeleton,
   day,
@@ -21,6 +20,7 @@ import {
   BatchReviewDialog,
   LibraryContextMenu,
   LibraryHeader,
+  LibraryPoster,
   LibraryToolbar,
   MOVIES_STORAGE_KEY,
   MOVIE_STATUS_OPTIONS,
@@ -580,7 +580,7 @@ function MoviesShelfView() {
                       aria-hidden="true"
                     >
                       {rec.movie.poster ? (
-                        <SafeImage src={rec.movie.poster} alt="" decoding="async" loading="lazy" />
+                        <LibraryPoster src={rec.movie.poster} />
                       ) : (
                         <span className="lib-poster-initials">
                           {rec.title
@@ -687,7 +687,7 @@ function MoviesShelfView() {
                       aria-hidden="true"
                     >
                       {rec.movie.poster ? (
-                        <SafeImage src={rec.movie.poster} alt="" decoding="async" loading="lazy" />
+                        <LibraryPoster src={rec.movie.poster} />
                       ) : (
                         <span>{rec.title.slice(0, 2).toUpperCase()}</span>
                       )}

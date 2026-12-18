@@ -14,12 +14,11 @@ import {
   offerActionLabel,
 } from '../../ui/AvailabilityParts';
 import {
+  DetailPoster,
   FailedScreen,
   Icon,
-  SafeImage,
   Skeleton,
   day,
-  posterHue,
   say,
   seat,
   unseatFrom,
@@ -52,16 +51,6 @@ export interface EpisodeDetailViewProps {
 }
 
 const EMPTY_CONFIG: SeriesConfigEntry = {};
-
-function titleInitials(title: string): string {
-  return title
-    .trim()
-    .split(/\s+/)
-    .filter(Boolean)
-    .slice(0, 2)
-    .map((w) => w[0]?.toUpperCase() ?? '')
-    .join('');
-}
 
 function openDialog(dialog: HTMLDialogElement): void {
   if (dialog.open) {
@@ -346,19 +335,7 @@ function EpisodeDetailLoaded({
       </div>
 
       <section className="detail-head" aria-labelledby="view-h">
-        <div className="detail-poster">
-          {series.poster ? (
-            <SafeImage src={series.poster} alt={`${series.title} poster`} />
-          ) : (
-            <div
-              className="detail-poster-faux"
-              data-hue={posterHue(series.tvdbId)}
-              aria-hidden="true"
-            >
-              {titleInitials(series.title)}
-            </div>
-          )}
-        </div>
+        <DetailPoster src={series.poster} title={series.title} titleId={series.tvdbId} />
         <div className="detail-head-body">
           <h1 id="view-h" tabIndex={-1}>
             {episode.title || code(episode)}

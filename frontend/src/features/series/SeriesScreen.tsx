@@ -6,7 +6,6 @@ import {
   EmptyState,
   FailedScreen,
   Icon,
-  SafeImage,
   ServiceLogos,
   Skeleton,
   plural,
@@ -17,6 +16,7 @@ import {
   BatchReviewDialog,
   LibraryContextMenu,
   LibraryHeader,
+  LibraryPoster,
   LibraryToolbar,
   QuickPickerDialog,
   SERIES_STATUS_OPTIONS,
@@ -620,7 +620,7 @@ export function SeriesScreen() {
                       aria-hidden="true"
                     >
                       {rec.series.poster ? (
-                        <SafeImage src={rec.series.poster} alt="" decoding="async" loading="lazy" />
+                        <LibraryPoster src={rec.series.poster} />
                       ) : (
                         <span className="lib-poster-initials">
                           {rec.title
@@ -728,7 +728,7 @@ export function SeriesScreen() {
                       aria-hidden="true"
                     >
                       {rec.series.poster ? (
-                        <SafeImage src={rec.series.poster} alt="" decoding="async" loading="lazy" />
+                        <LibraryPoster src={rec.series.poster} />
                       ) : (
                         <span>{rec.title.slice(0, 2).toUpperCase()}</span>
                       )}
