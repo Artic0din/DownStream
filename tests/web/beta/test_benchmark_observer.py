@@ -2,12 +2,14 @@
 
 import asyncio
 import json
+from types import SimpleNamespace
 
 import pytest
 from aiohttp import web
 from conftest import serve
 from playwright.sync_api import Browser, Page
 
+from tools.ci import benchmark_frontend as runner
 from tools.ci import benchmark_observer as observer
 
 READY = "() => document.querySelector('main h1')?.textContent === 'Correct'"
@@ -70,6 +72,8 @@ def test_csp_navigation_starts_in_the_next_document(tab: Page, site: str):
         observer.arm(tab, READY, "navigation")
         tab.goto(site + "/?private=value")
         sample = observer.finish(tab)
+        assert sample["online_start"] is sample["online_end"] is True
+        assert sample["online_events"] == sample["offline_events"] == 0
         assert sample["requests"] == 1
         assert sample["transfer_bytes"] >= len(DOCUMENT)
         assert 0 <= sample["dom_ms"] <= sample["visible_ms"] <= sample["settled_ms"]
@@ -78,6 +82,105 @@ def test_csp_navigation_starts_in_the_next_document(tab: Page, site: str):
         assert sample["dropped_frames"] is None
         assert "private" not in json.dumps(sample)
         assert site not in json.dumps(sample)
+
+
+def attempt(tab, activate, ready=READY, trigger="click", timeout=1500):
+    events = []
+    accepted = runner.record(
+        SimpleNamespace(send=events.append), "probe", 50, lambda: runner.measure(tab, trigger, ready, activate, timeout)
+    )
+    return accepted, events[-1][2]
+
+
+def click(tab):
+    tab.evaluate("document.querySelector('button').click()")
+
+
+@pytest.mark.parametrize("offline", [False, True])
+def test_incomplete_attempt_retains_link_and_progress_then_rearms(tab, site, offline):
+    def activate():
+        tab.evaluate("""document.querySelector('main').insertAdjacentHTML("beforeend", "<p role=alert>private</p>")""")
+        click(tab)
+        if offline:
+            tab.context.set_offline(True)
+            tab.wait_for_function("!navigator.onLine")
+
+    accepted, sample = attempt(tab, activate, ready="() => true", timeout=250)
+    assert tab.request.get(site).ok
+    assert not accepted
+    assert sample == {
+        "outcome": "TimeoutError",
+        "online_start": True,
+        "online_end": not offline,
+        "offline_events": int(offline),
+        "online_events": 0,
+        "triggered": True,
+        "dom_ready": False,
+        "visible_ready": False,
+        "settled_ready": False,
+    }
+    tab.context.set_offline(False)
+    tab.wait_for_function("navigator.onLine")
+    tab.evaluate("document.querySelector('[role=alert]').remove()")
+    accepted, clean = attempt(tab, lambda: click(tab))
+    assert accepted
+    assert clean["online_start"] is clean["online_end"] is True
+    assert clean["offline_events"] == clean["online_events"] == 0
+
+
+@pytest.mark.parametrize("trigger", ["click", "navigation"])
+def test_recovery_before_completion_is_not_an_ordinary_timing(tab, site, trigger):
+    def activate():
+        if trigger == "click":
+            click(tab)
+        tab.context.set_offline(True)
+        tab.wait_for_function("!navigator.onLine")
+        tab.context.set_offline(False)
+        tab.wait_for_function("navigator.onLine")
+        if trigger == "navigation":
+            tab.goto(site)
+        tab.evaluate("window.usable = true")
+
+    accepted, sample = attempt(tab, activate, ready="() => window.usable === true", trigger=trigger)
+    assert not accepted
+    assert sample["outcome"] == "connectivity-changed"
+    assert sample["online_start"] is sample["online_end"] is True
+    assert sample["offline_events"] == sample["online_events"] == 1
+    accepted, clean = attempt(tab, lambda: click(tab))
+    assert accepted and clean["offline_events"] == clean["online_events"] == 0
+
+
+def test_usable_frame_while_already_offline_is_rejected(tab):
+    tab.context.set_offline(True)
+    tab.wait_for_function("!navigator.onLine")
+    accepted, sample = attempt(tab, lambda: click(tab))
+    assert not accepted
+    assert sample["outcome"] == "offline"
+    assert sample["online_start"] is sample["online_end"] is False
+    assert sample["offline_events"] == sample["online_events"] == 0
+
+
+def test_activation_failure_does_not_leak_or_prevent_rearming(tab):
+    def fail():
+        raise AssertionError("private activation error")
+
+    accepted, sample = attempt(tab, fail)
+    assert not accepted and sample["outcome"] == "AssertionError"
+    assert "private" not in json.dumps(sample)
+    assert sample["triggered"] is False
+    assert attempt(tab, lambda: click(tab))[0]
+
+
+def test_timeout_distinguishes_blocked_controls_from_missing_input(tab):
+    tab.evaluate("document.querySelector('main').inert = true")
+    accepted, blocked = attempt(tab, lambda: click(tab), timeout=250)
+    assert not accepted and blocked["outcome"] == "TimeoutError"
+    assert blocked["triggered"] and blocked["dom_ready"] and not blocked["visible_ready"]
+    for trigger in ("keydown", "navigation"):
+        accepted, missing = attempt(tab, lambda: None, trigger=trigger, timeout=250)
+        assert not accepted and missing["outcome"] == "TimeoutError"
+        assert missing["triggered"] is missing["dom_ready"] is False
+        assert missing["online_start"] is missing["online_end"] is True
 
 
 @pytest.mark.parametrize(

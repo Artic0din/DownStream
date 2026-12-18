@@ -2,6 +2,7 @@
 
 import json
 import sys
+from time import monotonic
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -10,6 +11,8 @@ from playwright.sync_api import Error as BrowserError
 
 from tools.ci import benchmark_frontend as runner
 from tools.ci.benchmark_scorecard import scorecard
+
+CONNECTED = {"online_start": True, "online_end": True, "offline_events": 0, "online_events": 0}
 
 
 @pytest.fixture
@@ -37,13 +40,17 @@ def test_bad_selection_stops_before_browser_setup(browser_cli, state, choice, mo
     [
         ({"outcome": "ok", "visible_ms": 20, "overflow_px": 0}, 0),
         ({"outcome": "TimeoutError"}, 1),
+        ({"outcome": "ok", "visible_ms": 20, "overflow_px": 0, "offline_events": 1, "online_events": 1}, 1),
+        ({"outcome": "ok", "visible_ms": 20, "overflow_px": 0, "online_end": False}, 1),
         ({"outcome": "ok", "visible_ms": 20, "overflow_px": 1}, 1),
         ({"outcome": "ok", "visible_ms": 20, "overflow_px": 0, "failed_requests": 1}, 1),
     ],
 )
 def test_exit_code_keeps_an_earlier_failure_even_when_the_last_cell_passes(browser_cli, monkeypatch, first, expected):
     sys.argv.extend(["--state", "cold", "--only", "tv", "movies"])
-    good = {"outcome": "ok", "visible_ms": 20, "overflow_px": 0}
+    good = {"outcome": "ok", "visible_ms": 20, "overflow_px": 0, **CONNECTED}
+    if first["outcome"] == "ok":
+        first = CONNECTED | first
 
     def collect(args, folder, report):
         report["cells"]["cold/tv"] = {"samples": [first]}
@@ -159,22 +166,33 @@ def test_final_checkout_error_does_not_mask_driver_failure(
     assert report["cells"]["cold/movies"]["samples"] == [{"outcome": "driver-exit"}]
 
 
-def hang(sender, args, server):
+def interrupted_worker(sender, args, server):
     sender.send(("conditions", {"engine": "test"}, 16.7))
     sender.send(("start", "cold/one", 300))
     sender.send(("sample", "cold/one", {"outcome": "ok", "visible_ms": 1}))
     sender.send(("start", "cold/two", 300))
-    sender.recv()
+    if args.hang:
+        sender.recv()
 
 
-def test_driver_stall_retains_completed_and_failed_attempts():
+@pytest.mark.parametrize("failure, error", [("driver-timeout", TimeoutError), ("driver-exit", RuntimeError)])
+def test_driver_interruption_keeps_attempt_boundaries_and_only_started_actions(failure, error):
     report = {"cells": {}}
-    with pytest.raises(TimeoutError):
-        runner.supervise(hang, SimpleNamespace(), None, report, deadline=2)
+    args = SimpleNamespace(hang=failure == "driver-timeout")
+    started = monotonic()
+    with pytest.raises(error):
+        runner.supervise(interrupted_worker, args, None, report, deadline=2)
     assert report["frame_ms"] == 16.7
-    assert report["aborted"] == "driver-timeout"
-    assert report["cells"]["cold/one"]["samples"][0]["visible_ms"] == 1
-    assert report["cells"]["cold/two"]["samples"] == [{"outcome": "driver-timeout"}]
+    assert report["aborted"] == failure
+    assert list(report["cells"]) == ["cold/one", "cold/two"]
+    (first,) = report["cells"]["cold/one"]["samples"]
+    (last,) = report["cells"]["cold/two"]["samples"]
+    assert first["visible_ms"] == 1
+    assert last["outcome"] == failure and "visible_ms" not in last
+    assert (
+        0 <= first["attempt_start_ms"] <= first["attempt_end_ms"] <= last["attempt_start_ms"] <= last["attempt_end_ms"]
+    )
+    assert last["attempt_end_ms"] <= (monotonic() - started) * 1000
 
 
 @pytest.mark.parametrize("failure", [TimeoutError, AssertionError, BrowserError])
@@ -193,6 +211,6 @@ def test_record_keeps_the_failed_attempt_and_stops(failure):
 
 def test_record_forwards_a_completed_sample_and_continues():
     sent = []
-    sample = {"outcome": "ok", "visible_ms": 31}
+    sample = {"outcome": "ok", "visible_ms": 31, **CONNECTED}
     assert runner.record(SimpleNamespace(send=sent.append), "cold/movies", 50, lambda: sample)
     assert sent == [("start", "cold/movies", 50), ("sample", "cold/movies", sample)]

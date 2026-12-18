@@ -8,6 +8,10 @@ from tools.ci.benchmark_scorecard import compare, summarize
 def sample(ms, **fields):
     return {
         "outcome": "ok",
+        "online_start": True,
+        "online_end": True,
+        "offline_events": 0,
+        "online_events": 0,
         "visible_ms": ms,
         "overflow_px": 0,
         "visible_upper_ms": ms,
@@ -183,9 +187,40 @@ def browser_run(build, value, **fields):
     }
 
 
+@pytest.mark.parametrize("side", ["baseline", "current"])
+@pytest.mark.parametrize(
+    "link",
+    [
+        {"online_start": False},
+        {"online_end": False},
+        {"offline_events": 1, "online_events": 1},
+        {"online_events": 1},
+        {"offline_events": 1},
+    ],
+)
+def test_connectivity_faults_in_ok_samples_invalidate_comparison_and_stay_out_of_stats(side, link):
+    from tools.ci.benchmark_scorecard import scorecard
+
+    before = browser_run("old", 500)
+    after = browser_run("new", 100)
+    target = before if side == "baseline" else after
+    target["cells"]["cold/home"]["samples"][0].update(link, visible_ms=900, visible_upper_ms=901, settled_ms=900)
+    row = scorecard([before], after)["cold/home"]
+    assert row["verdict"] == "invalid"
+    summary = row["baseline"][0] if side == "baseline" else row["current"]
+    assert summary["failed"] == 1 and summary["attempts"] == 30
+    assert summary["worst"] == (500 if side == "baseline" else 100)
+    assert row["metrics"]["settled_ms"][0 if side == "baseline" else 1]["worst"] == summary["worst"]
+    assert row["settlement_overruns"] == 0
+
+
 @pytest.mark.parametrize(
     "field",
     [
+        "online_start",
+        "online_end",
+        "offline_events",
+        "online_events",
         "dom_ms",
         "visible_ms",
         "visible_upper_ms",
