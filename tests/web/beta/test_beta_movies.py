@@ -305,16 +305,20 @@ def test_a_search_ranks_the_services_that_have_the_movie_and_the_shelf_then_name
     expect(again).to_have_text("")
     expect(again.locator('use[href="#i-search"]')).to_be_visible()
 
-    def check_spinner(route):
+    held = []
+    screen.route(f"**/movies/{FILM['tmdbId']}/search", lambda route: held.append(route), times=1)
+    again.click()
+    for _ in range(100):
+        if held:
+            break
+        screen.wait_for_timeout(50)
+    assert held, "Expected Check Again to request a movie search"
+    try:
         checking = found.get_by_role("button", name="Checking")
         expect(checking).to_have_attribute("aria-busy", "true")
         expect(checking.locator(".spin")).to_be_visible()
-        route.continue_()
-
-    search_url = f"**/movies/{FILM['tmdbId']}/search"
-    screen.route(search_url, check_spinner, times=1)
-    with screen.expect_response(search_url):
-        again.click()
+    finally:
+        held.pop().continue_()
     expect(again).to_be_enabled()
     expect(search).to_have_count(0)
     assert not server.downloader.jobs  # a search alone downloads nothing
