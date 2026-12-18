@@ -365,6 +365,7 @@ class NormalizedJobRequest:
             "title_id": self.title_id,
             "items": [item.to_dict() for item in self.items],
             "effective_options": _thaw_json(self.effective_options),
+            "sonarr": None,  # Earlier job store readers require this key on rollback.
         }
 
     @property

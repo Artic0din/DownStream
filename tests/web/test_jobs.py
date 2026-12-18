@@ -90,7 +90,7 @@ def test_retired_library_items_are_readable_but_cannot_supply_episode_ids() -> N
     record = REQUEST.to_dict() | {"items": [old, jobs.episode_item(3).to_dict()], "sonarr": "cinema"}
     restored = jobs.NormalizedJobRequest.from_dict(record)
     assert [item.sonarr_episode_id for item in restored.items] == [None, 3]
-    assert "sonarr" not in restored.to_dict()
+    assert restored.to_dict()["sonarr"] is None
 
 
 def test_records_normalize_and_round_trip() -> None:
@@ -1000,6 +1000,7 @@ def test_staging_distinguishes_boolean_integer_and_float_options(source: Path, s
         "title_id",
         "items",
         "effective_options",
+        "sonarr",
     }
 
 
@@ -2423,6 +2424,7 @@ def test_export_jobs_json_round_trips_and_refuses_queue_json(tmp_path: Path) -> 
 
     exported = src_store.export_jobs_json(dst_dir / "jobs.json")
     assert exported == dst_dir / "jobs.json"
+    assert all(job["request"]["sonarr"] is None for job in json.loads(exported.read_bytes())["jobs"])
     if os.name != "nt":
         assert stat.S_IMODE(exported.stat().st_mode) == 0o600
 
