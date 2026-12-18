@@ -1582,6 +1582,7 @@ def series_entry(s: dict) -> dict:
     art = {i.get("coverType"): i.get("remoteUrl") for i in s.get("images") or []}
     return {
         "episodeVersion": episode_cache.version(s),
+        "firstAired": s.get("firstAired"),
         "id": s["id"],
         "tvdbId": s["tvdbId"],
         "tmdbId": s.get("tmdbId"),
@@ -1947,8 +1948,7 @@ def _catalogue_context(coord):
         app[episode_cache.CACHE] = cache
 
         def update_episodes(data):
-            targets = {"": coord.sonarr_target()}
-            targets.update({name: sonarr.SonarrTarget.from_instance(inst) for name, inst in coord.sonarrs().items()})
+            targets = _episode_targets(coord)
             library = {}
             for name, revisions in data.get("versions", {}).items():
                 if target := targets.get(name):
@@ -1970,6 +1970,33 @@ def _catalogue_context(coord):
             await asyncio.gather(*tasks, return_exceptions=True)
 
     return run
+
+
+def _episode_targets(coord):
+    targets = {"": coord.sonarr_target()}
+    targets.update({name: sonarr.SonarrTarget.from_instance(inst) for name, inst in coord.sonarrs().items()})
+    return targets
+
+
+def _poster_qualities(snapshot, targets, cache):
+    versions = snapshot.get("versions", {})
+    others = snapshot["others"]
+
+    def enrich(row):
+        name, sid = "", row.get("id")
+        if sid is None:
+            # sonarrs_of_series takes the first matching instance for secondary-only titles.
+            tvdb = row["tvdbId"]
+            matches = others.get(tvdb) or others.get(str(tvdb))
+            if not matches:
+                return row
+            name, sid = matches[0]["name"], matches[0]["id"]
+        revisions = versions.get(name, {})
+        if name not in targets or str(sid) not in revisions:
+            return row
+        return {**row, "diskHeights": cache.heights(targets[name], sid, revisions[str(sid)])}
+
+    return [enrich(row) for row in snapshot["series"]]
 
 
 async def state(request):
@@ -2017,6 +2044,8 @@ async def state(request):
     config = await asyncio.to_thread(_read_config_readonly, coord)
     public = await asyncio.to_thread(_public_config_cached, coord, config)
     series = snapshot["series"]
+    if cache := getattr(request, "app", {}).get(episode_cache.CACHE):
+        series = _poster_qualities(snapshot, _episode_targets(coord), cache)
     others = snapshot["others"]
     installed = set(services)
     update, news, backups = await asyncio.to_thread(_load_state_files)
@@ -13409,9 +13438,12 @@ async def inbox(request):
     coord = _coordinator(request)
     with sonarr_sync.on_coordinator(coord):
         box = await asyncio.to_thread(sonarr_sync.read_inbox)
+        due = next_sync(datetime.now(timezone.utc))
     read_at = box.get("read_at") or ""
     return web.json_response(
         {
+            "lastSync": coord.last_sync.isoformat() if coord.last_sync else None,
+            "nextSync": due.isoformat(),
             "items": box["items"],
             "read_at": read_at,
             "unread": sum(1 for i in box["items"] if i["at"] > read_at),

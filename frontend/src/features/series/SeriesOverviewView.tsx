@@ -1072,7 +1072,7 @@ export function SeriesOverviewView({
             ) : null}
             {probeListingText ? (
               <span className="detail-pill" data-listing="">
-                {probeListingText}
+                Service listing · {probeListingText}
               </span>
             ) : null}
             {managed && u?.service ? (

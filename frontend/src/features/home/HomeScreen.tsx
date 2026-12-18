@@ -401,7 +401,13 @@ export function HomeScreen() {
         : cfg?.service
           ? svc(cfg.service)
           : series.network || '';
-      ctaLabel = 'View series';
+      if (nextEpData) {
+        targetPath = `/series/${String(series.tvdbId)}/episodes/${String(nextEpData.id)}`;
+        targetHash = `#${targetPath}`;
+        ctaLabel = 'View episode';
+      } else {
+        ctaLabel = 'View series';
+      }
     } else {
       const missingNum = !unmonitored(series) ? (series.missing ?? 0) : 0;
       const serviceList = uses(cfg)

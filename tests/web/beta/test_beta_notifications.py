@@ -6,6 +6,7 @@ offline has none to subscribe to."""
 import re
 from datetime import datetime, timedelta, timezone
 
+import pytest
 from playwright.sync_api import Page, expect
 
 from beta_harness import FAILED_RUN, PASSWORD, assert_accessible, configured, on_screen, wait_until
@@ -350,3 +351,64 @@ def test_unchanged_inbox_refresh_keeps_focus_and_inflight_save_keeps_newer_edits
             and server.config()["notifications"].get("events", {}).get("disk") is False
         )
     )
+
+
+def test_bell_shows_both_sync_times_before_visiting_schedule(downstream, tmp_path, screen, monkeypatch):
+    server = downstream(configured(tmp_path))
+    server.log_in(screen)
+    now = datetime(2026, 12, 18, 5, tzinfo=timezone.utc)
+    screen.clock.set_fixed_time(now)
+    monkeypatch.setattr(server.web.COORDINATOR, "last_sync", now - timedelta(minutes=12))
+    monkeypatch.setattr(server.web, "next_sync", lambda _: now + timedelta(minutes=12))
+    screen.goto(server.url)
+    bell_button(screen).click()
+    footer = screen.locator(".bell-sync-footer")
+    expect(footer).to_contain_text("Last sync 12 min ago · Next sync in 12 min")
+    assert footer.evaluate("el => el.scrollWidth <= el.clientWidth")
+    footer.click()
+    expect(screen.get_by_role("heading", name="Sync and app updates")).to_be_visible()
+
+
+@pytest.mark.parametrize("newer", ["refresh", "mark_read"])
+def test_late_inbox_cannot_replace_newer_sync_times(downstream, tmp_path, page, newer):
+    server = downstream(configured(tmp_path))
+    server.log_in(page)
+    now = datetime(2026, 12, 18, 5, tzinfo=timezone.utc)
+    page.clock.set_fixed_time(now)
+    page.goto(server.url)
+    requests = []
+
+    def hold(route):
+        requests.append(route)
+        page.evaluate("n => document.body.dataset.heldInbox = n", len(requests))
+
+    page.route("**/api/inbox", hold)
+    with page.expect_request("**/api/inbox"):
+        bell_button(page).click()
+    expect(page.locator("body")).to_have_attribute("data-held-inbox", "1")
+    footer = page.locator(".bell-sync-footer")
+
+    def payload(minutes):
+        return {"items": [], "lastSync": (now - timedelta(minutes=minutes)).isoformat()}
+
+    if newer == "mark_read":
+        requests[0].fulfill(json={**payload(12), "unread": 1})
+        expect(footer).to_contain_text("Last sync 12 min ago")
+    page.locator(".bell-close").click()
+    bell_button(page).click()
+    expect(page.locator("body")).to_have_attribute("data-held-inbox", "2")
+    if newer == "mark_read":
+        now += timedelta(minutes=10)
+        page.clock.set_fixed_time(now)
+        page.route("**/api/inbox/read", lambda route: route.fulfill(json=payload(3)))
+        page.get_by_role("button", name="Mark all read").click()
+        stale = requests[1]
+    else:
+        requests[1].fulfill(json=payload(3))
+        stale = requests[0]
+    expect(footer).to_contain_text("Last sync 3 min ago")
+    with page.expect_response("**/api/inbox") as response:
+        stale.fulfill(json=payload(12))
+    response.value.finished()
+    page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+    expect(footer).to_contain_text("Last sync 3 min ago")

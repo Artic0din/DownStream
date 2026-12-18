@@ -148,6 +148,8 @@ export interface SeriesItem {
   poster?: string | null;
   fanart?: string | null;
   clearlogo?: string | null;
+  firstAired?: string | null;
+  diskHeights?: number[];
   nextAiring?: string | null;
   missing?: number;
   monitored?: boolean;
