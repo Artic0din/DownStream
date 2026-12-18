@@ -1808,6 +1808,7 @@ def test_api_runs_paginated_batch_and_bare_endpoints(tmp_path: Path, monkeypatch
                     "tvdbId": 900001,
                     "sxxeyy": f"S01E{i:02d}",
                     "episodeId": 1000 + i,
+                    "instance": "cinema" if i == 0 else "",
                     "outcome": "failed" if i % 2 == 0 else "downloaded",
                     "started": f"2026-12-17T12:00:{i:02d}+00:00",
                     "ended": f"2026-12-17T12:00:{i:02d}+00:00",
@@ -1819,6 +1820,7 @@ def test_api_runs_paginated_batch_and_bare_endpoints(tmp_path: Path, monkeypatch
     )
     coord.waiting["waiting-9999"] = {
         "id": "waiting-9999",
+        "series": "Harbor Lights",
         "episodeId": 9999,
         "tvdbId": 900001,
         "sxxeyy": "S02E01",
@@ -1830,12 +1832,18 @@ def test_api_runs_paginated_batch_and_bare_endpoints(tmp_path: Path, monkeypatch
     async def scenario() -> None:
         app = web.web.Application()
         app.router.add_get("/api/runs", web.runs)
+        app.router.add_get("/api/v1/downloads", web.v1_downloads)
         async with TestClient(TestServer(app)) as client:
             # Bare /api/runs remains a backward-compatible JSON list.
             bare = await client.get("/api/runs")
             assert bare.status == 200
             bare_data = await bare.json()
             assert isinstance(bare_data, list) and len(bare_data) == 7
+            assert bare_data[-1]["episodeId"] is None
+            assert bare_data[-2]["episodeId"] == 1001
+            downloads = await (await client.get("/api/v1/downloads")).json()
+            assert downloads[-1]["episodeId"] is None
+            assert downloads[-2]["episodeId"] == 1001
 
             # Paginated + filtered + deep-link.
             pag = await client.get(
@@ -1847,12 +1855,15 @@ def test_api_runs_paginated_batch_and_bare_endpoints(tmp_path: Path, monkeypatch
             assert body["total"] == 6 and body["has_more"] is True
             assert body["counts"]["failed"] == 3 and body["counts"]["downloaded"] == 3
             assert body["selected"]["id"] == "20261217-120000-000001-900001-S01E00"
+            assert body["selected"]["episodeId"] is None
+            assert body["batch_failures"]["batch-a"] == [1002]
             assert [q["id"] for q in body["queued"]] == ["waiting-9999"]
 
             # Multi-batch query includes matching queued_cards() + DB history rows.
             by_batch = await client.get("/api/runs?batch=batch-a")
             assert by_batch.status == 200
             batch_cards = await by_batch.json()
+            assert batch_cards[-1]["episodeId"] is None
             assert {c["id"] for c in batch_cards} == {
                 "waiting-9999",
                 "20261217-120000-000001-900001-S01E00",

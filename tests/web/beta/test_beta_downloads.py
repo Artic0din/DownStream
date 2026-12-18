@@ -402,6 +402,21 @@ def test_a_run_whose_episode_is_queued_again_offers_no_retry(downstream, tmp_pat
     expect(screen.get_by_role("button", name="Retry Harbor Lights S01E03")).to_have_count(0)
 
 
+@pytest.mark.parametrize("outcome", ["failed", "unavailable"])
+def test_retired_library_log_stays_readable_without_retrying_a_different_show(downstream, tmp_path, screen, outcome):
+    from downstream.web.state_db import StateDB
+
+    # 1003 is also Harbor Lights S01E03 in the configured library.
+    run = {**FAILED, "instance": "cinema", "series": "The Long Field", "tvdbId": 900002, "outcome": outcome}
+    if outcome == "unavailable":
+        run["cause"] = "Not on ATVP yet, service unavailable"
+    StateDB.for_path(tmp_path / "state.db").upsert_runs([(FAILED_RUN, run)])
+    downloads(downstream, tmp_path, screen, f"#/downloads/log/{FAILED_RUN}")
+    expect(screen.get_by_role("button", name="View Details")).to_be_visible()
+    expect(screen.get_by_role("main")).to_contain_text("The Long Field")
+    expect(screen.get_by_role("button", name=re.compile(r"^Retry\b"))).to_have_count(0)
+
+
 def test_a_retry_from_a_log_goes_back_to_downloads_on_a_phone_only(downstream, tmp_path, screen):
     downloads(downstream, tmp_path, screen, f"#/downloads/log/{FAILED_RUN}", seed=True)
     with screen.expect_response(re.compile(r"/api/ui/download$")) as asked:

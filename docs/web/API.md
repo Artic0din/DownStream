@@ -150,6 +150,7 @@ when each started; a queued download cancelled before it started, by when it was
 
 | Field | |
 |---|---|
+| `episodeId` | The episode ID in the configured Sonarr, or `null` if the download has no ID in that library. Only use a non-null ID for retries. |
 | `state` | `queued`, `running`, `downloaded`, `failed`, `kept` (the file Sonarr has is not worse), `import` (downloaded, Sonarr did not import it: to import by hand), `unavailable` (not on the service yet), `stopped`, `cancelled`, `interrupted` (DownStream restarted during it) |
 | `step` | While running: `queued`, `downloading`, `joining` (parts), `renaming`, `importing`, `done` |
 | `question` | While running: what the service asks (a code sent by e-mail, a PIN), to answer below |

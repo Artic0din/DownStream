@@ -15709,10 +15709,17 @@ def live_run_cards(*, coordinator: JobCoordinator | None = None) -> list[dict]:
     ]
 
 
+def _run_for_api(card: dict, at: dict | None = None) -> dict:
+    # A retired library's episode ID can refer to a different show in the configured Sonarr.
+    if card.get("instance"):
+        return {**card, "episodeId": None}
+    if at and (retry_at := at.get(card.get("episodeId"))):
+        return {**card, "retry_at": retry_at}
+    return card
+
+
 def _with_retries(cards: list[dict], at: dict) -> list[dict]:
-    if not at:
-        return cards
-    return [{**c, "retry_at": t} if not c.get("instance") and (t := at.get(c.get("episodeId"))) else c for c in cards]
+    return [_run_for_api(card, at) for card in cards]
 
 
 def _history_json(coord: JobCoordinator) -> bytes:
@@ -15795,7 +15802,7 @@ def _paginated_runs_from_cards(
         for c in cards:
             b_val = c.get("batch")
             ep_id = c.get("episodeId")
-            if not b_val or str(b_val) not in page_batches or type(ep_id) is not int or c.get("instance"):
+            if not b_val or str(b_val) not in page_batches or type(ep_id) is not int:
                 continue
             pair = (str(b_val), ep_id)
             if pair in seen_ep:
@@ -15845,7 +15852,7 @@ def _paginated_runs(
         queued_cards=queued,
     )
     items = _with_retries(page["items"], at)
-    selected = _with_retries([page["selected"]], at)[0] if page["selected"] is not None else None
+    selected = _run_for_api(page["selected"], at) if page["selected"] is not None else None
     return {
         "items": items,
         "selected": selected,
@@ -16447,6 +16454,7 @@ async def api_key_action(request):
 
 
 def v1_download(card: dict) -> dict:
+    card = _run_for_api(card)
     state = "queued" if card.get("waiting") else card.get("outcome") or "running"
     return {
         "id": card["id"],
