@@ -1393,6 +1393,17 @@ def remote_view(entry: dict, secrets: set[str] | tuple[str, ...] = ()) -> dict:
     }
 
 
+def _valid_http_host(host: str) -> bool:
+    if not re.fullmatch(r"https?://\S+", host):
+        return False
+    try:
+        parsed = urlsplit(host)
+        _ = parsed.port
+    except ValueError:
+        return False
+    return bool(parsed.hostname)
+
+
 def remote_save(yaml_file: Path, form: dict, was: str | None) -> str | None:
     """Add a remote CDM, or change one (was: its name before); its secret kept when the form leaves it empty
     and the address stays the same."""
@@ -1435,10 +1446,8 @@ def remote_save(yaml_file: Path, form: dict, was: str | None) -> str | None:
         old_host = str(field(old, "host") or "") if old is not None else ""
         if host in (mask_credentials(old_host), _mask_secrets(old_host, secrets)):
             host = old_host
-        if kind != "decrypt_labs" and not re.fullmatch(r"https?://\S+", host):
+        if kind != "decrypt_labs" and not _valid_http_host(host):
             raise CdmError("Its address: http(s)://…")
-        if kind == "playready" and not host.rstrip("/").endswith("/playready"):
-            raise CdmError("A PlayReady remote CDM's address ends in /playready")
         secret = str(form.get("secret") or "")
         if not secret and old is not None:  # kept only for the same server: a saved key never follows a new address
             if host.rstrip("/") != str(field(old, "host") or "").rstrip("/") or kind != remote_kind(old):
