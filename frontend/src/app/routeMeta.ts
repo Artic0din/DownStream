@@ -31,7 +31,7 @@ const ROUTE_RULES: ReadonlyArray<readonly [RegExp, RouteMeta]> = [
   ],
   [/^\/settings\/audio$/, { label: 'Audio', screen: 'audio' }],
   [/^\/settings\/options$/, { label: 'Options', screen: 'options' }],
-  [/^\/settings\/downloader(?:\/yaml)?$/, { label: 'Downloader', screen: 'downloader' }],
+  [/^\/settings\/downloader$/, { label: 'Downloader', screen: 'downloader' }],
   [/^\/settings\/backups$/, { label: 'Backups', screen: 'backups' }],
   [/^\/settings\/notifications$/, { label: 'Notifications', screen: 'notifications' }],
   [/^\/inbox$/, { label: 'Inbox', screen: 'inbox' }],

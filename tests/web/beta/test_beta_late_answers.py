@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 from playwright.sync_api import Page, expect
 
-from beta_harness import FAILED_RUN, PASSWORD, configured, on_screen, seed_downloads
+from beta_harness import FAILED_RUN, configured, on_screen, seed_downloads
 
 ROUTE_META = Path(__file__).resolve().parents[3] / "frontend" / "src" / "app" / "routeMeta.ts"
 # a param's value where the route takes more than a plain word: Harbor Lights, managed in configured(); the failed run
@@ -167,7 +167,7 @@ def test_every_view_of_a_route_is_a_case():
         f"#/downloads/log/{FAILED_RUN}",
         "#/settings/quality/new",
         "#/settings/quality/0",
-        "#/settings/downloader/yaml",
+        "#/settings/downloader",
     } < set(hashes)  # #547's views
 
 
@@ -239,11 +239,6 @@ def test_an_answer_after_the_screen_was_left_draws_and_says_nothing(downstream, 
         return asked - base == len(held) and page.evaluate(FRAMES) == asked
 
     until(page, opened)
-    password = page.locator("dialog[open] [name=password]")
-    if password.count():  # a view that opens on the password (downstream.yaml): given, what it then asks is held
-        password.fill(PASSWORD)
-        password.press("Enter")
-        until(page, opened)
     # /api/counts is the shell's, asked on every view: a screen that asks nothing of its own has no late answer to test
     assert any(not r.request.url.endswith("/api/counts") for r in held), f"{hash} asked nothing of its own on opening"
     page.evaluate(keep)  # the screen to be left: nothing may be drawn into its root once it is gone
