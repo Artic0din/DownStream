@@ -130,6 +130,8 @@ def test_recheck_the_editor_after_mutations(browser, editor):
         ]
         if journey.name == "profile-new":
             changes.append(("select[name=preset]", {"value": "4K HDR"}))
+        else:
+            changes.append(('[data-act="duplicate"]', {"textContent": "Save"}))
         for change in changes:
             result = ready.evaluate(
                 """async (ready, [selector, props]) => {
