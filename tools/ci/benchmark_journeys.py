@@ -12,6 +12,7 @@ class Journey:
     selector: str
     text: str
     budget: int
+    count: int = 0
 
     def ready_js(self):
         # A URL change alone can leave the previous view mounted while a chunk loads.
@@ -28,12 +29,14 @@ class Journey:
             if (target.matches('.lib-open')) {{
                 const filter = location.hash === '#/movies' ? 'Filter Movies' : 'Filter TV Shows';
                 if (!root.querySelector('input[aria-label="' + filter + '"]')) return false;
+                if (root.querySelector('.lib-pos-text')?.innerText !== 'Title 1 of {self.count}') return false;
+                if (root.querySelectorAll('.lib-open').length < 48 || !target.querySelector('img')) return false;
             }}
             return true;
         }}"""
 
 
-def journey_table(run_id, profile_index=1):
+def journey_table(run_id, profile_index=1, *, scale=1):
     # The two ladder types have separate editors but share the settings array.
     params = {
         "$tvdb": "900001",
@@ -51,7 +54,8 @@ def journey_table(run_id, profile_index=1):
             url = url.replace("$ladder", str(profile_index))
         for token, value in params.items():
             url = url.replace(token, value)
-        journeys.append(Journey(name, path, url, selector, text, budget))
+        count = {"tv": 359, "movies": 1101}.get(name, 0) * scale
+        journeys.append(Journey(name, path, url, selector, text, budget, count))
 
     add("home", "/", '.home-metrics [href="#/services/devices"] .num', "active", 300)
     add("tv", "/series", "main .lib-open", "TV Shows")

@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import multiprocessing
 import os
 import platform
 import subprocess
@@ -36,12 +37,12 @@ PROFILES = {
 
 
 def record(cells, name, budget, action):
-    cell = cells.setdefault(name, {"budget_ms": budget, "samples": []})
+    cells.send(("start", name, budget))
     try:
         result = action()
     except (BrowserError, TimeoutError, AssertionError) as exc:
         result = {"outcome": type(exc).__name__}
-    cell["samples"].append(result)
+    cells.send(("sample", name, result))
     if result["outcome"] != "ok":
         print(name, result["outcome"], file=sys.stderr, flush=True)
     return result.get("outcome") == "ok"
@@ -95,14 +96,14 @@ def sweep(browser, server, journeys, cells, args):
                 )
         return
 
+    by_name = {j.name: j for j in journey_table(server.failed_run, scale=args.scale)}
     for journey in journeys:
         page = open_page(browser, args.profile, server)
         with closing(page.context):
-            origin = "#/movies" if journey.name == "tv" else "#/series"
+            origin = by_name["movies" if journey.name == "tv" else "tv"]
             page.set_default_timeout(args.timeout)
-            page.goto(server.url + "/" + origin, timeout=args.timeout)
+            visit(page, server, origin, "navigation", args.timeout)
             for state in ("first", "repeat"):
-                page.locator(".lib-open").first.wait_for(timeout=args.timeout)
                 if not record(
                     cells,
                     f"{state}/hash/{journey.name}",
@@ -114,7 +115,10 @@ def sweep(browser, server, journeys, cells, args):
                     if page.locator("dialog[open]").count():
                         page.keyboard.press("Escape")
                         page.locator("dialog[open]").first.wait_for(state="hidden", timeout=args.timeout)
-                    page.evaluate("url => { location.hash = url; }", origin)
+                    if page.evaluate("location.hash") != origin.url:
+                        visit(page, server, origin, "hashchange", args.timeout)
+                    else:
+                        page.wait_for_function(origin.ready_js(), timeout=args.timeout)
 
 
 def library(browser, server, journeys, cells, args):
@@ -234,6 +238,83 @@ def shelf_workflow(browser, server, journey, cells, args, label, title, key):
                     page.keyboard.up("Control")
 
 
+def run_browser(cells, args, server):
+    from tools.ci.benchmark_fixture import verify_fixture
+
+    with sync_playwright() as playwright, getattr(playwright, args.browser).launch() as browser:
+        page = open_page(browser, args.profile, server)
+        with closing(page.context):
+            dataset = verify_fixture(server, page, args.scale)
+        conditions = {
+            "schema": 1,
+            "dataset": dataset,
+            "scale": args.scale,
+            "engine": args.browser,
+            "version": browser.version,
+            "profile": PROFILES[args.profile],
+            "mode": args.state,
+            "timezone": "Australia/Melbourne",
+            "system": platform.platform(),
+            "cpu_count": os.cpu_count(),
+            "host": hashlib.sha256(platform.node().encode()).hexdigest(),
+            "motion": "default",
+            "throttling": "none",
+        }
+        journeys = journey_table(server.failed_run, scale=args.scale)
+        if args.only:
+            journeys = [j for j in journeys if j.name in args.only]
+            if {j.name for j in journeys} != set(args.only):
+                raise ValueError("Unknown journey")
+        cells.send(("conditions", conditions))
+        run = {"library": library, "keyboard": library, "workflows": workflows}.get(args.state, sweep)
+        for _ in range(args.runs):
+            run(browser, server, journeys, cells, args)
+    cells.send(("done",))
+
+
+def supervise(worker, args, server, report, *, deadline):
+    """The WebKit driver can stop responding even to Playwright's own timeouts."""
+    context = multiprocessing.get_context("spawn")
+    receiver, sender = context.Pipe()
+    child = context.Process(target=worker, args=(sender, args, server))
+    child.start()
+    sender.close()
+    pending = None
+    try:
+        while True:
+            if not receiver.poll(deadline):
+                report["aborted"] = "driver-timeout"
+                if pending is not None:
+                    pending.append({"outcome": "driver-timeout"})
+                raise TimeoutError("Browser driver did not complete the current operation")
+            event, *values = receiver.recv()
+            if event == "done":
+                return
+            if event == "conditions":
+                report["conditions"] = values[0]
+            elif event == "start":
+                name, budget = values
+                pending = report["cells"].setdefault(name, {"budget_ms": budget, "samples": []})["samples"]
+            elif event == "sample":
+                name, sample = values
+                report["cells"][name]["samples"].append(sample)
+                pending = None
+    except EOFError:
+        report["aborted"] = "driver-exit"
+        if pending is not None:
+            pending.append({"outcome": "driver-exit"})
+        raise RuntimeError("Browser driver exited before completing the run") from None
+    finally:
+        if child.is_alive() and report.get("aborted"):
+            child.terminate()
+        child.join(3)
+        if child.is_alive():
+            child.kill()
+            child.join()
+        child.close()
+        receiver.close()
+
+
 def benchmark(args, folder, report):
     from tools.ci.benchmark_fixture import start_offline_server, verify_fixture
 
@@ -258,34 +339,7 @@ def benchmark(args, folder, report):
                 }
                 collect(client.request, server, dataset, args.runs, report["cells"])
             return
-        with sync_playwright() as playwright, getattr(playwright, args.browser).launch() as browser:
-            page = open_page(browser, args.profile, server)
-            with closing(page.context):
-                dataset = verify_fixture(server, page, args.scale)
-            report["conditions"] = {
-                "schema": 1,
-                "dataset": dataset,
-                "scale": args.scale,
-                "engine": args.browser,
-                "version": browser.version,
-                "profile": PROFILES[args.profile],
-                "mode": args.state,
-                "timezone": "Australia/Melbourne",
-                "system": platform.platform(),
-                "cpu_count": os.cpu_count(),
-                "host": hashlib.sha256(platform.node().encode()).hexdigest(),
-                "motion": "default",
-                "throttling": "none",
-            }
-            journeys = journey_table(server.failed_run)
-            if args.only:
-                journeys = [j for j in journeys if j.name in args.only]
-                if {j.name for j in journeys} != set(args.only):
-                    raise ValueError("Unknown journey")
-            cells = report["cells"]
-            run = {"library": library, "keyboard": library, "workflows": workflows}.get(args.state, sweep)
-            for _ in range(args.runs):
-                run(browser, server, journeys, cells, args)
+        supervise(run_browser, args, server, report, deadline=max(30, args.timeout / 1000 * 3))
     finally:
         stop()
 
@@ -311,7 +365,17 @@ def main():
     if args.output.resolve().is_relative_to(ROOT):
         parser.error("Save performance samples outside the checkout")
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
-    report = {"run_id": uuid.uuid4().hex, "build": revision, "runs": args.runs, "cells": {}, "load": os.getloadavg()}
+    app_revision = subprocess.check_output(
+        ["git", "log", "-1", "--format=%H", "--", "downstream", "frontend"], cwd=ROOT, text=True
+    ).strip()
+    report = {
+        "run_id": uuid.uuid4().hex,
+        "build": app_revision,
+        "harness": revision,
+        "runs": args.runs,
+        "cells": {},
+        "load": os.getloadavg(),
+    }
     os.environ["TZ"] = "Australia/Melbourne"
     with args.output.open("x") as output, tempfile.TemporaryDirectory(prefix="downstream-bench-") as folder:
         try:

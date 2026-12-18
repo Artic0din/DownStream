@@ -338,3 +338,18 @@ def test_empty_form_live_region_does_not_block_success(tab: Page):
     observer.arm(tab, READY, "click")
     tab.evaluate("document.querySelector('button').click()")
     assert observer.finish(tab, timeout_ms=500)["requests"] == 0
+
+
+def test_library_contract_checks_the_populated_shelf_and_exact_count(tab: Page):
+    from tools.ci.benchmark_journeys import journey_table
+
+    movies = next(j for j in journey_table("run", scale=1) if j.name == "movies")
+    tab.evaluate("""() => {
+        location.hash = '#/movies';
+        document.querySelector('main').innerHTML = `
+          <input aria-label="Filter Movies"><a class="lib-open">Movies</a>
+          <small class="lib-pos-text">Title 1 of 1</small>`;
+    }""")
+    assert not tab.evaluate(movies.ready_js())
+    tab.evaluate("""document.querySelector('.lib-pos-text').innerText = 'Title 1 of 1101'""")
+    assert not tab.evaluate(movies.ready_js())
