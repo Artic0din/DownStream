@@ -514,7 +514,8 @@ def test_movie_replacement_requires_the_reviewed_file(downstream, tmp_path, page
     with page.expect_response("**/download") as result:
         page.locator("[data-confirm-download]").click()
     assert result.value.status == 409 and not server.downloader.jobs
-    page.get_by_role("button", name="Check Again").click()
+    with page.expect_response("**/api/movies"):
+        page.get_by_role("button", name="Check Again").click()
     expect(pick).to_be_enabled()
     pick.click()
     page.locator("[data-confirm-download]").click()
