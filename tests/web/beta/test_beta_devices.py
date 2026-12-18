@@ -163,6 +163,15 @@ def test_a_remote_device_is_edited_without_its_secret(downstream, tmp_path, scre
         "PLAYREADY",
         3000,
     ) and "system_id" not in saved
+    # PlayReady servers such as UniDL mount without a /playready suffix
+    card(page, "pywv").get_by_role("button", name="Edit pywv").click()
+    sheet = page.get_by_role("dialog", name="pywv")
+    sheet.get_by_label("Host").fill("https://cdm.example.com/cdm")
+    sheet.get_by_label("Secret").fill("pr-secret-2")
+    sheet.get_by_role("button", name="Save").click()
+    closed(page)
+    saved = yaml.safe_load((tmp_path / YAML).read_text())["remote_cdm"][0]
+    assert saved["host"] == "https://cdm.example.com/cdm" and saved["secret"] == "pr-secret-2"
 
 
 def test_no_devices_and_a_refused_file(downstream, tmp_path, screen: Page):
