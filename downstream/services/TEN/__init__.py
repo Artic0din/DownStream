@@ -12,6 +12,7 @@ from typing import Any
 import click
 from requests import HTTPError, RequestException
 
+from downstream.services._common.availability import record_episode_access
 from downstream.services._common.payloads import (
     PayloadValidator,
     make_search_result,
@@ -492,6 +493,7 @@ class TEN(Service):
         video_id = _PAYLOAD.path_segment(video_id, "DAI video ID")
 
         dai_auth = response.headers.get("X-DAI-AUTH")
+        record_episode_access(title, playback, dai, granted=isinstance(dai_auth, str) and bool(dai_auth.strip()))
         payload = {"auth-token": dai_auth} if dai_auth else {}
         stream = self._request(
             "POST",

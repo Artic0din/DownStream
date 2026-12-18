@@ -1613,12 +1613,16 @@ def test_living_room_multi_audio_uses_main_playlist_default_audio_language() -> 
         }
     )
     service._tv_http = service.session
-    title = SimpleNamespace(id="amzn1.dv.gti.episode-1234", language=None, data={})
+    from service_helpers import episode_access
+
+    [title] = make_service(FakeResponse(series_payload())).get_titles()
+    assert episode_access(service, title) == "needs_confirmation"
     manifest = DASH.from_text(_av_mpd("en-US", "ja-JP"), "https://media.example.test/main.mpd")
 
     with patch("downstream.services.AMZN.DASH.from_url", return_value=manifest):
         tracks = service.get_tracks(title)
 
+    assert episode_access(service, title) == "eligible"
     assert title.language == Language.get("ja-JP")
     _assert_orig_selects(title, tracks, Language.get("ja-JP"))
     assert {str(track.language): track.is_original_lang for track in tracks.audio}["en-US"] is False
@@ -2486,16 +2490,30 @@ def test_concurrent_living_room_playback_calls_coalesce_actor_token_renewal() ->
     assert results == [{"ok": "Bearer pb-actor-1"}, {"ok": "Bearer pb-actor-1"}]
 
 
-def test_episode_access_uses_the_episode_envelope_and_vod_session():
+@pytest.mark.parametrize(
+    ("cues", "action", "expected"),
+    [
+        (None, {}, "eligible"),
+        ({"entitlementType": "Unentitled"}, {}, "denied"),
+        ({"focusMessage": "Rent or buy"}, {}, "needs_confirmation"),
+        (None, {"label": "Watch trailer"}, "needs_confirmation"),
+        (None, {"type": "PREVIEW"}, "needs_confirmation"),
+    ],
+)
+def test_episode_access_uses_the_episode_envelope_and_vod_session(cues, action, expected):
     from service_helpers import episode_access
 
     metadata = {
         "enrichments": {
             "amzn1.dv.gti.episode-1234": {
-                "playbackActions": [{"playbackExperienceMetadata": {"playbackEnvelope": "full-title-envelope"}}]
+                "playbackActions": [
+                    {**action, "playbackExperienceMetadata": {"playbackEnvelope": "full-title-envelope"}}
+                ]
             }
         }
     }
+    if cues:
+        metadata["enrichments"]["amzn1.dv.gti.episode-1234"]["entitlementCues"] = cues
     urls = {
         "defaultAudioTrackId": "en",
         "audioTracks": [{"audioTrackId": "en", "languageCode": "en_US"}],
@@ -2511,4 +2529,4 @@ def test_episode_access_uses_the_episode_envelope_and_vod_session():
     assert episode_access(service, title) == "needs_confirmation"
     with patch("downstream.services.AMZN.DASH.from_url", return_value=SimpleNamespace(to_tracks=lambda **_: Tracks())):
         service.get_tracks(title)
-    assert episode_access(service, title) == "eligible"
+    assert episode_access(service, title) == expected

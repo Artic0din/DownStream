@@ -29,6 +29,7 @@ from downstream.downloader.core.title_source import CacheIdentity
 from downstream.downloader.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from downstream.downloader.core.tracks import Audio, Chapters, Subtitle, Tracks, Video
 
+from downstream.services._common.availability import record_episode_access
 from downstream.services._common.payloads import (
     JsonObject,
     PayloadValidator,
@@ -793,6 +794,26 @@ class ATVP(Service):
                 "key_parameters": require_object(assets.get("fpsKeyServerQueryParameters"), "licence parameters"),
                 "is_external": True,
             }
+        if isinstance(title, Episode):
+            # A competing offer in the other catalogue says nothing about the selected offer.
+            purchase = self._is_itunes_purchase(playable)
+            reason = playable.get("entitlementReason")
+            same_offer = [
+                p
+                for p in playables
+                if (p.get("isItunes") is True or p.get("entitlementReason") == "Purchase") == purchase
+                and p.get("channelId") == playable.get("channelId")
+            ]
+            record_episode_access(
+                title,
+                playable,
+                granted=bool(self._user_token)
+                and playable.get("isPlayable", True) is True
+                and reason in (None, "Purchase" if purchase else "Subscription")
+                and len(same_offer) == 1
+                and sum(self._matches_catalog(p) for p in playables) == 1,
+                denied=any(p.get("isEntitledToPlay") is False for p in same_offer),
+            )
         tracks = load_manifest_tracks(
             HLS, manifest_url, session=self.session, service="Apple TV+", language=title.language
         )

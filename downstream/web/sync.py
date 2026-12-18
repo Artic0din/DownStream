@@ -7482,11 +7482,13 @@ def _listed_episode(page: dict, code: str, config: dict, engine: SyncEngine) -> 
     listed = engine.catalogue.list_titles(
         page["service"], str(page["title"]), options=serve_params(page, config, engine)
     ).titles
+    base, _, part = code.partition(".")
     return [
         item
         for item in listed
         if item.get("type") == "episode"
-        and f"S{int(item.get('season') or 0):02}E{int(item.get('number') or 0):02}" == code.partition(".")[0]
+        and f"S{int(item.get('season') or 0):02}E{int(item.get('number') or 0):02}" == base
+        and (not part or str(item.get("part")) == part)
     ]
 
 
@@ -7527,7 +7529,7 @@ def _episode_rejection(page: dict, ep: dict, config: dict, code: str, listed: li
     if page.get("_selection") or any(
         isinstance(item, Mapping) and item.get("availability") for part in parts for item in (part, part.get("title"))
     ):
-        access = sources.episode_access([*listed, *parts])
+        access = sources.checked_episode_access(listed, parts)
         if access != "eligible":
             return {
                 "denied": "Access denied",
@@ -7707,15 +7709,9 @@ def _probe_and_rank_episode_sources(
                 if not listed:
                     absent_services.append(page["service"])
                     continue
-                if (
-                    any(item.get("availability") for item in listed)
-                    and (access := sources.episode_access(listed)) != "eligible"
-                ):
-                    reason = {
-                        "denied": "Access denied",
-                        "payment_required": "Payment required",
-                        "needs_confirmation": "Needs Confirmation · Episode access unknown",
-                    }[access]
+                access = sources.episode_access(listed)
+                if access in ("denied", "payment_required"):
+                    reason = "Access denied" if access == "denied" else "Payment required"
                     probe_errors.append((page, ep_code, ValueError(reason)))
                     continue
             parts = list_tracks(page, config, req, src_ladder, active_engine)

@@ -476,6 +476,14 @@ class TestEpisodeConstruction:
         item.update(overrides)
         return item
 
+    def test_episode_access_ignores_an_unverified_catalogue_field(self) -> None:
+        from service_helpers import episode_access
+
+        item = self.full_episode(availability={"access": "granted", "paid": False})
+        service = self.make_video_service({"success": True, "itemList": [item]})
+        [title] = service._single_video("abc")
+        assert episode_access(service, title) == "needs_confirmation"
+
     def test_full_episode_without_air_date_builds_with_none_year(self) -> None:
         service = self.make_video_service({"success": True, "itemList": [self.full_episode()]})
         titles = service._single_video("abc")

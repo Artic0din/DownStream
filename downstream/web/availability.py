@@ -996,12 +996,12 @@ def _probe_seasons(
         rep_ep = max(eps, key=_episode_number)
         rep_key = f"S{season_num:02d}E{_episode_number(rep_ep):02d}"
         season_key = str(season_num)
+        groups = _episodes_by_number(eps)
         coverage = {
             "episodes": len(eps),
             "episode_titles": episode_titles(eps),
             "access": {
-                f"S{season_num:02d}E{number:02d}": sources.episode_access(group)
-                for number, group in _episodes_by_number(eps).items()
+                f"S{season_num:02d}E{number:02d}": sources.episode_access(group) for number, group in groups.items()
             },
             "sample_episode": rep_key,
         }
@@ -1045,6 +1045,8 @@ def _probe_seasons(
             try:
                 parts = list_tracks_fn(probe_show, rep_key)
                 if parts:
+                    if sample := groups.get(_episode_number(rep_ep)):
+                        coverage["access"][rep_key] = sources.checked_episode_access(sample, parts)
                     season_quality = extract_season_quality(
                         parts,
                         ladder=ladder,

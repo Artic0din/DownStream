@@ -7109,8 +7109,11 @@ def test_stan_close_signals_all_leases_and_shares_one_cleanup_deadline(monkeypat
     assert timeouts == [60.0, 35.0, 0.0]
 
 
-@pytest.mark.parametrize("program_id", ["7777", "8888"])
-def test_episode_access_uses_the_matching_stream_allocation(monkeypatch, program_id):
+@pytest.mark.parametrize(
+    ("program_id", "access", "expected"),
+    [("7777", "unknown", "eligible"), ("8888", "unknown", "needs_confirmation"), ("7777", "denied", "denied")],
+)
+def test_episode_access_uses_the_matching_stream_allocation(monkeypatch, program_id, access, expected):
     from service_helpers import episode_access
 
     episode = {
@@ -7125,11 +7128,11 @@ def test_episode_access_uses_the_matching_stream_allocation(monkeypatch, program
         "media": stan_media(),
     }
     instance = service("7777", [StubResponse({**episode, "id": program_id}), StubResponse(payload)])
-    title = instance._episode(episode, "Example")
-    assert episode_access(instance, title) == "needs_confirmation"
+    title = instance._episode({**episode, "availability": {"access": access}}, "Example")
+    assert episode_access(instance, title) == ("denied" if access == "denied" else "needs_confirmation")
     video = Video(url="https://stream.stan.video/example/video.mp4", language="en")
     monkeypatch.setattr(stan_module.DASH, "from_url", lambda *args, **kwargs: manifest_with(video))
     monkeypatch.setattr(stan_module, "StreamLease", lambda *a, **kw: SimpleNamespace(request_close=lambda: None))
     instance.get_tracks(title)
     assert instance.session.calls[1][2]["params"]["programId"] == "7777"
-    assert episode_access(instance, title) == ("eligible" if program_id == "7777" else "needs_confirmation")
+    assert episode_access(instance, title) == expected

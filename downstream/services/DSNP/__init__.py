@@ -20,6 +20,7 @@ from downstream.downloader.core.service import Service
 from downstream.downloader.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from downstream.downloader.core.tracks import Chapter, Chapters, Tracks
 from downstream.downloader.core.utilities import is_close_match
+from downstream.services._common.availability import record_episode_access
 from downstream.services._common.payloads import (
     JsonObject,
     PayloadValidator,
@@ -401,7 +402,7 @@ class DSNP(Service):
             return Series(self._episodes(name, episodes, series_cover_url=page_artwork_url))
 
         # A film's playback action is on the page; its details container's actions list is empty.
-        action = self._playback_action(page)
+        action = self._playback_actions(page)[0]
         language, language_inferred = self._language(action)
         return Movies(
             [
@@ -432,7 +433,8 @@ class DSNP(Service):
             season_id = require_string(season.get("id"), "season ID")
             for item in self._season_items(season_id):
                 visuals = require_object(item.get("visuals"), "episode visuals")
-                action = self._playback_action(item)
+                actions = self._playback_actions(item)
+                action = actions[0]
                 if language is None:
                     # shortcut: one language per series, from the first episode; upgrade if per-episode originals appear
                     language, language_inferred = self._language(action)
@@ -449,6 +451,7 @@ class DSNP(Service):
                         data=with_artwork(
                             {
                                 "resource_id": require_string(action.get("resourceId"), "episode resource ID"),
+                                "single_playback": len(actions) == 1,
                                 "language_inferred": language_inferred,
                             },
                             cover_url=self._artwork_url(visuals, STILL_ARTWORK_PATHS),
@@ -522,12 +525,12 @@ class DSNP(Service):
         return Language.get(language), inferred
 
     @staticmethod
-    def _playback_action(value: JsonObject) -> JsonObject:
+    def _playback_actions(value: JsonObject) -> list[JsonObject]:
         actions = [require_object(item, "title action") for item in require_list(value.get("actions"), "title actions")]
-        action = next((item for item in actions if item.get("type") == "playback"), None)
-        if action is None:
+        playback = [item for item in actions if item.get("type") == "playback"]
+        if not playback:
             raise ValueError("Disney+ title is not playable")
-        return action
+        return playback
 
     @staticmethod
     def _description(visuals: JsonObject) -> str | None:
@@ -593,6 +596,16 @@ class DSNP(Service):
             require_string(complete.get("url"), "manifest URL"),
             "manifest",
             message="Disney+ returned invalid manifest URL",
+        )
+        # The signed-in playback request for this episode's resource must issue a complete stream.
+        record_episode_access(
+            title,
+            playback,
+            stream,
+            source,
+            complete,
+            granted=title_data.get("single_playback") is True
+            and ("playbackId" not in playback or playback["playbackId"] == resource_id),
         )
         self._playback[str(title.id)] = playback
         tracks = load_manifest_tracks(

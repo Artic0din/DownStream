@@ -135,4 +135,4 @@ def episode_access(service, title):
     from downstream.downloader.core.wire import serialize_title
     from downstream.web import sources
 
-    return sources.episode_access([{"title": serialize_title(title, service)}])
+    return sources.checked_episode_access([], [{"title": serialize_title(title, service)}])

@@ -261,8 +261,8 @@ Access = Literal["eligible", "needs_confirmation", "payment_required", "denied"]
 
 
 def episode_access(items: Iterable[Mapping[str, Any]]) -> Access:
-    """Combine account evidence from the exact listing and its track response. A denial always wins."""
-    granted = False
+    """Combine evidence for one episode. Only a grant on the paid offer itself proves ownership."""
+    granted = payment = False
     for item in items:
         for row in (item, item.get("title")):
             if not isinstance(row, Mapping) or not isinstance(data := row.get("availability"), Mapping):
@@ -270,13 +270,44 @@ def episode_access(items: Iterable[Mapping[str, Any]]) -> Access:
             access = data.get("access")
             if access == "denied":
                 return "denied"
-            if access == "unknown" or access not in (None, "granted"):
-                return "needs_confirmation"
-            if access == "granted" or data.get("paid") is False:
+            if access == "granted":
                 granted = True
             elif data.get("paid") is True:
-                return "payment_required"
+                payment = True
+            elif access is None and data.get("paid") is False:
+                granted = True
+    if payment:
+        return "payment_required"
     return "eligible" if granted else "needs_confirmation"
+
+
+def checked_episode_access(listed: Sequence[Mapping[str, Any]], parts: Sequence[Mapping[str, Any]]) -> Access:
+    """An exact playback grant can resolve an unknown listing, but cannot cover another part."""
+    combined = episode_access([*listed, *parts])
+    if combined != "eligible":
+        return combined
+    if not parts or (listed and len(listed) != len(parts)):
+        return "needs_confirmation"
+    by_part = {item.get("part"): item for item in listed}
+    if len(by_part) != len(listed):
+        return "needs_confirmation"
+    for part in parts:
+        title = part.get("title") or {}
+        if not isinstance(title, Mapping):
+            return "needs_confirmation"
+        item = by_part.pop(title.get("part"), None)
+        if listed and item is None:
+            return "needs_confirmation"
+        if item and item.get("id") and title.get("id") != item["id"]:
+            return "needs_confirmation"
+        if episode_access([part]) == "eligible":
+            if not item and not title.get("id") and not ("season" in title and "number" in title):
+                return "needs_confirmation"
+            if item and any(title.get(key) != item.get(key) for key in ("season", "number")):
+                return "needs_confirmation"
+        elif not item or episode_access([item]) != "eligible" or title.get("availability") or part.get("availability"):
+            return "needs_confirmation"
+    return "eligible"
 
 
 def selection_show(show: Mapping[str, Any], rows: Sequence[Mapping[str, Any]]) -> dict:
@@ -291,7 +322,10 @@ def selection_show(show: Mapping[str, Any], rows: Sequence[Mapping[str, Any]]) -
             # The legacy primary shares these with every listing.
             own.pop("options", None)
             own.pop("ladder", None)
-        entries[listing_key(src)] = {**own, "_saved": True}
+        key = listing_key(src)
+        if key[0] in DEFAULT_CATALOGS:
+            own["service_options"] = {**(own.get("service_options") or {}), **catalog_service_options(*key[:2])}
+        entries[key] = {**own, "_saved": True}
     for row in rows:
         tag, catalog, url = key = listing_key(row)
         if not tag or not url or url.startswith("-") or row.get("status") not in ("found", "empty"):

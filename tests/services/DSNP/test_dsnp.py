@@ -2526,8 +2526,19 @@ def test_legacy_search_uses_the_service_default_region_and_language(
     assert session.calls[0][1] == url
 
 
-@pytest.mark.parametrize("errors", [[], [{"code": "not-entitled"}]])
-def test_episode_access_requires_a_complete_authenticated_playback_without_errors(errors):
+@pytest.mark.parametrize(
+    ("extra", "duplicate", "expected"),
+    [
+        ({}, False, "eligible"),
+        ({}, True, "needs_confirmation"),
+        ({"playbackId": "unrelated"}, False, "needs_confirmation"),
+        ({"errors": [{"code": "not-entitled"}]}, False, "needs_confirmation"),
+        ({"availability": {"access": "denied"}}, False, "denied"),
+        ({"availability": {"paid": True}}, False, "payment_required"),
+        ({"availability": {"access": "unknown"}}, False, "needs_confirmation"),
+    ],
+)
+def test_episode_access_requires_a_complete_authenticated_playback_without_errors(extra, duplicate, expected):
     from downstream.downloader.core.wire import serialize_title
     from downstream.web import sources
 
@@ -2536,9 +2547,11 @@ def test_episode_access_requires_a_complete_authenticated_playback_without_error
         "visuals": {"seasonNumber": 1, "episodeNumber": 1},
         "actions": [{"type": "trailer", "resourceId": "preview"}, playback_action("feature", "avail-1")],
     }
+    if duplicate:
+        item["actions"].append(playback_action("different-resource", "avail-2"))
     playback = {
         "stream": {"sources": [{"complete": {"url": "https://media.example.test/master.m3u8"}}]},
-        "errors": errors,
+        **extra,
     }
     session = FakeSession(
         {
@@ -2558,6 +2571,5 @@ def test_episode_access_requires_a_complete_authenticated_playback_without_error
     assert session.calls[-1][2]["json"]["playbackId"] == "feature"
     assert session.calls[-1][2]["headers"]["Authorization"] == "Bearer test-session"
     checked = serialize_title(title, service)
-    expected = "needs_confirmation" if errors else "eligible"
-    assert sources.episode_access([listing, {"title": checked}]) == expected
+    assert sources.checked_episode_access([listing], [{"title": checked}]) == expected
     assert "test-session" not in json.dumps(checked)

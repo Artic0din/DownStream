@@ -3478,12 +3478,13 @@ def test_held_account_headers_are_isolated_per_thread() -> None:
 async def test_embedded_episode_access_uses_the_exact_catalog_playable(monkeypatch, catalog):
     from downstream.downloader.core.api import service_launch
     from downstream.downloader.core.engine import EmbeddedEngine
-    from downstream.web import sources
+    from downstream.web import sources, sync
 
     service = service_with(shared_catalog_session(purchase_first=catalog == "subscription"))
     service.catalog = catalog
     monkeypatch.setattr(service_launch, "launch_served", lambda *args: SimpleNamespace(service=service))
-    monkeypatch.setattr(HLS, "from_url", lambda **kwargs: SimpleNamespace(to_tracks=lambda **_: Tracks()))
+    manifest = SimpleNamespace(to_tracks=lambda **_: Tracks(video_track("full", None, 1080)))
+    monkeypatch.setattr(HLS, "from_url", lambda **kwargs: manifest)
     engine = EmbeddedEngine()
     try:
         listing = await engine.catalogue.list_titles("ATVP", service.title_id)
@@ -3493,7 +3494,8 @@ async def test_embedded_episode_access_uses_the_exact_catalog_playable(monkeypat
         await engine.close()
     [part] = result.episodes
     assert part["title"]["id"] == listing.titles[0]["id"]
-    assert sources.episode_access([listing.titles[0], part]) == "eligible"
+    assert part["video"][0]["height"] == 1080
+    assert sync._episode_rejection({"_selection": True}, {}, {}, "S01E01", listing.titles[:1], result.episodes) == ""
     assert part["title"]["availability"] == {"access": "granted"}
     assert "playables" not in part["title"]
     assert "owned.m3u8" not in json.dumps(part["title"])
@@ -3512,5 +3514,36 @@ def test_episode_access_rejects_ambiguous_or_unplayable_apple_offers(change):
     response = session.responses["GET", f"https://tv.apple.com/api/uts/v3/playables/{title.id}"]
     response.json()["data"]["playables"][0].update(change)
     with patch("downstream.services.ATVP.load_manifest_tracks", return_value=Tracks()):
+        service.get_tracks(title)
+    assert episode_access(service, title) != "eligible"
+
+
+def test_episode_access_rejects_conflicting_entitlements_for_the_same_apple_offer():
+    from service_helpers import episode_access
+
+    session = shared_catalog_session(purchase_first=False)
+    service = service_with(session)
+    service.catalog = "subscription"
+    title = service.get_titles()[0]
+    response = session.responses["GET", f"https://tv.apple.com/api/uts/v3/playables/{title.id}"]
+    offers = response.json()["data"]["playables"]
+    offers.append({**offers[0], "isEntitledToPlay": False})
+    with patch("downstream.services.ATVP.load_manifest_tracks", return_value=Tracks()):
+        service.get_tracks(title)
+    assert episode_access(service, title) == "denied"
+
+
+@pytest.mark.parametrize("catalog", ["itunes", "subscription"])
+def test_unowned_episode_cannot_borrow_the_other_apple_catalog(catalog):
+    from service_helpers import episode_access
+
+    session = shared_catalog_session(purchase_first=catalog == "itunes")
+    service = service_with(session)
+    service.catalog = catalog
+    title = service.get_titles()[0]
+    response = session.responses["GET", f"https://tv.apple.com/api/uts/v3/playables/{title.id}"]
+    offers = response.json()["data"]["playables"]
+    offers[0]["isEntitledToPlay"] = False
+    with pytest.raises(RuntimeError, match="selected catalog"):
         service.get_tracks(title)
     assert episode_access(service, title) != "eligible"

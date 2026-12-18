@@ -410,3 +410,40 @@ def test_no_entitlement_can_be_shared_across_parts():
     page = {"_selection": True}
     assert "Needs Confirmation" in sync._episode_rejection(page, {}, {}, "S01E01", [first, last], parts)
     assert "Needs Confirmation" in sync._episode_rejection(page, {}, {}, "S01E01", [first, last], parts[:1])
+
+
+def test_discovery_records_authorization_only_for_the_sampled_episode():
+    episodes = [{**episode(1, n, access="unknown"), "id": f"ep-{n}"} for n in (1, 2)]
+
+    def discover_sample(identifier):
+        [service] = availability.probe_series_availability(
+            [{"tag": "DSNP"}],
+            SERIE,
+            show={"service": "DSNP", "title": "original"},
+            search_fn=lambda *args: [],
+            list_titles_fn=lambda page: episodes,
+            list_tracks_fn=lambda page, code: [
+                {"title": {**episode(1, 2, access="granted"), "id": identifier}, "video": [{"height": 1080}]}
+            ],
+            title_key_fn=str.casefold,
+        )["services"]
+        return service["seasons"]["1"]["access"]
+
+    assert discover_sample("ep-2") == {"S01E01": "needs_confirmation", "S01E02": "eligible"}
+    assert discover_sample("other") == {"S01E01": "needs_confirmation", "S01E02": "needs_confirmation"}
+
+
+def test_legacy_apple_link_only_probes_its_subscription_catalog():
+    saved = {"service": "ATVP", "title": "show", "service_options": {"--other": "keep"}}
+    [page] = sources.series_sources(sources.selection_show(saved, []))
+    assert page["service_options"] == {"--other": "keep", "--catalog": "subscription"}
+    assert saved["service_options"] == {"--other": "keep"}
+
+
+@pytest.mark.parametrize("access", [{"access": "granted"}, {"paid": False}])
+def test_a_positive_probe_must_name_the_listed_episode(access):
+    listed = [episode(1, access="unknown")]
+    assert sources.checked_episode_access([], [{"availability": access}]) == "needs_confirmation"
+    assert sources.checked_episode_access(listed, [{"availability": access}]) == "needs_confirmation"
+    assert sources.checked_episode_access(listed, [{"title": episode(1, **access)}]) == "eligible"
+    assert sources.checked_episode_access(listed, [{"title": episode(1, 2, **access)}]) == "needs_confirmation"

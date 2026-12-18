@@ -240,6 +240,16 @@ def with_artwork(
 ) -> JsonObject:
     """Return a shallow copy of ``data`` with validated DownStream artwork fields."""
     result: JsonObject = dict(data) if isinstance(data, Mapping) else {}
+    # Some adapters retain the whole catalogue record. Its native availability field
+    # cannot establish account access, even if its keys happen to match the wire format.
+    raw = result.pop("availability", None)
+    if isinstance(raw, Mapping):
+        if raw.get("access") == "denied":
+            result["availability"] = {"access": "denied"}
+        elif raw.get("paid") is True:
+            result["availability"] = {"paid": True}
+        elif raw.get("access") == "unknown":
+            result["availability"] = {"access": "unknown"}
     validated_cover = optional_https_url(cover_url)
     if validated_cover is not None:
         result["cover_url"] = validated_cover
