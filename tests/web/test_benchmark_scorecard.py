@@ -179,11 +179,23 @@ def browser_run(build, value, **fields):
         "build": build,
         "run_id": build,
         "runs": 30,
-        "cells": {"cold/home": {"budget_ms": 300, "samples": [row] * 30}},
+        "cells": {"cold/home": {"budget_ms": 300, "samples": [row.copy() for _ in range(30)]}},
     }
 
 
-@pytest.mark.parametrize("field", ["visible_upper_ms", "requests", "duplicate_requests", "failed_requests", "stalls"])
+@pytest.mark.parametrize(
+    "field",
+    [
+        "dom_ms",
+        "visible_ms",
+        "visible_upper_ms",
+        "settled_ms",
+        "requests",
+        "duplicate_requests",
+        "failed_requests",
+        "stalls",
+    ],
+)
 def test_missing_or_invalid_browser_fields_cannot_pass(field):
     from tools.ci.benchmark_scorecard import scorecard
 
@@ -191,6 +203,19 @@ def test_missing_or_invalid_browser_fields_cannot_pass(field):
     del after["cells"]["cold/home"]["samples"][0][field]
     results = scorecard([browser_run("old", 500)], after)
     assert results["cold/home"]["verdict"] == "invalid"
+
+
+@pytest.mark.parametrize("side", ["old", "new"])
+def test_aborted_run_with_all_samples_cannot_pass(side):
+    from tools.ci.benchmark_scorecard import scorecard
+
+    before = browser_run("old", 500)
+    after = browser_run("new", 100)
+    assert scorecard([before], after)["cold/home"]["verdict"] == "pass"
+    runs = {"old": before, "new": after}
+    runs[side]["aborted"] = "checkout-changed"
+    with pytest.raises(ValueError, match="aborted"):
+        scorecard([before], after)
 
 
 def test_single_replayed_run_and_reversed_bounds_are_invalid():

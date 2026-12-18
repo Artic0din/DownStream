@@ -273,8 +273,6 @@ def run_browser(cells, args, server):
         journeys = journey_table(server.failed_run, scale=args.scale)
         if args.only:
             journeys = [j for j in journeys if j.name in args.only]
-            if {j.name for j in journeys} != set(args.only):
-                raise ValueError("Unknown journey")
         cells.send(("conditions", conditions, frame_ms))
         run = {"library": library, "keyboard": library, "workflows": workflows}.get(args.state, sweep)
         for _ in range(args.runs):
@@ -411,6 +409,10 @@ def main():
             parser.error("Choose unique API reads from " + ", ".join(READS))
     elif not args.browser or not args.profile:
         parser.error("Browser and profile are required for UI runs.")
+    elif args.only and args.state in {"cold", "routes"}:
+        names = [j.name for j in journey_table("$run", scale=args.scale)]
+        if len(args.only) != len(set(args.only)) or set(args.only).difference(names):
+            parser.error("Choose unique journeys from " + ", ".join(names))
     if args.runs < 1 or args.timeout < 1 or (args.only and args.state in {"library", "keyboard", "workflows"}):
         parser.error("Use positive runs and timeout. Library always measures both shelves.")
     if args.output.resolve().is_relative_to(ROOT):
