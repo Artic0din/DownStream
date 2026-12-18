@@ -7665,11 +7665,20 @@ def _apply_downloader_fields(text: str, fields: dict) -> str:
 
     from downstream.downloader.core.config import Config, restore_bool_languages
 
+    def same(old, new) -> bool:
+        """The browser sends 10.0 as 10, but a switch must remain distinct from 0 and 1."""
+        if type(old) is not type(new):
+            return {type(old), type(new)} == {int, float} and old == new
+        if isinstance(old, dict):
+            return old.keys() == new.keys() and all(same(value, new[key]) for key, value in old.items())
+        if isinstance(old, list):
+            return len(old) == len(new) and all(same(a, b) for a, b in zip(old, new, strict=True))
+        return old == new
+
     if not isinstance(fields, dict):
         raise web.HTTPBadRequest(text="Expected a group of settings.")
     before = _downloader_fields(text)
-    expected = json.dumps(fields, sort_keys=True)
-    if json.dumps(before, sort_keys=True) == expected:
+    if same(before, fields):
         return text
     serve = fields.get("serve", {})
     if not isinstance(serve, dict):
@@ -7691,7 +7700,7 @@ def _apply_downloader_fields(text: str, fields: dict) -> str:
         raise web.HTTPBadRequest(text="Unknown TVDB order.")
     try:
         Config(**restore_bool_languages(fields))
-    except (AttributeError, TypeError, ValueError, SystemExit, OverflowError) as exc:
+    except (AttributeError, TypeError, ValueError, RuntimeError, SystemExit, OverflowError) as exc:
         raise web.HTTPBadRequest(
             text="Downloader cannot use these settings. Check the field types and values."
         ) from exc
@@ -7718,7 +7727,7 @@ def _apply_downloader_fields(text: str, fields: dict) -> str:
                 else:
                     target.append(merge(None, None, value))
             return target
-        if type(old) is type(new) and old == new:
+        if same(old, new):
             return node
         return _yaml11_safe_str(new) if isinstance(new, str) else new
 
@@ -7733,7 +7742,7 @@ def _apply_downloader_fields(text: str, fields: dict) -> str:
                     buf.write(line + "\n")
         rt.dump(merge(doc, before, fields), buf)
         result = buf.getvalue()
-        if json.dumps(_downloader_fields(result), sort_keys=True) != expected:
+        if not same(_downloader_fields(result), fields):
             raise ValueError
         return result
     except (YAMLError, ValueError, RecursionError) as exc:

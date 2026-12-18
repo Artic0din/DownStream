@@ -194,6 +194,10 @@ def test_advanced_settings_refuse_invalid_edits_before_writing(downstream, tmp_p
     assert page.request.post(f"{endpoint}/apply", headers=HEADERS, data=body).status == 403
     rejected = page.request.post(f"{endpoint}/apply", headers=HEADERS, data={**body, "password": PASSWORD})
     assert rejected.status == 400 and "history_limit" in rejected.text()
+    del fields["serve"]["history_limit"]
+    fields["directories"] = {"temp": "~downstream-nonexistent-user/temp"}
+    rejected = page.request.post(f"{endpoint}/apply", headers=HEADERS, data={**body, "password": PASSWORD})
+    assert rejected.status == 400
     assert path.read_text() == original
     assert not list((server.data / "downloader-yaml-history").glob("*.yaml"))
 
@@ -201,14 +205,21 @@ def test_advanced_settings_refuse_invalid_edits_before_writing(downstream, tmp_p
 def test_advanced_settings_conflict_history_and_missing_file(downstream, tmp_path, page: Page):
     server = visit(downstream, tmp_path, page, "settings/downloader")
     path = tmp_path / YAML_PATH
-    original = path.read_text()
+    original = path.read_text() + "vault_timeout: 10.0  # seconds\n"
+    path.write_text(original)
     advanced = page.get_by_role("button", name="Advanced Settings")
+    advanced.click()
+    password(page)
+    save = page.get_by_role("button", name="Save Settings")
+    save.click()
+    password(page, action="Save")
+    assert path.read_text() == original
+    assert not list((server.data / "downloader-yaml-history").glob("*.yaml"))
     advanced.click()
     password(page)
     secret = page.get_by_label("API Secret", exact=True)
     secret.fill("new")
     path.write_text(original + "# changed elsewhere\n")
-    save = page.get_by_role("button", name="Save Settings")
     save.click()
     password(page, action="Save")
     expect(page.get_by_role("alert")).to_contain_text("changed since")
@@ -220,6 +231,7 @@ def test_advanced_settings_conflict_history_and_missing_file(downstream, tmp_pat
     secret.fill("new")
     save.click()
     password(page, action="Save")
+    assert "vault_timeout: 10.0" in path.read_text()
     assert "# changed elsewhere" in path.read_text()
     advanced.click()
     password(page)
