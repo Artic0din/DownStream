@@ -282,6 +282,7 @@ def _assert_accessible_settled(page: Page) -> None:
     assert_accessible(page)
 
 
+@pytest.mark.browser_context_args(service_workers="block")
 def test_hero_banners_full_bleed_no_veil_no_split_slab(downstream, tmp_path, screen: Page):
     page = screen
     fanart = _seed_art_svg(page)
