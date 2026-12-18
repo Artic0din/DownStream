@@ -21,7 +21,6 @@ export interface EpisodeChoice {
 
 interface Props {
   tvdb: number;
-  sonarr: string;
   episode: SeriesEpisode;
   upgrade: UpgradeCandidate | null;
   onSelect: (choice: EpisodeChoice) => void;
@@ -32,7 +31,6 @@ interface Props {
 
 export function EpisodeOffers({
   tvdb,
-  sonarr,
   episode,
   upgrade,
   onSelect,
@@ -46,7 +44,7 @@ export function EpisodeOffers({
   const [retry, setRetry] = useState(0);
   useEffect(() => {
     let active = true;
-    const query = new URLSearchParams({ episode: String(episode.id), sonarr });
+    const query = new URLSearchParams({ episode: String(episode.id) });
     if (retry) query.set('refresh', '1');
     void runtime.http
       .request<AvailabilityResponse>(
@@ -64,7 +62,7 @@ export function EpisodeOffers({
     return () => {
       active = false;
     };
-  }, [runtime, episode.id, tvdb, sonarr, retry]);
+  }, [runtime, episode.id, tvdb, retry]);
 
   if (!report) return <p role="status">Checking episode access and quality</p>;
   const winner = report.offers[0];

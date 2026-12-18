@@ -103,7 +103,10 @@ def test_try_profile_and_save(downstream, tmp_path, screen):
     page.get_by_label("H.265 points", exact=True).fill("150")
     page.get_by_label("Test title").select_option(label="Harbor Lights")
     page.get_by_label("Test episode").select_option(value="1003")
-    page.get_by_role("button", name="Test Profile").click()
+    with page.expect_request("**/api/profiles/preview") as preview:
+        page.get_by_role("button", name="Test Profile").click()
+    assert preview.value.post_data_json["episodeIds"] == [1003]
+    assert "sonarr" not in preview.value.post_data_json
     expect(on_screen(page, "1,650 points", exact=False)).to_be_visible()
     expect(page.get_by_role("button", name="Test Profile", exact=True)).to_be_enabled()
     page.get_by_label("H.265 points", exact=True).fill("100")

@@ -718,9 +718,6 @@ function QualityAndProfilesView({ ladder, profiles, preset }: QualityAndProfiles
   const [servicesList, setServicesList] = useState<string[]>([]);
   const [serviceNames, setServiceNames] = useState<Record<string, string>>({});
   const [seriesList, setSeriesList] = useState<SeriesItem[]>([]);
-  const [sonarrsOf, setSonarrsOf] = useState<Record<string, Array<{ id: number; name: string }>>>(
-    {},
-  );
   const [groups, setGroups] = useState<UpgradeGroupsPayload>({ groups: [], none: [] });
   const [templates, setTemplates] = useState<TemplatesPayload | null>(null);
   const routeKey = `${profiles ? 'p' : 'q'}:${ladder ?? ''}:${preset ?? ''}`;
@@ -776,7 +773,6 @@ function QualityAndProfilesView({ ladder, profiles, preset }: QualityAndProfiles
               series?: SeriesItem[];
               services?: string[];
               service_names?: Record<string, string>;
-              sonarrs_of?: Record<string, Array<{ id: number; name: string }>>;
             }>('/api/state')
             .catch(() => null),
       profiles || Boolean(ladder) || Boolean(preset)
@@ -799,15 +795,11 @@ function QualityAndProfilesView({ ladder, profiles, preset }: QualityAndProfiles
           labelOf(a).localeCompare(labelOf(b)),
         );
         const rawSeries = ((stateRes?.series ?? []) as SeriesItem[]).filter(Boolean);
-        const rawSonarrsOf =
-          (stateRes as { sonarrs_of?: Record<string, Array<{ id: number; name: string }>> } | null)
-            ?.sonarrs_of ?? {};
 
         setConfig(loadedConfig);
         setServiceNames(names);
         setServicesList(sortedServices);
         setSeriesList(rawSeries);
-        setSonarrsOf(rawSonarrsOf);
 
         if (profiles || ladder || preset) {
           setTemplates(extraRes as TemplatesPayload);
@@ -957,7 +949,6 @@ function QualityAndProfilesView({ ladder, profiles, preset }: QualityAndProfiles
           initialPreset={chosenPreset?.name ?? convertedPreset.preset}
           templates={templates}
           seriesList={seriesList}
-          sonarrsOf={sonarrsOf}
           svc={svc}
           backTo={backTo}
           backLabel={backLabel}

@@ -89,7 +89,6 @@ function makeState(overrides: Partial<AppStateData> = {}): AppStateData {
     service_names: { ATVP: 'Apple TV+', AMZN: 'Prime Video', NF: 'Netflix' },
     authentication: { NF: { needs_user_action: true } },
     health: {},
-    sonarrs_of: {},
     network_services: {},
     ...overrides,
   };
@@ -661,7 +660,7 @@ describe('MovieDetailScreen, SeriesOverviewView, and EpisodeDetailView (details2
     ];
     const downloaded: Array<{ url: string; body: unknown }> = [];
 
-    vi.spyOn(runtime.http, 'request').mockImplementation((url, opts) => {
+    const request = vi.spyOn(runtime.http, 'request').mockImplementation((url, opts) => {
       if (url === '/api/state') {
         return Promise.resolve(state);
       }
@@ -712,6 +711,8 @@ describe('MovieDetailScreen, SeriesOverviewView, and EpisodeDetailView (details2
       <EpisodeDetailView tvdb="900001" episodeId="201" />
     ));
 
+    expect(request).toHaveBeenCalledWith('/api/series/12/episodes');
+    expect(request).toHaveBeenCalledWith('/api/series/900001/availability?episode=201');
     expect(appEl.querySelector('h1')?.textContent).toBe('Hello, Ms. Cobel');
     expect(appEl.textContent).toContain('Severance · S02E01');
     expect(appEl.textContent).toContain('Missing');
@@ -729,8 +730,7 @@ describe('MovieDetailScreen, SeriesOverviewView, and EpisodeDetailView (details2
       await Promise.resolve();
     });
     expect(downloaded).toHaveLength(1);
-    expect(downloaded[0]?.body).toMatchObject({ service: 'ATVP', listing_id: 'apple-1' });
-    expect((downloaded[0]?.body as Record<string, unknown>)['episodeIds']).toEqual([201]);
+    expect(downloaded[0]?.body).toEqual({ episodeIds: [201], service: 'ATVP', listing_id: 'apple-1' });
   });
 });
 
@@ -751,7 +751,7 @@ describe('Available Services', () => {
             refresh: vi.fn(),
             error: '',
             checking: new Set(),
-            readMainListing: vi.fn(),
+            readListing: vi.fn(),
             setUpgrades: vi.fn(),
             onProbeLoaded: vi.fn(),
             onProbeChecked: vi.fn(),
@@ -813,7 +813,6 @@ describe('Available Services', () => {
       <AppRuntimeProvider runtime={runtime}>
         <EpisodeOffers
           tvdb={900001}
-          sonarr=""
           episode={{ id: 1, seasonNumber: 1, episodeNumber: 1, title: 'Pilot', hasFile: true, monitored: true }}
           upgrade={upgrade}
           variant="list"

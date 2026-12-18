@@ -114,7 +114,6 @@ export interface TrackPickerSheetProps {
   open: boolean;
   tvdbId: number;
   defaultService?: string;
-  sonarr?: string;
   selectedEps: readonly SelectableEpisode[];
   onConfirm: (plans: TrackDownloadPlan[]) => void;
   onClose: () => void;
@@ -601,7 +600,6 @@ type MediaTab = 'video' | 'audio' | 'subtitles' | 'all';
 function TrackPickerContent({
   tvdbId,
   defaultService = '',
-  sonarr = '',
   selectedEps,
   onConfirm,
   onClose,
@@ -668,7 +666,6 @@ function TrackPickerContent({
               seasons: targetSeasons,
               episodeIds,
               ...(service ? { service } : {}),
-              ...(sonarr ? { sonarr } : {}),
             },
           },
         );
@@ -727,7 +724,7 @@ function TrackPickerContent({
         });
       }
     },
-    [runtime.http, sonarr, sortedEps, tvdbId],
+    [runtime.http, sortedEps, tvdbId],
   );
 
   const probeSeasons = useCallback(
@@ -769,7 +766,6 @@ function TrackPickerContent({
         body: {
           seasons,
           episodeIds,
-          ...(sonarr ? { sonarr } : {}),
         },
       })
       .then(
@@ -833,7 +829,7 @@ function TrackPickerContent({
     return () => {
       mountedRef.current = false;
     };
-  }, [runtime.http, seasons, sonarr, sortedEps, tvdbId]);
+  }, [runtime.http, seasons, sortedEps, tvdbId]);
 
   useLayoutEffect(() => {
     const dialog = dialogRef.current;

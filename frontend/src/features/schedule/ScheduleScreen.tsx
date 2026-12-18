@@ -104,8 +104,8 @@ export function ScheduleScreen() {
   const [movies, setMovies] = useState<ScheduleMovie[]>([]);
   const [moviesError, setMoviesError] = useState('');
   const [moviesRetrying, setMoviesRetrying] = useState(false);
-  const [sentKeys, setSentKeys] = useState<Set<string>>(() => new Set());
-  const [dlBusyKey, setDlBusyKey] = useState<string | null>(null);
+  const [sentIds, setSentIds] = useState<Set<number>>(() => new Set());
+  const [busyId, setBusyId] = useState<number | null>(null);
   const [clockTick, setClockTick] = useState(() => Date.now());
 
   const [hiddenSheetOpen, setHiddenSheetOpen] = useState(false);
@@ -390,25 +390,20 @@ export function ScheduleScreen() {
   };
 
   const handleDownloadLate = (e: LateEpisode) => {
-    if (!e.episodeId || dlBusyKey !== null) {
+    const id = e.episodeId;
+    if (!id || busyId !== null) {
       return;
     }
-    const foundSeries = findSeries(e.tvdbId, e.series);
-    const sn =
-      e.instance ||
-      e.sonarr ||
-      (foundSeries.id == null ? state?.sonarrs_of[String(e.tvdbId)]?.[0]?.name ?? '' : '');
-    const key = `${sn}:${String(e.episodeId)}`;
-    setDlBusyKey(key);
-    void ask([e.episodeId], sn ? { sonarr: sn } : {})
+    setBusyId(id);
+    void ask([id])
       .then((res) => {
         if (!mountedRef.current) {
           return;
         }
         if (res.queued.length) {
-          setSentKeys((prev) => {
+          setSentIds((prev) => {
             const next = new Set(prev);
-            next.add(key);
+            next.add(id);
             return next;
           });
         }
@@ -418,7 +413,7 @@ export function ScheduleScreen() {
       })
       .finally(() => {
         if (mountedRef.current) {
-          setDlBusyKey(null);
+          setBusyId(null);
         }
       });
   };
@@ -730,19 +725,14 @@ export function ScheduleScreen() {
 
               {visibleLate.map((ep, idx) => {
                 const series = findSeries(ep.tvdbId, ep.series);
-                const sn =
-                  ep.instance ||
-                  ep.sonarr ||
-                  (series.id == null ? state?.sonarrs_of[String(ep.tvdbId)]?.[0]?.name ?? '' : '');
-                const key = `${sn}:${String(ep.episodeId ?? '')}`;
-                const isSent = sentKeys.has(key);
-                const isBusy = dlBusyKey === key;
+                const isSent = ep.episodeId != null && sentIds.has(ep.episodeId);
+                const isBusy = busyId === ep.episodeId;
                 const runHref = ep.run
                   ? `#/downloads/log/${encodeURIComponent(ep.run)}`
                   : `#/series/${String(ep.tvdbId)}`;
 
                 return (
-                  <div className="sched-issue-row" key={`${key}-${String(idx)}`}>
+                  <div className="sched-issue-row" key={`${String(ep.episodeId ?? '')}-${String(idx)}`}>
                     <div className="sched-issue-copy">
                       <b>{`${series.title} · ${ep.sxxeyy}`}</b>
                       <small>{`Late since ${weekday(epAtMs(ep))}`}</small>
@@ -765,7 +755,6 @@ export function ScheduleScreen() {
                             className="btn sm primary"
                             type="button"
                             data-dl={ep.episodeId}
-                            data-sonarr={sn}
                             aria-busy={isBusy ? 'true' : undefined}
                             aria-label={
                               isBusy ? 'Downloading' : `Download ${series.title} ${ep.sxxeyy}`

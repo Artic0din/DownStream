@@ -8,11 +8,11 @@ function mergeCards(
   left: readonly MergedRunCard[],
 ): MergedRunCard[] {
   const idsNow = new Set(streamed.map((c) => c.id));
-  const epKeys = new Set(streamed.map((c) => `${c.instance ?? ''}:${String(c.episodeId ?? '')}`));
+  const episodeIds = new Set(streamed.map((c) => c.episodeId));
   return [
     ...streamed,
     ...waiting.filter((w) => !idsNow.has(w.id)),
-    ...left.filter((l) => !epKeys.has(`${l.instance ?? ''}:${String(l.episodeId ?? '')}`)),
+    ...left.filter((l) => !episodeIds.has(l.episodeId)),
   ];
 }
 

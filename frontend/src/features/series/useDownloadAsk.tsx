@@ -9,7 +9,6 @@ import {
 import { asAppState } from './seriesHelpers';
 
 export interface AskDownloadOptions {
-  sonarr?: string;
   retry?: boolean;
   replace?: boolean;
   files?: (episodeIds: number[]) => Record<string, number>;
@@ -74,7 +73,6 @@ export function useDownloadAsk() {
       opts: AskDownloadOptions = {},
     ): Promise<AskDownloadResult> => {
       const {
-        sonarr = '',
         retry = false,
         replace = false,
         files,
@@ -97,7 +95,6 @@ export function useDownloadAsk() {
         }
         const body: DownloadPreviewBody = {
           episodeIds,
-          ...(sonarr ? { sonarr } : {}),
           ...(retry ? { retry } : {}),
           ...(replace ? { replace } : {}),
           ...(service ? { service } : {}),

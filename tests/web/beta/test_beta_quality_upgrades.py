@@ -288,7 +288,7 @@ def test_upgrades_stopped_or_failed_part_way_does_not_say_none(downstream, tmp_p
     server.web.upgrades_file().write_text(
         json.dumps({"checked": None, "items": []})
     )  # a first check, Sonarr not reached
-    server.web.upgrade_errors[""] = 1  # the main Sonarr's last check: a service failed
+    server.web.upgrade_errors = 1
     page.reload()
     expect(heading(page, "Check Incomplete")).to_be_visible()
     expect(page.get_by_role("button", name="Check", exact=True)).to_be_visible()
@@ -296,8 +296,7 @@ def test_upgrades_stopped_or_failed_part_way_does_not_say_none(downstream, tmp_p
     expect(heading(page, "No Upgrades")).to_have_count(0)
     assert_accessible(page)
     server.web.upgrades_file().write_text(json.dumps({"checked": NOW.isoformat(), "items": []}))
-    server.web.upgrade_errors.update({"": 0, "4K": 1})  # another Sonarr's check failed, not this one
-    server.web.upgrade_scan.update(errors=1, sonarr="4K")
+    server.web.upgrade_errors = 0
     page.reload()
     expect(heading(page, "No Upgrades")).to_be_visible()
 
@@ -340,24 +339,14 @@ def test_a_save_ended_after_leaving_quality_reaches_the_next_screen(downstream, 
     expect(page.get_by_role("link", name=re.compile(r"^Harbor Lights Upgrades Off"))).to_be_visible()
 
 
-def test_a_series_only_in_another_sonarr_is_not_listed_as_not_checked(downstream, tmp_path, page):
+def test_upgrades_lists_all_managed_series_with_upgrades_off(downstream, tmp_path, page):
     config = upgradable(tmp_path)
     config["series"][900001] = {"managed": True, "skip_upgrades": True}
     config["series"][900002] = {"service": "ATVP", "title": SERIES[1][3], "skip_upgrades": True}
-    server = opened(downstream, tmp_path, page, "settings", config)
-
-    def elsewhere(
-        route: Route,
-    ):  # The Long Field in another Sonarr only: no id in the main one
-        state = route.fetch().json()
-        state["series"] = [{**s, "id": None} if s["tvdbId"] == 900002 else s for s in state["series"]]
-        route.fulfill(json=state)
-
-    page.route(re.compile(r"/api/state$"), elsewhere)
-    page.goto(f"{server.url}/#/downloads/upgrades")
-    expect(page.get_by_role("region", name=re.compile(r"^Not Checked 1"))).to_be_visible()
+    opened(downstream, tmp_path, page, "downloads/upgrades", config)
+    expect(page.get_by_role("region", name=re.compile(r"^Not Checked 2"))).to_be_visible()
     expect(page.get_by_role("link", name="Harbor Lights Upgrades Off")).to_be_visible()
-    expect(page.get_by_role("link", name=re.compile(r"^The Long Field "))).to_have_count(0)
+    expect(page.get_by_role("link", name="The Long Field Upgrades Off")).to_be_visible()
 
 
 def test_quality_holds_its_form_while_saving_and_keeps_focus(downstream, tmp_path, page):
@@ -407,7 +396,6 @@ def test_a_check_refused_while_one_runs_says_why(downstream, tmp_path, page):
                     "total": 0,
                     "series": "",
                     "errors": 0,
-                    "sonarr": "",
                     "stopping": False,
                 },
             }

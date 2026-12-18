@@ -40,7 +40,6 @@ import {
   InstantUpdatesSheet,
   NewApiKeySheet,
   RestoreBackupSheet,
-  SonarrSheet,
   WhatsNewSheet,
   WorkerSheet,
   type ChangelogData,
@@ -81,7 +80,6 @@ import {
   type SettingsUiConfigResponse,
   type SettingsValues,
   type SettingsWarmCache,
-  type SonarrInstance,
 } from './types';
 
 const RECHECKS_URL = '/api/availability/rechecks';
@@ -426,7 +424,6 @@ export function SettingsScreen({ part }: SettingsScreenProps) {
 
   // Modals / sheets
   const [workerIdx, setWorkerIdx] = useState<number | null>(null);
-  const [sonarrIdx, setSonarrIdx] = useState<number | null>(null);
   const [instantUpdatesOpen, setInstantUpdatesOpen] = useState(false);
   const [changePwOpen, setChangePwOpen] = useState(false);
   const [newApiKeyOpen, setNewApiKeyOpen] = useState(false);
@@ -1164,42 +1161,6 @@ export function SettingsScreen({ part }: SettingsScreenProps) {
       }
     }
   };
-
-  // Extra Sonarr instances save (preserves unsaved form edits!)
-  const handleSaveSonarrs = useCallback(
-    async (sonarrs: SonarrInstance[], announcement: string) => {
-      const currentConfig = configRef.current;
-      if (!currentConfig) {
-        return;
-      }
-      const mineEdits = computePartEdits('connections', formFieldsRef.current, currentConfig.settings);
-      const askedFields = { ...formFieldsRef.current };
-      const saved = await store.saveSettings(currentConfig, { settings: { sonarrs } });
-      if (!mountedRef.current) {
-        return;
-      }
-      setConfig(saved);
-      configRef.current = saved;
-      setFormFields((prev) => {
-        const next: FormFieldMap = { ...prev };
-        for (const name of PART_FIELDS.connections) {
-          if (!(name in mineEdits) && sameFormValue(prev[name], askedFields[name])) {
-            if (BOOL_FIELDS.has(name)) {
-              next[name] = Boolean(saved.settings[name]);
-            } else if (KEY_FIELDS.has(name)) {
-              next[name] = '';
-            } else {
-              next[name] = toStr(saved.settings[name]);
-            }
-          }
-        }
-        formFieldsRef.current = next;
-        return next;
-      });
-      say(announcement);
-    },
-    [store],
-  );
 
   // Workers save (preserves unsaved form edits and updates renamed/removed worker routes!)
   const handleSaveWorkers = useCallback(
@@ -2071,7 +2032,6 @@ export function SettingsScreen({ part }: SettingsScreenProps) {
                   'sonarr_url',
                   'sonarr_api_key',
                   'sonarr_downloads',
-                  'sonarr_name',
                   'sonarr_public_url',
                 ])
                   ? ''
@@ -2086,7 +2046,6 @@ export function SettingsScreen({ part }: SettingsScreenProps) {
             {renderField('sonarr_url', 'URL', { type: 'url', of: 'Sonarr' })}
             {renderField('sonarr_api_key', 'API Key', { of: 'Sonarr' })}
             {renderField('sonarr_downloads', 'Downloads Folder', { of: 'Sonarr' })}
-            {renderField('sonarr_name', 'Instance Name', { of: 'Sonarr' })}
             {renderField('sonarr_public_url', 'Browser Address', { type: 'url', of: 'Sonarr' })}
             {renderTestRow('sonarr', 'Sonarr')}
             <button
@@ -2100,38 +2059,6 @@ export function SettingsScreen({ part }: SettingsScreenProps) {
               <span>Set Up Instant Updates</span>
               <span className="trail">
                 <Icon name="chev" className="chev" />
-              </span>
-            </button>
-            {(config.settings.sonarrs ?? []).map((inst, idx) => (
-              <button
-                className="cell go"
-                type="button"
-                key={`${inst.name}-${String(idx)}`}
-                data-sonarr-edit={String(idx)}
-                onClick={() => {
-                  setSonarrIdx(idx);
-                }}
-              >
-                <div>
-                  <div className="t">{inst.name}</div>
-                  <div className="s ell">{inst.url}</div>
-                </div>
-                <span className="trail">
-                  <Icon name="chev" className="chev" />
-                </span>
-              </button>
-            ))}
-            <button
-              className="cell go"
-              type="button"
-              data-sonarr-edit="-1"
-              onClick={() => {
-                setSonarrIdx(-1);
-              }}
-            >
-              <span>Add Sonarr Instance</span>
-              <span className="trail">
-                <Icon name="plus" />
               </span>
             </button>
           </div>
@@ -2895,18 +2822,8 @@ export function SettingsScreen({ part }: SettingsScreenProps) {
           setWorkerIdx(null);
         }}
       />
-      <SonarrSheet
-        open={sonarrIdx !== null}
-        index={sonarrIdx ?? -1}
-        config={config}
-        onSaveSonarrs={handleSaveSonarrs}
-        onClose={() => {
-          setSonarrIdx(null);
-        }}
-      />
       <InstantUpdatesSheet
         open={instantUpdatesOpen}
-        config={config}
         onClose={() => {
           setInstantUpdatesOpen(false);
         }}

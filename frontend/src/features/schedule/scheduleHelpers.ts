@@ -23,8 +23,6 @@ export interface LateEpisode {
   release?: string;
   airDateUtc?: string;
   run?: string;
-  instance?: string;
-  sonarr?: string;
 }
 
 export interface SchedulePayload {

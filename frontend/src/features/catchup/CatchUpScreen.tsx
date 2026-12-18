@@ -32,7 +32,6 @@ interface MissingResponse {
 interface RunCardLike {
   id: string;
   episodeId?: number | null;
-  instance?: string | null;
   waiting?: boolean;
   batch?: string | null;
   outcome?: string | null;
@@ -233,9 +232,7 @@ export function CatchUpScreen() {
             const cards = asRunList(raw);
             const over: number[] = [];
             for (const [id, job] of sentRef.current.entries()) {
-              const matching = cards.filter(
-                (c) => c.batch === job && c.episodeId === id && !c.instance,
-              );
+              const matching = cards.filter((c) => c.batch === job && c.episodeId === id);
               if (matching.length > 0 && !matching.some((c) => c.outcome === 'running')) {
                 over.push(id);
               }
@@ -281,18 +278,16 @@ export function CatchUpScreen() {
 
     const emitCombined = () => {
       const idsNow = new Set(streamed.map((c) => c.id));
-      const epKeys = new Set(
-        streamed.map((c) => `${c.instance ?? ''}:${String(c.episodeId ?? '')}`),
-      );
+      const episodeIds = new Set(streamed.map((c) => c.episodeId));
       const combined = [
         ...streamed,
         ...waiting.filter((w) => !idsNow.has(w.id)),
-        ...left.filter((w) => !epKeys.has(`${w.instance ?? ''}:${String(w.episodeId ?? '')}`)),
+        ...left.filter((w) => !episodeIds.has(w.episodeId)),
       ];
 
       const now = new Set<number>();
       for (const c of combined) {
-        if (!c.instance && typeof c.episodeId === 'number') {
+        if (typeof c.episodeId === 'number') {
           now.add(c.episodeId);
         }
       }

@@ -656,10 +656,7 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
         return failuresByBatch.get(batchKey(h)) ?? [];
       }
       const ids = (h.batch ? paginatedRuns?.batch_failures?.[h.batch] : undefined) ?? [];
-      const inst = h.instance ?? '';
-      return ids.filter(
-        (id) => !liveRuns.some((c) => (c.instance ?? '') === inst && c.episodeId === id),
-      );
+      return ids.filter((id) => !liveRuns.some((c) => c.episodeId === id));
     },
     [failuresByBatch, liveRuns, paginatedRuns, rawRuns],
   );
@@ -930,7 +927,6 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
                 retry: true,
                 defer: true,
                 ...(h.batch ? { batch: h.batch } : {}),
-                ...(h.instance ? { sonarr: h.instance } : {}),
               },
             });
             if (typeof res.retry_at === 'number') {
@@ -966,7 +962,6 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
                   episodeIds: [h.episodeId],
                   retry: true,
                   ...(h.batch ? { batch: h.batch } : {}),
-                  ...(h.instance ? { sonarr: h.instance } : {}),
                 },
               }),
             () => {
@@ -1365,7 +1360,6 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
                   void openJobOptions(batch, h.service, {
                     episodeIds: [h.episodeId],
                     ...(batch ? { batch } : {}),
-                    ...(h.instance ? { sonarr: h.instance } : {}),
                   });
                 }}
               >
@@ -1380,7 +1374,6 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
                     void openJobOptions(batch, h.service, {
                       episodeIds: failedIds,
                       ...(batch ? { batch } : {}),
-                      ...(h.instance ? { sonarr: h.instance } : {}),
                     });
                   }}
                 >
@@ -1652,12 +1645,9 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
                       if (c.episodeId == null) {
                         return;
                       }
-                      const qs = c.instance
-                        ? `?sonarr=${encodeURIComponent(c.instance)}`
-                        : '';
                       void runAction(`q:${c.id}`, 'Removing', `q:${c.id}`, () =>
                         runtime.http.request(
-                          `/api/queue/${String(c.episodeId)}/remove${qs}`,
+                          `/api/queue/${String(c.episodeId)}/remove`,
                           { method: 'POST', body: {} },
                         ),
                       );

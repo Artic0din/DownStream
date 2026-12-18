@@ -37,7 +37,6 @@ export function asAppState(raw: unknown): AppStateData | undefined {
     service_names: data.service_names ?? {},
     authentication: data.authentication ?? {},
     health: data.health ?? {},
-    sonarrs_of: data.sonarrs_of ?? {},
     network_services: data.network_services ?? {},
     dl_options: data.dl_options ?? [],
     ...(data.downloader_error === undefined ? {} : { downloader_error: data.downloader_error }),
@@ -219,31 +218,12 @@ export function nextEp(
     .sort((a, b) => (a.airDateUtc ?? '').localeCompare(b.airDateUtc ?? ''))[0];
 }
 
-export interface SeriesHome {
-  id: number;
-  sonarr: string;
-}
-
-export function home(state: AppStateData | undefined, s: SeriesItem): SeriesHome {
-  if (s.id != null) {
-    return { id: s.id, sonarr: '' };
-  }
-  const entry = state?.sonarrs_of[String(s.tvdbId)]?.[0];
-  return { id: entry?.id ?? 0, sonarr: entry?.name ?? '' };
-}
-
-export function episodesPath(state: AppStateData | undefined, s: SeriesItem): string {
-  const { id, sonarr } = home(state, s);
-  const query = new URLSearchParams();
-  if (sonarr) {
-    query.set('sonarr', sonarr);
-  }
-  const epMap = state?.config.series?.[String(s.tvdbId)]?.episode_map;
-  if (epMap && Object.keys(epMap).length > 0) {
-    query.set('tvdb', String(s.tvdbId));
-  }
-  const qs = query.toString();
-  return `/api/series/${String(id)}/episodes${qs ? `?${qs}` : ''}`;
+export function episodesPath(
+  series: Pick<SeriesItem, 'id' | 'tvdbId'>,
+  config?: { episode_map?: Record<string, unknown> },
+): string {
+  const mapped = config?.episode_map && Object.keys(config.episode_map).length > 0;
+  return `/api/series/${String(series.id)}/episodes${mapped ? `?tvdb=${String(series.tvdbId)}` : ''}`;
 }
 
 const NUMBERING_KEYS = [
@@ -388,13 +368,8 @@ export function numbering(u: SeriesConfigEntry, svc: ServiceNameResolver): strin
 }
 
 export function sonarrPageUrl(state: AppStateData | undefined, s: SeriesItem): string | null {
-  const { sonarr } = home(state, s);
-  const o = state?.config.settings;
-  const raw =
-    (sonarr
-      ? o?.sonarrs?.find((x) => x.name === sonarr)?.url
-      : o?.sonarr_public_url || o?.sonarr_url
-    )?.trim() ?? '';
+  const settings = state?.config.settings;
+  const raw = (settings?.sonarr_public_url || settings?.sonarr_url)?.trim() ?? '';
   const url = safeExternalUrl(raw);
   if (!url || !s.titleSlug) {
     return null;

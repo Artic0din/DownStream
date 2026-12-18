@@ -14,7 +14,6 @@ import {
 export interface RetryPayload {
   episodeIds: number[];
   batch?: string;
-  sonarr?: string;
 }
 
 export interface JobOptionsSheetProps {

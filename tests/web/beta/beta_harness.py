@@ -1170,18 +1170,6 @@ def rich(data: Path) -> dict:
             "download_to": "07:00",
             "spoiler_free": True,
             "downloader_temp_dir": "/tmp/downloader",
-            "sonarrs": [
-                {
-                    "name": "sonarr-4k",
-                    "url": "http://sonarr-4k.test:8989",
-                    "api_key": "sonarr-4k-key",
-                    "downloads": "/downloads-4k",
-                    "quality_ladder": "1080p",
-                    "download_only": None,
-                    "library_sonarr_root": "",
-                    "library_local_root": "",
-                }
-            ],
         }
     )
     # release_day: -14 (two weeks before airing) to 1 (the day after), as PUT /api/config checks it; the proxy's password
@@ -1205,7 +1193,6 @@ def rich(data: Path) -> dict:
             "season_pages": {2: {"url": "https://tv.apple.com/show/harbor-lights-season-2"}},
             "audio_accept": "en, fr",
             "ladder": "1080p",
-            "sonarrs": {"sonarr-4k": {"options": {"--quality": "720"}}},
         }
     )
     config.update(

@@ -9,22 +9,6 @@ import type {
 } from '../../ui/index';
 import type { OptionSpec } from '../options/explicitEmpty';
 
-export interface SonarrExtraInstance {
-  name: string;
-  url?: string;
-  quality_ladder?: string;
-  [key: string]: unknown;
-}
-
-export interface SonarrSeriesEntry {
-  id: number;
-  name: string;
-  url?: string;
-  slug?: string;
-  missing?: number;
-  monitored?: boolean;
-}
-
 export interface BroadcastConfig {
   start?: string;
   from?: string;
@@ -84,8 +68,6 @@ export interface SeriesConfigEntry extends SeriesSourceConfig {
   service_options?: Record<string, unknown>;
   fallback_profiles?: string;
   fallback?: FallbackConfig | null;
-  main_off?: boolean;
-  sonarrs?: Record<string, Record<string, unknown>> | null;
   sonarr_order?: string;
   since?: string;
   release_time?: string;
@@ -116,7 +98,6 @@ export interface AppSettingsConfig {
   sonarr_url?: string;
   sonarr_public_url?: string;
   radarr_url?: string;
-  sonarrs?: SonarrExtraInstance[];
   [key: string]: unknown;
 }
 
@@ -129,7 +110,7 @@ export interface AppConfigSnapshot extends ConfigSnapshot {
 }
 
 export interface SeriesItem {
-  id: number | null;
+  id: number;
   tvdbId: number;
   tmdbId?: number | null;
   title: string;
@@ -165,7 +146,6 @@ export interface AppStateData {
   service_names: Record<string, string>;
   authentication?: Record<string, { needs_user_action?: boolean; [key: string]: unknown }>;
   health: Record<string, SeriesHealthEntry | undefined>;
-  sonarrs_of: Record<string, SonarrSeriesEntry[] | undefined>;
   network_services: Record<string, string | undefined>;
   dl_options?: OptionSpec[];
   downloader_error?: string;
@@ -190,7 +170,6 @@ export interface MergedRunCard extends LiveRunCard {
   id: string;
   tvdbId?: number;
   episodeId?: number;
-  instance?: string;
   sxxeyy?: string;
   title?: string;
   service?: string;
@@ -283,7 +262,6 @@ export interface AvailabilityResponse extends CachedAvailability {
 export interface UpgradeScanStatus {
   running?: boolean;
   stopping?: boolean;
-  sonarr?: string;
   series?: string;
 }
 

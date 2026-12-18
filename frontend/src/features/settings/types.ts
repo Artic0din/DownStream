@@ -13,17 +13,6 @@ export interface SettingsScreenProps {
   part?: SettingsPart;
 }
 
-export interface SonarrInstance {
-  name: string;
-  url: string;
-  api_key?: string;
-  api_key_set?: boolean;
-  downloads?: string;
-  quality_ladder?: string;
-  library_sonarr_root?: string;
-  library_local_root?: string;
-}
-
 export interface WorkerEntry {
   name: string;
   url: string;
@@ -53,9 +42,7 @@ export interface SettingsValues {
   sonarr_api_key?: string;
   sonarr_api_key_set?: boolean;
   sonarr_downloads?: string;
-  sonarr_name?: string;
   sonarr_public_url?: string;
-  sonarrs?: SonarrInstance[];
   radarr_url?: string;
   radarr_api_key?: string;
   radarr_api_key_set?: boolean;
@@ -280,7 +267,6 @@ export const PART_FIELDS: Record<SettingsPart, readonly string[]> = {
     'sonarr_url',
     'sonarr_api_key',
     'sonarr_downloads',
-    'sonarr_name',
     'sonarr_public_url',
     'radarr_url',
     'radarr_api_key',
