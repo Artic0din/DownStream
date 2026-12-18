@@ -120,10 +120,27 @@ def test_prepare_releases_what_was_merged_after_the_last_tag(tmp_path, monkeypat
     pulls[git("rev-parse", "HEAD")] = (
         '[{"number": 9, "title": "feat(web): add a page", "body": null, "merged_at": "2026-12-19T00:00:00Z"}]'
     )
+    # One pull request merged as two commits. The first writes its own entry, so its notes must not be added again.
+    by_hand = (
+        (tmp_path / "CHANGELOG.md")
+        .read_text()
+        .replace("[Unreleased]\n", "[Unreleased]\n\n### Fixed\n\n- By hand. (#10)\n")
+    )
+    (tmp_path / "CHANGELOG.md").write_text(by_hand)
+    for name in ("first", "second"):
+        (tmp_path / name).touch()
+        git("add", ".")
+        git("commit", "-m", name)
+        pulls[git("rev-parse", "HEAD")] = (
+            '[{"number": 10, "title": "fix: a", "body": "Release note: Again.", "merged_at": "2026-12-19T00:00:00Z"}]'
+        )
     monkeypatch.setattr("sys.argv", ["release.py", "prepare"])
     release.main()
     assert capsys.readouterr().out == "version=1.7.0\n"  # the workflow reads this line as its output
-    assert "### Added\n\n- Add a page (#9)" in (tmp_path / "CHANGELOG.md").read_text()
+    assert (
+        "### Added\n\n- Add a page (#9)\n\n### Fixed\n\n- By hand. (#10)\n\n## [1.6.0]"
+        in (tmp_path / "CHANGELOG.md").read_text()
+    )
     for name, form in release.STAMPS.items():
         assert (tmp_path / name).read_text().endswith(form.format("1.7.0") + "\n")
 
