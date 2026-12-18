@@ -1,5 +1,40 @@
 # DownStream
 
+## Product decisions
+
+These are settled. Build to them without re-asking; code that contradicts one is a bug. Record each new product decision here in the PR that makes it.
+
+Source selection, availability, ranking or upgrades: read [ADR 0001](docs/adr/0001-automatic-series-source-selection.md) first.
+
+- Every eligible service competes for each episode and movie. A saved match identifies a listing; downloads stay open to all services.
+- Rank by quality first, then service priority (global in Settings, optional per-series override).
+- Learn availability and quality by probing the configured services directly.
+- Movies search all configured services and show every match with its quality, for every movie.
+- Replacing a file on disk always waits for approval.
+- Minimum quality is 1080p, except the Australian catch-ups: ABC iview, SBS On Demand, 7plus, 9Now, 10 Play.
+- DownStream talks to exactly one Sonarr and one Radarr.
+
+Interface:
+
+- Build redesigned screens with [BoardUI](https://www.boardui.com/), matching the design Ryan approved in TasteLab.
+- Languages, Statistics, Services and Devices live inside Settings. Notifications open from the bell.
+- Show availability as service logos with each one's best quality.
+- Show each quality attribute as its own pill, in plain names: H.264, Dolby Digital+, Atmos.
+- A service copy that beats the file on disk gets an Upgrade button and appears under Upgrades.
+- Movie language is one global setting. A movie's Search Again is an icon-only magnifying glass.
+- Settings has Download Profiles, plus separate Movies and TV Shows recheck schedules with Force full and Force partial.
+- Configuration is edited through form controls that write the YAML in the background.
+- Artwork boxes take the shape of the image the service serves.
+- Catch-up rows start collapsed.
+- Accessibility features are optional.
+
+Data:
+
+- Library pages, posters and episode details come from DownStream's SQLite database and artwork cache, refreshed by background delta sync from Sonarr and Radarr.
+- The React app has no first-load size budget.
+
+## Service adapters
+
 Netflix TV pairing, PlayReady SL3000 licensing, Apple TV+ QR pairing, Netflix playback-stop events, or Stan UHD profiles: read `docs/services/IMPOSSIBLE.md` before changing those adapters.
 
 Stan Android TV service discovery or device-pairing QR: read `docs/reference/stan-androidtv-contract.md` before changing the Stan adapter.
