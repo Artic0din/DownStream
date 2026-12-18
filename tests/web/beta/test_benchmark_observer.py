@@ -8,6 +8,7 @@ import pytest
 from aiohttp import web
 from conftest import serve
 from playwright.sync_api import Browser, Page
+from playwright.sync_api import Error as BrowserError
 
 from tools.ci import benchmark_frontend as runner
 from tools.ci import benchmark_observer as observer
@@ -268,12 +269,14 @@ def test_usable_frame_while_already_offline_is_rejected(tab):
     assert sample["offline_events"] == sample["online_events"] == 0
 
 
-def test_activation_failure_does_not_leak_or_prevent_rearming(tab):
+@pytest.mark.parametrize("failure", [AssertionError, TimeoutError, BrowserError])
+def test_activation_failure_does_not_leak_or_prevent_rearming(tab, failure):
     def fail():
-        raise AssertionError("private activation error")
+        raise failure("private activation error")
 
     accepted, sample = attempt(tab, fail)
-    assert not accepted and sample["outcome"] == "AssertionError"
+    assert not accepted and sample["outcome"] == failure.__name__
+    assert sample["online_start"] is sample["online_end"] is True
     assert "private" not in json.dumps(sample)
     assert sample["triggered"] is False
     assert attempt(tab, lambda: click(tab))[0]

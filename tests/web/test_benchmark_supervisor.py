@@ -200,6 +200,17 @@ def interrupted_worker(sender, args, server):
         sender.recv()
 
 
+def test_attempt_boundary_clock_keeps_the_entire_interval(monkeypatch):
+    clock = Mock(side_effect=[10.0, 10.125, 10.5, 10.625, 11.0])
+    monkeypatch.setattr(runner, "time", SimpleNamespace(monotonic=clock))
+    report = {"cells": {}}
+    with pytest.raises(RuntimeError, match="Browser driver exited"):
+        runner.supervise(interrupted_worker, SimpleNamespace(hang=False), None, report, deadline=2)
+    for name, start, end in [("cold/one", 125, 500), ("cold/two", 625, 1000)]:
+        (sample,) = report["cells"][name]["samples"]
+        assert (sample["attempt_start_ms"], sample["attempt_end_ms"]) == (start, end)
+
+
 @pytest.mark.parametrize("failure, error", [("driver-timeout", TimeoutError), ("driver-exit", RuntimeError)])
 def test_driver_interruption_keeps_attempt_boundaries_and_only_started_actions(failure, error):
     report = {"cells": {}}
