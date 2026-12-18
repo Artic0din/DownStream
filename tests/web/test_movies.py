@@ -2936,5 +2936,18 @@ def test_one_movie_track_selection_preserves_defaults_for_the_next_download(env)
     chosen = movies.movie_request(*args, tracks={"audio": "es", "subtitles": "off"}).runtime_options()["options"]
     assert chosen["--a-lang"] == ["es"] and chosen["--no-subs"] is True
     assert "--s-lang" not in chosen
+    named = movies.movie_request(*args, tracks={"subtitles": "fr"}).runtime_options()["options"]
+    assert named["--s-lang"] == ["fr"] and not named.get("--no-subs")
     defaults = movies.movie_request(*args).runtime_options()["options"]
     assert (defaults["--a-lang"], defaults["--s-lang"]) == (["en"], ["en"])
+
+
+@responses.activate
+def test_removed_movie_file_stops_replacement_before_job_start(env):
+    sync, movies, _, fake, _ = env
+    on_services(fake, {"AA": [video(1080)]})
+    radarr_list([{**MATRIX, "hasFile": True, "movieFile": {"id": 5}}])
+    radarr_list([{**MATRIX, "hasFile": False}])
+    with pytest.raises(movies.NotNow, match="removed the file"):
+        movies.download_now(603, sync.COORDINATOR, service="AA", title="AA-603", replace=True, reviewed_file=5)
+    assert fake.recorded("jobs.start") == []
