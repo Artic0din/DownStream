@@ -28,6 +28,8 @@ from playwright.sync_api import Error as BrowserError
 from playwright.sync_api import Page, Request, Response
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
+from tools.ci.benchmark_scorecard import connection_failure
+
 _SCRIPT = Path(__file__).with_suffix(".js").read_text(encoding="utf-8")
 _TRIGGERS = {"navigation", "click", "keydown", "input", "hashchange"}
 _attempts = count()
@@ -219,7 +221,10 @@ def finish(page: Page, timeout_ms: int = 10000) -> dict:
             network = sample.network(result.pop("start"), result.pop("end"), result["resource_entries"])
             if network["requests"] and not result["resource_entries"]:
                 result["transfer_bytes"] = None
-        return result | network | sample.connectivity()
+        observed = result | network | sample.connectivity()
+        if connection_failure(observed):
+            observed["failed_requests"] = sample.failures(sample.requests)
+        return observed
     except PlaywrightTimeoutError:
         raise ObservationTimeout(_cancel(page, sample)) from None
     except BrowserError as exc:
