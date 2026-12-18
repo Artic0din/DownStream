@@ -13259,9 +13259,12 @@ async def inbox(request):
     coord = _coordinator(request)
     with sonarr_sync.on_coordinator(coord):
         box = await asyncio.to_thread(sonarr_sync.read_inbox)
+        due = next_sync(datetime.now(timezone.utc))
     read_at = box.get("read_at") or ""
     return web.json_response(
         {
+            "lastSync": coord.last_sync.isoformat() if coord.last_sync else None,
+            "nextSync": due.isoformat(),
             "items": box["items"],
             "read_at": read_at,
             "unread": sum(1 for i in box["items"] if i["at"] > read_at),

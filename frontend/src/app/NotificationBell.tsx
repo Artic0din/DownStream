@@ -8,6 +8,7 @@ import {
   useState,
   type MouseEvent,
 } from 'react';
+import { formatNextSyncLabel } from '../features/schedule/scheduleHelpers';
 import { queryKeys, type InboxPayload } from '../query/index';
 import {
   Glyph,
@@ -39,6 +40,8 @@ interface InboxItem {
 }
 
 interface TypedInboxPayload {
+  lastSync?: string | null;
+  nextSync?: string;
   read_at?: string;
   unread?: number;
   items: InboxItem[];
@@ -102,8 +105,7 @@ function asTypedInbox(raw: InboxPayload | undefined): TypedInboxPayload | null {
     return null;
   }
   return {
-    ...(raw.read_at === undefined ? {} : { read_at: raw.read_at }),
-    ...(raw.unread === undefined ? {} : { unread: raw.unread }),
+    ...raw,
     items: raw.items as unknown as InboxItem[],
   };
 }
@@ -161,6 +163,7 @@ export function NotificationBell() {
   const cachedInbox = asTypedInbox(
     runtime.queryClient.getQueryData<InboxPayload>(queryKeys.inbox),
   );
+  const [receivedAt, setReceivedAt] = useState(Date.now);
   const [box, setBox] = useState<TypedInboxPayload | null>(cachedInbox);
   const [loadError, setLoadError] = useState('');
   const [actionError, setActionError] = useState('');
@@ -185,6 +188,7 @@ export function NotificationBell() {
         runtime.queryClient.setQueryData(queryKeys.inbox, raw);
         const typed = asTypedInbox(raw);
         if (typed) {
+          setReceivedAt(Date.now());
           setBox(typed);
           setLoadError('');
         }
@@ -379,15 +383,20 @@ export function NotificationBell() {
         : 'Sync and app updates'
       : 'Notifications';
 
+  const last = box?.lastSync ? Date.parse(box.lastSync) : NaN;
+  const minutes = Math.floor((receivedAt - last) / 60_000);
+  const lastLabel = Number.isFinite(last)
+    ? minutes < 1 ? 'Last sync just now' : minutes < 60
+      ? `Last sync ${String(minutes)} min ago` : `Last sync ${when(last)}`
+    : null;
+  const nextLabel = formatNextSyncLabel(box?.nextSync, receivedAt) ?? nextSyncLabel;
   const syncSummaryText = syncState.syncing
     ? 'Syncing…'
     : syncState.err
       ? 'Sync error'
       : syncState.synced
         ? 'Synced just now'
-        : nextSyncLabel
-          ? `Synced · ${nextSyncLabel}`
-          : 'Sync and app updates';
+        : lastLabel;
 
   const renderRow = (item: InboxItem, idx: number) => {
     const unread = item.at > readAt;
@@ -672,7 +681,7 @@ export function NotificationBell() {
                       ? syncState.err
                       : syncState.synced
                         ? 'Library synced.'
-                        : nextSyncLabel || 'Check Sonarr and Radarr for new items.'}
+                        : nextLabel || 'Check Sonarr and Radarr for new items.'}
                 </p>
                 {syncState.syncing ? (
                   <progress className="bar bell-progress" aria-label="Syncing library" />
@@ -770,8 +779,9 @@ export function NotificationBell() {
           }}
         >
           <Icon name="sync" />
-          <span className="bell-sync-copy ell">
-            {staleUpdateMessage ? `Update available · ${syncSummaryText}` : syncSummaryText}
+          <span className="bell-sync-copy">
+            <strong>{staleUpdateMessage ? 'Update available' : 'Sync and app updates'}</strong>
+            <span>{[syncSummaryText, nextLabel].filter(Boolean).join(' · ')}</span>
           </span>
           <Icon name="chev" className="chev" />
         </button>

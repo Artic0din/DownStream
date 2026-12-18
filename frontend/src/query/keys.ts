@@ -49,6 +49,8 @@ export interface MoviesPayload {
 }
 
 export interface InboxPayload {
+  lastSync?: string | null;
+  nextSync?: string;
   read_at?: string;
   unread?: number;
   items: Array<Record<string, unknown>>;
