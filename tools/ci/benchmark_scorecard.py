@@ -13,11 +13,30 @@ def _duration(value):
     return type(value) in (int, float) and math.isfinite(value) and value >= 0
 
 
-def summarize(samples, metric="visible_ms"):
-    times = sorted(row[metric] for row in samples if row.get("outcome") == "ok" and _duration(row.get(metric)))
-    unavailable = sum(metric in OPTIONAL and row.get("outcome") == "ok" and row.get(metric) is None for row in samples)
-    overflows = [row["overflow_px"] for row in samples if _duration(row.get("overflow_px"))]
-    return {
+def connection_failure(row):
+    if row.get("online_start") is False or row.get("online_end") is False:
+        return "offline"
+    events = (row.get("offline_events"), row.get("online_events"))
+    if (
+        row.get("online_start") is not True
+        or row.get("online_end") is not True
+        or any(type(n) is not int or n < 0 for n in events)
+    ):
+        return "connectivity-unverified"
+    return "connectivity-changed" if any(events) else None
+
+
+def summarize(samples, metric="visible_ms", *, api=False):
+    valid, excluded = [], []
+    for row in samples:
+        if row.get("outcome") == "ok" and (api or not connection_failure(row)):
+            valid.append(row)
+        else:
+            excluded.append(row)
+    times = sorted(row[metric] for row in valid if _duration(row.get(metric)))
+    unavailable = sum(metric in OPTIONAL and row.get(metric) is None for row in valid)
+    overflows = [row["overflow_px"] for row in valid if _duration(row.get("overflow_px"))]
+    summary = {
         "attempts": len(samples),
         "failed": len(samples) - len(times) - unavailable,
         "unavailable": unavailable,
@@ -26,6 +45,13 @@ def summarize(samples, metric="visible_ms"):
         "worst": max(times, default=None),
         "overflow_px": max(overflows, default=None) if len(overflows) == len(samples) else None,
     }
+    if metric in ("visible_ms", "http_ms"):
+        summary["failed_requests"] = sum(r["failed_requests"] for r in valid if _duration(r.get("failed_requests")))
+        if not api:
+            counts = [r["failed_requests"] for r in excluded if _duration(r.get("failed_requests"))]
+            summary["excluded_failed_requests"] = sum(counts)
+            summary["excluded_request_counts_missing"] = len(excluded) - len(counts)
+    return summary
 
 
 def _judge(values, after, budget, frame_ms):
@@ -106,7 +132,7 @@ def scorecard(before, after):
             raise ValueError(f"Changed or invalid budget for {name}")
         api = name.startswith("warm/api/")
         metric = "http_ms" if api else "visible_ms"
-        *baseline, current = [summarize(cell["samples"], metric) for cell in cells]
+        *baseline, current = [summarize(cell["samples"], metric, api=api) for cell in cells]
         intervals = [run.get("frame_ms") for run in before]
         calibrated = all(_duration(ms) and ms > 0 for ms in intervals)
         frame_ms = median(intervals) if calibrated and not api else 0
@@ -142,7 +168,7 @@ def scorecard(before, after):
             "decoded_bytes",
         )
         details = {
-            key: [summarize(cell["samples"], key) for cell in cells]
+            key: [summarize(cell["samples"], key, api=api) for cell in cells]
             for key in metrics
             if any(key in sample for cell in cells for sample in cell["samples"])
         }
@@ -201,7 +227,12 @@ def scorecard(before, after):
         result["metrics"] = details
         if "settled_ms" in details:
             result["settlement_overruns"] = sum(
-                1 for row in cells[-1]["samples"] if _duration(row.get("settled_ms")) and row["settled_ms"] >= budget
+                1
+                for row in cells[-1]["samples"]
+                if row.get("outcome") == "ok"
+                and not connection_failure(row)
+                and _duration(row.get("settled_ms"))
+                and row["settled_ms"] >= budget
             )
         rows[name] = {**result, "baseline": baseline, "current": current, "budget_ms": budget}
     return rows

@@ -169,27 +169,51 @@
       };
     }
     frame = requestAnimationFrame(tick);
-    return stop;
+    return () => {
+      stop();
+      return { dom_ready: dom !== null, visible_ready: visible !== null, settled_ready: settled !== null };
+    };
+  }
+
+  let link;
+  function onLink(event) {
+    link[event.type]++;
+    window.__benchmarkLink({ ...link });
+  }
+
+  function watchLink(attempt, incoming) {
+    link = { attempt, incoming, offline: 0, online: 0 };
+    window.addEventListener("offline", onLink);
+    window.addEventListener("online", onLink);
   }
 
   let pending;
-  let stop;
+  let finish;
   const observer = window.__benchmarkObserver = {
     result: null,
     cancel() {
-      pending = null;
-      stop?.();
-      stop = null;
+      window.removeEventListener("offline", onLink);
+      window.removeEventListener("online", onLink);
+      const progress = finish?.() ?? { dom_ready: false, visible_ready: false, settled_ready: false };
+      const triggered = Boolean(finish);
+      pending = finish = null;
       observer.result = null;
+      return { online_end: navigator.onLine, link, triggered, ...progress };
     },
-    arm(trigger, ready) {
+    arm(trigger, ready, attempt) {
       observer.cancel();
-      // document.open() can discard listeners without replacing the window.
-      window.addEventListener(trigger, onTrigger, true);
-      pending = { trigger, ready };
+      watchLink(attempt, false);
+      if (trigger !== "navigation") {
+        // document.open() can discard listeners without replacing the window.
+        window.addEventListener(trigger, onTrigger, true);
+        pending = { trigger, ready };
+      }
+      return navigator.onLine;
     },
     navigate() {
-      stop = measuring(0, window.__benchmarkNavigation, true);
+      const { ready, attempt } = window.__benchmarkNavigation;
+      watchLink(attempt, true);
+      finish = measuring(0, ready, true);
       delete window.__benchmarkNavigation;
     },
   };
@@ -198,7 +222,7 @@
     if (pending?.trigger !== event.type) return;
     const { ready } = pending;
     pending = null;
-    stop = measuring(event.timeStamp, ready, false);
+    finish = measuring(event.timeStamp, ready, false);
   }
 
   for (const type of ["click", "keydown", "input", "hashchange"]) {

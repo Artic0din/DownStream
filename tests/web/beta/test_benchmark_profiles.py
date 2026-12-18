@@ -33,7 +33,8 @@ def editor(request, library):
 @pytest.fixture
 def intercepted(browser, editor):
     server, _ = editor
-    with browser.new_page(**PROFILES["desktop"], service_workers="block") as page:
+    with browser.new_context(**PROFILES["desktop"], service_workers="block") as context:
+        page = context.new_page()
         server.log_in(page)
         page.set_default_timeout(10000)
         observer.install(page)

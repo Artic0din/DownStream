@@ -50,6 +50,20 @@ The observer checks populated content, visible image decoding and blocking motio
 
 A rejected, incomplete or interrupted run cannot establish improvement. The runner saves partial results when its browser worker times out. Inspect failed requests even if another source populated the screen. A successful collection exit alone does not mean the timings passed.
 
+## Investigate an interrupted browser attempt
+
+Use `attempt_start_ms` and `attempt_end_ms` to locate an attempt within the supervisor run. These offsets include driver overhead. Use `visible_ms` and `visible_upper_ms` to bound the wait for the first usable frame.
+
+On a `TimeoutError`, check `triggered`, `dom_ready`, `visible_ready` and `settled_ready` when available. A `driver-timeout` or `driver-exit` can leave only the attempt boundaries and failure reason. A dependent action that never started has no sample.
+
+Check `online_start`, `online_end`, `offline_events` and `online_events` together. The browser can reconnect before the screen becomes usable. These signals describe the browser's connection state. They cannot establish whether the server was reachable.
+
+Full navigations use a temporary blank page in the same browser context to observe connection changes while one document replaces another. The runner brings the measured page to the front before navigation and closes the blank page at the end of the attempt. In-page actions use the measured document alone. Use an explicit `browser.new_context()` when calling the observer directly.
+
+The CLI and scorecard report `failed_requests` for ordinary visits. For excluded visits, `excluded_failed_requests` counts observed failures and `excluded_request_counts_missing` counts visits with no request evidence. On an interrupted visit, including one that reconnects and finishes, the failure count covers the entire observation. It can include requests before the trigger that fall outside the timed request count. Pending requests can still fail after observation stops.
+
+Keep outage and recovery probes separate. The comparator excludes disconnected attempts, connection changes and older browser samples without connection evidence. Collect both sides with the same observer.
+
 ## Production boundary
 
 The runner starts an isolated server and accepts no production URL or login details. [#527](https://github.com/threadalus/DownStream/issues/527) tracks authenticated measurements, cold server trials on an isolated copy, fault cases and the full workflow matrix.

@@ -2,12 +2,15 @@
 
 import asyncio
 import json
+from types import SimpleNamespace
 
 import pytest
 from aiohttp import web
 from conftest import serve
 from playwright.sync_api import Browser, Page
+from playwright.sync_api import Error as BrowserError
 
+from tools.ci import benchmark_frontend as runner
 from tools.ci import benchmark_observer as observer
 
 READY = "() => document.querySelector('main h1')?.textContent === 'Correct'"
@@ -53,16 +56,14 @@ def site():
 @pytest.fixture
 def tab(browser: Browser, site: str):
     # The beta suite adds a route to its page fixture. Keep the observer's cache behaviour intact.
-    page = browser.new_page()
-    try:
+    with browser.new_context() as context:
+        page = context.new_page()
         page.add_init_script("""window.violations = 0;
             addEventListener("securitypolicyviolation", () => window.violations++);""")
         observer.install(page)
         page.goto(site)
         yield page
         assert page.evaluate("window.violations") == 0
-    finally:
-        page.close()
 
 
 def test_csp_navigation_starts_in_the_next_document(tab: Page, site: str):
@@ -70,6 +71,8 @@ def test_csp_navigation_starts_in_the_next_document(tab: Page, site: str):
         observer.arm(tab, READY, "navigation")
         tab.goto(site + "/?private=value")
         sample = observer.finish(tab)
+        assert sample["online_start"] is sample["online_end"] is True
+        assert sample["online_events"] == sample["offline_events"] == 0
         assert sample["requests"] == 1
         assert sample["transfer_bytes"] >= len(DOCUMENT)
         assert 0 <= sample["dom_ms"] <= sample["visible_ms"] <= sample["settled_ms"]
@@ -78,6 +81,242 @@ def test_csp_navigation_starts_in_the_next_document(tab: Page, site: str):
         assert sample["dropped_frames"] is None
         assert "private" not in json.dumps(sample)
         assert site not in json.dumps(sample)
+
+
+def attempt(tab, activate, ready=READY, trigger="click", timeout=1500):
+    events = []
+    accepted = runner.record(
+        SimpleNamespace(send=events.append), "probe", 50, lambda: runner.measure(tab, trigger, ready, activate, timeout)
+    )
+    return accepted, events[-1][2]
+
+
+def click(tab):
+    tab.evaluate("document.querySelector('button').click()")
+
+
+@pytest.mark.parametrize("offline", [False, True])
+def test_incomplete_attempt_retains_link_and_progress_then_rearms(tab, site, offline):
+    def activate():
+        tab.evaluate("""document.querySelector('main').insertAdjacentHTML("beforeend", "<p role=alert>private</p>")""")
+        click(tab)
+        if offline:
+            tab.context.set_offline(True)
+            tab.wait_for_function("!navigator.onLine")
+
+    accepted, sample = attempt(tab, activate, ready="() => true", timeout=250)
+    assert tab.request.get(site).ok
+    assert not accepted
+    assert sample == {
+        "outcome": "TimeoutError",
+        "failed_requests": 0,
+        "online_start": True,
+        "online_end": not offline,
+        "offline_events": int(offline),
+        "online_events": 0,
+        "triggered": True,
+        "dom_ready": False,
+        "visible_ready": False,
+        "settled_ready": False,
+    }
+    tab.context.set_offline(False)
+    tab.wait_for_function("navigator.onLine")
+    tab.evaluate("document.querySelector('[role=alert]').remove()")
+    accepted, clean = attempt(tab, lambda: click(tab))
+    assert accepted
+    assert clean["online_start"] is clean["online_end"] is True
+    assert clean["offline_events"] == clean["online_events"] == 0
+
+
+@pytest.mark.parametrize("trigger", ["click", "navigation"])
+def test_recovery_before_completion_is_not_an_ordinary_timing(tab, site, trigger):
+    def activate():
+        if trigger == "click":
+            click(tab)
+        tab.context.set_offline(True)
+        tab.wait_for_function("!navigator.onLine")
+        tab.context.set_offline(False)
+        tab.wait_for_function("navigator.onLine")
+        if trigger == "navigation":
+            tab.goto(site)
+        tab.evaluate("window.usable = true")
+
+    accepted, sample = attempt(tab, activate, ready="() => window.usable === true", trigger=trigger)
+    assert not accepted
+    assert sample["outcome"] == "connectivity-changed"
+    assert sample["online_start"] is sample["online_end"] is True
+    assert sample["offline_events"] == sample["online_events"] == 1
+    accepted, clean = attempt(tab, lambda: click(tab))
+    assert accepted and clean["offline_events"] == clean["online_events"] == 0
+
+
+@pytest.mark.parametrize("complete", [True, False])
+def test_delayed_link_delivery_cannot_move_a_reconnect_to_the_next_visit(tab, complete):
+    tab.evaluate("""() => {
+        window.deferred = [];
+        const deliver = window.__benchmarkLink;
+        window.__benchmarkLink = (...args) => deferred.push(() => deliver(...args));
+    }""")
+
+    def reconnect():
+        click(tab)
+        tab.context.set_offline(True)
+        tab.context.set_offline(False)
+        tab.wait_for_function("deferred.length === 2")
+        if complete:
+            tab.evaluate("window.ready = true")
+
+    def next_visit():
+        click(tab)
+        tab.evaluate("Promise.all(deferred.map(deliver => deliver()))")
+
+    accepted, interrupted = attempt(tab, reconnect, ready="() => window.ready === true")
+    clean, following = attempt(tab, next_visit)
+    assert not accepted and interrupted["outcome"] == ("connectivity-changed" if complete else "TimeoutError")
+    assert interrupted["offline_events"] == interrupted["online_events"] == 1
+    assert clean and following["offline_events"] == following["online_events"] == 0
+
+
+@pytest.mark.parametrize("complete", [True, False])
+def test_navigation_rejects_a_reconnect_even_if_the_old_document_loses_its_messages(tab, site, complete):
+    def replace():
+        tab.evaluate("""() => {
+            window.lost = 0;
+            window.__benchmarkLink = () => lost++;
+        }""")
+        tab.context.set_offline(True)
+        tab.context.set_offline(False)
+        tab.wait_for_function("lost === 2")
+        tab.goto(site + "?replacement")
+
+    accepted, sample = attempt(tab, replace, READY if complete else "() => false", trigger="navigation", timeout=500)
+    assert not accepted and sample["outcome"] == ("connectivity-changed" if complete else "TimeoutError")
+    assert sample["offline_events"] == sample["online_events"] == 1
+    assert tab.context.pages == [tab]
+    assert tab.evaluate("document.hasFocus() && !document.hidden")
+    if complete:
+        assert sample["requests"] == 1
+    assert attempt(tab, lambda: click(tab))[0]
+
+
+def test_navigation_counts_changes_on_both_sides_of_document_replacement(tab, site):
+    def navigate():
+        for url in (site + "?next", None):
+            tab.context.set_offline(True)
+            tab.wait_for_function("!navigator.onLine")
+            tab.context.set_offline(False)
+            tab.wait_for_function("navigator.onLine")
+            if url:
+                tab.goto(url)
+        tab.evaluate("window.ready = true")
+
+    accepted, sample = attempt(tab, navigate, ready="() => window.ready === true", trigger="navigation")
+    assert not accepted and sample["outcome"] == "connectivity-changed"
+    assert sample["offline_events"] == sample["online_events"] == 2
+
+
+@pytest.mark.parametrize("outcome", ["ok", "offline", "connectivity-changed"])
+def test_only_interrupted_visits_count_failures_before_the_trigger(tab, outcome):
+    def activate():
+        assert tab.evaluate("fetch('/failed?before').then(r => r.status)") == 503
+        tab.evaluate("() => new Promise(requestAnimationFrame)")
+        click(tab)
+        assert tab.evaluate("fetch('/failed?after').then(r => r.status)") == 503
+        if outcome != "ok":
+            tab.context.set_offline(True)
+            tab.wait_for_function("!navigator.onLine")
+            if outcome == "connectivity-changed":
+                tab.context.set_offline(False)
+                tab.wait_for_function("navigator.onLine")
+        tab.evaluate("window.ready = true")
+
+    accepted, sample = attempt(tab, activate, ready="() => window.ready === true")
+    assert accepted == (outcome == "ok")
+    assert sample["outcome"] == outcome
+    assert sample["failed_requests"] == (1 if accepted else 2)
+    if accepted:
+        assert sample["requests"] == 1
+
+
+@pytest.mark.parametrize("failure", ["timeout", "browser"])
+def test_interruption_retains_failed_reads_and_available_progress(tab, failure):
+    def activate():
+        click(tab)
+        assert tab.evaluate("fetch('/failed?private').then(r => r.status)") == 503
+        tab.context.set_offline(True)
+        assert tab.evaluate("fetch('/offline?private').then(() => false, () => true)")
+        if failure == "browser":
+            tab.evaluate("""Object.defineProperty(window.__benchmarkObserver, 'result', {
+                get() { throw Error('private') }, set(value) {}
+            })""")
+
+    accepted, sample = attempt(tab, activate, ready="() => false", timeout=250)
+    assert not accepted and sample["outcome"] == ("TimeoutError" if failure == "timeout" else "Error")
+    assert sample["failed_requests"] == 2
+    assert sample["online_start"] and not sample["online_end"] and sample["offline_events"] == 1
+    assert sample["triggered"] and not sample["dom_ready"]
+    assert "private" not in json.dumps(sample)
+    assert "visible_ms" not in sample
+
+
+@pytest.mark.parametrize("trigger", ["click", "navigation"])
+def test_closed_page_preserves_observed_evidence_without_inventing_final_state(browser, site, trigger):
+    with browser.new_context() as context:
+        page = context.new_page()
+        observer.install(page)
+        page.goto(site)
+
+        def close():
+            if trigger == "click":
+                click(page)
+            else:
+                page.goto(site + "?new")
+            assert page.evaluate("fetch('/failed').then(r => r.status)") == 503
+            context.set_offline(True)
+            page.wait_for_function("!navigator.onLine")
+            page.close()
+
+        accepted, sample = attempt(page, close, ready="() => false", trigger=trigger)
+        assert not context.pages
+        assert not accepted and sample["outcome"] == "TargetClosedError"
+        assert sample["online_start"] and sample["offline_events"] == 1
+        assert sample["failed_requests"] == 1
+        assert "online_end" not in sample and "visible_ms" not in sample
+
+
+def test_usable_frame_while_already_offline_is_rejected(tab):
+    tab.context.set_offline(True)
+    tab.wait_for_function("!navigator.onLine")
+    accepted, sample = attempt(tab, lambda: click(tab))
+    assert not accepted
+    assert sample["outcome"] == "offline"
+    assert sample["online_start"] is sample["online_end"] is False
+    assert sample["offline_events"] == sample["online_events"] == 0
+
+
+@pytest.mark.parametrize("failure", [AssertionError, TimeoutError, BrowserError])
+def test_activation_failure_does_not_leak_or_prevent_rearming(tab, failure):
+    def fail():
+        raise failure("private activation error")
+
+    accepted, sample = attempt(tab, fail)
+    assert not accepted and sample["outcome"] == failure.__name__
+    assert sample["online_start"] is sample["online_end"] is True
+    assert "private" not in json.dumps(sample)
+    assert sample["triggered"] is False
+    assert attempt(tab, lambda: click(tab))[0]
+
+
+def test_timeout_distinguishes_blocked_controls_from_missing_input(tab):
+    tab.evaluate("document.querySelector('main').inert = true")
+    accepted, blocked = attempt(tab, lambda: click(tab), timeout=250)
+    assert not accepted and blocked["outcome"] == "TimeoutError"
+    assert blocked["triggered"] and blocked["dom_ready"] and not blocked["visible_ready"]
+    for trigger in ("keydown", "navigation"):
+        accepted, missing = attempt(tab, lambda: None, trigger=trigger, timeout=250)
+        assert not accepted and missing["outcome"] == "TimeoutError"
+        assert missing["triggered"] is missing["dom_ready"] is False
+        assert missing["online_start"] is missing["online_end"] is True
 
 
 @pytest.mark.parametrize(

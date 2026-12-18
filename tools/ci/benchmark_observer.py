@@ -18,16 +18,33 @@ separately. No URLs, DOM data, absolute times or response bodies leave this API.
 
 from __future__ import annotations
 
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass, field
+from itertools import count
 from pathlib import Path
-from weakref import WeakKeyDictionary
+from weakref import WeakKeyDictionary, ref
 
+from playwright.sync_api import Error as BrowserError
 from playwright.sync_api import Page, Request, Response
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
+from tools.ci.benchmark_scorecard import connection_failure
+
 _SCRIPT = Path(__file__).with_suffix(".js").read_text(encoding="utf-8")
 _TRIGGERS = {"navigation", "click", "keydown", "input", "hashchange"}
+_attempts = count()
+
+
+class ObservationError(Exception):
+    def __init__(self, outcome: str, evidence: dict):
+        super().__init__(outcome)
+        self.sample = {**evidence, "outcome": outcome}
+
+
+class ObservationTimeout(TimeoutError):
+    def __init__(self, evidence: dict):
+        super().__init__("No confirmed usable and settled benchmark frame")
+        self.evidence = evidence
 
 
 @dataclass
@@ -35,6 +52,49 @@ class _Sample:
     cleanup: ExitStack = field(init=False)
     requests: list[Request] = field(default_factory=list)
     errors: set[Request] = field(default_factory=set)
+    online_start: bool | None = None
+    attempt: int = field(default_factory=_attempts.__next__)
+    links: dict[bool, tuple[int, int]] = field(default_factory=dict)
+    monitor_counts: tuple[int, int] = (0, 0)
+
+    def watch_navigation(self, page: Page, stack: ExitStack) -> None:
+        # Neither document owns the full interval while the browser replaces the page.
+        monitor = stack.enter_context(page.context.new_page())
+        page.bring_to_front()
+        monitor.evaluate("""() => {
+            window.changes = { offline: 0, online: 0 };
+            addEventListener("offline", () => changes.offline++);
+            addEventListener("online", () => changes.online++);
+        }""")
+
+        def snapshot() -> None:
+            counts = monitor.evaluate("window.changes")
+            self.monitor_counts = counts["offline"], counts["online"]
+
+        stack.callback(snapshot)
+
+    def observe_link(self, link: dict) -> None:
+        if link["attempt"] != self.attempt:
+            return
+        incoming = link["incoming"]
+        offline, online = self.links.get(incoming, (0, 0))
+        self.links[incoming] = max(offline, link["offline"]), max(online, link["online"])
+
+    def connectivity(self) -> dict:
+        online = sum(online for _, online in self.links.values())
+        offline = sum(offline for offline, _ in self.links.values())
+        monitor_offline, monitor_online = self.monitor_counts
+        return {
+            "online_start": self.online_start,
+            "online_events": max(online, monitor_online),
+            "offline_events": max(offline, monitor_offline),
+        }
+
+    def failures(self, requests: list[Request]) -> int:
+        return sum(r in self.errors or r.failure is not None for r in requests)
+
+    def interrupted(self) -> dict:
+        return {**self.connectivity(), "failed_requests": self.failures(self.requests)}
 
     def request(self, request: Request) -> None:
         self.requests.append(request)
@@ -63,9 +123,8 @@ class _Sample:
         confirmed = boundary[: max(0, resource_entries - len(included))]
         included.extend(confirmed)
         seen = set()
-        duplicates = errors = 0
+        duplicates = 0
         for request in included:
-            errors += int(request in self.errors or request.failure is not None)
             if request.method in {"GET", "HEAD"}:
                 key = (request.method, request.url)
                 duplicates += int(key in seen)
@@ -73,22 +132,25 @@ class _Sample:
         return {
             "requests": len(included),
             "duplicate_requests": duplicates,
-            "failed_requests": errors,
+            "failed_requests": self.failures(included),
             "untimed_requests": untimed,
             "boundary_requests": len(confirmed),
         }
 
 
-_samples: WeakKeyDictionary[Page, _Sample] = WeakKeyDictionary()
+# Page listeners own the active sample. Its cleanup stack holds the page in return.
+_samples: WeakKeyDictionary[Page, ref[_Sample]] = WeakKeyDictionary()
 
 
 def install(page: Page) -> None:
-    """Install before the first navigation, including on the initial blank document."""
+    """Install on a page created with browser.new_context() before its first navigation."""
 
-    def forget(closed: Page) -> None:
-        _samples.pop(closed, None)
+    def link_changed(source, link: dict) -> None:
+        active = _samples.get(source["page"])
+        if active and (sample := active()) and source["frame"] == source["page"].main_frame:
+            sample.observe_link(link)
 
-    page.once("close", forget)
+    page.expose_binding("__benchmarkLink", link_changed)
     page.add_init_script(script=_SCRIPT)
     page.evaluate(_SCRIPT)
 
@@ -107,33 +169,63 @@ def arm(page: Page, ready_js: str, trigger: str) -> None:
         page.on("response", sample.response)
         stack.callback(page.remove_listener, "response", sample.response)
 
+        _samples[page] = ref(sample)
+        stack.callback(_samples.pop, page, None)
+
         # Compile as Playwright script source. Page-side eval/Function would violate strict CSP.
         if trigger == "navigation":
+            sample.watch_navigation(page, stack)
             # Init scripts can execute in either order.
             script = f"""if (window === top) {{
-                window.__benchmarkNavigation = ({ready_js});
+                window.__benchmarkNavigation = {{ ready: ({ready_js}), attempt: {sample.attempt} }};
                 window.__benchmarkObserver?.navigate();
             }}"""
             stack.enter_context(page.add_init_script(script=script))
-        else:
-            page.evaluate(f"() => window.__benchmarkObserver.arm('{trigger}', ({ready_js}))")
+        predicate = "null" if trigger == "navigation" else ready_js
+        sample.online_start = page.evaluate(
+            f"() => window.__benchmarkObserver.arm('{trigger}', ({predicate}), {sample.attempt})"
+        )
         sample.cleanup = stack.pop_all()
-        _samples[page] = sample
+
+
+def _cancel(page: Page, sample: _Sample) -> dict:
+    progress = {}
+    with suppress(BrowserError):
+        progress = page.evaluate("() => window.__benchmarkObserver?.cancel()") or {}
+    if link := progress.pop("link", None):
+        sample.observe_link(link)
+    return sample.interrupted() | progress
+
+
+def cancel(page: Page) -> dict:
+    """Release an armed observation if the action failed before finish."""
+    active = _samples.get(page)
+    if not active or not (sample := active()):
+        return {}
+    with suppress(BrowserError):
+        sample.cleanup.close()
+    return _cancel(page, sample)
 
 
 def finish(page: Page, timeout_ms: int = 10000) -> dict:
     """Return numeric diagnostics or raise TimeoutError, leaving the page ready to rearm."""
-    sample = _samples.pop(page)
-    with sample.cleanup:
-        try:
+    sample = _samples[page]()
+    if sample is None:
+        raise RuntimeError("Missing active benchmark observation")
+    try:
+        with sample.cleanup:
             handle = page.wait_for_function("() => window.__benchmarkObserver?.result", timeout=timeout_ms)
             sample.cleanup.callback(handle.dispose)
-            result = handle.evaluate("sample => { window.__benchmarkObserver.cancel(); return sample }")
-        except PlaywrightTimeoutError:
-            page.evaluate("() => window.__benchmarkObserver?.cancel()")
-            raise TimeoutError("No confirmed usable and settled benchmark frame") from None
-
-        network = sample.network(result.pop("start"), result.pop("end"), result["resource_entries"])
-        if network["requests"] and not result["resource_entries"]:
-            result["transfer_bytes"] = None
-        return result | network
+            result = handle.evaluate("sample => ({...sample, ...window.__benchmarkObserver.cancel()})")
+            sample.observe_link(result.pop("link"))
+            network = sample.network(result.pop("start"), result.pop("end"), result["resource_entries"])
+            if network["requests"] and not result["resource_entries"]:
+                result["transfer_bytes"] = None
+        observed = result | network | sample.connectivity()
+        if connection_failure(observed):
+            observed["failed_requests"] = sample.failures(sample.requests)
+        return observed
+    except PlaywrightTimeoutError:
+        raise ObservationTimeout(_cancel(page, sample)) from None
+    except BrowserError as exc:
+        raise ObservationError(type(exc).__name__, _cancel(page, sample)) from None

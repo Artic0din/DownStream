@@ -12,6 +12,7 @@ import platform
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 from contextlib import closing, suppress
 from pathlib import Path
@@ -22,8 +23,9 @@ from playwright.sync_api import sync_playwright
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
+from tools.ci import benchmark_observer as observer  # noqa: E402
 from tools.ci.benchmark_journeys import journey_table  # noqa: E402
-from tools.ci.benchmark_scorecard import summarize  # noqa: E402
+from tools.ci.benchmark_scorecard import connection_failure, summarize  # noqa: E402
 
 PROFILES = {
     "desktop": {"viewport": {"width": 1280, "height": 800}, "device_scale_factor": 1},
@@ -40,8 +42,14 @@ def record(cells, name, budget, action):
     cells.send(("start", name, budget))
     try:
         result = action()
+    except observer.ObservationTimeout as exc:
+        result = {**exc.evidence, "outcome": "TimeoutError"}
+    except observer.ObservationError as exc:
+        result = exc.sample
     except (BrowserError, TimeoutError, AssertionError) as exc:
         result = {"outcome": type(exc).__name__}
+    if result["outcome"] == "ok" and (failure := connection_failure(result)):
+        result = {**result, "outcome": failure}
     cells.send(("sample", name, result))
     if result["outcome"] != "ok":
         print(name, result["outcome"], file=sys.stderr, flush=True)
@@ -49,17 +57,21 @@ def record(cells, name, budget, action):
 
 
 def measure(page, trigger, ready, activate, timeout):
-    from tools.ci import benchmark_observer as observer
-
     observer.arm(page, ready, trigger)
-    activate()
+    try:
+        activate()
+    except BaseException as exc:
+        evidence = observer.cancel(page)
+        if isinstance(exc, TimeoutError):
+            raise observer.ObservationTimeout(evidence) from None
+        if isinstance(exc, (BrowserError, AssertionError)):
+            raise observer.ObservationError(type(exc).__name__, evidence) from None
+        raise
     observed = observer.finish(page, timeout_ms=timeout)
     return {"outcome": "ok", **observed}
 
 
 def open_page(browser, profile, server):
-    from tools.ci import benchmark_observer as observer
-
     context = browser.new_context(timezone_id="Australia/Melbourne", **PROFILES[profile])
     try:
         page = context.new_page()
@@ -285,6 +297,15 @@ def supervise(worker, args, server, report, *, deadline):
     context = multiprocessing.get_context("spawn")
     receiver, sender = context.Pipe()
     child = context.Process(target=worker, args=(sender, args, server))
+    origin = time.monotonic()
+
+    def offset_ms():
+        return (time.monotonic() - origin) * 1000
+
+    def complete(sample):
+        samples, started = pending
+        samples.append({**sample, "attempt_start_ms": started, "attempt_end_ms": offset_ms()})
+
     child.start()
     sender.close()
     pending = None
@@ -293,7 +314,7 @@ def supervise(worker, args, server, report, *, deadline):
             if not receiver.poll(deadline):
                 report["aborted"] = "driver-timeout"
                 if pending is not None:
-                    pending.append({"outcome": "driver-timeout"})
+                    complete({"outcome": "driver-timeout"})
                 raise TimeoutError("Browser driver did not complete the current operation")
             event, *values = receiver.recv()
             if event == "done":
@@ -302,15 +323,16 @@ def supervise(worker, args, server, report, *, deadline):
                 report["conditions"], report["frame_ms"] = values
             elif event == "start":
                 name, budget = values
-                pending = report["cells"].setdefault(name, {"budget_ms": budget, "samples": []})["samples"]
+                cell = report["cells"].setdefault(name, {"budget_ms": budget, "samples": []})
+                pending = cell["samples"], offset_ms()
             elif event == "sample":
-                name, sample = values
-                report["cells"][name]["samples"].append(sample)
+                _, sample = values
+                complete(sample)
                 pending = None
     except EOFError:
         report["aborted"] = "driver-exit"
         if pending is not None:
-            pending.append({"outcome": "driver-exit"})
+            complete({"outcome": "driver-exit"})
         raise RuntimeError("Browser driver exited before completing the run") from None
     finally:
         if child.is_alive() and report.get("aborted"):
@@ -445,14 +467,14 @@ def main():
                 report["load_end"] = host_load()
                 json.dump(report, output, indent=2, allow_nan=False)
     failed = bool(report.get("aborted"))
+    api = args.state == "api"
     for name, cell in report["cells"].items():
-        summary = summarize(cell["samples"], "http_ms" if args.state == "api" else "visible_ms")
-        request_errors = sum(r.get("failed_requests", 0) for r in cell["samples"])
-        print(name, json.dumps({**summary, "failed_requests": request_errors}))
+        summary = summarize(cell["samples"], "http_ms" if api else "visible_ms", api=api)
+        print(name, json.dumps(summary))
         failed |= bool(
-            request_errors
+            summary["failed_requests"]
             or summary["failed"]
-            or (args.state != "api" and summary["overflow_px"] != 0)
+            or (not api and summary["overflow_px"] != 0)
             or summary["attempts"] != args.runs
         )
     return int(failed or not report["cells"])
