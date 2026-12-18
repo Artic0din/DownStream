@@ -22,6 +22,8 @@ def sample(ms, **fields):
         "dom_ms": ms,
         "settled_ms": ms,
         "requests": 1,
+        "worker_requests": 0,
+        "failed_worker_requests": 0,
         "resource_entries": 1,
         "matched_entries": 1,
         "untimed_requests": 0,
@@ -424,6 +426,9 @@ def test_scorecard_cli_rejects_legacy_network_totals_without_losing_latency(tmp_
 @pytest.mark.parametrize(
     "change",
     [
+        {"worker_requests": 1},
+        {"worker_requests": True},
+        {"failed_worker_requests": None},
         {"untimed_requests": 1},
         {"boundary_requests": 1},
         {"resource_entries": 2},
@@ -464,3 +469,34 @@ def test_confirmed_stream_and_reported_cache_hit_explain_request_and_byte_differ
     assert [s["median"] for s in row["metrics"]["open_streams"]] == [1, 0]
     assert [s["median"] for s in row["metrics"]["cached_entries"]] == [0, 1]
     assert [s["median"] for s in row["metrics"]["transfer_bytes"]] == [800, 0]
+
+
+@pytest.mark.parametrize("side", ["baseline", "current"])
+def test_worker_http_error_blocks_a_win_without_changing_page_counts(side):
+    from tools.ci.benchmark_scorecard import scorecard
+
+    before = browser_run("old", 500)
+    after = browser_run("new", 100)
+    run = before if side == "baseline" else after
+    run["cells"]["cold/home"]["samples"][17].update(worker_requests=1, failed_worker_requests=1)
+    row = scorecard([before], after)["cold/home"]
+    assert row["verdict"] == ("fail" if side == "current" else "inconclusive")
+    summary = row["baseline"][0] if side == "baseline" else row["current"]
+    assert summary["worker_requests"] == summary["failed_worker_requests"] == 1
+    assert summary["requests"] == 30 and summary["failed_requests"] == 0
+    assert summary["incomplete_network_attempts"] == 1 and summary["transfer_bytes"] is None
+    assert summary["known_transfer_bytes"] == 24000
+    assert row["metrics"]["failed_worker_requests"][int(side == "current")]["worst"] == 1
+
+
+@pytest.mark.parametrize("field", ["worker_requests", "failed_worker_requests"])
+def test_missing_worker_evidence_is_not_a_zero_count(field):
+    from tools.ci.benchmark_scorecard import scorecard
+
+    before = browser_run("old", 500)
+    del before["cells"]["cold/home"]["samples"][0][field]
+    row = scorecard([before], browser_run("new", 100))["cold/home"]
+    assert row["verdict"] == "inconclusive"
+    assert row["baseline"][0][field] is None
+    assert row["metrics"][field][0]["unavailable"] == 1
+    assert row["baseline"][0]["transfer_bytes"] is None
