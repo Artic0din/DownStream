@@ -765,6 +765,7 @@ Every change worth knowing, newest first. The format follows
 ### Removed
 
 - Removed Where to Watch. DownStream checks episode availability directly with the services you configured. (#511)
+- Removed extra Sonarr connections. Settings, sync and downloads now use the same Sonarr library. (#507)
 - **Features the new interface leaves out.** The notification inbox and push notifications, the home-screen web app
   (its manifest), the eight languages other than English, What's New, clearing or deleting the run history, a run's
   diagnostic, options for a single job, series titles in your region's language, the suggested release time, the

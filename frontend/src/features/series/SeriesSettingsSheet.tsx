@@ -204,8 +204,6 @@ interface SettingsFormState {
   options: string;
   [key: `service_options_${string}`]: string;
   [key: `fallback_profiles_${string}`]: string;
-  main_off: boolean;
-  ser_sonarrs: string;
   ee: Record<string, ExplicitEmptyEntry>;
 }
 
@@ -274,8 +272,6 @@ function buildInitialForm(
     file_name: u.file_name ?? '',
     options: fmtOpts(u.options, eeSkip),
     ...overrides,
-    main_off: Boolean(u.main_off),
-    ser_sonarrs: u.sonarrs ? JSON.stringify(u.sonarrs, null, 2) : '',
     ee: eeStateFromOptions(u.options, eeSpecs),
   };
 }
@@ -350,7 +346,6 @@ function SeriesSettingsSheetContent({
         series: [],
         service_names: {},
         health: {},
-        sonarrs_of: {},
         network_services: {},
       },
       series,
@@ -637,22 +632,6 @@ function SeriesSettingsSheetContent({
       markInvalid('bc_days', 'Enter days such as mon, thu or numbers from 0 to 6.');
     }
 
-    let sonarrs: Record<string, Record<string, unknown>> | null = null;
-    if (curForm.ser_sonarrs.trim()) {
-      try {
-        const parsed: unknown = JSON.parse(curForm.ser_sonarrs);
-        const isMap = (v: unknown): v is Record<string, unknown> =>
-          Boolean(v) && typeof v === 'object' && !Array.isArray(v);
-        if (!isMap(parsed) || !Object.values(parsed).every(isMap)) {
-          markInvalid('ser_sonarrs', 'Use a JSON object with settings for each Sonarr.');
-        } else {
-          sonarrs = parsed as Record<string, Record<string, unknown>>;
-        }
-      } catch {
-        markInvalid('ser_sonarrs', 'Per-Sonarr Overrides must be valid JSON');
-      }
-    }
-
     const origSince = (u.since ?? '').slice(0, 10);
     const sinceIn = curForm.since.trim();
 
@@ -687,8 +666,6 @@ function SeriesSettingsSheetContent({
       episode_name: curForm.episode_name || 'joined',
       file_name: curForm.file_name.trim(),
       options,
-      main_off: curForm.main_off,
-      sonarrs,
     };
 
     const changes: Record<string, unknown> = {};
@@ -696,11 +673,9 @@ function SeriesSettingsSheetContent({
       if (name.startsWith('service_options_') || name.startsWith('fallback_profiles_')) continue;
       const key = name.startsWith('bc_')
         ? 'broadcast'
-        : name === 'ser_sonarrs'
-          ? 'sonarrs'
-          : name.startsWith('ser_')
-            ? 'options'
-            : name;
+        : name.startsWith('ser_')
+          ? 'options'
+          : name;
       changes[key] = edits[key];
     }
     if ('release_zone' in changes || 'release_time' in changes) {
@@ -1724,24 +1699,6 @@ function SeriesSettingsSheetContent({
               </details>
             );
           })}
-
-          <details className="group">
-            <summary className="cell go">
-              Sonarr Overrides
-              <Icon name="chev" className="chev" />
-            </summary>
-            {renderToggle('main_off', 'Skip Main Sonarr (Extra Sonarrs Only)')}
-            <Field
-              name="ser_sonarrs"
-              label="Per-Sonarr Overrides (JSON)"
-              type="textarea"
-              value={formState.ser_sonarrs}
-              error={fieldErrors['ser_sonarrs']}
-              onChange={(event) => {
-                setField('ser_sonarrs', event.target.value);
-              }}
-            />
-          </details>
           </div>
         </form>
       </dialog>

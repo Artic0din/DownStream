@@ -107,7 +107,6 @@ class Episodes:
         now = time.time()
         for key, (revision, saved) in index.items():
             if key not in self.library:
-                # A secondary Sonarr may be temporarily unavailable.
                 if now - saved > 7 * 86400:
                     self.quality.pop(key, None)
                     await asyncio.to_thread(self.db.delete_cache_entry, ROWS, key)

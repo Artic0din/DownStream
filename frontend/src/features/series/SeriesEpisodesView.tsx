@@ -20,7 +20,6 @@ import {
   code,
   episodesPath,
   formatEpisodeSpans,
-  home,
   later,
   parseRangeExpr,
   release,
@@ -83,8 +82,6 @@ export function SeriesEpisodesView({ state, series, config: u }: SeriesEpisodesV
   const { ask, reviewSheet } = useDownloadAsk();
   const allLiveCards = useLiveMergedRuns();
 
-  const where = useMemo(() => home(state, series), [state, series]);
-
   const [episodes, setEpisodes] = useState<SeriesEpisode[] | null>(null);
   const [loadError, setLoadError] = useState('');
   const [sentIds, setSentIds] = useState<Set<number>>(() => new Set());
@@ -117,7 +114,6 @@ export function SeriesEpisodesView({ state, series, config: u }: SeriesEpisodesV
   const qt = useQualityTracker({
     series,
     config: u,
-    where,
     episodes,
     probeIfMissing: true,
   });
@@ -127,11 +123,8 @@ export function SeriesEpisodesView({ state, series, config: u }: SeriesEpisodesV
   }, [qt]);
 
   const seriesCards = useMemo(
-    () =>
-      allLiveCards.filter(
-        (card) => (card.instance ?? '') === where.sonarr && card.tvdbId === series.tvdbId,
-      ),
-    [allLiveCards, where.sonarr, series.tvdbId],
+    () => allLiveCards.filter((card) => card.tvdbId === series.tvdbId),
+    [allLiveCards, series.tvdbId],
   );
 
   const cardMap = useMemo(() => {
@@ -165,7 +158,7 @@ export function SeriesEpisodesView({ state, series, config: u }: SeriesEpisodesV
     });
   }
 
-  const epUrl = episodesPath(state, series);
+  const epUrl = episodesPath(series, u);
   const fetchEpisodes = useCallback(() => {
     const mine = ++episodesSeqRef.current;
     void runtime.http.request<SeriesEpisode[]>(epUrl).then(
@@ -194,12 +187,10 @@ export function SeriesEpisodesView({ state, series, config: u }: SeriesEpisodesV
     const run = () => {
       const mine = ++upgradesSeqRef.current;
       window.clearTimeout(upgradesTimerRef.current);
-      const q = where.sonarr ? `sonarr=${encodeURIComponent(where.sonarr)}` : '';
-      const allUrl = `/api/upgrades${q ? `?${q}` : ''}`;
-      const oneUrl = `/api/upgrades?tvdb=${String(series.tvdbId)}${q ? `&${q}` : ''}`;
+      const oneUrl = `/api/upgrades?tvdb=${String(series.tvdbId)}`;
 
       void runtime.http
-        .request<UpgradesAllResponse>(allUrl)
+        .request<UpgradesAllResponse>('/api/upgrades')
         .then((whole) =>
           runtime.http.request<UpgradesSeriesResponse>(oneUrl).then((answer) => {
             if (!mountedRef.current || mine !== upgradesSeqRef.current) {
@@ -219,11 +210,11 @@ export function SeriesEpisodesView({ state, series, config: u }: SeriesEpisodesV
         });
     };
     run();
-  }, [runtime, series.tvdbId, where.sonarr]);
+  }, [runtime, series.tvdbId]);
 
   useEffect(() => {
     void qtRef.current
-      .readMainListing()
+      .readListing()
       .catch(() => null)
       .then((p) => {
         if (mountedRef.current) {
@@ -634,7 +625,6 @@ export function SeriesEpisodesView({ state, series, config: u }: SeriesEpisodesV
       ({ ids, ...target }) => [
         ids,
         {
-          sonarr: where.sonarr,
           replace: true,
           ...target,
           files: (selectedIds) => {
@@ -651,8 +641,8 @@ export function SeriesEpisodesView({ state, series, config: u }: SeriesEpisodesV
       ],
     );
     await executeDownloadBatches([
-      [sel.miss, { sonarr: where.sonarr }],
-      [sel.disk, { sonarr: where.sonarr, replace: true, files: () => files.disk }],
+      [sel.miss, {}],
+      [sel.disk, { replace: true, files: () => files.disk }],
       ...upAsks,
     ]);
   };
@@ -701,7 +691,6 @@ export function SeriesEpisodesView({ state, series, config: u }: SeriesEpisodesV
     for (const plan of merged.values()) {
       const hasOpts = Object.keys(plan.options).length > 0;
       const base: AskDownloadOptions = {
-        sonarr: where.sonarr,
         ...(plan.service ? { service: plan.service } : {}),
         ...(hasOpts ? { options: plan.options, bypassLadder: true } : {}),
       };
@@ -1286,7 +1275,6 @@ export function SeriesEpisodesView({ state, series, config: u }: SeriesEpisodesV
         open={tracksOpen}
         series={series}
         config={u}
-        sonarr={where.sonarr}
         selectedEps={tracksEps}
         onClose={() => {
           setTracksOpen(false);

@@ -34,7 +34,6 @@ LEGACY = {
         "paused": True,
         "replace": True,
         "kind": "retry",
-        "sonarr": "4K",
         "proxy": "nordvpn:fr",
         "options": {"options": {"--a-lang": ["fr"]}},
         "video": {"vcodec": "H.265", "quality": 2160},
@@ -84,6 +83,14 @@ def source(tmp_path: Path) -> Path:
     path = tmp_path / "queue.json"
     path.write_bytes(OLD_QUEUE)
     return path
+
+
+def test_retired_library_items_are_readable_but_cannot_supply_episode_ids() -> None:
+    old = jobs.episode_item(3).to_dict() | {"id": "sonarr:cinema:3"}
+    record = REQUEST.to_dict() | {"items": [old, jobs.episode_item(3).to_dict()], "sonarr": "cinema"}
+    restored = jobs.NormalizedJobRequest.from_dict(record)
+    assert [item.sonarr_episode_id for item in restored.items] == [None, 3]
+    assert restored.to_dict()["sonarr"] is None
 
 
 def test_records_normalize_and_round_trip() -> None:
@@ -431,7 +438,6 @@ def test_converts_both_queue_formats_offline(monkeypatch: pytest.MonkeyPatch) ->
         "replace": True,
         "kind": "retry",
         "audio": "fr",
-        "sonarr": "4K",
         "numbering": {"season_map": {"2": 1}},
     }
     for obj, name in (
@@ -456,15 +462,14 @@ def test_converts_both_queue_formats_offline(monkeypatch: pytest.MonkeyPatch) ->
         converted_at=CONVERTED,
     )
     assert [job.id for job in (first, second)] == [BATCH, LATER_BATCH]
-    assert (first.state, first.request.sonarr, first.created_at, first.updated_at) == (
+    assert (first.state, first.created_at, first.updated_at) == (
         "paused",
-        "4K",
         CREATED,
         CONVERTED,
     )
     assert [(item.id, item.label) for item in first.request.items] == [
-        ("sonarr:4K:3", "4K Episode 3"),
-        ("sonarr:4K:4", "4K Episode 4"),
+        ("sonarr:3", "Episode 3"),
+        ("sonarr:4", "Episode 4"),
     ]
     assert first.request.effective_options == {
         "kind": "retry",
@@ -476,57 +481,24 @@ def test_converts_both_queue_formats_offline(monkeypatch: pytest.MonkeyPatch) ->
     }
     assert second.request.effective_options["numbering"] == {}
     assert active.state == "paused" and active.id == BATCH
-    assert [child.id for child in active.children] == [f"{BATCH}:sonarr:{ep}" for ep in (3, "4K:4", 5, 4)]
+    assert [child.id for child in active.children] == [f"{BATCH}:sonarr:{ep}" for ep in (3, 4, 5)]
     assert [item.label for item in active.request.items] == [
         "Episode 3",
-        "4K Episode 4",
-        "Episode 5",
         "Episode 4",
+        "Episode 5",
     ]
     assert active.request.effective_options == {
         "kind": "manual",
         "replace": False,
         "proxy": "nordvpn:fr",
         "item_options": {
-            "sonarr:4K:4": {
+            "sonarr:4": {
                 "kind": "retry",
                 "replace": True,
                 "audio": "fr",
-                "sonarr": "4K",
                 "numbering": {"season_map": {2: 1}},
             },
         },
-    }
-
-
-@pytest.mark.parametrize("instance, escaped", [("4K", "4K"), ("4K:/%", "4K%3A%2F%25")])
-def test_episode_identity_is_scoped_to_its_sonarr_instance(instance: str, escaped: str) -> None:
-    main = {"sonarr": "", "episodes": [3], "audio": "en"}
-    named = {"sonarr": instance, "episodes": [3], "audio": "fr"}
-    named_id = f"sonarr:{escaped}:3"
-    (job,) = jobs.convert_legacy_queue({BATCH: [main, named]})
-    assert [child.id for child in job.children] == [
-        f"{BATCH}:sonarr:3",
-        f"{BATCH}:{named_id}",
-    ]
-    assert [item.label for item in job.request.items] == [
-        "Episode 3",
-        f"{instance} Episode 3",
-    ]
-    assert job.request.effective_options["item_options"] == {
-        named_id: {
-            "kind": "manual",
-            "replace": False,
-            "sonarr": instance,
-            "audio": "fr",
-        },
-    }
-    (remaining,) = jobs.convert_legacy_queue({BATCH: named})
-    assert remaining.children == (job.children[1],)
-    (reversed_job,) = jobs.convert_legacy_queue({BATCH: [named, main]})
-    assert reversed_job.children == tuple(reversed(job.children))
-    assert reversed_job.request.effective_options["item_options"] == {
-        "sonarr:3": {"kind": "manual", "replace": False, "sonarr": None, "audio": "en"},
     }
 
 
@@ -552,7 +524,6 @@ def test_coalesces_syncs_with_canonical_numbering_in_episode_order() -> None:
     options = {"quality": 2160, "langs": ["fr"]}
     entry = {
         "episodes": [5, 3, 5],
-        "sonarr": "4K",
         "options": options,
         "numbering": numbering,
     }
@@ -767,6 +738,18 @@ def test_rejects_invalid_legacy_queue(raw: bytes | str | Mapping[str, object]) -
 def test_rejects_damaged_legacy_options(fields: dict[str, object]) -> None:
     with pytest.raises(jobs.LegacyQueueConversionError):
         jobs.convert_legacy_queue({BATCH: {"episodes": [3], **fields}})
+
+
+def test_legacy_queue_restores_only_the_configured_library(source: Path, store: jobs.JobStore) -> None:
+    retired = {"sonarr": "old-library", "episodes": [3, 9], "paused": True}
+    current = {"episodes": [3], "sonarr": ""}
+    original = json.dumps({BATCH: [retired, current], LATER_BATCH: retired})
+    source.write_text(original)
+    store.migrate_legacy_queue(source)
+    (restored,) = store.load()
+    assert restored.id == BATCH and restored.state == "waiting"
+    assert [child.request.id for child in restored.children] == ["sonarr:3"]
+    assert source.read_text() == original
 
 
 def test_file_staging_reconciles_the_whole_snapshot(source: Path, store: jobs.JobStore) -> None:
@@ -1192,7 +1175,7 @@ def test_durable_store_rejects_ambiguous_documents(store: jobs.JobStore, documen
 def test_active_failure_points_to_failed_child_and_retry_preserves_terminal_siblings(
     store: jobs.JobStore,
 ) -> None:
-    request = jobs.NormalizedJobRequest(None, None, tuple(jobs.episode_item(None, index) for index in range(1, 6)), {})
+    request = jobs.NormalizedJobRequest(None, None, tuple(jobs.episode_item(index) for index in range(1, 6)), {})
     assert store.admit(request, job_id=BATCH) == jobs.Added(BATCH)
     one, two, three, four, five = request.items
     store.complete_child(BATCH, one.id)
@@ -1233,7 +1216,7 @@ def test_active_failure_points_to_failed_child_and_retry_preserves_terminal_sibl
 def test_retry_failed_refuses_completed_child_of_another_active_job(
     store: jobs.JobStore,
 ) -> None:
-    first, second = (jobs.episode_item(None, episode_id) for episode_id in (1, 2))
+    first, second = (jobs.episode_item(episode_id) for episode_id in (1, 2))
     request = jobs.NormalizedJobRequest(None, None, (first,), {})
     assert store.admit(request, job_id=BATCH) == jobs.Added(BATCH)
     failed = store.fail_child(BATCH, first.id, jobs.FailureClassification("child", "download"))
@@ -1328,7 +1311,7 @@ def test_review_admission_rolls_back_after_rename(
         raise state_db.StateDBError("commit failed")
 
     monkeypatch.setattr(jobs.JobStore, "_update_locked", fail_before_commit)
-    other = replace(REQUEST, items=(jobs.episode_item(None, 42),))
+    other = replace(REQUEST, items=(jobs.episode_item(42),))
     assert store.admit(other) == jobs.ADMISSION_PERSISTENCE_FAILURE
     assert store.load() == prior
     assert jobs.JobStore(store.path).load() == prior
@@ -1356,7 +1339,7 @@ def test_review_mutation_rolls_back_after_failed_readback(
 def test_review_completed_item_still_belongs_to_active_parent(
     store: jobs.JobStore,
 ) -> None:
-    request = replace(REQUEST, items=(ITEM, jobs.episode_item(None, 4)))
+    request = replace(REQUEST, items=(ITEM, jobs.episode_item(4)))
     store.admit(request, job_id=BATCH)
     store.complete_child(BATCH, ITEM.id)
     assert store.admit(request) == jobs.AlreadyQueued(BATCH)
@@ -1370,7 +1353,7 @@ def test_review_legacy_queue_rejects_duplicate_json_keys() -> None:
 
 
 def test_review_explicit_pause_survives_running_child(store: jobs.JobStore) -> None:
-    request = replace(REQUEST, items=(ITEM, jobs.episode_item(None, 4)))
+    request = replace(REQUEST, items=(ITEM, jobs.episode_item(4)))
     store.admit(request, job_id=BATCH)
     store.start_child_attempt(BATCH, ITEM.id, "attempt")
     store.set_job_paused(BATCH, True)
@@ -1384,7 +1367,7 @@ def test_review_explicit_pause_survives_running_child(store: jobs.JobStore) -> N
 
 
 def test_a_job_that_paused_itself_keeps_why_until_resumed(store: jobs.JobStore) -> None:
-    store.admit(replace(REQUEST, items=(ITEM, jobs.episode_item(None, 4))), job_id=BATCH)
+    store.admit(replace(REQUEST, items=(ITEM, jobs.episode_item(4))), job_id=BATCH)
     store.start_child_attempt(BATCH, ITEM.id, "attempt")
     paused = store.fail_child(BATCH, ITEM.id, SHARED_FAILURE)
     assert (paused.state, paused.pause_reason) == ("paused", SHARED_FAILURE)
@@ -1413,8 +1396,8 @@ def test_a_job_that_paused_itself_keeps_why_until_resumed(store: jobs.JobStore) 
 def test_a_job_that_paused_itself_says_why_after_a_later_episode_ran_first(
     store: jobs.JobStore,
 ) -> None:
-    second = jobs.episode_item(None, 4)
-    store.admit(replace(REQUEST, items=(ITEM, second, jobs.episode_item(None, 5))), job_id=BATCH)
+    second = jobs.episode_item(4)
+    store.admit(replace(REQUEST, items=(ITEM, second, jobs.episode_item(5))), job_id=BATCH)
     store.start_child_attempt(BATCH, ITEM.id, "attempt-1")
     store.fail_child(BATCH, ITEM.id, jobs.FailureClassification("child", "manifest"))
     store.start_child_attempt(BATCH, second.id, "attempt-2")
@@ -1426,7 +1409,7 @@ def test_a_job_that_paused_itself_says_why_after_a_later_episode_ran_first(
 
 
 def test_resume_all_takes_why_away(store: jobs.JobStore) -> None:
-    store.admit(replace(REQUEST, items=(ITEM, jobs.episode_item(None, 4))), job_id=BATCH)
+    store.admit(replace(REQUEST, items=(ITEM, jobs.episode_item(4))), job_id=BATCH)
     store.start_child_attempt(BATCH, ITEM.id, "attempt")
     store.fail_child(BATCH, ITEM.id, SHARED_FAILURE)
     store.pause_all()
@@ -1439,7 +1422,7 @@ def test_resume_all_takes_why_away(store: jobs.JobStore) -> None:
 
 
 def test_a_job_that_ended_keeps_no_why(store: jobs.JobStore) -> None:
-    second = jobs.episode_item(None, 4)
+    second = jobs.episode_item(4)
     store.admit(replace(REQUEST, items=(ITEM, second)), job_id=BATCH)
     store.start_child_attempt(BATCH, ITEM.id, "attempt")
     store.fail_child(BATCH, ITEM.id, SHARED_FAILURE)
@@ -1490,7 +1473,7 @@ def test_admission_double_fault_never_leaves_candidate(
 
     monkeypatch.setattr(jobs.JobStore, "_update_locked", fail_commit)
 
-    other = replace(REQUEST, items=(jobs.episode_item(None, 42),))
+    other = replace(REQUEST, items=(jobs.episode_item(42),))
     if operation == "admit":
         assert store.admit(other) == jobs.ADMISSION_PERSISTENCE_FAILURE
     else:
@@ -1798,21 +1781,19 @@ def test_long_season_selectors(episode):
 
 
 def test_combined_claim_survives_reload_and_completes_siblings_together(store, tmp_path):
-    one, two, three = [jobs.episode_item(None, i) for i in range(1, 4)]
+    one, two, three = [jobs.episode_item(i) for i in range(1, 4)]
     request = replace(REQUEST, items=(one, two))
     assert store.admit(request, job_id=BATCH).outcome == "added"
     store.claim_episodes(BATCH, one.id, [1, 2, 3])
     restored = jobs.JobStore(tmp_path / "jobs.json")
     assert restored.admit(replace(REQUEST, items=(three,))).outcome == "refused"
-    other = replace(REQUEST, items=(jobs.episode_item("other", 3),), sonarr="other")
-    assert restored.admit(other).outcome == "added"
     job = restored.complete_child(BATCH, one.id)
     assert [child.state for child in job.children] == ["completed", "completed"]
     assert restored.admit(replace(REQUEST, items=(three,))).outcome == "added"
 
 
 def test_combined_claim_rejects_another_owner(store):
-    one, two = [jobs.episode_item(None, i) for i in (1, 2)]
+    one, two = [jobs.episode_item(i) for i in (1, 2)]
     assert store.admit(replace(REQUEST, items=(one,)), job_id=BATCH).outcome == "added"
     assert store.admit(replace(REQUEST, items=(two,)), job_id="other").outcome == "added"
     store.claim_episodes(BATCH, one.id, [1, 2])
@@ -1822,7 +1803,7 @@ def test_combined_claim_rejects_another_owner(store):
 
 @pytest.mark.parametrize("bulk", [False, True])
 def test_combined_retry_has_only_one_attempt_owner(store, bulk):
-    one, two = [jobs.episode_item(None, i) for i in (1, 2)]
+    one, two = [jobs.episode_item(i) for i in (1, 2)]
     request = replace(REQUEST, items=(one, two))
     store.admit(request, job_id=BATCH)
     store.claim_episodes(BATCH, one.id, [1, 2])
@@ -1840,7 +1821,7 @@ def test_combined_retry_has_only_one_attempt_owner(store, bulk):
 
 
 def test_combined_retry_can_reselect_after_mapping_correction(store):
-    one, two = [jobs.episode_item(None, i) for i in (1, 2)]
+    one, two = [jobs.episode_item(i) for i in (1, 2)]
     store.admit(replace(REQUEST, items=(one, two)), job_id=BATCH)
     store.claim_episodes(BATCH, one.id, [1, 2])
     store.fail_child(BATCH, one.id, jobs.FailureClassification("child", "title"))
@@ -1855,7 +1836,7 @@ def test_combined_retry_can_reselect_after_mapping_correction(store):
 def test_reconcile_startup_propagates_combined_terminal_outcome_to_siblings(
     store, tmp_path, observed_status, expected_state
 ):
-    one, two = [jobs.episode_item(None, i) for i in (101, 102)]
+    one, two = [jobs.episode_item(i) for i in (101, 102)]
     store.admit(replace(REQUEST, items=(one, two)), job_id=BATCH)
     store.claim_episodes(BATCH, one.id, [101, 102])
     store.start_child_attempt(BATCH, one.id, "attempt-1")
@@ -1869,7 +1850,7 @@ def test_reconcile_startup_propagates_combined_terminal_outcome_to_siblings(
 
 
 def test_combined_stopped_sibling_is_completed_when_owner_retries(store, tmp_path):
-    one, two = [jobs.episode_item(None, i) for i in (1, 2)]
+    one, two = [jobs.episode_item(i) for i in (1, 2)]
     store.admit(replace(REQUEST, items=(one, two)), job_id=BATCH)
     store.claim_episodes(BATCH, one.id, [1, 2])
     job = store.stop_child(BATCH, one.id)
@@ -1893,7 +1874,7 @@ def test_covered_items_and_destination_path_conflicts_refuse_admission_and_retry
     assert isinstance(res_first, jobs.Added)
 
     # Secondary episode already covered on admission item must refuse even before claim_episodes().
-    overlap_req = replace(REQUEST, items=(jobs.episode_item(None, 11),))
+    overlap_req = replace(REQUEST, items=(jobs.episode_item(11),))
     res_overlap = store.admit(overlap_req, job_id="20261214-010000-000001")
     assert isinstance(res_overlap, jobs.Refused) and res_overlap.code == "partial_overlap"
 
@@ -1927,7 +1908,7 @@ def test_covered_items_and_destination_path_conflicts_refuse_admission_and_retry
 
 
 def test_replacing_pending_submission_bumps_attempt_generation(store):
-    item = jobs.episode_item(None, 22)
+    item = jobs.episode_item(22)
     store.admit(replace(REQUEST, items=(item,)), job_id=BATCH)
     now = datetime(2026, 12, 14, 12, 0, tzinfo=timezone.utc)
     first = jobs.Submission("worker-a", "NF", "title", "/dl", (), now)
@@ -1948,7 +1929,7 @@ def test_replacing_pending_submission_bumps_attempt_generation(store):
 
 
 def test_attempt_generation_and_ownership_reject_stale_worker_results(store, tmp_path):
-    item = jobs.episode_item(None, 21)
+    item = jobs.episode_item(21)
     store.admit(replace(REQUEST, items=(item,)), job_id=BATCH)
     now = datetime(2026, 12, 14, 12, 0, tzinfo=timezone.utc)
     store.set_child_submission(BATCH, item.id, jobs.Submission("worker-a", "NF", "title", "/dl", (), now))
@@ -1993,7 +1974,7 @@ def test_attempt_generation_and_ownership_reject_stale_worker_results(store, tmp
 
 
 def test_clear_child_attempt_clears_source_and_resubmit_uses_new_submission(store, tmp_path):
-    item = jobs.episode_item(None, 30)
+    item = jobs.episode_item(30)
     store.admit(replace(REQUEST, items=(item,)), job_id=BATCH)
     now = datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc)
 
@@ -2023,7 +2004,7 @@ def test_clear_child_attempt_clears_source_and_resubmit_uses_new_submission(stor
 
 @pytest.mark.parametrize("via_reconcile", [False, True])
 def test_submission_source_precedes_stale_attempt_source(store, via_reconcile):
-    item = jobs.episode_item(None, 31)
+    item = jobs.episode_item(31)
     store.admit(replace(REQUEST, items=(item,)), job_id=BATCH)
     now = datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc)
 
@@ -2048,7 +2029,7 @@ def test_submission_source_precedes_stale_attempt_source(store, via_reconcile):
 
 
 def test_clear_then_resubmit_reconcile_uses_new_submission(store):
-    item = jobs.episode_item(None, 32)
+    item = jobs.episode_item(32)
     store.admit(replace(REQUEST, items=(item,)), job_id=BATCH)
     now = datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc)
 
@@ -2066,7 +2047,7 @@ def test_clear_then_resubmit_reconcile_uses_new_submission(store):
 
 
 def test_attempt_source_preserved_when_no_submission_present(store):
-    item = jobs.episode_item(None, 33)
+    item = jobs.episode_item(33)
     store.admit(replace(REQUEST, items=(item,)), job_id=BATCH)
 
     store.set_child_source(BATCH, item.id, "STAN", "stan-title")
@@ -2090,11 +2071,11 @@ def test_terminal_jobs_are_pruned_to_bounded_retention_limit(tmp_path: Path) -> 
     seeded = []
     for index in range(6):
         ts = base + timedelta(minutes=index)
-        item = jobs.episode_item(None, index + 1)
+        item = jobs.episode_item(index + 1)
         req = jobs.NormalizedJobRequest(None, None, (item,), {"kind": "manual"})
         child = jobs.JobChild(f"done-{index}:{item.id}", item, state="completed")
         seeded.append(jobs.DownstreamJob(1, f"done-{index}", req, (child,), "completed", ts, ts))
-    active_item = jobs.episode_item(None, 99)
+    active_item = jobs.episode_item(99)
     active_req = jobs.NormalizedJobRequest(None, None, (active_item,), {"kind": "manual"})
     active_job = jobs.DownstreamJob(
         1,
@@ -2107,7 +2088,7 @@ def test_terminal_jobs_are_pruned_to_bounded_retention_limit(tmp_path: Path) -> 
     )
     store.save([*seeded, active_job])
 
-    new_item = jobs.episode_item(None, 100)
+    new_item = jobs.episode_item(100)
     new_req = jobs.NormalizedJobRequest(None, None, (new_item,), {"kind": "manual"})
     assert store.admit(new_req, job_id="new-active", now=base + timedelta(hours=1)).outcome == "added"
 
@@ -2130,11 +2111,11 @@ def test_prune_terminal_jobs_supports_explicit_count_and_age(tmp_path: Path) -> 
     records = []
     for idx, age_days in enumerate((90, 45, 10, 2)):
         ts = now - timedelta(days=age_days)
-        item = jobs.episode_item(None, idx + 1)
+        item = jobs.episode_item(idx + 1)
         req = jobs.NormalizedJobRequest(None, None, (item,), {"kind": "manual"})
         child = jobs.JobChild(f"term-{idx}:{item.id}", item, state="completed")
         records.append(jobs.DownstreamJob(1, f"term-{idx}", req, (child,), "completed", ts, ts))
-    old_active_item = jobs.episode_item(None, 50)
+    old_active_item = jobs.episode_item(50)
     old_active_req = jobs.NormalizedJobRequest(None, None, (old_active_item,), {"kind": "manual"})
     old_ts = now - timedelta(days=120)
     records.append(
@@ -2208,7 +2189,7 @@ def test_rollback_activity_retry_protects_restored_job_from_pruning(tmp_path: Pa
     records = []
     for idx in range(3):
         ts = base + timedelta(minutes=idx)
-        item = jobs.episode_item(None, idx + 1)
+        item = jobs.episode_item(idx + 1)
         req = jobs.NormalizedJobRequest(None, None, (item,), {"kind": "manual"})
         child = jobs.JobChild(
             f"job-{idx}:{item.id}",
@@ -2242,13 +2223,13 @@ def test_job_store_snapshot_never_stays_stale_after_mid_read_replacement(
     tmp_path: Path,
 ) -> None:
     store = jobs.JobStore(tmp_path / "jobs.json")
-    item1 = jobs.episode_item(None, 1)
+    item1 = jobs.episode_item(1)
     req1 = jobs.NormalizedJobRequest(None, None, (item1,), {"kind": "manual"})
     assert store.admit(req1, job_id="job-old").outcome == "added"
     assert [j.id for j in store.load()] == ["job-old"]
 
     writer_store = jobs.JobStore(tmp_path / "jobs.json")
-    item2 = jobs.episode_item(None, 2)
+    item2 = jobs.episode_item(2)
     req2 = jobs.NormalizedJobRequest(None, None, (item2,), {"kind": "manual"})
     assert writer_store.admit(req2, job_id="job-new").outcome == "added"
 
@@ -2443,6 +2424,7 @@ def test_export_jobs_json_round_trips_and_refuses_queue_json(tmp_path: Path) -> 
 
     exported = src_store.export_jobs_json(dst_dir / "jobs.json")
     assert exported == dst_dir / "jobs.json"
+    assert all(job["request"]["sonarr"] is None for job in json.loads(exported.read_bytes())["jobs"])
     if os.name != "nt":
         assert stat.S_IMODE(exported.stat().st_mode) == 0o600
 
@@ -2480,8 +2462,8 @@ def test_lock_ordering_resolves_max_terminal_jobs_before_db_write_and_holds_capa
 
     monkeypatch.setattr(db, "write", spy_db_write)
 
-    req1 = jobs.NormalizedJobRequest(None, None, (jobs.episode_item(None, 1),), {"kind": "manual"})
-    req2 = jobs.NormalizedJobRequest(None, None, (jobs.episode_item(None, 2),), {"kind": "manual"})
+    req1 = jobs.NormalizedJobRequest(None, None, (jobs.episode_item(1),), {"kind": "manual"})
+    req2 = jobs.NormalizedJobRequest(None, None, (jobs.episode_item(2),), {"kind": "manual"})
     assert isinstance(coord.admit_download(req1, "20261215-000001-aaaaaa", store=store), jobs.Added)
     assert cap_lock_held_at_db_write == [True]
     assert limit_saw_db_write_locked and all(locked is False for locked in limit_saw_db_write_locked)
@@ -2537,7 +2519,7 @@ def test_lock_ordering_in_grouped_downloads_and_stage_activity_retry(
     # 2. stage_activity_retry acquires jobs_lock -> capacity_lock outer to db.write().
     coord.running_jobs.clear()
     coord.reserved_starts.clear()
-    store.fail_child(res["job_id"], jobs.episode_item(None, 10).id, jobs.FailureClassification("child", "download"))
+    store.fail_child(res["job_id"], jobs.episode_item(10).id, jobs.FailureClassification("child", "download"))
     lock_states.clear()
     retry_req = web.v1_download_request([10], {"kind": "manual"})
     staged = web.stage_activity_retry(store, res["job_id"], retry_req, coordinator=coord)

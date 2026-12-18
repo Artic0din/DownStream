@@ -30,7 +30,6 @@ import {
   asAppState,
   code,
   episodesPath,
-  home,
   isManaged,
   later,
   release,
@@ -95,7 +94,6 @@ function EpisodeDetailLoaded({
   const { ask, reviewSheet } = useDownloadAsk();
   const allLiveCards = useLiveMergedRuns();
 
-  const where = useMemo(() => home(state, series), [state, series]);
   const managed = isManaged(config);
 
   const [episodes, setEpisodes] = useState<SeriesEpisode[] | null>(null);
@@ -119,7 +117,6 @@ function EpisodeDetailLoaded({
   const qt = useQualityTracker({
     series,
     config: config ?? EMPTY_CONFIG,
-    where,
     episodes,
     probeIfMissing: managed,
   });
@@ -128,7 +125,7 @@ function EpisodeDetailLoaded({
     qtRef.current = qt;
   }, [qt]);
 
-  const epUrl = episodesPath(state, series);
+  const epUrl = episodesPath(series, config);
   const fetchEpisodes = useCallback(() => {
     const mine = ++episodesSeqRef.current;
     void runtime.http.request<SeriesEpisode[]>(epUrl).then(
@@ -153,7 +150,7 @@ function EpisodeDetailLoaded({
     fetchEpisodes();
     if (managed) {
       void qtRef.current
-        .readMainListing()
+        .readListing()
         .then(
           (probe) => {
             if (mountedRef.current) {
@@ -162,11 +159,8 @@ function EpisodeDetailLoaded({
           },
           () => {},
         );
-      const sonarrQuery = where.sonarr ? `&sonarr=${encodeURIComponent(where.sonarr)}` : '';
       void runtime.http
-        .request<UpgradesSeriesResponse>(
-          `/api/upgrades?tvdb=${String(series.tvdbId)}${sonarrQuery}`,
-        )
+        .request<UpgradesSeriesResponse>(`/api/upgrades?tvdb=${String(series.tvdbId)}`)
         .then(
           (answer) => {
             if (mountedRef.current) {
@@ -176,7 +170,7 @@ function EpisodeDetailLoaded({
           () => {},
         );
     }
-  }, [fetchEpisodes, managed, runtime, series.tvdbId, where.sonarr]);
+  }, [fetchEpisodes, managed, runtime, series.tvdbId]);
 
   const episode = useMemo(
     () => (episodes ?? []).find((e) => e.id === numericEpisodeId) ?? null,
@@ -194,17 +188,12 @@ function EpisodeDetailLoaded({
   const cardMap = useMemo(() => {
     const map = new Map<number, MergedRunCard>();
     for (const c of allLiveCards) {
-      if (
-        (c.instance ?? '') === where.sonarr &&
-        c.tvdbId === series.tvdbId &&
-        c.episodeId != null &&
-        !map.has(c.episodeId)
-      ) {
+      if (c.tvdbId === series.tvdbId && c.episodeId != null && !map.has(c.episodeId)) {
         map.set(c.episodeId, c);
       }
     }
     return map;
-  }, [allLiveCards, where.sonarr, series.tvdbId]);
+  }, [allLiveCards, series.tvdbId]);
 
   const closePreview = useCallback(() => {
     setPendingOffer(null);
@@ -304,7 +293,6 @@ function EpisodeDetailLoaded({
     const isReplace = episode.hasFile;
     const fid = chosen.upgrade?.episodeFileId || episode.episodeFileId;
     const opts: AskDownloadOptions = {
-      sonarr: where.sonarr,
       ...(isReplace ? { replace: true } : {}),
       service: chosen.tag, listingId: chosen.listingId,
       ...(chosen.upgrade?.decision ? { upgrade: true } : {}),
@@ -382,7 +370,7 @@ function EpisodeDetailLoaded({
           ) : null}
         </div>
 
-        <EpisodeOffers key={episode.id} tvdb={series.tvdbId} sonarr={where.sonarr}
+        <EpisodeOffers key={episode.id} tvdb={series.tvdbId}
           episode={episode} upgrade={epAvail?.upgrade ?? null} onSelect={setPendingOffer}
           variant="cards" disabled={isBusy || !managed || !isAired} busyTag={busyTag} />
 

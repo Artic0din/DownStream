@@ -1646,7 +1646,6 @@ class StateDB:
         self,
         tvdb_id: int,
         sxxeyy: str,
-        instance: str = "",
         *,
         ascending: bool = True,
     ) -> list[tuple[str, dict[str, Any]]]:
@@ -1657,8 +1656,8 @@ class StateDB:
         results: list[tuple[str, dict[str, Any]]] = []
         with self.read() as conn:
             rows = conn.execute(
-                f"SELECT id, payload_json FROM runs WHERE tvdb_id = ? AND sxxeyy = ? AND instance = ? ORDER BY id {order}",
-                (bounded, str(sxxeyy), str(instance or "")),
+                f"SELECT id, payload_json FROM runs WHERE tvdb_id = ? AND sxxeyy = ? AND instance = '' ORDER BY id {order}",
+                (bounded, str(sxxeyy)),
             ).fetchall()
             for run_id, raw in rows:
                 parsed = self._decode_run_payload(str(run_id), raw)
@@ -1670,7 +1669,6 @@ class StateDB:
         self,
         tvdb_id: int,
         sxxeyy: str,
-        instance: str = "",
         *,
         ascending: bool = True,
     ) -> list[dict[str, Any]]:
@@ -1679,7 +1677,6 @@ class StateDB:
             for _, card in self.list_runs_by_episode_with_ids(
                 tvdb_id,
                 sxxeyy,
-                instance,
                 ascending=ascending,
             )
         ]
@@ -1837,32 +1834,32 @@ class StateDB:
             )
             batch_failures: dict[str, list[int]] = {}
             if page_batches:
-                active_ep_keys: set[tuple[str, Any, str]] = {
-                    (str(c.get("instance") or ""), c.get("tvdbId"), str(c.get("sxxeyy") or "")) for c in queued_cards
+                active_ep_keys: set[tuple[Any, str]] = {
+                    (c.get("tvdbId"), str(c.get("sxxeyy") or "")) for c in queued_cards
                 }
                 if active_list:
                     for start in range(0, len(active_list), _CACHE_KEY_CHUNK):
                         chunk = active_list[start : start + _CACHE_KEY_CHUNK]
                         placeholders = ",".join("?" for _ in chunk)
-                        for inst, tvdb_id, sxxeyy in conn.execute(
-                            f"SELECT instance, tvdb_id, sxxeyy FROM runs WHERE id IN ({placeholders})",
+                        for tvdb_id, sxxeyy in conn.execute(
+                            f"SELECT tvdb_id, sxxeyy FROM runs WHERE instance = '' AND id IN ({placeholders})",
                             chunk,
                         ).fetchall():
-                            active_ep_keys.add((str(inst or ""), tvdb_id, str(sxxeyy or "")))
+                            active_ep_keys.add((tvdb_id, str(sxxeyy or "")))
                 queued_batch_eps = {
                     (str(c["batch"]), int(c["episodeId"]))
                     for c in queued_cards
                     if c.get("batch") and type(c.get("episodeId")) is int
                 }
-                batch_rows: list[tuple[str, str, str | None, str | None, int, Any, str, str]] = []
+                batch_rows: list[tuple[str, str, str | None, str | None, int, Any, str]] = []
                 for start in range(0, len(page_batches), _CACHE_KEY_CHUNK):
                     chunk = page_batches[start : start + _CACHE_KEY_CHUNK]
                     placeholders = ",".join("?" for _ in chunk)
                     for row in conn.execute(
                         f"""
-                        SELECT batch, id, ended, outcome, episode_id, tvdb_id, sxxeyy, instance
+                        SELECT batch, id, ended, outcome, episode_id, tvdb_id, sxxeyy
                         FROM runs
-                        WHERE batch IN ({placeholders}) AND episode_id IS NOT NULL
+                        WHERE batch IN ({placeholders}) AND episode_id IS NOT NULL AND instance = ''
                         ORDER BY id DESC
                         """,
                         chunk,
@@ -1876,12 +1873,11 @@ class StateDB:
                                 int(row[4]),
                                 row[5],
                                 str(row[6] or ""),
-                                str(row[7] or ""),
                             )
                         )
                 batch_rows.sort(key=lambda r: r[1], reverse=True)
                 seen_ep: set[tuple[str, int]] = set()
-                for b_val, rid, ended_val, row_out, ep_id, tvdb_id, sxxeyy, inst in batch_rows:
+                for b_val, rid, ended_val, row_out, ep_id, tvdb_id, sxxeyy in batch_rows:
                     ep_pair = (b_val, ep_id)
                     if ep_pair in seen_ep:
                         continue
@@ -1889,7 +1885,7 @@ class StateDB:
                     if ep_pair in queued_batch_eps:
                         continue
                     v_out = (row_out or "") if ended_val else ("running" if rid in active_set else "interrupted")
-                    if v_out == "failed" and (inst, tvdb_id, sxxeyy) not in active_ep_keys:
+                    if v_out == "failed" and (tvdb_id, sxxeyy) not in active_ep_keys:
                         batch_failures.setdefault(b_val, []).append(ep_id)
 
         return {
@@ -1923,14 +1919,14 @@ class StateDB:
         with self.read() as conn:
             return conn.execute("SELECT 1 FROM runs WHERE has_unconfirmed_job = 1 LIMIT 1").fetchone() is not None
 
-    def latest_run_for_episode(self, episode_id: int, instance: str = "") -> dict[str, Any] | None:
+    def latest_run_for_episode(self, episode_id: int) -> dict[str, Any] | None:
         bounded = _opt_sqlite_int(episode_id)
         if bounded is None:
             return None
         with self.read() as conn:
             row = conn.execute(
-                "SELECT id, payload_json FROM runs WHERE episode_id = ? AND instance = ? ORDER BY id DESC LIMIT 1",
-                (bounded, str(instance or "")),
+                "SELECT id, payload_json FROM runs WHERE episode_id = ? AND instance = '' ORDER BY id DESC LIMIT 1",
+                (bounded,),
             ).fetchone()
             if row is None:
                 return None
@@ -1939,21 +1935,19 @@ class StateDB:
     def latest_runs_for_episodes(
         self,
         episode_ids: Sequence[int],
-        instance: str = "",
     ) -> dict[int, dict[str, Any]]:
         bounded = list(dict.fromkeys(v for eid in episode_ids if (v := _opt_sqlite_int(eid)) is not None))
         if not bounded:
             return {}
         latest: dict[int, tuple[str, dict[str, Any]]] = {}
-        inst = str(instance or "")
         with self.read() as conn:
             for start in range(0, len(bounded), _CACHE_KEY_CHUNK):
                 chunk = bounded[start : start + _CACHE_KEY_CHUNK]
                 placeholders = ",".join("?" for _ in chunk)
                 rows = conn.execute(
                     f"SELECT id, episode_id, payload_json FROM runs "
-                    f"WHERE instance = ? AND episode_id IN ({placeholders}) ORDER BY id DESC",
-                    (inst, *chunk),
+                    f"WHERE instance = '' AND episode_id IN ({placeholders}) ORDER BY id DESC",
+                    chunk,
                 ).fetchall()
                 for run_id, ep_id, raw in rows:
                     ep_int = int(ep_id)

@@ -27,7 +27,6 @@ const mockState = {
   ],
   service_names: { ATVP: 'Apple TV+' },
   health: {},
-  sonarrs_of: {},
   network_services: {},
 };
 

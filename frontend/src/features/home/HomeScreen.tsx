@@ -195,7 +195,7 @@ export function HomeScreen() {
         return null;
       }
       const eps = await runtime.http.request<SeriesEpisode[]>(
-        episodesPath(state, nextFeatureSeries),
+        episodesPath(nextFeatureSeries, state.config.series?.[String(nextFeatureTvdb)]),
       );
       return nextEp(state, eps, nextFeatureTvdb) ?? null;
     },

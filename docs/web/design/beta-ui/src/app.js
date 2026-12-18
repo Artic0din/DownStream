@@ -218,16 +218,14 @@ function missingFor(s) {
   (DATA.missingEps[s.tvdbId] || []).forEach(e => add(e));
   return [...out.values()].sort((a, b) => a.sxxeyy.localeCompare(b.sxxeyy));
 }
-// GET /api/upgrades?tvdb= (web.py upgrades); the check going on is GET /api/upgrades scan. noLadder: POST /api/upgrades/check
-// answers 400 (sync.py unset_ladder), which only another Sonarr with no ladder can do, so the action is left out.
 const upgradesOf = s => DATA.upgrades[s.tvdbId] || { scanned: false, items: [] };
 const upgradeFor = (s, id) => upgradesOf(s).items.find(i => i.episodeId === id && !i.running && !liveFor(id));
-function upgradeState(s, { noLadder = false } = {}) {
+function upgradeState(s) {
   const U = upgradesOf(s), scan = DATA.upgradeScan, n = U.items.filter(i => !i.running && !liveFor(i.episodeId)).length;
   if (scan.running && scan.series === s.title) return `<span class="sec-acts"><span class="status"><span class="spin" aria-hidden="true"></span>
     ${scan.stopping ? 'Stopping' : 'Checking for Upgrades'}</span><button class="btn sm" data-upstop ${scan.stopping ? 'disabled' : ''}>Stop</button></span>`;
   if (n) return `<a class="jump" href="#/series/${s.tvdbId}/episodes">${plural(n, 'Upgrade', 'Upgrades')}${ic('chev')}</a>`;
-  if (!U.scanned && !noLadder) return '<button class="btn sm" data-upcheck>Check for Upgrades</button>';
+  if (!U.scanned) return '<button class="btn sm" data-upcheck>Check for Upgrades</button>';
   return '';
 }
 // No still: the series' art stands in, dimmed, else its mark (the episode number is in the line beside it)
@@ -259,9 +257,9 @@ function serviceGroup(s, { check = '' } = {}) {
     <div class="group"><button class="cell destructive" data-stop="${s.tvdbId}">Stop Managing</button></div>`;
 }
 const epLink = (s, primary = false) => `<a class="btn ${primary ? 'primary' : ''} lg" href="#/series/${s.tvdbId}/episodes">All Episodes</a>`;
-function detail(s = byTvdb(372264), { loading = false, noLadder = false } = {}) {
+function detail(s = byTvdb(372264), { loading = false } = {}) {
   if (s.tvdbId === 397424 && !loading) return detailFailing(s);
-  const up = loading ? '' : upgradeState(s, { noLadder });
+  const up = loading ? '' : upgradeState(s);
   const rows = loading ? [] : missingFor(s), idle = rows.filter(e => !liveFor(e.id)).length;
   const acts = `${idle ? `<button class="btn primary lg" data-dlall>${ic('down')}Download ${plural(idle, 'Episode', 'Episodes')}</button>` : ''}${epLink(s, !idle && !loading)}`;
   const left = loading ? `<div class="sec"><h2>Missing</h2></div>${skEps(3)}<span class="sr" role="status">Loading episodes</span>`

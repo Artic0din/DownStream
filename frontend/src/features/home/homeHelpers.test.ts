@@ -29,7 +29,6 @@ function makeState(partial: Partial<AppStateData> = {}): AppStateData {
     },
     authentication: partial.authentication ?? {},
     health: partial.health ?? {},
-    sonarrs_of: partial.sonarrs_of ?? {},
     network_services: partial.network_services ?? {},
   };
 }

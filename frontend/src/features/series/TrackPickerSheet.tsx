@@ -139,7 +139,6 @@ export interface TrackPickerSheetProps {
   open: boolean;
   series: SeriesItem;
   config: SeriesConfigEntry;
-  sonarr: string;
   selectedEps: readonly SeriesEpisode[];
   onConfirm: (plans: TrackPlan[]) => void;
   onClose: () => void;
@@ -153,7 +152,6 @@ interface TracksApiResponse {
 function TrackPickerContent({
   series,
   config,
-  sonarr,
   selectedEps,
   onConfirm,
   onClose,
@@ -252,7 +250,6 @@ function TrackPickerContent({
               seasons: targetSeasons,
               episodeIds,
               ...(service ? { service } : {}),
-              ...(sonarr ? { sonarr } : {}),
             },
           },
         );
@@ -325,7 +322,7 @@ function TrackPickerContent({
         }, 0);
       }
     },
-    [runtime, series.tvdbId, sonarr],
+    [runtime, series.tvdbId],
   );
 
   useEffect(() => {

@@ -175,7 +175,7 @@ def test_911_sync_rechecks_exact_episode_and_uses_alternative(tmp_path, monkeypa
     assert "1080p" in other["seasons"]["10"]["verified"]["S10E01"]
     assert "10" not in next(row for row in cache["services"] if row["service"] == "DSNP")["seasons"]
     monkeypatch.setattr(sync, "chosen_episodes", lambda *a, **k: [ep])
-    report = web._check_episode(sync.current_coordinator(), 911, 101, config, rows, None)
+    report = web._check_episode(sync.current_coordinator(), 911, 101, config, rows)
     assert report["state"] == "Available"
     assert [o["service"] for o in report["offers"]] == ["FIRST", "OTHER"]
     reasons = {item["service"]: item["reason"] for item in report["failures"]}
@@ -184,7 +184,7 @@ def test_911_sync_rechecks_exact_episode_and_uses_alternative(tmp_path, monkeypa
     assert reasons["PAID"] == "Payment required"
     assert "Needs Confirmation" in reasons["UNKNOWN"]
     ep["episodeNumber"] = 5
-    missing = web._check_episode(sync.current_coordinator(), 911, 101, config, rows, None)
+    missing = web._check_episode(sync.current_coordinator(), 911, 101, config, rows)
     assert missing == {"state": "Unavailable", "offers": [], "failures": []}
 
 
@@ -239,7 +239,7 @@ async def test_managed_daily_refresh_and_due_discovery_use_separate_clocks(tmp_p
     engine = _seed_fbi_fake_engine(tmp_path)
     serie = {"id": 1, "tvdbId": 349422, "title": "FBI", "year": 2018, "monitored": True}
     other = {**serie, "id": 2, "tvdbId": 202, "title": "Other Show"}
-    library = sonarr.FakeSonarr(series={"": [serie, other]})
+    library = sonarr.FakeSonarr(series=[serie, other])
     now = datetime(2026, 6, 1, tzinfo=timezone.utc)
     coord = JobCoordinator(data_dir=tmp_path, sonarr=library, engine=engine, clock=lambda: now)
     show = {"managed": True}

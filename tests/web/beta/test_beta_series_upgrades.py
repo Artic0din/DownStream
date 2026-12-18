@@ -8,13 +8,11 @@ import json
 import re
 
 import pytest
-from playwright.sync_api import Page, Route, expect
+from playwright.sync_api import Page, expect
 
 from beta_harness import (
     NOW,
     SERIES,
-    SONARR_KEY,
-    SONARR_URL,
     assert_accessible,
     checked,
     configured,
@@ -185,7 +183,7 @@ def test_a_running_check_of_the_series_shows_and_stops(downstream, tmp_path, scr
 
 def test_checked_with_none_found_shows_nothing(downstream, tmp_path, screen):
     def none_found(server):
-        server.web.upgrades_file().write_text(
+        server.web.UPGRADES_FILE.write_text(
             json.dumps(
                 {
                     "checked": NOW.isoformat(),
@@ -223,47 +221,6 @@ def test_a_series_with_upgrades_off_offers_no_check(downstream, tmp_path, screen
     expect(screen.get_by_role("button", name="Check for Upgrades")).to_have_count(0)
 
 
-def test_a_series_in_another_sonarr_follows_its_ladder(downstream, tmp_path, page):
-    def only_there(ladder: str):
-        def answer(
-            route: Route,
-        ):  # as /api/state lists a series only another Sonarr has
-            state = route.fetch().json()
-            next(s for s in state["series"] if s["tvdbId"] == 900001)["id"] = None
-            state["sonarrs_of"]["900001"] = [
-                {
-                    "name": "sonarr-4k",
-                    "url": SONARR_URL,
-                    "slug": "harbor-lights",
-                    "missing": 2,
-                    "id": 1,
-                    "monitored": True,
-                }
-            ]
-            route.fulfill(json=state)
-
-        config = upgradable(tmp_path)
-        config["settings"]["sonarrs"] = [
-            {
-                "name": "sonarr-4k",
-                "url": SONARR_URL,
-                "api_key": SONARR_KEY,
-                "quality_ladder": ladder,
-            }
-        ]
-        return config, lambda server: page.route(re.compile(r"/api/state$"), answer)
-
-    config, before = only_there("")  # no ladder chosen for it: a check would be refused
-    opened(downstream, tmp_path, page, config=config, before=before)
-    expect(page.get_by_role("button", name="Check for Upgrades")).to_have_count(0)
-    config, before = only_there("1080p")
-    page.unroute(re.compile(r"/api/state$"))
-    opened(downstream, tmp_path, page, config=config, before=before)
-    with page.expect_request(re.compile(r"/api/upgrades/check$")) as asked:
-        page.get_by_role("button", name="Check for Upgrades").click()
-    assert asked.value.post_data_json == {"series": [900001], "sonarr": "sonarr-4k"}
-
-
 def test_a_check_refused_says_why_under_missing(downstream, tmp_path, screen):
     opened(downstream, tmp_path, screen)
     screen.route(
@@ -275,25 +232,24 @@ def test_a_check_refused_says_why_under_missing(downstream, tmp_path, screen):
     expect(screen.get_by_role("button", name="Check for Upgrades")).to_be_visible()  # to try again
 
 
-def test_another_sonarrs_check_of_the_same_title_is_not_shown(downstream, tmp_path, page):
+def test_a_check_of_a_different_series_is_not_shown(downstream, tmp_path, page):
     server = opened(
         downstream,
         tmp_path,
         page,
-        before=lambda server: server.web.upgrade_scan.update(running=True, series="Harbor Lights", sonarr="4K"),
+        before=lambda server: server.web.upgrade_scan.update(running=True, series="The Long Field"),
     )
-    expect(
-        page.get_by_role("button", name="Check for Upgrades")
-    ).to_be_visible()  # its own Stop would stop the other Sonarr's
+    expect(page.get_by_role("button", name="Check for Upgrades")).to_be_visible()
+    expect(page.get_by_role("button", name="Stop", exact=True)).to_have_count(0)
     expect(on_screen(page, "Checking for Upgrades")).to_have_count(0)
-    server.web.upgrade_scan.update(running=False, series="", sonarr="")
+    server.web.upgrade_scan.update(running=False, series="")
 
 
 def test_a_full_check_with_nothing_to_better_counts_as_checked(downstream, tmp_path, page):
     def full(
         server,
     ):  # a full check that listed no file of it: every file on its ladder's best step
-        server.web.upgrades_file().write_text(json.dumps({"checked": NOW.isoformat(), "items": [], "scanned": []}))
+        server.web.UPGRADES_FILE.write_text(json.dumps({"checked": NOW.isoformat(), "items": [], "scanned": []}))
 
     opened(downstream, tmp_path, page, before=full)
     expect(page.get_by_role("button", name="Check for Upgrades")).to_have_count(0)

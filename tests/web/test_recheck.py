@@ -180,7 +180,7 @@ def test_partial_tv_selected_services_retry_errors_and_preserve_unselected_age()
     assert next(row for row in merged["services"] if row["service"] == "DD") == rows[-1]
 
 
-async def test_authenticated_tv_rechecks_include_extra_libraries_and_reuse_cache(tmp_path, monkeypatch):
+async def test_authenticated_tv_rechecks_reuse_cache(tmp_path, monkeypatch):
     from aiohttp.test_utils import TestClient, TestServer
     from downstream.web import sonarr
     from tests.web.test_availability import _reload_web, _seed_fbi_fake_engine
@@ -191,12 +191,11 @@ async def test_authenticated_tv_rechecks_include_extra_libraries_and_reuse_cache
     engine = _seed_fbi_fake_engine(tmp_path)
     show = {"id": 1, "tvdbId": 349422, "title": "FBI", "year": 2018, "monitored": True}
     extra = {**show, "id": 2, "tvdbId": 202, "title": "Other Show"}
-    sonarr_client = sonarr.FakeSonarr(series={"": [show], "extra": [show, extra]})
+    sonarr_client = sonarr.FakeSonarr(series=[show, extra])
     coord = JobCoordinator(data_dir=tmp_path, sonarr=sonarr_client, engine=engine)
     settings = {
         "sonarr_url": "http://main",
         "sonarr_api_key": "first",
-        "sonarrs": [{"name": "extra", "url": "http://extra", "api_key": "second"}],
         "tv_recheck_services": ["STAN"],
         "country": "AU",
         "cookies_dir": str(tmp_path / "cookies"),
@@ -248,7 +247,7 @@ async def test_partial_outage_keeps_the_configured_full_recheck_interval(tmp_pat
 
     async def incomplete(policy, run):
         run.total = run.checked = 2
-        run.error = "Another Sonarr is offline"
+        run.error = "Sonarr is offline"
 
     assert await runner.start(weekly, incomplete)
     await runner.task

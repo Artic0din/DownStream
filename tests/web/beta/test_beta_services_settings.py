@@ -363,32 +363,6 @@ def test_an_edit_made_while_saving_is_still_to_save(downstream, tmp_path, page: 
     expect(save).to_be_disabled()
 
 
-def test_an_extra_sonarr_saved_or_removed_keeps_the_edits_not_yet_saved(downstream, tmp_path, page: Page):
-    server = visit(downstream, tmp_path, page, "settings/connections")
-    cache = page.get_by_role("region", name="Downloader").get_by_label("Cache Folder")
-    cache.fill("/srv/cache-1")
-    page.get_by_role("button", name="Add Sonarr Instance").click()
-    sheet = page.get_by_role("dialog")
-    sheet.get_by_label("Name").fill("sonarr-4k")
-    sheet.get_by_label("URL").fill("http://sonarr-4k.test:8989")
-    sheet.get_by_label("API Key").fill("a-4k-key")
-    sheet.get_by_label("Quality Priority").select_option("off")
-    sheet.get_by_role("button", name="Save").click()
-    expect(sheet).to_have_count(0)
-    instance = page.get_by_role("button", name=re.compile("sonarr-4k"))
-    expect(instance).to_be_visible()
-    expect(cache).to_have_value("/srv/cache-1")
-    instance.click()
-    sheet.get_by_role("button", name="Remove Instance").click()
-    page.get_by_role("alertdialog").get_by_role("button", name="Remove").click()
-    expect(sheet).to_have_count(0)
-    expect(instance).to_have_count(0)
-    expect(cache).to_have_value("/srv/cache-1")
-    page.get_by_role("button", name="Save").click()
-    wait_until(lambda: server.config()["settings"].get("cache_dir") == "/srv/cache-1")
-    assert not server.config()["settings"].get("sonarrs")
-
-
 def elsewhere_in_settings(page: Page):
     """Settings left for another of its places, then Connections open again: no leave prompt within Settings."""
     main = page.get_by_role("main")
@@ -1775,17 +1749,22 @@ def test_job_options_blocks_editing_when_option_metadata_fails(downstream, tmp_p
     ]
 
 
-def test_sonarr_instant_updates_connects_saved_instance(downstream, tmp_path, screen):
+def test_sonarr_instant_updates_sends_only_the_downstream_address(downstream, tmp_path, screen):
     screen.route(re.compile(r"/api/sonarr/connect$"), lambda route: route.fulfill(json={"ok": True}))
     visit(downstream, tmp_path, screen, "settings/connections")
+    sonarr = screen.get_by_role("region", name="Sonarr")
+    expect(sonarr.get_by_label("Sonarr URL", exact=True)).to_be_visible()
+    expect(sonarr.get_by_label("Instance Name")).to_have_count(0)
+    expect(screen.get_by_role("button", name="Add Sonarr Instance")).to_have_count(0)
     screen.get_by_role("button", name="Set Up Instant Updates").click()
     dialog = screen.get_by_role("dialog")
+    expect(dialog.get_by_role("combobox")).to_have_count(0)
     dialog.get_by_label("DownStream Address").fill("https://downloads.example.test")
     dialog.evaluate("d => Promise.all(d.getAnimations({ subtree: true }).map(a => a.finished))")
     assert_accessible(screen)
     with screen.expect_request(re.compile(r"/api/sonarr/connect$")) as sent:
         dialog.get_by_role("button", name="Connect", exact=True).click()
-    assert sent.value.post_data_json == {"sonarr": "", "url": "https://downloads.example.test"}
+    assert sent.value.post_data_json == {"url": "https://downloads.example.test"}
     expect(dialog).to_have_count(0)
 
 

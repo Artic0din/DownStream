@@ -10,7 +10,6 @@ const SHE = (s, n) => shEpisodes.find(e => e.seasonNumber === s && e.episodeNumb
 DATA.config = {
   settings: {
     quality_ladder: '4K, then 1080p',
-    sonarrs: [{ name: '4K', url: 'http://sonarr-4k:8989', api_key_set: true, downloads: '/downloads-4k', quality_ladder: '4K, then 1080p', download_only: false }],
     upgrade_recheck_days: 30, upgrade_max_age_years: 0, upgrade_check_days: 7, upgrade_recheck_spread: 25, upgrade_check_new: false, upgrade_other_groups: false,
     audio_accept: 'en, orig', audio_prefer: 'en', upgrade_days: 30, upgrade_mode: 'redownload', add_track_other_source: 'ask',
     library_sonarr_root: '/tv', library_local_root: '/library',
@@ -36,13 +35,13 @@ Object.assign(DATA.state.config.series[445535], { ladder: '1080p' });
 Object.assign(DATA.state.config.series[383203], { skip_upgrades: true });
 Object.assign(DATA.state.config.series[392768], { ladder: 'off' });
 
-// GET /api/upgrades (upgrades, web.py:7241): the last check's finds across the main Sonarr, and the check going on.
+// GET /api/upgrades (upgrades, web.py:7241): the last check's finds in Sonarr, and the check going on.
 // Items as upgrade_item (web.py:6869) writes them: file is file_label (track_label, sync.py:4768, then " from {group}" when there is one),
 // better is track_label; running: being replaced now.
 const upItem = (tvdbId, series, ladder, e, file, group, fileStep, better, betterStep, running = false) =>
   ({ episodeId: e.id, tvdbId, series, ladder, sxxeyy: e.sxxeyy, title: e.title, file, group, fileStep, better, betterStep, running });
 DATA.upgradesAll = {
-  scan: { running: false, done: 0, total: 0, series: '', errors: 0, sonarr: '', stopping: false },
+  scan: { running: false, done: 0, total: 0, series: '', errors: 0, stopping: false },
   checked: '2026-12-04T11:00:00Z', stopped: false, seriesChecked: {},
   items: [
     ...[1, 2, 3].map(n => upItem(372264, 'Slow Horses', 'Apple TV Best', { id: SHE(5, n).id, sxxeyy: `S05E0${n}`, title: SHE(5, n).title },

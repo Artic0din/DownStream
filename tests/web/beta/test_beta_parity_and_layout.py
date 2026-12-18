@@ -174,8 +174,6 @@ def _parse_series_settings() -> set[str]:
         "download_only",
         "ladder",
         "skip_upgrades",
-        "sonarrs",
-        "main_off",
         "programmes",
         "programme_map",
         "season_pages",
@@ -564,10 +562,11 @@ def test_floating_bars_leave_what_they_reveal_clear_at_375px(downstream, tmp_pat
     page.get_by_role("region", name="Sonarr").get_by_label("Downloads Folder").fill("/elsewhere")
     expect(page.get_by_role("navigation", name="DownStream")).to_be_hidden()  # Save holds the bottom edge
     page.locator(".scroll").evaluate("el => el.scrollTo(0, 0)")
-    add = page.get_by_role("button", name="Add Sonarr Instance")
-    add.focus()  # scrolled to, as a Tab to it is
-    pressable(page, add)
-    assert add.bounding_box()["y"] + add.bounding_box()["height"] <= page.locator(".savebar .btn").bounding_box()["y"]
+    connect = page.get_by_role("button", name="Set Up Instant Updates")
+    connect.focus()
+    pressable(page, connect)
+    box = connect.bounding_box()
+    assert box["y"] + box["height"] <= page.locator(".savebar .btn").bounding_box()["y"]
 
 
 def test_text_at_150_percent_fits_375px_on_every_tab(downstream, tmp_path, page: Page):

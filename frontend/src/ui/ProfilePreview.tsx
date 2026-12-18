@@ -77,7 +77,6 @@ export interface ProfileReport {
 
 export interface DownloadPreviewBody {
   episodeIds: Array<number | string>;
-  sonarr?: string;
   retry?: boolean;
   replace?: boolean;
   service?: string;

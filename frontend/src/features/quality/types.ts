@@ -71,12 +71,6 @@ export interface SeriesConfigEntry {
   [key: string]: unknown;
 }
 
-export interface SonarrEntry {
-  name: string;
-  quality_ladder?: string;
-  [key: string]: unknown;
-}
-
 export interface QualityConfig extends ConfigSnapshot {
   settings: {
     quality_ladder?: string;
@@ -89,7 +83,6 @@ export interface QualityConfig extends ConfigSnapshot {
     upgrade_check_new?: boolean;
     upgrade_other_groups?: boolean;
     upgrade_by_service_priority?: boolean;
-    sonarrs?: SonarrEntry[];
     [key: string]: unknown;
   };
   quality_ladders: QualityLadder[];
@@ -101,7 +94,7 @@ export interface QualityConfig extends ConfigSnapshot {
 
 export interface SeriesItem {
   tvdbId: number;
-  id?: number;
+  id: number;
   title: string;
   poster?: string;
   [key: string]: unknown;
@@ -212,10 +205,6 @@ export function normStep(step: QualityStep): QualityStep {
   };
 }
 
-export function onSonarrLadder(sonarr: SonarrEntry, name: string): boolean {
-  return name !== 'series' && sonarr.quality_ladder === name;
-}
-
 export function ladderOf(config: QualityConfig, entry: SeriesConfigEntry = {}): string {
   const fromSources = (entry.sources?.length ? entry.sources : [entry])
     .map((src) => {
@@ -261,11 +250,6 @@ export function usedBy(
   if (seriesCount > 0) {
     list.push(plural(seriesCount, 'Series', 'Series'));
   }
-  for (const sonarr of config.settings.sonarrs ?? []) {
-    if (onSonarrLadder(sonarr, name)) {
-      list.push(`Sonarr ${sonarr.name}`);
-    }
-  }
   return list;
 }
 
@@ -289,11 +273,6 @@ export function renamedUnits(
   }
   if (config.settings.quality_ladder === from) {
     settingsPatch['quality_ladder'] = to;
-  }
-  if (config.settings.sonarrs?.some((s) => onSonarrLadder(s, from))) {
-    settingsPatch['sonarrs'] = config.settings.sonarrs.map((s) =>
-      onSonarrLadder(s, from) ? { ...s, quality_ladder: to } : s,
-    );
   }
   if (Object.keys(settingsPatch).length > 0) {
     units['settings'] = settingsPatch;
@@ -341,18 +320,8 @@ export function deleteLadderText(
   name: string,
   svc: (tag: string) => string,
 ): string {
-  const who = usedBy(config, name, svc).filter((x) => !x.startsWith('Sonarr '));
-  const other = (config.settings.sonarrs ?? [])
-    .filter((s) => onSonarrLadder(s, name))
-    .map((s) => s.name);
+  const who = usedBy(config, name, svc);
   const first = who[0] ?? '';
   const many = who.length > 1 || /^([2-9]|\d{2,}) Series$/.test(first);
-  return [
-    who.length > 0 ? `${listFormatter.format(who)} ${many ? 'stop' : 'stops'} using it.` : '',
-    other.length > 0
-      ? `Sonarr ${listFormatter.format(other)} stops downloading until you choose another quality priority for it.`
-      : '',
-  ]
-    .filter(Boolean)
-    .join(' ');
+  return who.length > 0 ? `${listFormatter.format(who)} ${many ? 'stop' : 'stops'} using it.` : '';
 }

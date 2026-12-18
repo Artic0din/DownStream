@@ -39,7 +39,6 @@ import {
   episodesPath,
   held,
   isManaged,
-  home,
   pct,
   progress,
   queued,
@@ -375,13 +374,10 @@ export function SeriesScreen() {
       }
       setDlBusyTvdb(s.tvdbId);
       try {
-        const eps = await runtime.http.request<SeriesEpisode[]>(episodesPath(state, s));
-        const sn = home(state, s).sonarr;
-        const active = new Set(
-          cards
-            .filter((c) => (c.instance ?? '') === sn && c.episodeId != null)
-            .map((c) => c.episodeId as number),
+        const eps = await runtime.http.request<SeriesEpisode[]>(
+          episodesPath(s, state.config.series?.[String(s.tvdbId)]),
         );
+        const active = new Set(cards.map((c) => c.episodeId));
         const ids = eps
           .filter(
             (x) =>
@@ -396,7 +392,7 @@ export function SeriesScreen() {
           say('Nothing missing');
           return;
         }
-        const answer = await ask(ids, { sonarr: sn });
+        const answer = await ask(ids);
         if (answer.words) {
           say(answer.words);
         }
@@ -445,13 +441,8 @@ export function SeriesScreen() {
         if (!rec || !rec.config) {
           continue;
         }
-        const eps = await runtime.http.request<SeriesEpisode[]>(episodesPath(state, rec.series));
-        const sn = home(state, rec.series).sonarr;
-        const active = new Set(
-          cards
-            .filter((c) => (c.instance ?? '') === sn && c.episodeId != null)
-            .map((c) => c.episodeId as number),
-        );
+        const eps = await runtime.http.request<SeriesEpisode[]>(episodesPath(rec.series, rec.config));
+        const active = new Set(cards.map((c) => c.episodeId));
         const ids = eps
           .filter(
             (x) =>
@@ -463,7 +454,7 @@ export function SeriesScreen() {
           )
           .map((x) => x.id);
         if (ids.length > 0) {
-          const res = await ask(ids, { sonarr: sn });
+          const res = await ask(ids);
           if (res.queued.length > 0) {
             queuedCount += res.queued.length;
           }

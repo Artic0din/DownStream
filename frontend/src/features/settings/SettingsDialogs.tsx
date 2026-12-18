@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useAppRuntime } from '../../app/index';
 import {
   Field,
@@ -15,7 +15,6 @@ import {
   MASK,
   type ServiceDefaultEntry,
   type SettingsConfig,
-  type SonarrInstance,
   type WorkerEntry,
 } from './types';
 
@@ -363,218 +362,15 @@ export function WorkerSheet({ open, ...rest }: WorkerSheetProps) {
   return <WorkerSheetContent {...rest} />;
 }
 
-/* ---------- Sonarr Instance Sheet ---------- */
-
-export interface SonarrSheetProps {
-  open: boolean;
-  index: number;
-  config: SettingsConfig;
-  onSaveSonarrs: (sonarrs: SonarrInstance[], announcement: string) => Promise<void>;
-  onClose: () => void;
-}
-
-function SonarrSheetContent({
-  index,
-  config,
-  onSaveSonarrs,
-  onClose,
-}: Omit<SonarrSheetProps, 'open'>) {
-  const confirm = useConfirm();
-  const list = config.settings.sonarrs ?? [];
-  const cur: Partial<SonarrInstance> = index >= 0 ? (list[index] ?? {}) : {};
-  const ladderId = useId();
-
-  const [name, setName] = useState(cur.name ?? '');
-  const [url, setUrl] = useState(cur.url ?? '');
-  const [apiKey, setApiKey] = useState('');
-  const [downloads, setDownloads] = useState(cur.downloads ?? '');
-  const [qualityLadder, setQualityLadder] = useState(cur.quality_ladder ?? '');
-  const [libSonarr, setLibSonarr] = useState(cur.library_sonarr_root ?? '');
-  const [libLocal, setLibLocal] = useState(cur.library_local_root ?? '');
-  const [removing, setRemoving] = useState(false);
-  const [removeError, setRemoveError] = useState<string | null>(null);
-
-  const ladders: Array<readonly [string, string]> = [
-    ['', 'Not Chosen (Paused)'],
-    ['off', 'Off'],
-    ['series', 'Same as Each Series'],
-    ...(config.quality_ladders ?? []).map((l): readonly [string, string] => [l.name, l.name]),
-  ];
-
-  const handleSubmit = async () => {
-    const trimmedKey = apiKey.trim();
-    const item: SonarrInstance = {
-      name: name.trim(),
-      url: url.trim(),
-      downloads: downloads.trim(),
-      quality_ladder: qualityLadder,
-      library_sonarr_root: libSonarr.trim(),
-      library_local_root: libLocal.trim(),
-      ...(trimmedKey ? { api_key: trimmedKey } : {}),
-    };
-    const next =
-      index >= 0
-        ? list.map((entry, idx) => (idx === index ? { ...entry, ...item } : entry))
-        : [...list, item];
-    await onSaveSonarrs(next, 'Sonarr saved');
-  };
-
-  const handleRemove = async () => {
-    if (removing) {
-      return;
-    }
-    const ok = await confirm({
-      title: `Remove ${cur.name || 'this Sonarr instance'}?`,
-      action: 'Remove',
-    });
-    if (!ok) {
-      return;
-    }
-    setRemoving(true);
-    setRemoveError(null);
-    try {
-      await onSaveSonarrs(
-        list.filter((_, idx) => idx !== index),
-        'Sonarr removed',
-      );
-      onClose();
-    } catch (caught: unknown) {
-      const msg = caught instanceof Error ? caught.message : String(caught);
-      setRemoving(false);
-      setRemoveError(msg);
-      say(msg);
-    }
-  };
-
-  return (
-    <Sheet
-      open
-      title={index >= 0 ? `Sonarr: ${cur.name ?? ''}` : 'Add Sonarr Instance'}
-      action="Save"
-      onClose={onClose}
-      onSubmit={handleSubmit}
-    >
-      <div className="group">
-        <Field
-          name="name"
-          label="Name"
-          value={name}
-          placeholder="sonarr-4k"
-          autoComplete="off"
-          onChange={(e) => {
-            setName(e.target.value);
-          }}
-        />
-        <Field
-          name="url"
-          label="URL"
-          type="url"
-          value={url}
-          placeholder="http://sonarr:8989"
-          onChange={(e) => {
-            setUrl(e.target.value);
-          }}
-        />
-        <Field
-          name="api_key"
-          label="API Key"
-          type="password"
-          value={apiKey}
-          {...(cur.api_key_set ? { placeholder: MASK } : {})}
-          onChange={(e) => {
-            setApiKey(e.target.value);
-          }}
-        />
-        <Field
-          name="downloads"
-          label="Downloads Folder"
-          value={downloads}
-          onChange={(e) => {
-            setDownloads(e.target.value);
-          }}
-        />
-        <div className="fcell">
-          <label htmlFor={ladderId}>Quality Priority</label>
-          <select
-            className="field"
-            id={ladderId}
-            name="quality_ladder"
-            value={qualityLadder}
-            onChange={(e) => {
-              setQualityLadder(e.target.value);
-            }}
-          >
-            {ladders.map(([val, label]) => (
-              <option key={val} value={val}>
-                {label}
-              </option>
-            ))}
-          </select>
-        </div>
-        <Field
-          name="library_sonarr_root"
-          label="Library Folder (Sonarr)"
-          value={libSonarr}
-          onChange={(e) => {
-            setLibSonarr(e.target.value);
-          }}
-        />
-        <Field
-          name="library_local_root"
-          label="Library Folder (DownStream)"
-          value={libLocal}
-          onChange={(e) => {
-            setLibLocal(e.target.value);
-          }}
-        />
-      </div>
-      {index >= 0 ? (
-        <div className="stack">
-          <button
-            className="btn danger block"
-            type="button"
-            data-sonarr-del=""
-            aria-busy={removing ? 'true' : undefined}
-            aria-label={removing ? 'Removing' : undefined}
-            onClick={() => {
-              void handleRemove();
-            }}
-          >
-            {removing ? <span className="spin" /> : 'Remove Instance'}
-          </button>
-          {removeError ? (
-            <p className="fnote bad" id="sn-del-err">
-              <Icon name="alert" />
-              {removeError}
-            </p>
-          ) : null}
-        </div>
-      ) : null}
-    </Sheet>
-  );
-}
-
-export function SonarrSheet({ open, ...rest }: SonarrSheetProps) {
-  if (!open) {
-    return null;
-  }
-  return <SonarrSheetContent {...rest} />;
-}
-
 /* ---------- Instant Updates Sheet ---------- */
 
 export interface InstantUpdatesSheetProps {
   open: boolean;
-  config: SettingsConfig;
   onClose: () => void;
 }
 
-function InstantUpdatesSheetContent({
-  config,
-  onClose,
-}: Omit<InstantUpdatesSheetProps, 'open'>) {
+function InstantUpdatesSheetContent({ onClose }: Omit<InstantUpdatesSheetProps, 'open'>) {
   const runtime = useAppRuntime();
-  const [sonarr, setSonarr] = useState('');
   const [url, setUrl] = useState(() =>
     typeof location !== 'undefined' ? location.origin : '',
   );
@@ -582,7 +378,7 @@ function InstantUpdatesSheetContent({
   const handleSubmit = async () => {
     await runtime.http.request('/api/sonarr/connect', {
       method: 'POST',
-      body: { sonarr, url: url.trim() },
+      body: { url: url.trim() },
     });
     say('Instant updates connected');
   };
@@ -596,23 +392,6 @@ function InstantUpdatesSheetContent({
       onSubmit={handleSubmit}
     >
       <div className="group">
-        <label className="cell">
-          Sonarr
-          <select
-            name="sonarr"
-            value={sonarr}
-            onChange={(e) => {
-              setSonarr(e.target.value);
-            }}
-          >
-            <option value="">{config.settings.sonarr_name || 'Main'}</option>
-            {(config.settings.sonarrs ?? []).map((inst) => (
-              <option key={inst.name} value={inst.name}>
-                {inst.name}
-              </option>
-            ))}
-          </select>
-        </label>
         <Field
           name="url"
           label="DownStream Address"

@@ -20,8 +20,6 @@ from beta_harness import (
     SEEDED,
     SERIES,
     SIGN_IN_PROMPT,
-    SONARR_KEY,
-    SONARR_URL,
     assert_accessible,
     configured,
     edit_listing,
@@ -431,71 +429,6 @@ def test_episodes_say_when_sonarr_lists_none_or_fails(downstream, tmp_path, scre
     expect(heading(screen, "Can’t Load Episodes")).to_be_visible()
     expect(on_screen(screen, DOWN)).to_be_visible()
     assert_accessible(screen)
-
-
-def test_a_series_only_in_another_sonarr_opens_checks_and_downloads_there(downstream, tmp_path, page):
-    config = configured(tmp_path)
-    config["settings"]["sonarrs"] = [
-        {
-            "name": "sonarr-4k",
-            "url": SONARR_URL,
-            "api_key": SONARR_KEY,
-            "quality_ladder": "1080p",
-        }
-    ]  # the fake Sonarr answers it too
-    server = signed_in(downstream, tmp_path, page, config)
-
-    def only_there(
-        state: dict,
-    ) -> dict:  # as /api/state lists a series the main Sonarr lacks
-        next(s for s in state["series"] if s["tvdbId"] == 900001)["id"] = None
-        state["sonarrs_of"]["900001"] = [
-            {
-                "name": "sonarr-4k",
-                "url": SONARR_URL,
-                "slug": "harbor-lights",
-                "missing": 2,
-                "id": 1,
-                "monitored": True,
-            }
-        ]
-        return state
-
-    changed(page, "state", only_there)
-    replace(
-        page,
-        "probe/900001",
-        body=json.dumps(
-            {
-                "titles": [{"key": "S01E01"}],
-                "checked": NOW.isoformat(),
-                "available": {"1001": {"source": "DSNP"}},
-                "qualities": {"1": {"service": "DSNP", "video": "2160p HEVC DV"}},
-            }
-        ),
-    )
-    page.goto(f"{server.url}/#/series/900001")
-    expect(page.locator("[data-batch-missing]")).to_have_text("Missing (2)")
-    expect(page.locator("[data-listing]")).to_have_count(0)
-    page.locator("[data-check]").click()
-    expect(page.locator("[data-listing]")).to_have_text("Service listing · Season 1 · 4 episodes")
-    assert "900001" not in server.web._read_service_lists()
-    download_episode(page, 1004)
-    wait_until(
-        lambda: any(c.get("instance") == "sonarr-4k" for c in server.web.live_run_cards()),
-        10,
-    )
-    page.goto(f"{server.url}/#/series/900001/episodes")
-    page.get_by_role("checkbox").first.check()  # on disk: replaced once confirmed
-    page.get_by_role("toolbar", name="Selection").get_by_role("button", name="Replace 1 Episode").click()
-    with page.expect_request(re.compile(r"/api/ui/download$")) as sent:
-        page.get_by_role("alertdialog").get_by_role("button", name="Replace").click()
-    assert sent.value.post_data_json["sonarr"] == "sonarr-4k"
-    page.goto(f"{server.url}/#/series/900001/setup")
-    dialog = edit_listing(page)
-    with page.expect_request(re.compile(r"/api/probe$")) as check:
-        dialog.locator("[data-match-check]").click()
-    assert check.value.post_data_json["sonarr"] == "sonarr-4k"
 
 
 def test_editing_a_listing_does_not_silently_lift_a_numbering_hold(downstream, tmp_path, page):
@@ -1387,12 +1320,12 @@ def test_series_settings_actions_stay_in_reach_through_the_last_override(downstr
     cancel = sheet.get_by_role("button", name="Cancel")
     expect(save).to_be_in_viewport(ratio=1)
     expect(cancel).to_be_in_viewport(ratio=1)
-    overrides = sheet.get_by_text("Sonarr Overrides", exact=True)
-    last = sheet.get_by_label("Per-Sonarr Overrides")
+    overrides = sheet.get_by_text("Service Overrides", exact=True)
+    last = sheet.get_by_label("Fallback Profiles")
     expect(last).to_be_hidden()
     overrides.press("Enter")
     screen.keyboard.press("Tab")
-    expect(sheet.get_by_role("switch", name="Skip Main Sonarr")).to_be_focused()
+    expect(sheet.get_by_label("Service Options")).to_be_focused()
     screen.keyboard.press("Tab")
     expect(last).to_be_focused()
     expect(last).to_be_in_viewport(ratio=1)
@@ -1426,7 +1359,7 @@ def test_series_settings_keep_edits_when_changing_sections(downstream, tmp_path,
     expect(quality).to_have_value("off")
 
 
-def test_series_settings_save_common_and_sonarr_edits_without_rewriting_other_options(downstream, tmp_path, screen):
+def test_series_settings_save_common_edits_without_rewriting_other_options(downstream, tmp_path, screen):
     config = rich(tmp_path)
     config["series"][900001].update(
         service_options={"--limit": 3, "--preview": False, "--label": "New  York"},
@@ -1443,20 +1376,12 @@ def test_series_settings_save_common_and_sonarr_edits_without_rewriting_other_op
     sheet = screen.get_by_role("dialog")
     skip = sheet.get_by_role("switch", name="Skip Quality Upgrades")
     skip.check()
-    overrides = sheet.get_by_text("Sonarr Overrides", exact=True)
-    overrides.click()
-    per_sonarr = sheet.get_by_label("Per-Sonarr Overrides")
-    changed = {"sonarr-4k": {"off": True, "options": {"--quality": "720"}}}
-    per_sonarr.fill(json.dumps(changed))
-    overrides.click()
     sheet.get_by_role("button", name="Save").click()
     expect(sheet).not_to_be_visible()
     screen.reload()
     settings.click()
     expect(skip).to_be_checked()
-    overrides.click()
-    assert json.loads(per_sonarr.input_value()) == changed
-    assert saved() == {**before, "skip_upgrades": True, "sonarrs": changed}
+    assert saved() == {**before, "skip_upgrades": True}
 
 
 def test_series_settings_prevent_edits_during_both_save_requests(downstream, tmp_path, screen):
@@ -1536,8 +1461,6 @@ def test_editing_one_service_option_keeps_the_other_flags_intact(downstream, tmp
 @pytest.mark.parametrize(
     ("section", "label", "invalid", "correction"),
     [
-        ("Sonarr Overrides", "Per-Sonarr Overrides (JSON)", "{", "{}"),
-        ("Sonarr Overrides", "Per-Sonarr Overrides (JSON)", "[]", "{}"),
         ("Release Schedule", "Release Day Offset", "-15", "-14"),
         ("Release Schedule", "Release Time Zone", "Mars/Olympus", "Europe/Paris"),
         pytest.param("Audio & Subtitles", "Accepted Audio Languages", "x-" * 1500, "fr", id="long-server-error"),
@@ -1677,9 +1600,8 @@ def test_series_settings_reveal_a_rejected_broadcast_from_a_deep_override(
     field.fill(invalid)
     broadcast.click()
     sheet.get_by_text("Episode Numbering", exact=True).click()
-    sheet.get_by_text("Sonarr Overrides", exact=True).click()
-    overrides = {"sonarr-4k": {"off": True}}
-    sheet.get_by_label("Per-Sonarr Overrides").fill(json.dumps(overrides))
+    sheet.get_by_text("Service Overrides", exact=True).click()
+    sheet.get_by_label("Service Options").fill("--region gb")
     save = sheet.get_by_role("button", name="Save")
     save.click()
 
@@ -1701,7 +1623,7 @@ def test_series_settings_reveal_a_rejected_broadcast_from_a_deep_override(
     assert saved["broadcast"]["start"] == "2026-10-01"
     assert saved["broadcast"]["time"] == "20:39"
     assert saved["broadcast"]["from"] == ("S2E3" if label == "First Episode Code" else "S01E01")
-    assert saved["sonarrs"] == overrides
+    assert saved["service_options"] == {"--region": "gb"}
 
 
 def test_series_settings_reveal_an_empty_custom_priority(downstream, tmp_path, screen):
@@ -1744,32 +1666,6 @@ def test_series_settings_do_not_shift_a_release_learned_while_editing_the_zone(d
     assert screen.request.get(url, headers=HEADERS).json()["config"]["series"]["900001"] == before
 
 
-def test_series_settings_reveals_invalid_overrides_and_clears_the_error_on_correction(downstream, tmp_path, screen):
-    opened(downstream, tmp_path, screen, "/900001")
-    screen.get_by_role("button", name="Series Settings").click()
-    sheet = screen.get_by_role("dialog")
-    overrides = sheet.get_by_label("Per-Sonarr Overrides")
-    sheet.get_by_text("Sonarr Overrides", exact=True).click()
-    overrides.fill("{oops")
-    sheet.get_by_text("Sonarr Overrides", exact=True).click()
-    sheet.get_by_role("button", name="Save").click()
-
-    message = "Per-Sonarr Overrides must be valid JSON"
-    expect(on_screen(sheet, message)).to_be_in_viewport(ratio=1)
-    expect(overrides).to_be_in_viewport(ratio=1)
-    expect(overrides).to_be_focused()
-    expect(overrides).to_have_value("{oops")
-    expect(overrides).to_have_attribute("aria-invalid", "true")
-    expect(overrides).to_have_accessible_description(message)
-
-    overrides.fill("{}")
-    expect(on_screen(sheet, message)).to_have_count(0)
-    expect(overrides).not_to_have_attribute("aria-invalid", "true")
-    expect(overrides).to_have_accessible_description("")
-    sheet.get_by_role("button", name="Save").click()
-    expect(sheet).to_have_count(0)
-
-
 def test_series_settings_focuses_invalid_options_before_overrides(downstream, tmp_path, screen):
     opened(downstream, tmp_path, screen, "/900001")
     screen.get_by_role("button", name="Series Settings").click()
@@ -1778,7 +1674,7 @@ def test_series_settings_focuses_invalid_options_before_overrides(downstream, tm
     options = sheet.get_by_label("Download Options")
     priority = sheet.get_by_label("Range Priority", exact=True)
     value = sheet.get_by_label("Range Priority value")
-    overrides = sheet.get_by_label("Per-Sonarr Overrides")
+    overrides = sheet.get_by_label("Service Options")
     broadcast = sheet.get_by_text("Broadcast Schedule", exact=True)
     broadcast.click()
     date = sheet.get_by_label("First Episode Date")
@@ -1789,9 +1685,9 @@ def test_series_settings_focuses_invalid_options_before_overrides(downstream, tm
     options.fill("--range-priority SDR")
     priority.select_option("custom")
     section.click()
-    sheet.get_by_text("Sonarr Overrides", exact=True).click()
-    overrides.fill("{oops")
-    sheet.get_by_text("Sonarr Overrides", exact=True).click()
+    sheet.get_by_text("Service Overrides", exact=True).click()
+    overrides.fill("missing-dashes")
+    sheet.get_by_text("Service Overrides", exact=True).click()
     save.click()
 
     time = sheet.get_by_label("Broadcast Time")
@@ -1808,7 +1704,7 @@ def test_series_settings_focuses_invalid_options_before_overrides(downstream, tm
     expect(options).to_have_accessible_description(message)
     expect(on_screen(sheet, message)).to_be_in_viewport(ratio=1)
     expect(value).to_have_accessible_description("Range Priority needs a value, or choose Clear (empty)")
-    expect(overrides).to_have_accessible_description("Per-Sonarr Overrides must be valid JSON")
+    expect(overrides).to_have_accessible_description("Use one distinct flag per line, starting with a dash.")
     options.fill("")
     expect(on_screen(sheet, message)).to_have_count(0)
     save.click()
@@ -1817,13 +1713,13 @@ def test_series_settings_focuses_invalid_options_before_overrides(downstream, tm
     expect(value).to_be_focused()
     expect(value).to_have_accessible_description(message)
     expect(on_screen(sheet, message)).to_have_count(1)
-    expect(on_screen(sheet, "Per-Sonarr Overrides must be valid JSON")).to_have_count(1)
+    expect(on_screen(sheet, "Use one distinct flag per line, starting with a dash.")).to_have_count(1)
     expect(on_screen(sheet, message)).to_be_in_viewport(ratio=1)
     priority.select_option("inherit")
     expect(on_screen(sheet, message)).to_have_count(0)
     save.click()
     expect(overrides).to_be_focused()
-    expect(overrides).to_have_value("{oops")
+    expect(overrides).to_have_value("missing-dashes")
 
 
 def test_series_settings_keeps_edits_and_save_in_reach_after_a_server_failure(downstream, tmp_path, screen):
@@ -1834,10 +1730,9 @@ def test_series_settings_keeps_edits_and_save_in_reach_after_a_server_failure(do
     release = sheet.get_by_label("Release Time", exact=True)
     sheet.get_by_text("Release Schedule", exact=True).click()
     release.fill("23:30")
-    overrides = sheet.get_by_label("Per-Sonarr Overrides")
-    sheet.get_by_text("Sonarr Overrides", exact=True).click()
-    overrides.fill("{}")
     sheet.get_by_text("Service Overrides", exact=True).click()
+    overrides = sheet.get_by_label("Service Options")
+    overrides.fill("--region us")
     save = sheet.get_by_role("button", name="Save")
     errors = iter(["DownStream is restarting", "Try again shortly"])
     screen.route(
@@ -1855,7 +1750,7 @@ def test_series_settings_keeps_edits_and_save_in_reach_after_a_server_failure(do
     expect(save).to_be_in_viewport(ratio=1)
     expect(save).to_be_focused()
     expect(release).to_have_value("23:30")
-    expect(overrides).to_have_value("{}")
+    expect(overrides).to_have_value("--region us")
 
     save.click()
     expect(alert).to_have_text("Try again shortly")
@@ -1976,18 +1871,18 @@ def test_series_settings_save_before_back_writes_once_then_navigates(downstream,
 def test_series_settings_validation_keeps_the_draft_on_the_series(downstream, tmp_path, page):
     opened(downstream, tmp_path, page, "/900001")
     page.get_by_role("button", name="Series Settings").click()
-    page.get_by_text("Sonarr Overrides", exact=True).click()
-    overrides = page.get_by_label("Per-Sonarr Overrides (JSON)")
-    overrides.fill("{")
-    page.get_by_text("Sonarr Overrides", exact=True).click()
+    page.get_by_text("Service Overrides", exact=True).click()
+    overrides = page.get_by_label("Service Options (--flag value)")
+    overrides.fill("missing-dashes")
+    page.get_by_text("Service Overrides", exact=True).click()
     page.evaluate("location.hash = '#/schedule'")
     page.get_by_role("button", name="Save Changes").click()
-    message = "Per-Sonarr Overrides must be valid JSON"
+    message = "Use one distinct flag per line, starting with a dash."
     expect(on_screen(page, message)).to_be_visible()
     expect(overrides).to_have_accessible_description(message)
     expect(overrides).to_be_focused()
     expect(page).to_have_url(re.compile(r"#/series/900001$"))
-    expect(overrides).to_have_value("{")
+    expect(overrides).to_have_value("missing-dashes")
     overrides.fill("")
     page.keyboard.press("Escape")
     expect(page.get_by_role("dialog")).to_have_count(0)

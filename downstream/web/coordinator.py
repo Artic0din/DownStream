@@ -386,11 +386,11 @@ class JobCoordinator:
         self._authentications: dict[str, dict[str, Any]] = {}
         self._authentication_lock = threading.Lock()
         self.sweep_lock = threading.Lock()
-        self.instance_failed: dict[str, str] = {}
-        self.imported_at: dict[tuple[str, int], float] = {}
+        self.sync_failure: str | None = None
+        self.imported_at: dict[int, float] = {}
         self.title_matches: dict[tuple[Any, ...], tuple[float, float | None, dict[str, Any] | None]] = {}
-        self.root_folders_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
-        self.broadcast_episodes_cache: dict[tuple[Any, ...], tuple[float, list[dict[str, Any]]]] = {}
+        self.root_folders_cache: tuple[SonarrTarget, float, list[dict[str, Any]]] | None = None
+        self.broadcast_episodes_cache: dict[int, tuple[float, list[dict[str, Any]]]] = {}
         self.held_state: dict[str, Any] = {"pushed": None, "failures": 0, "tried": None}
         self.auth_cleanup_state: dict[str, Any] = {"retry_at": 0.0, "retry_index": 0, "retry_owners": ()}
         self.busy_episodes: set[str] = set()
@@ -568,9 +568,6 @@ class JobCoordinator:
     def downloads_dir(self) -> Path:
         return self.settings_snapshot().downloads
 
-    def sonarrs(self) -> Mapping[str, Mapping[str, Any]]:
-        return self.settings_snapshot().sonarrs
-
     def auto_days(self) -> float:
         return self.settings_snapshot().auto_days
 
@@ -598,27 +595,11 @@ class JobCoordinator:
             self._sonarr = client
         return previous
 
-    def sonarr_target(
-        self,
-        name: str = "",
-        *,
-        instance: Mapping[str, Any] | SonarrTarget | None = None,
-    ) -> SonarrTarget:
-        """Resolve an explicit SonarrTarget for the main or a named secondary Sonarr."""
-        if isinstance(instance, SonarrTarget):
-            return instance
-        if isinstance(instance, Mapping):
-            return SonarrTarget.from_instance(instance)
+    def sonarr_target(self) -> SonarrTarget:
         snap = self.settings_snapshot()
-        if name:
-            inst = snap.sonarrs.get(name)
-            if inst is None:
-                raise KeyError(f"No Sonarr named {name}")
-            return SonarrTarget.from_instance(inst)
         return SonarrTarget(
             url=snap.sonarr_url,
             api_key=str(snap.sonarr_headers.get("X-Api-Key", "")),
-            name="",
         )
 
     @property
@@ -969,18 +950,17 @@ class JobCoordinator:
         self,
         batch: str | None,
         episode_id: int | None,
-        sonarr: str | None = None,
     ) -> jobs.JobChild | None:
         if not batch or episode_id is None:
             return None
         job = self.job_store().get_job(batch)
         if job is None:
             return None
-        item_id = jobs.episode_item(sonarr or None, episode_id).id
+        item_id = jobs.episode_item(episode_id).id
         return next((child for child in job.children if child.request.id == item_id), None)
 
-    def durable_work_pending(self, batch: str | None, episode_id: int, sonarr: str | None = None) -> bool:
-        child = self.durable_child(batch, episode_id, sonarr)
+    def durable_work_pending(self, batch: str | None, episode_id: int) -> bool:
+        child = self.durable_child(batch, episode_id)
         return child is not None and child.state in jobs.ACTIVE_CHILD_STATES
 
     def save_queue(self, last: str | None = None) -> str:
@@ -1200,13 +1180,12 @@ class JobCoordinator:
         self,
         batch: str,
         episode_ids: Sequence[int],
-        sonarr: str,
         cause: str,
         error_code: str,
     ) -> None:
         """Mark unstarted children failed after a startup error and clean up terminal batch state."""
         store = self.job_store()
-        items = {jobs.episode_item(sonarr or None, episode_id).id for episode_id in episode_ids}
+        items = {jobs.episode_item(episode_id).id for episode_id in episode_ids}
         failure = jobs.classify_failure(cause, error_code=error_code)
         with self.jobs_lock:
             if store.get_job(batch) is None:
@@ -1539,7 +1518,7 @@ class JobCoordinator:
             card = self.waiting.get(card_id)
             if card is not None:
                 batch = card.get("batch")
-                child = self.durable_child(batch, card["episodeId"], card.get("instance"))
+                child = self.durable_child(batch, card["episodeId"])
                 if child and (child.attempt_job_id or child.submission):
                     return None
                 if batch and child and child.state in jobs.ACTIVE_CHILD_STATES:
@@ -1576,32 +1555,22 @@ class JobCoordinator:
         ep: dict[str, Any],
         show: dict[str, Any],
         *,
-        sonarr: str = "",
         replace: bool = False,
         first: bool = False,
         card_factory: Callable[..., dict[str, Any]],
-        checked_file_id_fn: Callable[[jobs.DownstreamJob, str | None, int], int | None] | None = None,
+        checked_file_id_fn: Callable[[jobs.DownstreamJob, int], int | None] | None = None,
     ) -> bool:
         """Append or re-insert an episode into an open running batch worker."""
         if checked_file_id_fn is not None and (record := self.job_store().get_job(batch)):
-            ep["checkedFileId"] = checked_file_id_fn(record, sonarr, ep["id"])
+            ep["checkedFileId"] = checked_file_id_fn(record, ep["id"])
         with self.jobs_lock:
             candidates = [
                 j
                 for j in self.batch_jobs.get(batch, [])
-                if not j["closed"]
-                and bool(j.get("replace")) == replace
-                and j.get("extra") is None
-                and (j.get("sonarr") or "") == sonarr
+                if not j["closed"] and bool(j.get("replace")) == replace and j.get("extra") is None
             ]
             job = candidates[-1] if candidates else self.running_jobs.get(batch)
-            if (
-                not job
-                or job["closed"]
-                or bool(job.get("replace")) != replace
-                or job.get("extra") is not None
-                or (job.get("sonarr") or "") != sonarr
-            ):
+            if not job or job["closed"] or bool(job.get("replace")) != replace or job.get("extra") is not None:
                 return False
             card = {
                 **card_factory(ep, show, "manual", batch, replace, audio=job.get("audio") or ""),
@@ -1623,7 +1592,6 @@ class JobCoordinator:
         episodes: list[dict[str, Any]],
         batch: str | None,
         *,
-        sonarr_name: Callable[[], str | None],
         sleep: Callable[[float], None] = time.sleep,
     ) -> Iterator[dict[str, Any]]:
         """Yield episodes in a batch while honoring pauses and dynamically added episodes."""
@@ -1644,7 +1612,7 @@ class JobCoordinator:
                 if not paused and job:
                     job["at"] = index + 1
             if paused:
-                child = self.durable_child(batch, ep.get("id"), sonarr_name())
+                child = self.durable_child(batch, ep.get("id"))
                 can_proceed = bool(
                     child and (child.attempt_job_id or child.submission or child.state in jobs.TERMINAL_CHILD_STATES)
                 )

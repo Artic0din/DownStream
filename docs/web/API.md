@@ -27,7 +27,7 @@ An error has an HTTP status and a plain-text message saying why:
 
 | Status | Meaning |
 |---|---|
-| `400` | The request is wrong (the message says what to send), or can't be done as set up: no CDM device for the service, no Sonarr of that name |
+| `400` | The request is wrong (the message says what to send), or can't be done as set up: no CDM device for the service |
 | `401` | No key, or a wrong one |
 | `404` | Sonarr has no such series or episode, or the series isn't set up in DownStream |
 | `409` | Not possible now (a sync already runs, the download is over) |
@@ -72,11 +72,9 @@ replaced only by a better one, as the series' quality profile ranks them; `"repl
 anyway, as the page's Replace anyway. Answers `{"queued": 2}`, or `429` while too many downloads asked are still
 going.
 
-Two optional fields: `"sonarr": "sonarr-2"` downloads for another Sonarr set up in Settings › Connections › Sonarr (its own
-episode ids and TVDB lookup, its ladder, imported into it), and `"retry": true` downloads it as a retry, as the
-page's Retry does: with the numbering its last attempt was given (by title on the page, say), Replace anyway when
-that attempt had it, and the `"audio"` it was asked in when the retry gives none; `400` when the episodes were last
-tried with different ones (in different jobs): retry them apart. `409` when an earlier try of one of the episodes may still be downloading on DownStream.
+Set `"retry": true` to repeat the last attempt with the same numbering and Replace anyway setting.
+If you omit `"audio"`, the retry also keeps the previous audio choice. Retry episodes separately if their
+settings differ (`400`). A `409` response means a previous attempt may still be downloading.
 
 `"proxy"` picks the proxy for this download only, a proxy provider and a region as DownStream's `--proxy` takes them:
 
@@ -152,14 +150,13 @@ when each started; a queued download cancelled before it started, by when it was
 
 | Field | |
 |---|---|
+| `episodeId` | The episode ID in the configured Sonarr, or `null` if the download has no ID in that library. Only use a non-null ID for retries. |
 | `state` | `queued`, `running`, `downloaded`, `failed`, `kept` (the file Sonarr has is not worse), `import` (downloaded, Sonarr did not import it: to import by hand), `unavailable` (not on the service yet), `stopped`, `cancelled`, `interrupted` (DownStream restarted during it) |
 | `step` | While running: `queued`, `downloading`, `joining` (parts), `renaming`, `importing`, `done` |
 | `question` | While running: what the service asks (a code sent by e-mail, a PIN), to answer below |
 | `error` | Why it failed, was kept, needs an import or is unavailable |
 
-A queued download's `id` is `waiting-<episodeId>` until it starts. Another Sonarr's queued download also has its
-name, UTF-8 in lowercase hex, before the episode: `waiting-736f6e6172722d346b-42` for episode 42 of `sonarr-4k`.
-Both can be used in a URL as they are.
+A queued download's `id` is `waiting-<episodeId>` until it starts. Use this ID directly in the URL.
 
 ### `POST /api/v1/downloads/{id}/stop`
 

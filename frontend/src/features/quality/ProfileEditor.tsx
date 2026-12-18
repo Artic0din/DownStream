@@ -1,7 +1,7 @@
 import { Link } from '@tanstack/react-router';
 import { useEffect, useRef, useState, type SyntheticEvent } from 'react';
 import { codecId, codecName, codecRuleName } from '../../ui/codecs';
-import { isManaged } from '../series/seriesHelpers';
+import { episodesPath, isManaged } from '../series/seriesHelpers';
 import { HttpError } from '../../api/index';
 import { useAppRuntime } from '../../app/index';
 import {
@@ -263,7 +263,6 @@ export interface ProfileEditorProps {
   initialPreset?: string | undefined;
   templates: TemplatesPayload;
   seriesList: readonly SeriesItem[];
-  sonarrsOf: Record<string, Array<{ id: number; name: string }>>;
   svc: (tag: string) => string;
   backTo: string;
   backLabel: string;
@@ -293,7 +292,6 @@ export function ProfileEditor({
   initialPreset,
   templates,
   seriesList,
-  sonarrsOf,
   svc,
   backTo,
   backLabel,
@@ -369,15 +367,6 @@ export function ProfileEditor({
     markEdited();
   };
 
-  const homeOf = (series: SeriesItem): { id: number; sonarr: string } => {
-    if (series.id != null) {
-      return { id: series.id, sonarr: '' };
-    }
-    const entries = sonarrsOf[String(series.tvdbId)] ?? [];
-    const first = entries[0];
-    return { id: first?.id ?? 0, sonarr: first?.name ?? '' };
-  };
-
   const handleTitleChange = async (value: string) => {
     const seq = ++titleSeqRef.current;
     setSelectedTitle(value);
@@ -392,18 +381,8 @@ export function ProfileEditor({
       return;
     }
     try {
-      const { id, sonarr } = homeOf(series);
-      const params = new URLSearchParams();
-      if (sonarr) {
-        params.set('sonarr', sonarr);
-      }
-      const epMap = config.series[String(series.tvdbId)]?.episode_map;
-      if (epMap && Object.keys(epMap).length > 0) {
-        params.set('tvdb', String(series.tvdbId));
-      }
-      const qs = params.toString();
       const loaded = await runtime.http.request<EpisodeOption[]>(
-        `/api/series/${String(id)}/episodes${qs ? `?${qs}` : ''}`,
+        episodesPath(series, config.series[String(series.tvdbId)]),
       );
       if (!mountedRef.current || seq !== titleSeqRef.current) {
         return;
@@ -423,7 +402,8 @@ export function ProfileEditor({
   };
 
   const canTest =
-    selectedTitle.startsWith('m') || (selectedTitle.startsWith('s') && Boolean(selectedEpisode));
+    selectedTitle.startsWith('m') ||
+    (Boolean(selectedEpisode) && managedSeries.some((s) => `s${String(s.tvdbId)}` === selectedTitle));
 
   const handleTest = async () => {
     if (testing || !canTest) {
@@ -434,22 +414,9 @@ export function ProfileEditor({
     setTestError(null);
     try {
       const { ladder, rules } = serializeState(state);
-      let targetBody: Record<string, unknown>;
-      if (selectedTitle.startsWith('s')) {
-        const series = managedSeries.find((s) => `s${String(s.tvdbId)}` === selectedTitle);
-        if (!series) {
-          setTesting(false);
-          return;
-        }
-        targetBody = {
-          episodeIds: [Number(selectedEpisode)],
-          sonarr: homeOf(series).sonarr,
-        };
-      } else {
-        targetBody = {
-          tmdb: Number(selectedTitle.slice(1)),
-        };
-      }
+      const targetBody = selectedTitle.startsWith('s')
+        ? { episodeIds: [Number(selectedEpisode)] }
+        : { tmdb: Number(selectedTitle.slice(1)) };
       const reports = await runtime.http.request<ProfileReport[]>('/api/profiles/preview', {
         method: 'POST',
         body: { ...targetBody, ladder, scoring_rules: rules },

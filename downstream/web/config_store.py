@@ -52,7 +52,6 @@ SETTINGS_DEFAULTS: dict[str, Any] = {
     "cache_dir": "",
     "downloader_config_dir": "",
     "downloader_temp_dir": "",
-    "sonarr_name": "",
     "sonarr_url": "",
     "sonarr_public_url": "",
     "sonarr_api_key": "",
@@ -113,7 +112,6 @@ SETTINGS_DEFAULTS: dict[str, Any] = {
     "service_priority": [],
     "upgrade_by_service_priority": True,
     "workers": [],
-    "sonarrs": [],
     "after_download_url": "",
 }
 
@@ -242,7 +240,6 @@ class SettingsSnapshot:
     auto_days: float
     runs_keep: int
     runs_max_days: int
-    sonarrs: Mapping[str, Mapping[str, Any]]
 
     @classmethod
     def from_settings(cls, settings: Mapping[str, Any], *, data_dir: Path) -> SettingsSnapshot:
@@ -264,25 +261,6 @@ class SettingsSnapshot:
         auto_days = _coerce_float(values.get("auto_days"), SETTINGS_DEFAULTS["auto_days"])
         runs_keep = _coerce_int(values.get("history_keep"), SETTINGS_DEFAULTS["history_keep"])
         runs_max_days = _coerce_int(values.get("history_days"), SETTINGS_DEFAULTS["history_days"])
-        sonarrs: dict[str, dict[str, Any]] = {}
-        raw_sonarrs = values.get("sonarrs")
-        if isinstance(raw_sonarrs, (list, tuple)):
-            for item in raw_sonarrs:
-                if not isinstance(item, Mapping):
-                    continue
-                name = item.get("name")
-                if not isinstance(name, str) or not name:
-                    continue
-                sonarrs[name] = {
-                    "name": name,
-                    "url": str(item.get("url") or "").rstrip("/"),
-                    "api_key": str(item.get("api_key") or ""),
-                    "downloads": str(item.get("downloads") or ""),
-                    "quality_ladder": str(item.get("quality_ladder") or ""),
-                    "download_only": item.get("download_only"),
-                    "library_sonarr_root": str(item.get("library_sonarr_root") or ""),
-                    "library_local_root": str(item.get("library_local_root") or ""),
-                }
         return cls(
             values=_freeze_value(values),
             debug=debug,
@@ -294,7 +272,6 @@ class SettingsSnapshot:
             auto_days=auto_days,
             runs_keep=runs_keep,
             runs_max_days=runs_max_days,
-            sonarrs=_freeze_value(sonarrs),
         )
 
 

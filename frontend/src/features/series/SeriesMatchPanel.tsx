@@ -5,7 +5,7 @@ import { buildSignInHref } from '../../ui/AvailabilityParts';
 import { SafeImage, ServiceLogo, plural, posterHue, say, seat, unseatFrom } from '../../ui/index';
 import { RemoteAskBanner } from './RemoteAskBanner';
 import { listingEdits, listingLabel, sameListing, savedListings } from './listingEdits';
-import { fmtKV, held, home, listed, orderName, parseKV } from './seriesHelpers';
+import { fmtKV, held, listed, orderName, parseKV } from './seriesHelpers';
 import type {
   AppConfigSnapshot,
   AppStateData,
@@ -111,7 +111,6 @@ export function SeriesMatchPanel({
   const [mode, setMode] = useState<PanelMode>('edit');
   const [replacement, setReplacement] = useState<SeriesSourceEntry | null>(null);
   const [probe, setProbe] = useState<ProbeResult | null>(null);
-  const where = home(state, series);
   const serviceOptions = {
     ...item?.service_options,
     ...(catalog ? { '--catalog': catalog } : {}),
@@ -325,10 +324,9 @@ export function SeriesMatchPanel({
         method: 'POST',
         body: {
           show,
-          seriesId: where.id,
+          seriesId: series.id,
           title: series.title,
           savedTvdbId: series.tvdbId,
-          ...(where.sonarr ? { sonarr: where.sonarr } : {}),
         },
       })
       .then(

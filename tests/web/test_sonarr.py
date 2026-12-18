@@ -23,8 +23,8 @@ KEY = "sonarr-key-for-the-unit-tests-0001"
 LOGIN_URL = "http://admin:" + "hunter2@sonarr:8989"  # synthetic URL built so secret scanners skip it
 
 
-def _target(name: str = "", url: str = URL, api_key: str = KEY) -> SonarrTarget:
-    return SonarrTarget(name=name, url=url, api_key=api_key)
+def _target(url: str = URL, api_key: str = KEY) -> SonarrTarget:
+    return SonarrTarget(url=url, api_key=api_key)
 
 
 def _http_error(status: int, headers: dict | None = None) -> requests.HTTPError:
@@ -214,32 +214,30 @@ def test_http_client_manual_import_and_webhook_connections():
 
 
 @pytest.mark.parametrize(
-    "error, name, said, answered",
+    "error, said, answered",
     [
-        (_http_error(401), "", "Sonarr refused the API key", True),
-        (_http_error(401), "4K", "Sonarr 4K refused the API key", True),
-        (_http_error(401, {"WWW-Authenticate": "Basic"}), "", "Sonarr answered with an error", True),
-        (_http_error(403), "", "Sonarr answered with an error", True),
-        (_http_error(500), "4K", "Sonarr 4K answered with an error", True),
-        (sonarr.SonarrProtocolError("Sonarr has no /api/v5"), "", "Sonarr answered with an error", True),
-        (requests.ConnectionError("Connection refused"), "", "Can't reach Sonarr", False),
-        (requests.ConnectTimeout("Connect timed out"), "4K", "Sonarr 4K is unreachable", False),
-        (requests.exceptions.InvalidURL("Invalid URL 'sonarr'"), "", "Can't reach Sonarr", False),
-        (requests.JSONDecodeError("Expecting value", "<html>", 0), "", "Sonarr answered with an error", True),
-        (requests.exceptions.ContentDecodingError("bad gzip"), "", "Sonarr answered with an error", True),
-        (requests.exceptions.ChunkedEncodingError("truncated"), "", "Sonarr answered with an error", True),
-        (UnicodeEncodeError("latin-1", "\u200b", 0, 1, "ordinal not in range"), "", "Can't reach Sonarr", False),
+        (_http_error(401), "Sonarr refused the API key", True),
+        (_http_error(401, {"WWW-Authenticate": "Basic"}), "Sonarr answered with an error", True),
+        (_http_error(403), "Sonarr answered with an error", True),
+        (_http_error(500), "Sonarr answered with an error", True),
+        (sonarr.SonarrProtocolError("Sonarr has no /api/v5"), "Sonarr answered with an error", True),
+        (requests.ConnectionError("Connection refused"), "Can't reach Sonarr", False),
+        (requests.ConnectTimeout("Connect timed out"), "Can't reach Sonarr", False),
+        (requests.exceptions.InvalidURL("Invalid URL 'sonarr'"), "Can't reach Sonarr", False),
+        (requests.JSONDecodeError("Expecting value", "<html>", 0), "Sonarr answered with an error", True),
+        (requests.exceptions.ContentDecodingError("bad gzip"), "Sonarr answered with an error", True),
+        (requests.exceptions.ChunkedEncodingError("truncated"), "Sonarr answered with an error", True),
+        (UnicodeEncodeError("latin-1", "\u200b", 0, 1, "ordinal not in range"), "Can't reach Sonarr", False),
         (
             sonarr.SonarrKeyError("The Sonarr API key holds characters no HTTP header can carry. Copy it again."),
-            "",
             "The Sonarr API key holds characters",
             False,
         ),
     ],
 )
-def test_sonarr_failure_and_answered_classification(error, name, said, answered):
+def test_sonarr_failure_and_answered_classification(error, said, answered):
     assert sonarr.sonarr_answered(error) is answered
-    assert said in sonarr.sonarr_failure(error, name)
+    assert said in sonarr.sonarr_failure(error)
 
 
 def test_sonarr_failure_redacts_password_in_url():
@@ -287,18 +285,12 @@ def test_series_cache_shares_ui_and_library_entries_and_throttles_misses():
 
 def test_series_cache_known_order_is_non_blocking_and_respects_connection_key():
     cache = SonarrSeriesCache()
-    main = _target(name="", url="http://main:8989", api_key="k1")
-    four_k = _target(name="4K", url="http://4k:8989", api_key="k2")
-
-    # Empty cache never calls HTTP and defaults to "official".
-    assert cache.known_order(100, [main, four_k]) == "official"
-
-    cache.series_list(four_k, lambda _t: [{"id": 5, "tvdbId": 100, "seasonType": "dvd"}])
-    assert cache.known_order(100, [main, four_k]) == "dvd"
-
-    # Edited target URL/key no longer matches cached connection_key -> falls back to "official".
-    edited_4k = _target(name="4K", url="http://new-4k:8989", api_key="k2")
-    assert cache.known_order(100, [main, edited_4k]) == "official"
+    target = _target()
+    assert cache.known_order(100, target) == "official"
+    cache.series_list(target, lambda _t: [{"id": 5, "tvdbId": 100, "seasonType": "dvd"}])
+    assert cache.known_order(100, target) == "dvd"
+    assert cache.known_order(100, _target(url="http://new:8989")) == "official"
+    assert cache.known_order(100, _target(api_key="rotated")) == "official"
 
 
 def test_series_cache_generation_blocks_inflight_stale_write_and_retries_resolver():
@@ -324,7 +316,7 @@ def test_series_cache_generation_blocks_inflight_stale_write_and_retries_resolve
             target_resolver=lambda: active[0],
         )
         assert started.wait(5)
-        cache.reconfigure(lambda: active.__setitem__(0, new_target), invalidated_names=[""])
+        cache.reconfigure(lambda: active.__setitem__(0, new_target), connection_changed=True)
         release.set()
         result = future.result(timeout=5)
 
@@ -335,34 +327,24 @@ def test_series_cache_generation_blocks_inflight_stale_write_and_retries_resolve
 # ---- FakeSonarr + isolated JobCoordinator integration ----
 
 
-def test_fake_sonarr_multi_instance_imports_and_error_injection():
+def test_fake_sonarr_imports_and_error_injection():
     fake = FakeSonarr(
-        version={"": "5.0.0", "4K": "5.2.0"},
-        series={
-            "": [{"id": 1, "tvdbId": 100, "title": "Main Show"}],
-            "4K": [{"id": 2, "tvdbId": 100, "title": "4K Show"}],
-        },
-        episodes={
-            "": [{"id": 11, "seriesId": 1, "seasonNumber": 1, "episodeNumber": 1, "hasFile": False}],
-            "4K": [{"id": 22, "seriesId": 2, "seasonNumber": 1, "episodeNumber": 1, "hasFile": False}],
-        },
+        series=[{"id": 1, "tvdbId": 100, "title": "Main Show"}],
+        episodes=[{"id": 11, "seriesId": 1, "seasonNumber": 1, "episodeNumber": 1, "hasFile": False}],
     )
-    main = _target(name="")
-    four_k = _target(name="4K", url="http://4k:8989", api_key="k4")
-
+    main = _target()
     assert fake.status(main) == "5.0.0"
-    assert fake.status(four_k) == "5.2.0"
     assert fake.series_by_tvdb(main, {100})[100]["title"] == "Main Show"
-    assert fake.series_by_tvdb(four_k, {100})[100]["title"] == "4K Show"
 
     cmd = fake.manual_import(main, [{"path": "/dl/a.mkv", "seriesId": 1, "episodeIds": [11]}])
     assert fake.command(main, cmd["id"])["status"] == "completed"
     assert fake.episode(main, 11)["hasFile"] is True
     assert len(fake.imports) == 1
 
-    fake.set_error("status", requests.ConnectionError("down"), instance="4K")
+    fake.set_error("status", requests.ConnectionError("down"))
     with pytest.raises(requests.ConnectionError):
-        fake.status(four_k)
+        fake.status(main)
+    fake.set_error("status", None)
     assert fake.status(main) == "5.0.0"
 
 
@@ -451,10 +433,9 @@ def test_isolated_coordinator_runs_with_fake_sonarr_and_no_monkeypatching(tmp_pa
 # ---- Multi-Sonarr targeting & error-boundary regression tests ----
 
 
-def test_secondary_sonarr_due_in_and_release_slot_target_named_instance_and_folder(tmp_path, monkeypatch):
+def test_due_release_waits_for_import_when_its_folder_exists(tmp_path, monkeypatch):
     web = _reload_web(tmp_path, monkeypatch)
     sync = web.sonarr_sync
-    four_k = {"name": "4K", "url": "http://sonarr-4k.invalid", "api_key": "k4", "quality_ladder": "4K"}
     web.write_config(
         {
             "settings": {
@@ -462,7 +443,6 @@ def test_secondary_sonarr_due_in_and_release_slot_target_named_instance_and_fold
                 "timezone": "UTC",
                 "sonarr_url": "http://sonarr-main.invalid",
                 "sonarr_api_key": "k1",
-                "sonarrs": [four_k],
             },
             "series": {
                 100: {
@@ -475,7 +455,7 @@ def test_secondary_sonarr_due_in_and_release_slot_target_named_instance_and_fold
         }
     )
     now = datetime(2026, 6, 2, 10, 5, tzinfo=timezone.utc)
-    ep_4k = {
+    ep = {
         "id": 9,
         "seriesId": 7,
         "seasonNumber": 1,
@@ -484,28 +464,17 @@ def test_secondary_sonarr_due_in_and_release_slot_target_named_instance_and_fold
         "airDateUtc": "2026-06-02T10:00:00Z",
         "series": {"id": 7, "tvdbId": 100, "title": "Show"},
     }
-    fake_sonarr = FakeSonarr(
-        calendar={"4K": [ep_4k]},
-        episodes={"4K": [ep_4k]},
-    )
+    fake_sonarr = FakeSonarr(calendar=[ep], episodes=[ep])
     sync.set_sonarr(fake_sonarr)
-
-    # Main Sonarr's folder does not hide 4K's due episode.
-    main_folder = sync.episode_folder(ep_4k)
-    main_folder.mkdir(parents=True, exist_ok=True)
-    assert web.due_in(now, four_k) == [9]
-    assert [(op, inst) for op, inst, _ in fake_sonarr.calls] == [("calendar", "4K"), ("episodes", "4K")]
-
-    # 4K's own waiting folder suppresses re-triggering.
-    four_k_folder = sync.episode_folder(ep_4k, inst=four_k)
-    four_k_folder.mkdir(parents=True, exist_ok=True)
-    assert web.due_in(now, four_k) == []
+    assert web.due_releases(now) == [9]
+    assert [op for op, _, _ in fake_sonarr.calls] == ["calendar", "episodes"]
+    sync.episode_folder(ep).mkdir(parents=True)
+    assert web.due_releases(now) == []
 
 
-def test_series_tracks_passes_secondary_sonarr_instance_to_programme_for(tmp_path, monkeypatch):
+def test_series_tracks_records_a_missing_programme(tmp_path, monkeypatch):
     web = _reload_web(tmp_path, monkeypatch)
     sync = web.sonarr_sync
-    four_k = {"name": "4K", "url": "http://sonarr-4k.invalid", "api_key": "k4", "quality_ladder": "4K"}
     password = "tracks-prog-password"
     web.write_config(
         {
@@ -515,28 +484,24 @@ def test_series_tracks_passes_secondary_sonarr_instance_to_programme_for(tmp_pat
                 "timezone": "UTC",
                 "sonarr_url": "http://sonarr-main.invalid",
                 "sonarr_api_key": "k1",
-                "sonarrs": [four_k],
             },
-            "quality_ladders": [{"name": "4K", "steps": [{"codec": "HEVC", "range": "SDR", "min": 2160, "max": 2160}]}],
             "series": {100: {"service": "ATVP", "programmes": True}},
         }
     )
     fake_engine = FakeEngine(services=[{"tag": "ATVP", "options": []}])
     sync.set_engine(fake_engine)
     fake_sonarr = FakeSonarr(
-        series={"4K": [{"id": 7, "tvdbId": 100, "title": "Docs"}]},
-        episodes={
-            "4K": [
-                {
-                    "id": 9,
-                    "seriesId": 7,
-                    "seasonNumber": 1,
-                    "episodeNumber": 1,
-                    "title": "Pilot",
-                    "airDateUtc": "2026-06-01T00:00:00Z",
-                }
-            ]
-        },
+        series=[{"id": 7, "tvdbId": 100, "title": "Docs"}],
+        episodes=[
+            {
+                "id": 9,
+                "seriesId": 7,
+                "seasonNumber": 1,
+                "episodeNumber": 1,
+                "title": "Pilot",
+                "airDateUtc": "2026-06-01T00:00:00Z",
+            }
+        ],
     )
     sync.set_sonarr(fake_sonarr)
 
@@ -546,13 +511,12 @@ def test_series_tracks_passes_secondary_sonarr_instance_to_programme_for(tmp_pat
     async def exercise():
         async with TestClient(TestServer(app)) as client:
             assert (await client.post("/api/login", json={"password": password}, headers=hdr)).status == 200
-            resp = await client.post("/api/series/100/tracks", json={"seasons": [1], "sonarr": "4K"}, headers=hdr)
+            resp = await client.post("/api/series/100/tracks", json={"seasons": [1]}, headers=hdr)
             assert resp.status == 200
 
     asyncio.run(exercise())
     saved = json.loads(sync.PROGRAMMES_FILE.read_text())
-    assert "miss:4K:ATVP:9" in saved
-    assert "miss::ATVP:9" not in saved
+    assert "miss::ATVP:9" in saved
 
 
 def test_clear_sonarr_series_cache_preserves_known_order_and_language_update_guards_connection_change(
@@ -609,4 +573,4 @@ def test_sonarr_protocol_error_is_handled_by_schedule_and_scan_upgrades(tmp_path
     with pytest.raises(aioweb.HTTPBadGateway):
         asyncio.run(web.schedule(SimpleNamespace(query={})))
 
-    assert web.scan_upgrades_in(None, "") is False
+    assert web.scan_upgrades() is False

@@ -83,23 +83,13 @@ async def test_poster_quality_uses_local_files_and_survives_restart(db):
     assert fetch.call_count == 1
 
 
-def test_poster_quality_uses_the_instance_that_supplied_the_row(db):
+def test_poster_quality_uses_current_library_revision(db):
     from downstream.web import web
 
     cache = episode_cache.Episodes(db, Mock())
-    coord = Mock()
-    coord.sonarr_target.return_value = sonarr.SonarrTarget("https://one", "a")
-    coord.sonarrs.return_value = {"other": {"name": "other", "url": "https://two", "api_key": "b"}}
-    targets = web._episode_targets(coord)
-    cache.quality[cache.key(coord.sonarr_target.return_value, 1)] = ("main-rev", [720])
-    cache.quality[cache.key(sonarr.SonarrTarget("https://two", "b"), 1)] = ("other-rev", [1080])
-    snapshot = {
-        "series": [{"tvdbId": 10, "id": 1}, {"tvdbId": 20, "id": None}],
-        "others": {"20": [{"name": "other", "id": 1}]},
-        "versions": {"": {"1": "main-rev"}, "other": {"1": "other-rev"}},
-    }
-    rows = web._poster_qualities(snapshot, targets, cache)
-    assert [row["diskHeights"] for row in rows] == [[720], [1080]]
-    assert rows[1]["id"] is None
-    snapshot["versions"]["other"]["1"] = "new"
-    assert web._poster_qualities(snapshot, targets, cache)[1]["diskHeights"] == []
+    target = sonarr.SonarrTarget("https://one", "a")
+    cache.quality[cache.key(target, 1)] = ("rev", [720])
+    snapshot = {"series": [{"tvdbId": 10, "id": 1}], "versions": {"1": "rev"}}
+    assert web._poster_qualities(snapshot, target, cache)[0]["diskHeights"] == [720]
+    snapshot["versions"]["1"] = "new"
+    assert web._poster_qualities(snapshot, target, cache)[0]["diskHeights"] == []

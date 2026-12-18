@@ -36,7 +36,6 @@ import {
   aired,
   code,
   episodesPath,
-  home,
   isManaged,
   later,
   listed,
@@ -134,7 +133,6 @@ export function SeriesOverviewView({
   const { ask, reviewSheet } = useDownloadAsk();
   const allLiveCards = useLiveMergedRuns();
 
-  const where = useMemo(() => home(state, series), [state, series]);
   const managed = isManaged(u);
   const trackerConfig = u ?? EMPTY_CONFIG;
 
@@ -192,7 +190,6 @@ export function SeriesOverviewView({
     series,
     config: trackerConfig,
     discover: true,
-    where,
     episodes,
   });
   const qtRef = useRef(qt);
@@ -201,11 +198,8 @@ export function SeriesOverviewView({
   }, [qt]);
 
   const seriesCards = useMemo(
-    () =>
-      allLiveCards.filter(
-        (card) => (card.instance ?? '') === where.sonarr && card.tvdbId === series.tvdbId,
-      ),
-    [allLiveCards, where.sonarr, series.tvdbId],
+    () => allLiveCards.filter((card) => card.tvdbId === series.tvdbId),
+    [allLiveCards, series.tvdbId],
   );
 
   const cardMap = useMemo(() => {
@@ -237,7 +231,7 @@ export function SeriesOverviewView({
     });
   }
 
-  const epUrl = episodesPath(state, series);
+  const epUrl = episodesPath(series, u);
   const fetchEpisodes = useCallback(() => {
     const mine = ++episodesSeqRef.current;
     void runtime.http.request<SeriesEpisode[]>(epUrl).then(
@@ -282,12 +276,10 @@ export function SeriesOverviewView({
     const run = (): Promise<void> => {
       const mine = ++upgradesSeqRef.current;
       window.clearTimeout(upgradesTimerRef.current);
-      const sonarrQuery = where.sonarr ? `sonarr=${encodeURIComponent(where.sonarr)}` : '';
-      const allUrl = `/api/upgrades${sonarrQuery ? `?${sonarrQuery}` : ''}`;
-      const oneUrl = `/api/upgrades?tvdb=${String(series.tvdbId)}${sonarrQuery ? `&${sonarrQuery}` : ''}`;
+      const oneUrl = `/api/upgrades?tvdb=${String(series.tvdbId)}`;
 
       return runtime.http
-        .request<UpgradesAllResponse>(allUrl)
+        .request<UpgradesAllResponse>('/api/upgrades')
         .then((whole) =>
           runtime.http.request<UpgradesSeriesResponse>(oneUrl).then((answer) => {
             if (!mountedRef.current || mine !== upgradesSeqRef.current) {
@@ -329,7 +321,7 @@ export function SeriesOverviewView({
         });
     };
     return run();
-  }, [managed, runtime, series.tvdbId, where.sonarr]);
+  }, [managed, runtime, series.tvdbId]);
 
   useEffect(() => {
     fetchEpisodes();
@@ -360,10 +352,9 @@ export function SeriesOverviewView({
       }
       const payload = {
         show: u,
-        seriesId: where.id,
+        seriesId: series.id,
         title: series.title,
         tvdbId: series.tvdbId,
-        ...(where.sonarr ? { sonarr: where.sonarr } : {}),
       };
       void runtime.http
         .request<ProbeResult>('/api/probe', { method: 'POST', body: payload })
@@ -394,7 +385,7 @@ export function SeriesOverviewView({
           },
         );
     },
-    [runtime, series.title, series.tvdbId, u, where.id, where.sonarr],
+    [runtime, series.id, series.title, series.tvdbId, u],
   );
 
   useEffect(() => {
@@ -412,7 +403,7 @@ export function SeriesOverviewView({
     }
     const myProbe = ++probeSeqRef.current;
     void qtRef.current
-      .readMainListing()
+      .readListing()
       .then(
         (p) => {
           if (!mountedRef.current || myProbe !== probeSeqRef.current) {
@@ -783,13 +774,12 @@ export function SeriesOverviewView({
     }
 
     const asks: Array<[number[], AskDownloadOptions]> = [
-      [sel.miss, { sonarr: where.sonarr, retry: Boolean(health) }],
-      [sel.disk, { sonarr: where.sonarr, replace: true, files: () => diskFiles }],
+      [sel.miss, { retry: Boolean(health) }],
+      [sel.disk, { replace: true, files: () => diskFiles }],
       ...upgradeBatches(sel.up, upgrades).map(
         ({ ids, ...target }): [number[], AskDownloadOptions] => [
           ids,
           {
-            sonarr: where.sonarr,
             replace: true,
             ...target,
             files: (targetIds) => {
@@ -818,13 +808,7 @@ export function SeriesOverviewView({
     }
     setBusyAction(busyKey);
     setInlineError('');
-    const body =
-      kind === 'stop'
-        ? {}
-        : {
-            series: [series.tvdbId],
-            ...(where.sonarr ? { sonarr: where.sonarr } : {}),
-          };
+    const body = kind === 'stop' ? {} : { series: [series.tvdbId] };
     void runtime.http
       .request(`/api/upgrades/${kind}`, { method: 'POST', body })
       .then(
@@ -876,7 +860,6 @@ export function SeriesOverviewView({
     }
     const fid = preview.upgrade?.episodeFileId || episode.episodeFileId;
     const opts: AskDownloadOptions = {
-      sonarr: where.sonarr,
       ...(isReplace ? { replace: true } : { retry: Boolean(health) }),
       service: preview.tag, listingId: preview.listingId,
       ...(preview.upgrade?.decision ? { upgrade: true } : {}),
@@ -930,7 +913,6 @@ export function SeriesOverviewView({
     }
     if (
       scan?.running &&
-      (scan.sonarr ?? '') === where.sonarr &&
       (scan.series === series.title || (oursCheckingUpgrades && !scan.series))
     ) {
       return (
@@ -974,10 +956,7 @@ export function SeriesOverviewView({
       Boolean(upgradesSeries) &&
       !upgradesSeries?.scanned &&
       (!upgradesAll?.checked || (u.since ?? '') > upgradesAll.checked);
-    const libraryReady = !where.sonarr || state.config.settings?.sonarrs?.some(
-      (instance) => instance.name === where.sonarr && instance.quality_ladder,
-    );
-    if (neverChecked && !u.skip_upgrades && libraryReady) {
+    if (neverChecked && !u.skip_upgrades) {
       return (
         <button
           className="btn sm"
@@ -1082,7 +1061,7 @@ export function SeriesOverviewView({
                 aria-label={busyAction === 'retry' ? 'Retrying' : undefined}
                 onClick={() => {
                   void executeDownloadBatches(
-                    [[allIdleMissingIds, { sonarr: where.sonarr, retry: true }]],
+                    [[allIdleMissingIds, { retry: true }]],
                     'retry',
                   );
                 }}
@@ -1590,7 +1569,7 @@ export function SeriesOverviewView({
                 </button>
               </header>
               <EpisodeOffers key={quickPicker.episode.id} tvdb={series.tvdbId}
-                sonarr={where.sonarr} episode={quickPicker.episode} variant="list"
+                episode={quickPicker.episode} variant="list"
                 upgrade={epStatusMap.get(quickPicker.episode.id)?.upgrade ?? null}
                 onSelect={preview => { setQuickPicker(current => current ? { ...current, preview } : null); }} />
             </>

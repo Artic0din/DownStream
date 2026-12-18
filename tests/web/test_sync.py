@@ -12,8 +12,6 @@ from pathlib import Path
 
 import pytest
 import responses
-from aiohttp import web as aioweb
-from aiohttp.test_utils import TestClient, TestServer
 
 from downstream.downloader.core.api.errors import EngineError
 from downstream.downloader.core.authentication import AuthenticationObservation
@@ -334,7 +332,7 @@ def test_an_import_by_hand_of_one_file_for_two_episodes_gives_it_to_both(tmp_pat
     responses.get(f"{SONARR}/api/v5/episode", json=[{**episode(272472, 13, n), "series": None} for n in (1, 2, 3)])
     sonarr_imports()
     sonarr_sees_folder()
-    sync.import_into_sonarr(out, "", 272472, 13, 1)
+    sync.import_into_sonarr(out, 272472, 13, 1)
     assert commands()[0]["files"][0]["episodeIds"] == [1301, 1302]
 
 
@@ -729,7 +727,7 @@ def test_replace_keeps_a_file_sonarr_imported_while_the_replacement_downloaded(t
             "episode_file_ids": {"205": file_id},
         }
         sync.job_store().admit(
-            jobs.NormalizedJobRequest(None, None, (jobs.episode_item(None, 205),), options),
+            jobs.NormalizedJobRequest(None, None, (jobs.episode_item(205),), options),
             job_id=batch,
         )
         return sync.main([205], replace=True, batch=batch)
@@ -792,7 +790,7 @@ def test_a_retried_replace_is_checked_against_its_own_files_not_the_jobs_first(t
     sonarr_imports(before={"hasFile": True, "episodeFileId": 11})
 
     def retried(first: int, retry: dict, batch: str) -> int:
-        item = jobs.episode_item(None, 205)
+        item = jobs.episode_item(205)
         options = {
             "kind": "manual",
             "replace": True,
@@ -5454,7 +5452,7 @@ def test_a_download_asked_in_one_audio_language_asks_it_first_and_accepts_it(tmp
     request = jobs.NormalizedJobRequest(
         None,
         None,
-        tuple(jobs.episode_item(None, ep["id"]) for ep in selected),
+        tuple(jobs.episode_item(ep["id"]) for ep in selected),
         {"audio": "fr"},
     )
     added = sync.job_store().admit(request)
@@ -6036,378 +6034,6 @@ def test_untrusted_listing_refuses_non_exact_unlisted_hit_and_uses_fallback(tmp_
     assert asked == [("ALT", "S02E06")]
 
 
-@responses.activate
-def test_another_sonarr_gets_its_own_copy_with_its_own_ladder(tmp_path, monkeypatch):
-    # From #10, by mj23au: sonarr for 1080p, sonarr-4k for 4K, the same series set up once
-    sync = load(tmp_path, monkeypatch, verified=[("RTLP", "https://rtl/show", 2, 5)])
-    sync.apply_settings(
-        {
-            **sync.SETTINGS,
-            "sonarrs": [
-                {
-                    "name": "sonarr-4k",
-                    "url": "http://sonarr-4k:8989",
-                    "api_key": "k4",
-                    "downloads": "/4k-sees",
-                    "quality_ladder": "4K, then 1080p",
-                }
-            ],
-        }
-    )
-    responses.get(f"{SONARR}/api/v5/calendar", json=[episode(111, 2, 5)])
-    responses.get(
-        "http://sonarr-4k:8989/api/v5/calendar",
-        json=[{**episode(111, 2, 5), "id": 9905}, episode(999, 1, 1)],
-    )  # 999: not set up here
-    responses.post(re.compile(re.escape(WEBHOOK)))
-    asked, imported = [], []
-
-    def dl(out, wanted):
-        out.mkdir(parents=True)
-        (out / "Show.S02E05.mkv").write_bytes(b"x")
-
-    def fake_import(ep, out, replace=False, inst=None):
-        imported.append((sync.sonarr_target(inst).url, sync.seen_by("sonarr_downloads", out, inst=inst), ep["id"]))
-        for f in out.rglob("*.mkv"):
-            f.unlink()
-
-    listed = []
-
-    def listing(show, ep):  # each Sonarr's episode ids are its own: one listing each
-        listed.append(ep["id"])
-        return {
-            "available": {ep["id"]: {"service": "S02E05"}},
-            "listed": {"S02E05"},
-            "titled": {"S02E05"},
-        }
-
-    use_tools(monkeypatch, sync, fake_tools([], dl, {}))
-    monkeypatch.setattr(sync, "find_by_title", listing)
-    monkeypatch.setattr(sync, "import_episode", fake_import)
-    monkeypatch.setattr(
-        sync,
-        "apply_ladder",
-        lambda show, config, request, engine=None, listed_fallback=None, listing=None: asked.append(
-            sync.ladder_of(show, config) and sync.ladder_of(show, config)["name"]
-        ),
-    )
-    assert sync.main() == 0
-    assert imported == [
-        (SONARR, str(tmp_path / "downloader-111-S02E05"), 205),
-        ("http://sonarr-4k:8989", "/4k-sees/downloader-sonarr-4k-111-S02E05", 9905),
-    ]  # each into its own Sonarr
-    assert asked == [
-        None,
-        "4K, then 1080p",
-    ]  # its ladder over the series' (none here)
-    assert listed == [
-        205,
-        9905,
-    ]  # the main Sonarr's list never answers for the other's ids
-    cards = sorted(
-        sync.list_run_cards(),
-        key=lambda c: c["id"],
-    )
-    assert [(c.get("instance"), c["series"], c["outcome"]) for c in cards] == [
-        (None, "Show", "downloaded"),
-        ("sonarr-4k", "Show · sonarr-4k", "downloaded"),
-    ]
-    m = sync.FOLDER.fullmatch("downloader-sonarr-4k-111-S02E05")
-    assert (
-        m.groups() == ("sonarr-4k", "111", "02", "05")
-        and sync.FOLDER.fullmatch("downloader-111-S02E05").group(1) is None
-    )
-
-
-# From #10, by mj23au: another Sonarr picked by hand, its own series list, Catch up
-FOURK = {
-    "name": "sonarr-4k",
-    "url": "http://sonarr4k:8989",
-    "api_key": "k4",
-    "downloads": "",
-    "quality_ladder": "4K only",
-    "download_only": None,
-}
-
-
-def with_4k(sync):
-    sync.apply_settings({**sync.SETTINGS, "sonarrs": [FOURK]})
-    return sync.SONARRS["sonarr-4k"]
-
-
-@responses.activate
-def test_another_sonarr_needs_a_ladder_chosen_and_waits_until_it_is(tmp_path, monkeypatch):
-    sync = load(tmp_path, monkeypatch)
-    import downstream.web.web
-
-    web = importlib.reload(downstream.web.web)
-    try:  # a new one: chosen before it is saved
-        web.check_sonarrs([{**FOURK, "quality_ladder": ""}], [], "http://sonarr:8989")
-        raise AssertionError("a new instance without a ladder chosen was kept")
-    except aioweb.HTTPBadRequest as e:
-        assert "Choose a quality ladder" in e.text
-    assert web.check_sonarrs([FOURK], [], "http://sonarr:8989")[0]["quality_ladder"] == "4K only"
-    same = web.check_sonarrs([{**FOURK, "quality_ladder": "series"}], [], "http://sonarr:8989")[0]
-    assert (
-        sync.instance_config(same, {"series": {1: {"ladder": "1080p"}}})["series"][1]["ladder"] == "1080p"
-    )  # each series' own
-    # one saved before (a test build): kept as it is, so other settings still save, but paused and told once
-    old = {**FOURK, "quality_ladder": ""}
-    assert web.check_sonarrs([{**old, "api_key": ""}], [old], "http://sonarr:8989")[0]["quality_ladder"] == ""
-    told = []
-    monkeypatch.setattr(sync, "notify", lambda settings, level, title, *a, **k: told.append(title))
-    monkeypatch.setattr(
-        sync,
-        "missing_episodes",
-        lambda: (_ for _ in ()).throw(AssertionError("asked Sonarr for a paused instance")),
-    )
-    assert sync.sync_instance(old, sync.read_file(), {}) == 0 and sync.sync_instance(old, sync.read_file(), {}) == 0
-    assert told == ["Sonarr sonarr-4k has no quality ladder chosen"]
-    sync.apply_settings({**sync.SETTINGS, "sonarrs": [old]})
-    try:
-        sync.main([5], sonarr="sonarr-4k")
-        raise AssertionError("a hand-picked download went to a paused instance")
-    except RuntimeError as e:
-        assert "Choose a quality ladder" in str(e)
-
-
-def test_another_sonarr_takes_the_same_episodes_the_main_one_does(tmp_path, monkeypatch):
-    # Early releases and a series' own schedule reach the second Sonarr too, for the series set up here only
-    sync = load(tmp_path, monkeypatch)
-    inst = with_4k(sync)
-    now = datetime.now(timezone.utc)
-    show = lambda tvdb: {"tvdbId": tvdb, "monitored": True}
-    ep = lambda id_, tvdb: {
-        "id": id_,
-        "seasonNumber": 1,
-        "episodeNumber": id_,
-        "airDateUtc": days_ago(1),
-        "series": show(tvdb),
-    }
-    plan = [
-        (
-            show(111),
-            [{"id": 3, "seasonNumber": 1, "episodeNumber": 3}],
-            {3: now - timedelta(hours=5)},
-        )
-    ]
-    monkeypatch.setattr(
-        sync, "missing_episodes", lambda inst=None: [ep(1, 111), ep(3, 111), ep(4, 999)]
-    )  # 3: dated by its schedule
-    monkeypatch.setattr(sync, "early_episodes", lambda config, at, inst=None: [ep(2, 111), ep(5, 999)])
-    monkeypatch.setattr(sync, "broadcast_plans", lambda config, fresh=False, inst=None: plan)
-    taken = []
-    monkeypatch.setattr(
-        sync,
-        "sync",
-        lambda config, settings, episodes, **kw: taken.extend(e["id"] for e in episodes) or 0,
-    )
-    assert sync.sync_instance(inst, sync.read_file(), {}) == 0
-    assert sorted(taken) == [1, 2, 3]
-
-
-def test_each_sonarr_keeps_its_own_series_list(tmp_path, monkeypatch):
-    from downstream.web.sonarr import FakeSonarr
-
-    sync = load(tmp_path, monkeypatch)
-    inst = with_4k(sync)
-    sync.set_sonarr(
-        FakeSonarr(
-            series={
-                "": [{"tvdbId": 1, "id": 10}],
-                "sonarr-4k": [{"tvdbId": 1, "id": 77}],
-            }
-        )
-    )
-    assert sync.sonarr_series({1})[1]["id"] == 10
-    assert sync.sonarr_series({1}, inst=inst)[1]["id"] == 77  # not the main Sonarr's id, cached a moment ago
-    assert sync.sonarr_series({1})[1]["id"] == 10
-
-
-def test_episodes_picked_in_another_sonarr_download_for_it_with_its_ladder(tmp_path, monkeypatch):
-    sync = load(tmp_path, monkeypatch)
-    with_4k(sync)
-    seen = {}
-    monkeypatch.setattr(
-        sync,
-        "chosen_episodes",
-        lambda ids, inst=None: seen.setdefault("asked_in", (inst or {}).get("name")) and [],
-    )
-    monkeypatch.setattr(
-        sync,
-        "sync",
-        lambda config, settings, episodes, **kw: (
-            seen.update(
-                ran_in=(kw.get("inst") or {}).get("name"),
-                ladder=config["series"][111].get("ladder"),
-                manual=kw.get("manual"),
-            )
-            or 0
-        ),
-    )
-    sync.main([5], sonarr="sonarr-4k")
-    assert seen == {
-        "asked_in": "sonarr-4k",
-        "ran_in": "sonarr-4k",
-        "ladder": "4K only",
-        "manual": True,
-    }
-    seen.clear()
-    sync.main([5])
-    assert seen["ran_in"] is None and seen["ladder"] is None  # the main Sonarr, the series' own ladder
-
-
-def test_episodes_catch_up_and_download_name_another_sonarr(tmp_path, monkeypatch):
-    from downstream.web.sonarr import FakeSonarr
-
-    load(tmp_path, monkeypatch)
-    import downstream.web.web
-
-    web = importlib.reload(downstream.web.web)
-    with_4k(web.sonarr_sync)
-    fake_sonarr = FakeSonarr(episodes={"sonarr-4k": []})
-    web.sonarr_sync.set_sonarr(fake_sonarr)
-    asked = []
-    monkeypatch.setattr(
-        web,
-        "missing_of_managed",
-        lambda days, inst=None: [{"from": (inst or {}).get("name")}],
-    )
-    monkeypatch.setattr(
-        web,
-        "cdm_refusal",
-        lambda ids, inst=None: asked.append(("cdm", (inst or {}).get("name"))) or "",
-    )
-    started = []
-    monkeypatch.setattr(web, "run_sync", lambda ids, **kw: started.append(kw.get("sonarr")))
-    web.app._middlewares = type(web.app._middlewares)([web.same_origin_only])  # logged in, for this test
-    h = {"X-DownStream": "1"}
-
-    async def go():
-        async with TestClient(TestServer(web.app)) as client:
-            eps = (await client.get("/api/series/77/episodes?sonarr=sonarr-4k", headers=h)).status
-            bad = (await client.get("/api/series/77/episodes?sonarr=nope", headers=h)).status
-            caught = await (await client.get("/api/missing?sonarr=sonarr-4k", headers=h)).json()
-            down = (
-                await client.post(
-                    "/api/ui/download",
-                    json={"episodeIds": [5], "sonarr": "sonarr-4k"},
-                    headers=h,
-                )
-            ).status
-            return eps, bad, caught, down
-
-    eps, bad, caught, down = asyncio.run(go())
-    assert eps == 200 and bad == 400
-    assert ("episodes", "sonarr-4k") in [(op, name) for op, name, _ in fake_sonarr.calls] and (
-        "cdm",
-        "sonarr-4k",
-    ) in asked  # episodes with their files, from that Sonarr
-    assert caught["items"] == [{"from": "sonarr-4k"}]
-    assert down == 200 and started == ["sonarr-4k"]
-
-
-def test_the_series_page_and_upgrades_know_the_other_sonarr(tmp_path, monkeypatch):
-    from downstream.web.sonarr import FakeSonarr
-
-    load(tmp_path, monkeypatch)
-    import downstream.web.web
-
-    web = importlib.reload(downstream.web.web)
-    web.write_config(
-        {
-            **web.read_config(),
-            "series": {
-                1: {"service": "X", "title": "t"},
-                2: {"service": "X", "title": "u"},
-            },
-        }
-    )
-    with_4k(web.sonarr_sync)  # after: writing the config applies its settings
-    fake_sonarr = FakeSonarr(
-        series={
-            "": [{"id": 10, "tvdbId": 1}, {"id": 20, "tvdbId": 2}],
-            "sonarr-4k": [{"id": 77, "tvdbId": 1, "statistics": {"episodeCount": 6, "episodeFileCount": 1}}],
-        }
-    )
-    web.sonarr_sync.set_sonarr(fake_sonarr)
-    assert web.instances_of_series() == {
-        1: [
-            {
-                "name": "sonarr-4k",
-                "id": 77,
-                "ladder": "4K only",
-                "download_only": None,
-                "missing": 5,
-            }
-        ]
-    }
-    fake_sonarr.add_series(
-        {"id": 78, "tvdbId": 3, "title": "Tehran", "titleSlug": "tehran"},
-        instance="sonarr-4k",
-    )  # in sonarr-4k, not set up here yet
-    fake_sonarr.invalidate_series_cache("sonarr-4k")
-    url = web.sonarr_sync.SONARRS["sonarr-4k"]["url"]
-    versions = {}
-    others, only = web.sonarrs_of_series({1, 2}, versions=versions)
-    target = web.sonarr.SonarrTarget.from_instance(web.sonarr_sync.SONARRS["sonarr-4k"])
-    assert versions == {
-        "sonarr-4k": {str(row["id"]): web.episode_cache.version(row) for row in fake_sonarr.series_list(target)}
-    }
-    assert set(versions["sonarr-4k"]) == {"77", "78"}
-    assert others == {
-        1: [
-            {
-                "name": "sonarr-4k",
-                "url": url,
-                "slug": "",
-                "missing": 5,
-                "id": 77,
-                "monitored": None,
-            }
-        ],
-        3: [
-            {
-                "name": "sonarr-4k",
-                "url": url,
-                "slug": "tehran",
-                "missing": 0,
-                "id": 78,
-                "monitored": None,
-            }
-        ],
-    }
-    assert [(s["tvdbId"], s["title"], s["id"]) for s in only] == [
-        (3, "Tehran", None)
-    ]  # in sonarr-4k only: listed, no main id
-    web.health["sonarrs"] = {"sonarr-4k": {"ok": False}}
-    assert web.instances_of_series() == {} and web.sonarrs_of_series() == (
-        {},
-        [],
-    )  # down: the page opens without waiting for it
-    assert (
-        web.upgrades_file("") == web.UPGRADES_FILE
-        and web.upgrades_file("sonarr-4k").name == "upgrades_found-sonarr-4k.json"
-    )
-    seen = []
-    monkeypatch.setattr(
-        web,
-        "upgrade_candidates",
-        lambda config, only=None, inst=None: (
-            seen.append(
-                (
-                    (inst or {}).get("name"),
-                    config["series"][1].get("ladder"),
-                )
-            )
-            or []
-        ),
-    )
-    web.scan_upgrades("sonarr-4k")
-    assert seen == [("sonarr-4k", "4K only")]  # its files, on its own ladder
-    assert web.read_json(web.upgrades_file("sonarr-4k"), {})["items"] == [] and not web.UPGRADES_FILE.exists()
-
-
 def test_a_hybrid_dolby_vision_file_stands_where_its_best_layer_does(tmp_path, monkeypatch):
     load(tmp_path, monkeypatch)
     import downstream.web.web
@@ -6452,73 +6078,6 @@ def test_the_release_group_set_only_in_downloader_yaml_is_read_from_the_file(tmp
         "TiNA",
         "downstream.yaml (tag:)",
     )
-
-
-def test_a_series_switches_another_sonarr_off_or_adds_options_for_it(tmp_path, monkeypatch):
-    sync = load(tmp_path, monkeypatch)
-    import downstream.web.web
-
-    web = importlib.reload(downstream.web.web)
-    inst = {"name": "sonarr-4k", "quality_ladder": "4K only", "download_only": None}
-    config = {
-        "series": {
-            1: {"service": "X", "options": {"--tag": "a"}},
-            2: {
-                "service": "X",
-                "options": {"--tag": "a"},
-                "sonarrs": {"sonarr-4k": {"options": {"--atmos": True}}},
-            },
-            3: {"service": "X", "sonarrs": {"sonarr-4k": {"off": True}}},
-        }
-    }
-    got = sync.instance_config(inst, config)["series"]
-    assert got[1]["ladder"] == "4K only" and "download_only" not in got[1]  # that Sonarr's own, for every series
-    assert got[2]["ladder"] == "4K only" and got[2]["options"] == {
-        "--tag": "a",
-        "--atmos": True,
-    }  # that Sonarr's ladder, its own options
-    assert config["series"][2]["options"] == {"--tag": "a"}  # the main Sonarr's copy keeps the series' own
-    assert [sync.off_in(inst, s) for s in config["series"].values()] == [
-        False,
-        False,
-        True,
-    ]
-    assert sync.off_in(None, {"main_off": True}) and not sync.off_in(
-        None, config["series"][3]
-    )  # the main Sonarr's own switch
-
-    downloads = []
-    monkeypatch.setattr(
-        sync,
-        "run_episodes",
-        lambda config, settings, episodes, *a, **k: downloads.append([e["id"] for e in episodes]) or 0,
-    )
-    eps = [
-        {
-            "id": n,
-            "series": {"tvdbId": n, "title": "S"},
-            "seasonNumber": 1,
-            "episodeNumber": n,
-        }
-        for n in (1, 2)
-    ]
-    off = {"series": {1: {"service": "X", "main_off": True}, 2: {"service": "X"}}}
-    sync.sync(off, {}, eps, kind="auto")
-    sync.sync(off, {}, eps, kind="burst")
-    assert downloads == [
-        [2],
-        [2],
-    ]  # switched off for the main Sonarr: none of its new episodes (picked ones aren't filtered)
-
-    body = {"settings": {"sonarrs": [{"name": "sonarr-4k"}]}}
-    specs = [{"flag": "--atmos", "is_flag": True, "choices": []}]
-    assert web.check_series_sonarrs(
-        {"sonarr-4k": {"off": True, "ladder": "1080p", "options": {}}}, body, specs, "1"
-    ) == {"sonarr-4k": {"off": True}}  # a ladder is that Sonarr's
-    assert web.check_series_sonarrs({"sonarr-4k": {}}, body, specs, "1") == {}  # nothing of its own: left out
-    assert (
-        web.check_series_sonarrs({"nope": {"off": True}}, body, specs, "1") == {}
-    )  # a Sonarr taken out of Settings: dropped
 
 
 def test_the_download_window_keeps_the_automatic_sync_to_its_hours(tmp_path, monkeypatch):
@@ -7482,7 +7041,7 @@ def test_an_import_sonarr_does_not_answer_is_asked_again(tmp_path, monkeypatch):
 
     fake_sonarr.on_call("manual_import", do_import)
     sync.set_sonarr(fake_sonarr)
-    monkeypatch.setattr(sync, "wait_for_import", lambda ep, command, old: None)
+    monkeypatch.setattr(sync, "wait_for_import", lambda ep, command, old, *, target: None)
 
     ep = {"id": 5, "seriesId": 1}
     answers[:] = [sync.requests.Timeout("read timed out"), {"id": 7}]
@@ -7524,6 +7083,16 @@ def test_an_import_sonarr_does_not_answer_is_asked_again(tmp_path, monkeypatch):
         pass
     assert len(posts) == 3
 
+    def switch_connection_during_retry_wait(_seconds):
+        sync.apply_settings({**sync.SETTINGS, "sonarr_url": "http://changed.invalid"})
+
+    posts.clear()
+    answers[:] = [locked_err, {"id": 7}]
+    monkeypatch.setattr(sync.time, "sleep", switch_connection_during_retry_wait)
+    with pytest.raises(RuntimeError, match="Sonarr connection changed"):
+        sync.import_episode(dict(ep), out)
+    assert len(posts) == 1
+
 
 def test_subtitles_asked_for_that_the_episode_lacks_do_not_stop_its_download(tmp_path, monkeypatch):
     # By mj23au (#16): s_lang en (here from downstream.yaml's dl:) on an episode with no English subtitles: Downloader
@@ -7561,7 +7130,44 @@ def test_subtitles_asked_for_that_the_episode_lacks_do_not_stop_its_download(tmp
     assert downloads[-1].get("no_subs") is None
 
 
-def test_one_import_at_a_time_per_sonarr(tmp_path, monkeypatch):
+@responses.activate
+def test_import_stops_if_the_connection_changes_before_submission(tmp_path, monkeypatch):
+    sync = load(tmp_path, monkeypatch)
+    out = tmp_path / "downloader-111-S02E05"
+    out.mkdir()
+    (out / "Show.S02E05.mkv").touch()
+    sonarr_sees_folder()
+    sonarr_imports()
+
+    def change_connection():
+        sync.apply_settings({**sync.SETTINGS, "sonarr_url": "http://changed.invalid"})
+
+    with pytest.raises(RuntimeError, match="Sonarr connection changed"):
+        sync.import_episode(episode(111, 2, 5), out, verify_ownership=change_connection)
+    assert commands() == []
+
+
+@responses.activate
+def test_import_follows_its_original_connection_when_settings_change(tmp_path, monkeypatch):
+    sync = load(tmp_path, monkeypatch)
+    out = tmp_path / "downloader-111-S02E05"
+    out.mkdir()
+    (out / "Show.S02E05.mkv").touch()
+    sonarr_sees_folder()
+    responses.get(f"{SONARR}/api/v5/episode/205", json={"hasFile": False})
+
+    def accepted(_request):
+        sync.apply_settings({**sync.SETTINGS, "sonarr_url": "http://changed.invalid"})
+        return 200, {}, json.dumps({"id": 1})
+
+    responses.add_callback(responses.POST, f"{SONARR}/api/v5/command", callback=accepted)
+    responses.get(f"{SONARR}/api/v5/command/1", json={"status": "completed"})
+    responses.get(f"{SONARR}/api/v5/episode/205", json={"hasFile": True, "episodeFileId": 900})
+    sync.import_episode(episode(111, 2, 5), out)
+    assert sync.sonarr_target().url == "http://changed.invalid"
+
+
+def test_one_import_at_a_time(tmp_path, monkeypatch):
     # Three downloads ending together: their imports go one after the other, never several big files at once
     import threading, time
     from downstream.web.sonarr import FakeSonarr
@@ -7583,7 +7189,7 @@ def test_one_import_at_a_time_per_sonarr(tmp_path, monkeypatch):
     sync.set_sonarr(fake_sonarr)
     now, most = [0], [0]
 
-    def wait(ep, command, old):
+    def wait(ep, command, old, *, target):
         now[0] += 1
         most[0] = max(most[0], now[0])
         time.sleep(0.05)
@@ -8163,7 +7769,6 @@ def test_a_job_takes_in_only_episodes_with_its_own_replace_choice(tmp_path, monk
     assert sync.add_to_job("J", ep, show, replace=True) is True
     assert sync.waiting["waiting-9"]["replace"] is True  # cancelled from here, it is queued again replacing
     sync.waiting.pop("waiting-9", None)
-    assert sync.queued_card(ep, show, "manual", "J", inst={"name": "sonarr-4k"})["instance"] == "sonarr-4k"
 
 
 def test_a_replace_queued_again_in_its_running_job_keeps_the_file_it_was_checked_against(tmp_path, monkeypatch):
@@ -8175,7 +7780,7 @@ def test_a_replace_queued_again_in_its_running_job_keeps_the_file_it_was_checked
     batch = "20261206-100000-aaaaaa"
     options = {"kind": "manual", "replace": True, "episode_file_ids": {"9": 10}}
     sync.job_store().admit(
-        jobs.NormalizedJobRequest(None, None, (jobs.episode_item(None, 9),), options),
+        jobs.NormalizedJobRequest(None, None, (jobs.episode_item(9),), options),
         job_id=batch,
     )
     job = {"episodes": [], "stubs": {}, "closed": False, "replace": True}
@@ -8189,48 +7794,6 @@ def test_a_replace_queued_again_in_its_running_job_keeps_the_file_it_was_checked
     assert sync.add_to_job(batch, ep, {"service": "DSNP"}, replace=True)
     assert [e["checkedFileId"] for e in job["episodes"]] == [10]
     sync.waiting.pop("waiting-9", None)
-
-
-def test_an_episode_queued_again_in_one_sonarrs_job_leaves_the_same_id_of_another_sonarr_queued(tmp_path, monkeypatch):
-    # Episode 42 of sonarr-4k waits in its job; the main Sonarr's episode 42 queued again in its own: both wait, each
-    # with its card, and add_to_job refuses a worker owned by another Sonarr instance
-    sync = load(tmp_path, monkeypatch)
-    ep = {
-        "id": 42,
-        "seasonNumber": 1,
-        "episodeNumber": 2,
-        "series": {"title": "Show", "tvdbId": 111},
-    }
-    monkeypatch.setitem(
-        sync.running_jobs,
-        "J",
-        {"episodes": [], "stubs": {}, "closed": False, "sonarr": ""},
-    )
-    monkeypatch.setitem(
-        sync.running_jobs,
-        "K",
-        {"episodes": [], "stubs": {}, "closed": False, "sonarr": "sonarr-4k"},
-    )
-    four_k_inst = {"name": "sonarr-4k"}
-    assert sync.add_to_job("J", ep, {"service": "RTLP"}, inst=four_k_inst) is False
-    assert sync.add_to_job("K", ep, {"service": "RTLP"}, inst=four_k_inst) is True
-    assert sync.add_to_job("K", ep, {"service": "RTLP"}) is False
-    assert sync.add_to_job("J", ep, {"service": "RTLP"}) is True
-    cards = sorted((c["batch"], c.get("instance", ""), c["id"]) for c in sync.waiting.values())
-    assert [c[:2] for c in cards] == [("J", ""), ("K", "sonarr-4k")] and cards[0][2] != cards[1][2]
-    # Competing workers sharing one batch: add_to_job selects the worker matching the active Sonarr, not running_jobs[batch]
-    main_worker = {"episodes": [], "stubs": {}, "closed": False, "sonarr": ""}
-    other_worker = {"episodes": [], "stubs": {}, "closed": False, "sonarr": "sonarr-4k"}
-    monkeypatch.setitem(sync.running_jobs, "SHARED", main_worker)
-    monkeypatch.setitem(sync.batch_jobs, "SHARED", [main_worker, other_worker])
-    ep2 = {
-        "id": 43,
-        "seasonNumber": 1,
-        "episodeNumber": 3,
-        "series": {"title": "Show", "tvdbId": 111},
-    }
-    assert sync.add_to_job("SHARED", ep2, {"service": "RTLP"}, inst=four_k_inst) is True
-    assert main_worker["episodes"] == [] and [e["id"] for e in other_worker["episodes"]] == [43]
 
 
 @pytest.mark.parametrize("result", ["cancelled", "completed", "refused"])
@@ -8400,7 +7963,7 @@ def test_resume_durable_attempt_resubmits_on_confirmed_stall(tmp_path, monkeypat
     monkeypatch.setattr(sync.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(sync.time, "sleep", lambda _: clock.__setitem__(0, clock[0] + 30))
     store = sync.job_store()
-    batch = store.admit(jobs.NormalizedJobRequest(None, None, (jobs.episode_item(None, 102),), {}, None)).job_id
+    batch = store.admit(jobs.NormalizedJobRequest(None, None, (jobs.episode_item(102),), {})).job_id
     store.start_child_attempt(batch, "sonarr:102", "old", backend="")
     child = store.get_job(batch).children[0]
 
@@ -8890,7 +8453,7 @@ def test_a_full_library_folder_stops_its_series_downloads(tmp_path, monkeypatch)
     # The room kept free holds for the library folder Sonarr moves a series into, as Sonarr reports it
     sync = load(tmp_path, monkeypatch)
     monkeypatch.setitem(sync.SETTINGS, "min_free_gb", 50)
-    sync._root_folders.clear()
+    sync.current_coordinator().root_folders_cache = None
     monkeypatch.setattr(
         sync,
         "sonarr_get",
@@ -8904,7 +8467,7 @@ def test_a_full_library_folder_stops_its_series_downloads(tmp_path, monkeypatch)
     assert sync.library_space_problem({"path": "/movies/Film"}) == ""  # no root folder of Sonarr's holds it
     monkeypatch.setitem(sync.SETTINGS, "min_free_gb", 0)
     assert sync.library_space_problem({"path": "/tv/Show"}) == ""  # not checked
-    sync._root_folders.clear()
+    sync.current_coordinator().root_folders_cache = None
 
 
 def test_an_import_sonarr_said_it_did_but_moved_nothing_is_asked_once_more(tmp_path, monkeypatch):
@@ -8937,7 +8500,7 @@ def test_an_import_sonarr_said_it_did_but_moved_nothing_is_asked_once_more(tmp_p
     fake_sonarr.on_call("manual_import", do_import)
     sync.set_sonarr(fake_sonarr)
 
-    def wait(ep, command, old):
+    def wait(ep, command, old, *, target):
         if outcomes.pop(0):
             raise sync.NoNewFile(
                 "Sonarr finished the import but the episode has no new file: Manually imported 1 files"
@@ -9027,32 +8590,25 @@ def test_a_retry_follows_the_job_serve_never_confirmed_stopped_instead_of_downlo
     assert "unconfirmed_job" not in run.card
 
 
-def test_the_main_sonarr_down_still_syncs_the_others_and_is_told_once(tmp_path, monkeypatch):
-    # three hourly syncs with the main Sonarr unreachable: one notification, and the 4K Sonarr synced each time
+def test_sonarr_outage_is_reported_once_until_sync_recovers(tmp_path, monkeypatch):
     import requests
 
     sync = load(tmp_path, monkeypatch)
-    sent, other = [], []
+    sent = []
     monkeypatch.setattr(sync, "notify", lambda settings, level, title, message, **k: sent.append(title))
     monkeypatch.setattr(sync, "in_download_window", lambda now=None: True)
-    monkeypatch.setattr(sync, "broadcast_plans", lambda config: {})
 
     def down():
-        raise requests.ConnectionError("main Sonarr down")
+        raise requests.ConnectionError("Sonarr down")
 
     monkeypatch.setattr(sync, "missing_episodes", down)
-    monkeypatch.setitem(
-        sync.SONARRS,
-        "4k",
-        {"name": "4k", "url": "http://x", "api_key": "", "quality_ladder": "L"},
-    )
-    monkeypatch.setattr(
-        sync,
-        "sync_instance",
-        lambda inst, config, settings: other.append(inst["name"]) or 0,
-    )
     assert [sync.main() for _ in range(3)] == [1, 1, 1]
-    assert sent == ["DownStream sync stopped"] and other == ["4k", "4k", "4k"]
+    assert sent == ["DownStream sync stopped"]
+    monkeypatch.setattr(sync, "missing_episodes", lambda: [])
+    assert sync.main() == 0
+    monkeypatch.setattr(sync, "missing_episodes", down)
+    assert sync.main() == 1
+    assert sent == ["DownStream sync stopped"] * 2
 
 
 def test_a_mux_is_measured_in_serves_work_folder(tmp_path, monkeypatch):
@@ -9615,7 +9171,7 @@ def test_per_run_proxy_overrides_yaml_no_proxy_for_lookup_and_download(tmp_path,
     assert asked == [{"proxy": "nordvpn:fr"}, {"proxy": "nordvpn:fr"}]
 
 
-def test_instance_config_and_retry_clear_preserve_series_no_proxy(tmp_path, monkeypatch):
+def test_retry_clear_preserves_series_no_proxy(tmp_path, monkeypatch):
     sync = load(tmp_path, monkeypatch)
     fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
     sync.set_engine(fake.sync())
@@ -9627,18 +9183,16 @@ def test_instance_config_and_retry_clear_preserve_series_no_proxy(tmp_path, monk
                 "service": "RTLP",
                 "title": "show-1",
                 "options": {"--no-proxy": True},
-                "sonarrs": {"sonarr-4k": {"options": {"--proxy": "http://inst.test:8080"}}},
             }
         },
     }
-    inst_cfg = sync.instance_config({"name": "sonarr-4k"}, config)
-    inst_show = inst_cfg["series"][111]
-    assert sync.serve_params(inst_show, inst_cfg)["proxy"] == "http://inst.test:8080"
-    assert "no_proxy" not in sync.download_request(inst_show, inst_cfg, "S02E05", tmp_path / "ep")
+    show = sync.with_options(config["series"][111], {"options": {"--proxy": "http://proxy.test:8080"}})
+    assert sync.serve_params(show, config)["proxy"] == "http://proxy.test:8080"
+    assert "no_proxy" not in sync.download_request(show, config, "S02E05", tmp_path / "ep")
 
-    retried = sync.with_options(inst_show, {"options": {"--proxy": ""}})
-    assert sync.serve_params(retried, inst_cfg) == {"no_proxy": True}
-    req = sync.download_request(retried, inst_cfg, "S02E05", tmp_path / "ep")
+    retried = sync.with_options(show, {"options": {"--proxy": ""}})
+    assert sync.serve_params(retried, config) == {"no_proxy": True}
+    req = sync.download_request(retried, config, "S02E05", tmp_path / "ep")
     assert req.get("no_proxy") is True
     assert "proxy" not in req
 
@@ -9996,33 +9550,6 @@ def test_after_download_posts_the_episode_and_its_file_for_a_script(tmp_path, mo
     assert body["files"] == [{"path": "/tv/Show/Season 2/Show.S02E05.mkv", "name": "Show.S02E05.mkv"}]
 
 
-def test_another_sonarrs_copies_take_the_service_options_the_series_adds_for_it(tmp_path, monkeypatch):
-    sync = load(tmp_path, monkeypatch)
-    config = {
-        "series": {
-            1: {
-                "service": "AMZN",
-                "options": {"--quality": "1080"},
-                "service_options": {"--tier": "x"},
-                "sonarrs": {
-                    "4K": {
-                        "options": {"--quality": "2160"},
-                        "service_options": {"--profile-name": "uhd"},
-                    }
-                },
-            }
-        }
-    }
-    got = sync.instance_config({"name": "4K", "quality_ladder": ""}, config)["series"][1]
-    assert got["options"] == {"--quality": "2160"} and got["service_options"] == {
-        "--tier": "x",
-        "--profile-name": "uhd",
-    }
-    assert sync.instance_config({"name": "AV1", "quality_ladder": ""}, config)["series"][1]["service_options"] == {
-        "--tier": "x"
-    }
-
-
 def test_a_job_that_lent_its_slot_on_one_server_downloads_its_next_episode_on_another(tmp_path, monkeypatch):
     # Its place was kept in server X's line for a retry; its next episode goes through server Y: it downloads there,
     # and X's line no longer holds a place nobody will take
@@ -10066,7 +9593,7 @@ def test_a_release_burst_holds_a_series_whose_episode_order_changed(tmp_path, mo
     monkeypatch.setattr(sync, "run_job_retrying", lambda *a, **k: [])
     sync.run_episodes({"series": {7: show}}, {}, [ep], manual=True, replace=False, kind="burst")
     assert reached == [], "held, as the regular sync holds it"
-    assert ("", 1) in sync.held_bursts, "noted, so the release watch does not start it again every 30 s"
+    assert 1 in sync.held_bursts, "noted, so the release watch does not start it again every 30 s"
     sync.run_episodes({"series": {7: show}}, {}, [ep], manual=True, replace=False, kind="manual")
     assert reached == [2], "picked by hand: asked for, so tried"
 
@@ -10934,27 +10461,6 @@ def test_a_run_whose_end_could_not_be_written_is_no_longer_running(tmp_path, mon
     assert run.id not in sync.EpisodeRun.active
 
 
-def test_saving_settings_never_leaves_the_servers_or_sonarrs_missing_meanwhile(tmp_path, monkeypatch):
-    # a download starting while Settings are saved finds its Sonarr, not the main one
-    sync = load(tmp_path, monkeypatch)
-    settings = {
-        **sync.SETTINGS,
-        "sonarrs": [{"name": "4K", "url": "http://4k:8989"}],
-    }
-    sync.apply_settings(settings)
-    seen = []
-    look = lambda: seen.append("4K" in sync.SONARRS)
-
-    class Watched(dict):  # the Sonarr rebuilt: what a download starting now finds
-        def get(self, key, default=None):
-            look()
-            return super().get(key, default)
-
-    sync.apply_settings({**settings, "sonarrs": [Watched(settings["sonarrs"][0])]})
-    assert seen and all(seen)
-    assert list(sync.SONARRS) == ["4K"]
-
-
 def test_two_downloads_muxing_at_once_each_measure_their_own_folder(tmp_path, monkeypatch):
     # another client's download muxes in serve's work folder when this one starts: this one's mux is its new folder,
     # not two candidates (no progress) or the other's
@@ -11227,7 +10733,7 @@ def test_durable_pause_all_round_trip(tmp_path, monkeypatch):
     store = sync.job_store()
     for identifier in (2, 1):
         store.admit(
-            jobs.NormalizedJobRequest(None, None, (jobs.episode_item(None, identifier),), {}),
+            jobs.NormalizedJobRequest(None, None, (jobs.episode_item(identifier),), {}),
             job_id=str(identifier),
         )
     sync.pause_all()
@@ -11252,7 +10758,7 @@ def test_download_wire_response_controls_attempt_persistence(tmp_path, monkeypat
     sync = load(tmp_path, monkeypatch)
     batch = "20261021-121217-33d6d0"
     ep = episode(111, 2, 5)
-    item = jobs.episode_item(None, ep["id"])
+    item = jobs.episode_item(ep["id"])
     store = sync.job_store()
     store.admit(jobs.NormalizedJobRequest(None, None, (item,), {}), job_id=batch)
     fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
@@ -11300,7 +10806,7 @@ def test_shared_failure_holds_sibling_before_next_episode(tmp_path, monkeypatch,
     sync = load(tmp_path, monkeypatch)
     batch = "20261021-121217-33d6d0"
     episodes = [episode(111, 2, number) for number in (5, 6)]
-    items = tuple(jobs.episode_item(None, ep["id"]) for ep in episodes)
+    items = tuple(jobs.episode_item(ep["id"]) for ep in episodes)
     store = sync.job_store()
     store.admit(jobs.NormalizedJobRequest(None, None, items, {}), job_id=batch)
     pending = sync.job_episodes(episodes, batch)
@@ -11327,7 +10833,7 @@ def test_child_local_failure_allows_next_episode(tmp_path, monkeypatch):
     sync = load(tmp_path, monkeypatch)
     batch = "20261021-121217-33d6d0"
     episodes = [episode(111, 2, number) for number in (5, 6)]
-    items = tuple(jobs.episode_item(None, ep["id"]) for ep in episodes)
+    items = tuple(jobs.episode_item(ep["id"]) for ep in episodes)
     store = sync.job_store()
     store.admit(jobs.NormalizedJobRequest(None, None, items, {}), job_id=batch)
     pending = sync.job_episodes(episodes, batch)
@@ -11354,7 +10860,7 @@ def test_worker_recovers_only_one_missing_serve_attempt(
     sync = load(tmp_path, monkeypatch)
     ep = episode(111, 2, 5)
     batch = "20261021-121217-33d6d0"
-    item = jobs.episode_item(None, ep["id"])
+    item = jobs.episode_item(ep["id"])
     request = jobs.NormalizedJobRequest(None, None, (item,), {})
     child = jobs.JobChild(f"{batch}:{item.id}", item, "queued", "old-attempt", interruptions)
     now = datetime.now(timezone.utc)
@@ -11429,7 +10935,7 @@ def test_review_retry_stopped_preserves_intentionally_cancelled_sibling(tmp_path
     sync = load(tmp_path, monkeypatch)
     batch = "20261021-121217-33d6d0"
     ep, other = [episode(111, 2, n) for n in (5, 6)]
-    items = tuple(jobs.episode_item(None, entry["id"]) for entry in (ep, other))
+    items = tuple(jobs.episode_item(entry["id"]) for entry in (ep, other))
     store = sync.job_store()
     store.admit(jobs.NormalizedJobRequest(None, None, items, {}), job_id=batch)
     store.cancel_child(batch, items[1].id)
@@ -11444,7 +10950,7 @@ def test_review_startup_classifies_authentication_and_pauses_siblings(tmp_path, 
     from downstream.web import jobs
 
     sync = load(tmp_path, monkeypatch)
-    items = tuple(jobs.episode_item(None, i) for i in (1, 2))
+    items = tuple(jobs.episode_item(i) for i in (1, 2))
     store = sync.job_store()
     store.admit(jobs.NormalizedJobRequest(None, None, items, {}), job_id="batch")
     store.start_child_attempt("batch", items[0].id, "attempt")
@@ -11463,7 +10969,7 @@ def test_review_resume_all_preserves_retry_priority(tmp_path, monkeypatch):
     store = sync.job_store()
     for i in (1, 2):
         store.admit(
-            jobs.NormalizedJobRequest(None, None, (jobs.episode_item(None, i),), {}),
+            jobs.NormalizedJobRequest(None, None, (jobs.episode_item(i),), {}),
             job_id=str(i),
         )
     sync.number_job("2", retry=True)
@@ -11509,7 +11015,7 @@ def test_review_worker_resolves_existing_work(tmp_path, monkeypatch, condition):
     sync = load(tmp_path, monkeypatch)
     ep = episode(111, 2, 5)
     batch = "20261021-121217-33d6d0"
-    item = jobs.episode_item(None, ep["id"])
+    item = jobs.episode_item(ep["id"])
     store = sync.job_store()
     store.admit(jobs.NormalizedJobRequest(None, None, (item,), {}), job_id=batch)
     out = sync.episode_folder(ep)
@@ -11663,7 +11169,7 @@ def test_review_recovery_adopts_a_unique_attempt_with_clock_skew(tmp_path, monke
     sync = load(tmp_path, monkeypatch)
     store = sync.job_store()
     batch = "20261021-121217-33d6d0"
-    item = jobs.episode_item(None, 205)
+    item = jobs.episode_item(205)
     store.admit(jobs.NormalizedJobRequest(None, None, (item,), {}), job_id=batch)
     now = datetime.now(timezone.utc)
     submission = jobs.Submission("", "RTLP", "show", str(tmp_path), ("S02E05",), now)
@@ -11706,7 +11212,7 @@ def test_review_retry_priority_after_resume_all(tmp_path, monkeypatch, ranked):
     sync = load(tmp_path, monkeypatch)
     store = sync.job_store()
     for episode_id, kind in ((1, "manual"), (2, "retry")):
-        request = jobs.NormalizedJobRequest(None, None, (jobs.episode_item(None, episode_id),), {"kind": kind})
+        request = jobs.NormalizedJobRequest(None, None, (jobs.episode_item(episode_id),), {"kind": kind})
         store.admit(request, job_id=kind)
     sync.number_job("manual")
     if ranked:
@@ -11726,7 +11232,7 @@ def test_review_resumed_files_refused_keeps_trace_in_log(tmp_path, monkeypatch):
     store = sync.job_store()
     batch = "20261021-121217-33d6d0"
     ep = episode(111, 2, 5)
-    items = (jobs.episode_item(None, ep["id"]), jobs.episode_item(None, 206))
+    items = (jobs.episode_item(ep["id"]), jobs.episode_item(206))
     store.admit(jobs.NormalizedJobRequest(None, None, items, {}), job_id=batch)
     child = store.start_child_attempt(batch, items[0].id, "attempt").children[0]
     fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
@@ -11757,7 +11263,7 @@ def test_review_recovered_files_refused_does_not_hold_siblings(tmp_path, monkeyp
     store = sync.job_store()
     batch = "20261021-121217-33d6d0"
     ep = episode(111, 2, 5)
-    items = (jobs.episode_item(None, ep["id"]), jobs.episode_item(None, 206))
+    items = (jobs.episode_item(ep["id"]), jobs.episode_item(206))
     store.admit(jobs.NormalizedJobRequest(None, None, items, {}), job_id=batch)
     store.start_child_attempt(batch, items[0].id, "attempt")
     fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
@@ -11783,7 +11289,7 @@ def test_review_pending_submission_pause_releases_only_download_slot(tmp_path, m
     store = sync.job_store()
     batch = "20261021-121217-33d6d0"
     ep = episode(111, 2, 5)
-    item = jobs.episode_item(None, ep["id"])
+    item = jobs.episode_item(ep["id"])
     store.admit(jobs.NormalizedJobRequest(None, None, (item,), {}), job_id=batch)
     now = datetime.now(timezone.utc)
     store.set_child_submission(
@@ -11871,7 +11377,7 @@ def test_audio_add_persists_attempt_and_adopts_on_restart(tmp_path, monkeypatch)
     out = sync.episode_folder(ep)
     store = sync.job_store()
     batch = "20261021-121217-33d6d0"
-    item = jobs.episode_item(None, ep["id"])
+    item = jobs.episode_item(ep["id"])
     store.admit(
         jobs.NormalizedJobRequest(None, None, (item,), {"kind": "audio_add", "audio": "fr"}),
         job_id=batch,
@@ -11994,7 +11500,7 @@ def test_audio_add_outcome_returns_handled_on_failure(tmp_path, monkeypatch):
     )
     store = sync.job_store()
     batch = "20261021-121218-33d6d0"
-    item = jobs.episode_item(None, ep["id"])
+    item = jobs.episode_item(ep["id"])
     store.admit(
         jobs.NormalizedJobRequest(None, None, (item,), {"kind": "audio_add", "audio": "fr"}),
         job_id=batch,
@@ -12067,7 +11573,7 @@ def test_remove_partial_merges_keeps_retained_audio_attempt_until_resume(tmp_pat
             )
         )
     store = sync.job_store()
-    item = jobs.episode_item(None, 205)
+    item = jobs.episode_item(205)
     store.admit(
         jobs.NormalizedJobRequest(None, None, (item,), {"kind": "audio_add", "audio": "fr"}),
         job_id=batch,
@@ -12216,7 +11722,7 @@ def test_audio_add_adopts_retained_attempt_when_source_differs_without_anyway(tm
 
     store = sync.job_store()
     batch = "20261021-121220-33d6d0"
-    item = jobs.episode_item(None, 205)
+    item = jobs.episode_item(205)
     store.admit(
         jobs.NormalizedJobRequest(None, None, (item,), {"kind": "audio_add", "audio": "fr"}),
         job_id=batch,
@@ -12343,7 +11849,7 @@ def test_adopted_attempt_missing_after_unconfirmed_pause_rebuilds_full_payload(t
 
     store = sync.job_store()
     batch = f"20261021-121225-{kind}"
-    item = jobs.episode_item(None, 205)
+    item = jobs.episode_item(205)
     options = {"kind": "audio_add", "audio": "fr"} if kind == "audio_add" else {"kind": "manual"}
     store.admit(jobs.NormalizedJobRequest(None, None, (item,), options), job_id=batch)
     store.start_child_attempt(batch, item.id, "job-lost", state="downloading", backend="")
@@ -12409,7 +11915,7 @@ def test_audio_add_structural_fallback_abandons_retained_attempt(tmp_path, monke
     (out / "audio.mkv").write_bytes(b"audio")
     store = sync.job_store()
     batch = "20261021-121235-33d6d0"
-    item = jobs.episode_item(None, 205)
+    item = jobs.episode_item(205)
     store.admit(
         jobs.NormalizedJobRequest(None, None, (item,), {"kind": "audio_add", "audio": "fr"}),
         job_id=batch,
@@ -12642,7 +12148,7 @@ def test_recover_current_submission_after_retry(tmp_path, monkeypatch, direct):
             "RTLP", "movie", (jobs.DirectItemRequest("film", None, "Film"),)
         ).to_normalized_request(tmp_path)
         if direct
-        else jobs.NormalizedJobRequest("RTLP", "movie", (jobs.episode_item("Other", 15),), {}, "Other")
+        else jobs.NormalizedJobRequest("RTLP", "movie", (jobs.episode_item(15),), {})
     )
     batch = store.admit(req).job_id
     item = req.items[0].id
@@ -12656,7 +12162,7 @@ def test_recover_current_submission_after_retry(tmp_path, monkeypatch, direct):
         "unconfirmed_job": {"job_id": "mine"},
         "job_id": "previous-card",
     }
-    card.update({"childId": child.id} if direct else {"instance": "Other", "episodeId": 15})
+    card.update({"childId": child.id} if direct else {"episodeId": 15})
     (sync.RUNS_DIR / "card.json").write_text(json.dumps(card))
     fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
     fake.on_call(
@@ -12992,7 +12498,7 @@ def test_sonarr_archive_hit_finishes_kept_without_fallback(tmp_path, monkeypatch
     config = {"defaults": {}, "service_defaults": {}, "series": {111: show}}
     store = sync.job_store()
     batch = "20261021-121225-33d6d0"
-    item = jobs.episode_item(None, ep["id"])
+    item = jobs.episode_item(ep["id"])
     store.admit(jobs.NormalizedJobRequest(None, None, (item,), {}), job_id=batch)
     if resumed:
         store.start_child_attempt(batch, item.id, "attempt-1")
@@ -13049,7 +12555,7 @@ def test_sonarr_multipart_partial_archive_hit_stays_unavailable(tmp_path, monkey
     config = {"defaults": {}, "service_defaults": {}, "series": {111: show}}
     store = sync.job_store()
     batch = "20261021-121226-33d6d0"
-    item = jobs.episode_item(None, ep["id"])
+    item = jobs.episode_item(ep["id"])
     store.admit(jobs.NormalizedJobRequest(None, None, (item,), {}), job_id=batch)
     if resumed:
         store.start_child_attempt(batch, item.id, "attempt-1")
@@ -13097,7 +12603,7 @@ def test_sonarr_multipart_requires_all_parts_before_import(tmp_path, monkeypatch
     show = {"service": "RTLP", "title": "show-1", "parts": 2}
     config = {"defaults": {}, "service_defaults": {}, "series": {111: show}}
     store = sync.job_store()
-    item = jobs.episode_item(None, ep["id"])
+    item = jobs.episode_item(ep["id"])
     batch = store.admit(jobs.NormalizedJobRequest(None, None, (item,), {})).job_id
     if resumed:
         store.start_child_attempt(batch, item.id, "attempt-1")
@@ -13149,7 +12655,7 @@ def test_sonarr_explicit_part_selection_imports_one_file(tmp_path, monkeypatch, 
     show = {"service": "RTLP", "title": "show-1", "parts": 2, "episode_map": {"S02E05": "S02E05.1"}}
     config = {"defaults": {}, "service_defaults": {}, "series": {111: show}}
     store = sync.job_store()
-    item = jobs.episode_item(None, ep["id"])
+    item = jobs.episode_item(ep["id"])
     batch = store.admit(jobs.NormalizedJobRequest(None, None, (item,), {})).job_id
     if resumed:
         store.start_child_attempt(batch, item.id, "attempt-1")
@@ -13197,7 +12703,7 @@ def test_sonarr_resumed_fallback_explicit_part_imports_without_deleting(tmp_path
     }
     config = {"defaults": {}, "service_defaults": {}, "series": {111: show}}
     store = sync.job_store()
-    item = jobs.episode_item(None, ep["id"])
+    item = jobs.episode_item(ep["id"])
     batch = store.admit(jobs.NormalizedJobRequest(None, None, (item,), {})).job_id
     store.start_child_attempt(batch, item.id, "attempt-1")
 
@@ -13288,7 +12794,7 @@ def test_sonarr_resumed_failed_multipart_clears_folder_for_retry(tmp_path, monke
         "series": {111: {"service": "RTLP", "title": "show-1", "parts": 2}},
     }
     store = sync.job_store()
-    item = jobs.episode_item(None, ep["id"])
+    item = jobs.episode_item(ep["id"])
     batch = store.admit(jobs.NormalizedJobRequest(None, None, (item,), {})).job_id
     store.start_child_attempt(batch, item.id, "attempt-1")
 
@@ -13347,7 +12853,7 @@ def test_sonarr_resumed_early_failed_fallback_multipart_uses_probe_selector(tmp_
         },
     }
     store = sync.job_store()
-    item = jobs.episode_item(None, ep["id"])
+    item = jobs.episode_item(ep["id"])
     batch = store.admit(jobs.NormalizedJobRequest(None, None, (item,), {})).job_id
     store.start_child_attempt(batch, item.id, "attempt-1")
 
@@ -13407,7 +12913,7 @@ def test_sonarr_resumed_attempt_clears_stale_probe_metadata_when_omitted(tmp_pat
     }
     show = config["series"][111]
     store = sync.job_store()
-    item = jobs.episode_item(None, ep["id"])
+    item = jobs.episode_item(ep["id"])
     batch = store.admit(jobs.NormalizedJobRequest(None, None, (item,), {})).job_id
     child = store.start_child_attempt(batch, item.id, "attempt-1").children[0]
 
@@ -13472,7 +12978,7 @@ def test_follow_job_and_reconcile_conflict_keep_reported_metadata_accurate(tmp_p
 
     # AttemptConflict on a superseded attempt must not overwrite or clear the current run card metadata.
     store = sync.job_store()
-    item = jobs.episode_item(None, ep["id"])
+    item = jobs.episode_item(ep["id"])
     batch = store.admit(jobs.NormalizedJobRequest(None, None, (item,), {})).job_id
     child = store.start_child_attempt(batch, item.id, "attempt-1").children[0]
     conflict_run = sync.EpisodeRun(ep, show, "manual", batch=batch)
@@ -13504,7 +13010,7 @@ def test_recover_submission_skips_malformed_run_card(tmp_path, monkeypatch):
     sync = load(tmp_path, monkeypatch)
     now = datetime.now(timezone.utc)
     store = sync.job_store()
-    req = jobs.NormalizedJobRequest("RTLP", "movie", (jobs.episode_item(None, 22),), {}, None)
+    req = jobs.NormalizedJobRequest("RTLP", "movie", (jobs.episode_item(22),), {})
     batch = store.admit(req).job_id
     submission = jobs.Submission("", "RTLP", "movie", "/out", ("S01E01",), now)
     child = store.set_child_submission(batch, req.items[0].id, submission).children[0]
@@ -13860,7 +13366,7 @@ def job_of_three(sync, started: bool = True):
     from downstream.web import jobs
 
     store = sync.job_store()
-    items = tuple(jobs.episode_item(None, number) for number in (205, 206, 207))
+    items = tuple(jobs.episode_item(number) for number in (205, 206, 207))
     store.admit(jobs.NormalizedJobRequest(None, None, items, {}), job_id=PAUSED_JOB)
     if started:
         store.start_child_attempt(PAUSED_JOB, items[0].id, "attempt-1")
@@ -14135,34 +13641,6 @@ def test_saved_settings_layering_explicit_clear_and_legacy_blank_strings(tmp_pat
     ]
     job_legacy_blank = sync.with_options(override_show, {"options": {"--range-priority": ""}})
     assert sync.download_request(job_legacy_blank, clear_cfg, "S01E01", tmp_path)["range_priority"] == ["HDR10", "SDR"]
-
-    # 5. Per-Sonarr instance_config overlays treat legacy blanks as omitted and preserve explicit clears.
-    multi_cfg = {
-        "defaults": {},
-        "service_defaults": {},
-        "series": {
-            1: {
-                "service": "RTLP",
-                "title": "https://example.test/show",
-                "options": {
-                    "--range-priority": "HDR10,SDR",
-                    "--sub-track-name-template": "{name}",
-                },
-                "sonarrs": {
-                    "sonarr-4k": {
-                        "options": {
-                            "--range-priority": "",
-                            "--sub-track-name-template": {"clear": True},
-                        }
-                    }
-                },
-            }
-        },
-    }
-    inst_cfg = sync.instance_config({"name": "sonarr-4k"}, multi_cfg)
-    req_inst = sync.download_request(inst_cfg["series"][1], inst_cfg, "S01E01", tmp_path)
-    assert req_inst["range_priority"] == ["HDR10", "SDR"]
-    assert req_inst["subtitle_track_name_template"] == ""
 
 
 def test_direct_download_explicit_empty_clears_inherited_priority_and_subtitle_templates(tmp_path, monkeypatch):
@@ -14637,7 +14115,7 @@ def test_combined_jobs_wait_for_first_owner_before_claiming(tmp_path, monkeypatc
     responses.get(f"{SONARR}/api/v5/episode", json=[first, second])
     store = sync.job_store()
     for batch, item in (("a", 101), ("b", 102)):
-        store.admit(jobs.NormalizedJobRequest(None, None, (jobs.episode_item(None, item),), {}), job_id=batch)
+        store.admit(jobs.NormalizedJobRequest(None, None, (jobs.episode_item(item),), {}), job_id=batch)
     store.claim_episodes("a", "sonarr:101", [101, 102])
 
     @contextmanager
@@ -14645,7 +14123,7 @@ def test_combined_jobs_wait_for_first_owner_before_claiming(tmp_path, monkeypatc
         assert wait_until()
         assert covered == (sync.episode_folder(first),)
         store.complete_child("a", "sonarr:101")
-        sync.imported_at["", 102] = sync.time.monotonic() + 1
+        sync.imported_at[102] = sync.time.monotonic() + 1
         yield True
 
     monkeypatch.setattr(sync, "episode_lock", finish_first)
@@ -14683,7 +14161,7 @@ def test_combined_refused_claim_does_not_leave_waiting_siblings(tmp_path, monkey
     eps = [episode(111, 1, n) for n in range(1, 4)]
     responses.get(f"{SONARR}/api/v5/episode", json=eps)
     store = sync.job_store()
-    items = tuple(jobs.episode_item(None, e["id"]) for e in eps)
+    items = tuple(jobs.episode_item(e["id"]) for e in eps)
     store.admit(jobs.NormalizedJobRequest(None, None, items, {}), job_id="a")
 
     def refuse(*_):
@@ -14717,7 +14195,7 @@ def test_combined_explicit_retry_in_open_worker_runs_instead_of_being_skipped(tm
     config["series"][111] = {"service": "RTLP", "title": "https://rtl/show", "episode_map": mapping}
     batch = "20261214-000000-aaaaaa"
     store = sync.job_store()
-    items = tuple(jobs.episode_item(None, e["id"]) for e in eps)
+    items = tuple(jobs.episode_item(e["id"]) for e in eps)
     store.admit(jobs.NormalizedJobRequest(None, None, items, {}), job_id=batch)
 
     calls, failed_once = [], [False]
@@ -14781,7 +14259,7 @@ def test_combined_file_changed_forgets_download_answers_for_every_member(tmp_pat
 
     batch = "20261214-000001-bbbbbb"
     options = {"kind": "manual", "replace": True, "episode_file_ids": {"101": 10, "102": 10}}
-    items = (jobs.episode_item(None, 101), jobs.episode_item(None, 102))
+    items = (jobs.episode_item(101), jobs.episode_item(102))
     sync.job_store().admit(jobs.NormalizedJobRequest(None, None, items, options), job_id=batch)
     assert sync.sync(config, {}, [first, second], manual=True, replace=True, batch=batch) == 0
     assert not commands()
@@ -14903,7 +14381,7 @@ def test_import_into_sonarr_forces_combined_leftover_replacement(tmp_path, monke
         responses.get(f"{SONARR}/api/v5/episode/{n}", json={"hasFile": True, "episodeFileId": 16})
         responses.get(f"{SONARR}/api/v5/episode/{n}", json={"hasFile": True, "episodeFileId": 88})
 
-    sync.import_into_sonarr(out, "", 111, 1, 1)
+    sync.import_into_sonarr(out, 111, 1, 1)
     assert [c["files"][0]["episodeIds"] for c in commands()] == [[101, 102]]
 
 
@@ -14974,7 +14452,7 @@ def test_combined_explicit_replace_not_skipped_by_imported_meanwhile(tmp_path, m
     first = {**episode(111, 1, 1), "hasFile": True, "episodeFileId": 16}
     second = {**episode(111, 1, 2), "hasFile": True, "episodeFileId": 16}
     responses.get(f"{SONARR}/api/v5/episode", json=[first, second])
-    sync.imported_at["", first["id"]] = sync.time.monotonic() + 1
+    sync.imported_at[first["id"]] = sync.time.monotonic() + 1
     calls = []
     monkeypatch.setattr(sync, "run_job_retrying", lambda payload, *_a, **_kw: calls.append(payload) or [])
     monkeypatch.setattr(sync, "import_episode", lambda *_a, **_kw: None)

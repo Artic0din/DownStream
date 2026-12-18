@@ -934,14 +934,14 @@ def test_runs_crud_incremental_rev_and_indexed_queries(tmp_path: Path):
         assert db.get_run(card1["id"]) == card1
         assert db.has_unconfirmed_runs() is True
         assert db.find_run_backend_by_job_id("job-1") == "worker-1"
-        assert [c["id"] for c in db.list_runs_by_episode(101, "S01E01", "", ascending=True)] == [
+        assert [c["id"] for c in db.list_runs_by_episode(101, "S01E01", ascending=True)] == [
             card1["id"],
             card2["id"],
         ]
         assert [c["id"] for c in db.list_runs_by_batches(["b-1"])] == [card1["id"]]
         assert [c["id"] for c in db.list_recent_runs(1)] == [card2["id"]]
-        assert db.latest_run_for_episode(501, "")["id"] == card2["id"]
-        assert list(db.latest_runs_for_episodes([501], "").keys()) == [501]
+        assert db.latest_run_for_episode(501)["id"] == card2["id"]
+        assert list(db.latest_runs_for_episodes([501]).keys()) == [501]
         assert {c["id"] for c in db.list_claimed_run_jobs()} == {card1["id"], card2["id"]}
 
         # Incremental rev read parses only updated cards, 0 on unchanged or delete.
@@ -975,6 +975,21 @@ def test_runs_crud_incremental_rev_and_indexed_queries(tmp_path: Path):
         assert db.delete_runs([card1["id"]]) == 1
         tok4, cards4, changed4 = db.read_runs_incremental(tok3, entries, loads=counting_loads)
         assert changed4 is True and parses == 0 and [c["id"] for c in cards4] == [card2["id"]]
+    finally:
+        db.close()
+
+
+def test_episode_lookups_ignore_newer_history_from_a_retired_library(tmp_path: Path):
+    db = StateDB(tmp_path / "state.db")
+    try:
+        current = {"id": "20260601-100000-000001-101-S01E01", "tvdbId": 101, "sxxeyy": "S01E01", "episodeId": 501}
+        retired = {**current, "id": "20260602-100000-000001-101-S01E01", "instance": "cinema"}
+        db.upsert_runs([(c["id"], c) for c in (current, retired)])
+
+        assert db.list_recent_runs(1) == [retired]
+        assert db.list_runs_by_episode(101, "S01E01") == [current]
+        assert db.latest_run_for_episode(501) == current
+        assert db.latest_runs_for_episodes([501]) == {501: current}
     finally:
         db.close()
 
@@ -1807,7 +1822,8 @@ def test_api_runs_paginated_batch_and_bare_endpoints(tmp_path: Path, monkeypatch
                     "series": "Harbor Lights",
                     "tvdbId": 900001,
                     "sxxeyy": f"S01E{i:02d}",
-                    "episodeId": 1000 + i,
+                    "episodeId": 1004 if i == 0 else 1000 + i,
+                    "instance": "cinema" if i == 0 else "",
                     "outcome": "failed" if i % 2 == 0 else "downloaded",
                     "started": f"2026-12-17T12:00:{i:02d}+00:00",
                     "ended": f"2026-12-17T12:00:{i:02d}+00:00",
@@ -1817,8 +1833,11 @@ def test_api_runs_paginated_batch_and_bare_endpoints(tmp_path: Path, monkeypatch
             for i in range(6)
         ]
     )
+    # The retired run and the current library's S01E04 have the same local episode ID.
+    retry_at = web.defer_retry({"episodeIds": [1004], "retry": True}, coord)
     coord.waiting["waiting-9999"] = {
         "id": "waiting-9999",
+        "series": "Harbor Lights",
         "episodeId": 9999,
         "tvdbId": 900001,
         "sxxeyy": "S02E01",
@@ -1830,12 +1849,18 @@ def test_api_runs_paginated_batch_and_bare_endpoints(tmp_path: Path, monkeypatch
     async def scenario() -> None:
         app = web.web.Application()
         app.router.add_get("/api/runs", web.runs)
+        app.router.add_get("/api/v1/downloads", web.v1_downloads)
         async with TestClient(TestServer(app)) as client:
             # Bare /api/runs remains a backward-compatible JSON list.
             bare = await client.get("/api/runs")
             assert bare.status == 200
             bare_data = await bare.json()
             assert isinstance(bare_data, list) and len(bare_data) == 7
+            assert bare_data[-1]["episodeId"] is None
+            assert bare_data[-2]["episodeId"] == 1001
+            downloads = await (await client.get("/api/v1/downloads")).json()
+            assert downloads[-1]["episodeId"] is None
+            assert downloads[-2]["episodeId"] == 1001
 
             # Paginated + filtered + deep-link.
             pag = await client.get(
@@ -1847,12 +1872,20 @@ def test_api_runs_paginated_batch_and_bare_endpoints(tmp_path: Path, monkeypatch
             assert body["total"] == 6 and body["has_more"] is True
             assert body["counts"]["failed"] == 3 and body["counts"]["downloaded"] == 3
             assert body["selected"]["id"] == "20261217-120000-000001-900001-S01E00"
+            assert body["selected"]["episodeId"] is None
+            assert "retry_at" not in body["selected"]
+            assert body["items"][1]["retry_at"] == retry_at
+            assert body["batch_failures"]["batch-a"] == [1002]
             assert [q["id"] for q in body["queued"]] == ["waiting-9999"]
+
+            last_page = await client.get("/api/runs?paginated=1&limit=1&offset=5")
+            assert (await last_page.json())["items"] == [body["selected"]]
 
             # Multi-batch query includes matching queued_cards() + DB history rows.
             by_batch = await client.get("/api/runs?batch=batch-a")
             assert by_batch.status == 200
             batch_cards = await by_batch.json()
+            assert batch_cards[-1]["episodeId"] is None
             assert {c["id"] for c in batch_cards} == {
                 "waiting-9999",
                 "20261217-120000-000001-900001-S01E00",

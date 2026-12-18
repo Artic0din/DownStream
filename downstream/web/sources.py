@@ -112,8 +112,6 @@ SHARED_SERIES_KEYS: tuple[str, ...] = (
     "parts",
     "join_parts",
     "episode_name",
-    "sonarrs",
-    "main_off",
     "sonarr_order",
     "service_priority",
     "upgrade_by_service_priority",

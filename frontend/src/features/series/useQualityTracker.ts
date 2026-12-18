@@ -11,7 +11,6 @@ import type { AvailabilityResponse, ProbeResult, SeriesConfigEntry, SeriesEpisod
 export interface QualityTrackerOptions {
   series: SeriesItem;
   config: SeriesConfigEntry;
-  where: { id: number; sonarr: string };
   episodes: readonly SeriesEpisode[] | null;
   probeIfMissing?: boolean;
   discover?: boolean;
@@ -24,7 +23,7 @@ export interface QualityTrackerHandle {
   refreshing: boolean;
   error: string;
   checking: ReadonlySet<number>;
-  readMainListing: () => Promise<ProbeResult | null>;
+  readListing: () => Promise<ProbeResult | null>;
   setUpgrades: (items: UpgradeCandidate[]) => void;
   onProbeLoaded: (probe: ProbeResult | null) => void;
   onProbeChecked: (probe: ProbeResult) => void;
@@ -33,7 +32,6 @@ export interface QualityTrackerHandle {
 export function useQualityTracker({
   series,
   config,
-  where,
   episodes,
   probeIfMissing = false,
   discover = false,
@@ -137,9 +135,8 @@ export function useQualityTracker({
           body: {
             tvdbId: series.tvdbId,
             show: config,
-            seriesId: where.id,
+            seriesId: series.id,
             title: series.title,
-            ...(where.sonarr ? { sonarr: where.sonarr, available: avail } : {}),
             ...(seasons.length ? { seasons } : {}),
             ...(refresh ? { refresh: true } : {}),
           },
@@ -166,7 +163,7 @@ export function useQualityTracker({
           setChecking(new Set());
         });
     },
-    [config, probeIfMissing, runtime, series.title, series.tvdbId, where.id, where.sonarr],
+    [config, probeIfMissing, runtime, series.id, series.title, series.tvdbId],
   );
 
   // Trigger auto quality lookup once episodes and probe are both loaded.
@@ -191,12 +188,9 @@ export function useQualityTracker({
     fetchQualities(miss, false);
   }, [episodes, probeLoaded, probeIfMissing, fetchQualities]);
 
-  const readMainListing = useCallback((): Promise<ProbeResult | null> => {
-    if (where.sonarr) {
-      return Promise.resolve(null);
-    }
+  const readListing = useCallback((): Promise<ProbeResult | null> => {
     return runtime.http.request<ProbeResult | null>(`/api/probe/${String(series.tvdbId)}`);
-  }, [runtime, series.tvdbId, where.sonarr]);
+  }, [runtime, series.tvdbId]);
 
   const onProbeLoaded = useCallback((loadedProbe: ProbeResult | null) => {
     probeRef.current = loadedProbe;
@@ -236,7 +230,7 @@ export function useQualityTracker({
     refreshing,
     error,
     checking,
-    readMainListing,
+    readListing,
     setUpgrades,
     onProbeLoaded,
     onProbeChecked,

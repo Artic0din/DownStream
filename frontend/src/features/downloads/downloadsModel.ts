@@ -48,7 +48,6 @@ export interface DownloadRun {
   sxxeyy?: string;
   title?: string | null;
   service: string;
-  instance?: string;
   kind?: string;
   outcome?: string;
   step?: string;
@@ -139,16 +138,16 @@ export function runName(c: Pick<DownloadRun, 'series' | 'sxxeyy'>): string {
   return `${c.series} ${c.sxxeyy ?? ''}`.trim();
 }
 
-export function episodeKey(c: Pick<DownloadRun, 'instance' | 'tvdbId' | 'sxxeyy'>): string {
-  return `${c.instance ?? ''}:${String(c.tvdbId ?? '')}:${c.sxxeyy ?? ''}`;
+export function episodeKey(c: Pick<DownloadRun, 'tvdbId' | 'sxxeyy'>): string {
+  return `${String(c.tvdbId ?? '')}:${c.sxxeyy ?? ''}`;
 }
 
 export function retriesAt(atSeconds: number): string {
   return `Retries at ${time(atSeconds * 1000)}`;
 }
 
-export function batchKey(h: Pick<DownloadRun, 'batch' | 'instance' | 'service'>): string {
-  return JSON.stringify([h.batch ?? null, h.instance ?? null, h.service]);
+export function batchKey(h: Pick<DownloadRun, 'batch' | 'service'>): string {
+  return JSON.stringify([h.batch ?? null, h.service]);
 }
 
 const OUTCOMES: Record<string, OutcomeMeta> = {

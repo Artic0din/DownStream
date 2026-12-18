@@ -463,7 +463,7 @@ def test_stale_async_modals_and_timers_do_not_leak_after_route_leave(downstream,
         re.compile(r"/api/upgrades"),
         lambda r: (
             upgrade_hits.append(r.request.url),
-            r.fulfill(json={"items": [], "scanned": False, "scan": {"running": True, "sonarr": "", "series": ""}}),
+            r.fulfill(json={"items": [], "scanned": False, "scan": {"running": True, "series": ""}}),
         )[1],
     )
     page.goto(f"{server.url}/#/series/900001")

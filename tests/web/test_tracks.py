@@ -811,9 +811,7 @@ async def test_series_tracks_per_season_error_isolation_and_remote_service(
         assert len(fake.recorded("catalogue.list_tracks")) == calls_before
 
 
-async def test_series_tracks_secondary_sonarr_instance_and_season_pages(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
+async def test_series_tracks_quality_ladder_and_season_pages(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     web_mod = _reload_web(tmp_path, monkeypatch)
     fake = _seed_tracks_engine()
     fake._catalogue.tracks[("STAN", "https://www.stan.com.au/watch/demo-s2")] = fake._catalogue.tracks[
@@ -824,15 +822,7 @@ async def test_series_tracks_secondary_sonarr_instance_and_season_pages(
     password = secrets.token_hex(12)
     cfg = web_mod.read_config()
     cfg["auth"] = {"password": web_mod.hash_password(password), "secret": "tracks-inst-secret"}
-    cfg["settings"]["quality_ladder"] = "4K-1080p"
-    cfg["settings"]["sonarrs"] = [
-        {
-            "name": "sonarr-1080",
-            "url": "http://sonarr-1080.local:8989",
-            "api_key": "k-1080",
-            "quality_ladder": "1080p-AVC",
-        }
-    ]
+    cfg["settings"]["quality_ladder"] = "1080p-AVC"
     cfg["quality_ladders"] = [FOUR_K_LADDER, TEN_EIGHTY_LADDER]
     cfg["series"] = {
         55555: {
@@ -872,8 +862,8 @@ async def test_series_tracks_secondary_sonarr_instance_and_season_pages(
         },
     ]
     fake_sonarr = FakeSonarr(
-        series={"sonarr-1080": [{"id": 55, "tvdbId": 55555, "title": "Paged Show", "runtime": 42}]},
-        episodes={"sonarr-1080": eps},
+        series=[{"id": 55, "tvdbId": 55555, "title": "Paged Show", "runtime": 42}],
+        episodes=eps,
     )
     web_mod.sonarr_sync.set_sonarr(fake_sonarr)
 
@@ -891,18 +881,9 @@ async def test_series_tracks_secondary_sonarr_instance_and_season_pages(
     async with TestClient(TestServer(app)) as client:
         assert (await client.post("/api/login", json={"password": password}, headers=hdr)).status == 200
 
-        # Unknown sonarr instance -> 400.
-        assert (
-            await client.post("/api/series/55555/tracks", json={"seasons": [1], "sonarr": "missing"}, headers=hdr)
-        ).status == 400
-
-        # Secondary Sonarr applies its 1080p-AVC ladder to defaults, and season 2 resolves via STAN season_page.
-        resp = await client.post(
-            "/api/series/55555/tracks", json={"seasons": [1, 2], "sonarr": "sonarr-1080"}, headers=hdr
-        )
+        resp = await client.post("/api/series/55555/tracks", json={"seasons": [1, 2]}, headers=hdr)
         assert resp.status == 200
         body = await resp.json()
-        assert [inst for op, inst, _ in fake_sonarr.calls if op == "series_list"] == ["sonarr-1080"]
         assert [s["tag"] for s in body["services"]] == ["ATVP", "STAN"]
         assert body["seasons"]["1"]["service"] == "ATVP"
         assert body["seasons"]["1"]["defaults"]["video"] == "v-1080-avc"
@@ -1604,7 +1585,7 @@ async def test_plain_retry_preserves_manual_track_extra_and_service(tmp_path: Pa
     web_mod.write_config(cfg)
 
     monkeypatch.setattr(web_mod, "cdm_refusal", lambda ids, **kw: "")
-    monkeypatch.setattr(web_mod, "still_on_serve", lambda ids, sonarr_name="", **kw: "")
+    monkeypatch.setattr(web_mod, "still_on_serve", lambda ids, **kw: "")
 
     started: list[dict[str, Any]] = []
     started_groups: list[list[Any]] = []
@@ -1654,7 +1635,7 @@ async def test_plain_retry_preserves_manual_track_extra_and_service(tmp_path: Pa
 
         # 2. Mark item 101 as failed in the durable job store.
         store = web_mod.sonarr_sync.job_store()
-        item_id = web_mod.jobs.episode_item(None, 101).id
+        item_id = web_mod.jobs.episode_item(101).id
         store.fail_child(batch_id, item_id, web_mod.jobs.FailureClassification(scope="child", code="download"))
 
         # 3. Plain Retry (no options, no service_options, no service, no bypass_ladder).
@@ -1702,8 +1683,8 @@ async def test_plain_retry_preserves_manual_track_extra_and_service(tmp_path: Pa
         r_multi = await client.post("/api/ui/download", json={"episodeIds": [201, 202]}, headers=hdr)
         assert r_multi.status == 200
         multi_batch = (await r_multi.json())["job_id"]
-        id_201 = web_mod.jobs.episode_item(None, 201).id
-        id_202 = web_mod.jobs.episode_item(None, 202).id
+        id_201 = web_mod.jobs.episode_item(201).id
+        id_202 = web_mod.jobs.episode_item(202).id
         store.fail_child(multi_batch, id_201, web_mod.jobs.FailureClassification(scope="child", code="download"))
         store.fail_child(multi_batch, id_202, web_mod.jobs.FailureClassification(scope="child", code="download"))
         # Give ep 201 STAN + bypass_ladder and ep 202 ATVP + plain options via individual retries with options.

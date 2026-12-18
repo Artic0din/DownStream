@@ -42,7 +42,6 @@ interface UpgradeScanState {
   total?: number;
   series?: string;
   errors?: number;
-  sonarr?: string;
 }
 
 interface UpgradesPayload {
@@ -54,7 +53,6 @@ interface UpgradesPayload {
 }
 
 interface SeriesEntry {
-  id?: number | null;
   tvdbId: number;
   title: string;
   fanart?: string | null;
@@ -242,7 +240,7 @@ export function UpgradesScreen() {
     const seriesMap = appState?.config?.series;
     return seriesList.filter((series) => {
       const config = seriesMap?.[String(series.tvdbId)] as SeriesConfigEntry | undefined;
-      return series.id != null && isManaged(config) && config?.skip_upgrades;
+      return isManaged(config) && config?.skip_upgrades;
     });
   }, [appState?.config, seriesList]);
 
