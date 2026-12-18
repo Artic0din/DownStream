@@ -69,7 +69,9 @@ def test_scorecard_rejects_silent_omissions_and_dataset_or_engine_changes():
 
     def run(build, dataset, times):
         return {
-            "conditions": {"dataset": dataset, "engine": "webkit"},
+            "conditions": {"schema": 1, "instrumentation": "same", "dataset": dataset, "engine": "webkit"},
+            "bundle": build,
+            "dirty": False,
             "build": build,
             "run_id": build,
             "cells": {name: {"budget_ms": 50, "samples": [sample(ms)] * 30} for name, ms in times.items()},
@@ -98,7 +100,9 @@ def test_repeated_samples_must_be_independent_and_unchanged():
     from tools.ci.benchmark_scorecard import scorecard
 
     run = {
-        "conditions": {"engine": "chromium"},
+        "conditions": {"schema": 1, "instrumentation": "same", "engine": "chromium"},
+        "bundle": "same",
+        "dirty": False,
         "build": "old",
         "run_id": "one",
         "cells": {"test": {"budget_ms": 16, "samples": [sample(6)] * 30}},
@@ -115,7 +119,9 @@ def test_unproven_presentation_and_unexplained_duplicates_block_a_pass():
 
     def report(build, ms, upper, duplicates):
         return {
-            "conditions": {"engine": "webkit"},
+            "conditions": {"schema": 1, "instrumentation": "same", "engine": "webkit"},
+            "bundle": build,
+            "dirty": False,
             "build": build,
             "run_id": build,
             "cells": {
@@ -138,7 +144,8 @@ def test_backend_needs_server_and_upstream_evidence_without_browser_layout():
     def report(build, ms, calls):
         row = dict(outcome="ok", http_ms=ms, server_ms=ms - 1, statements=2, slowest_execute_ms=2, external_calls=calls)
         return {
-            "conditions": {"mode": "isolated-profiled-http"},
+            "conditions": {"schema": 1, "instrumentation": "same", "mode": "isolated-profiled-http"},
+            "dirty": False,
             "build": build,
             "run_id": build,
             "cells": {"warm/api/movies": {"budget_ms": 30, "samples": [row] * 30}},
@@ -166,7 +173,9 @@ def browser_run(build, value, **fields):
         },
     )
     return {
-        "conditions": {"schema": 1, "engine": "webkit", "mode": "cold"},
+        "conditions": {"schema": 1, "engine": "webkit", "mode": "cold", "instrumentation": "same"},
+        "dirty": False,
+        "bundle": build,
         "build": build,
         "run_id": build,
         "runs": 30,
@@ -210,3 +219,42 @@ def test_failed_network_is_never_masked_by_an_uncertain_interval():
     before = browser_run("old", 1200)
     after = browser_run("new", 299, failed_requests=1)
     assert scorecard([before], after)["cold/home"]["verdict"] == "fail"
+
+
+@pytest.mark.parametrize("dirty", [True, None, 0])
+def test_an_unverified_checkout_cannot_support_a_comparison(dirty):
+    from tools.ci.benchmark_scorecard import scorecard
+
+    before = browser_run("old", 500)
+    after = browser_run("new", 100)
+    before["dirty"] = dirty
+    with pytest.raises(ValueError, match="clean"):
+        scorecard([before], after)
+
+
+def test_the_same_runner_must_measure_both_sides():
+    from tools.ci.benchmark_scorecard import scorecard
+
+    before = browser_run("old", 500)
+    after = browser_run("new", 100)
+    before["conditions"]["instrumentation"] = "earlier"
+    with pytest.raises(ValueError, match="conditions"):
+        scorecard([before], after)
+    for run in (before, after):
+        run["conditions"].pop("instrumentation", None)
+    with pytest.raises(ValueError, match="instrumentation"):
+        scorecard([before], after)
+
+
+def test_reports_need_a_version_and_browser_bundle():
+    from tools.ci.benchmark_scorecard import scorecard
+
+    before = browser_run("old", 500)
+    after = browser_run("new", 100)
+    del before["bundle"]
+    with pytest.raises(ValueError, match="bundle"):
+        scorecard([before], after)
+    for run in (before, after):
+        del run["conditions"]["schema"]
+    with pytest.raises(ValueError, match="schema"):
+        scorecard([before], after)

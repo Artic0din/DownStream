@@ -73,6 +73,16 @@ def scorecard(before, after):
         raise ValueError("A benchmark run was aborted")
     if not before or not after["conditions"] or any(r["conditions"] != after["conditions"] for r in before):
         raise ValueError("Unmatched benchmark conditions")
+    if after["conditions"].get("schema") != 1:
+        raise ValueError("Missing or unsupported measurement schema")
+    if any(run.get("dirty") is not False for run in runs):
+        raise ValueError("A verified clean checkout is required for every run")
+    if not after["conditions"].get("instrumentation"):
+        raise ValueError("Missing instrumentation fingerprint")
+    if after["conditions"].get("engine") and (
+        any(not run.get("bundle") for run in runs) or len({run["bundle"] for run in before}) != 1
+    ):
+        raise ValueError("Missing browser bundle or mismatched baseline bundles")
     if len({row["build"] for row in before}) != 1:
         raise ValueError("Baseline builds must be unchanged")
     if not all(row.get("run_id") for row in runs) or len({r["run_id"] for r in runs}) != len(runs):

@@ -354,6 +354,35 @@ def benchmark(args, folder, report):
         stop()
 
 
+def fingerprint(paths):
+    digest = hashlib.sha256()
+    for path in sorted(paths):
+        digest.update(path.relative_to(ROOT).as_posix().encode())
+        digest.update(b"\0")
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def provenance():
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=ROOT, text=True).strip()
+
+    tools = ROOT / "tools/ci"
+    sources = [
+        *tools.glob("benchmark_*.py"),
+        tools / "benchmark_observer.js",
+        ROOT / "tests/web/beta/beta_harness.py",
+    ]
+    dist = ROOT / "downstream/web/dist"
+    return {
+        "build": git("log", "-1", "--format=%H", "--", "downstream", "frontend"),
+        "harness": git("rev-parse", "HEAD"),
+        "dirty": bool(git("status", "--porcelain", "--untracked-files=normal")),
+        "instrumentation": fingerprint(sources),
+        "bundle": fingerprint(p for p in dist.rglob("*") if p.is_file()) if (dist / "index.html").is_file() else None,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--browser", choices=["chromium", "webkit"])
@@ -374,14 +403,10 @@ def main():
         parser.error("Use positive runs and timeout. Library always measures both shelves.")
     if args.output.resolve().is_relative_to(ROOT):
         parser.error("Save performance samples outside the checkout")
-    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
-    app_revision = subprocess.check_output(
-        ["git", "log", "-1", "--format=%H", "--", "downstream", "frontend"], cwd=ROOT, text=True
-    ).strip()
+    identity = provenance()
     report = {
         "run_id": uuid.uuid4().hex,
-        "build": app_revision,
-        "harness": revision,
+        **identity,
         "runs": args.runs,
         "cells": {},
         "load": os.getloadavg(),
@@ -390,9 +415,17 @@ def main():
     with args.output.open("x") as output, tempfile.TemporaryDirectory(prefix="downstream-bench-") as folder:
         try:
             benchmark(args, Path(folder), report)
+        except BaseException:
+            report.setdefault("aborted", "incomplete")
+            raise
         finally:
+            if "conditions" in report:
+                report["conditions"]["instrumentation"] = identity["instrumentation"]
+            if identity != provenance():
+                report["aborted"] = "checkout-changed"
+            report["load_end"] = os.getloadavg()
             json.dump(report, output, indent=2, allow_nan=False)
-    failed = False
+    failed = bool(report.get("aborted"))
     for name, cell in report["cells"].items():
         summary = summarize(cell["samples"], "http_ms" if args.state == "api" else "visible_ms")
         request_errors = sum(r.get("failed_requests", 0) for r in cell["samples"])
