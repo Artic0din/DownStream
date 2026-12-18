@@ -1589,6 +1589,10 @@ class HLS:
                     )
                     else []
                 )
+                # FFmpeg can copy raw EIA-608 captions into MOV, but its MP4 muxer rejects them.
+                has_c608 = any(stsd[12:16] == b"c608" for config in configs for _, _, stsd, _ in config or ())
+                concat_format = ["-f", "mov"] if has_c608 else []
+                remux_format = concat_format or ["-f", "mp4"]
                 remux_runs: list[list[Any]] = []
                 skipped: list[int] = []
                 inputs: list[Path] = []
@@ -1604,7 +1608,7 @@ class HLS:
                             remux_runs.append(
                                 [
                                     *("-i", segment, "-map", "0", "-c", "copy", "-copyinkf", *args),
-                                    *(*keep_dolby_vision, "-f", "mp4", remuxed),
+                                    *(*keep_dolby_vision, *remux_format, remuxed),
                                 ]
                             )
                 else:
@@ -1636,8 +1640,7 @@ class HLS:
                                     "-copyinkf",
                                     *fallback_args,
                                     *keep_dolby_vision,
-                                    "-f",
-                                    "mp4",
+                                    *remux_format,
                                     remuxed,
                                 ]
                             )
@@ -1662,7 +1665,7 @@ class HLS:
                 run_ffmpeg(
                     [
                         *("-f", "concat", "-safe", "0", "-i", demuxer_file, "-map", "0", "-c", "copy"),
-                        *(*keep_dolby_vision, save_path),
+                        *(*keep_dolby_vision, *concat_format, save_path),
                     ]
                 )
                 if dvhe_streams:

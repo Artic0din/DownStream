@@ -566,6 +566,75 @@ def test_inputs_on_different_timescales_keep_every_frame_time(
     assert list(tmp_path.iterdir()) == [save_path]
 
 
+def shift_audio_clock(out: Path) -> None:
+    # FFmpeg normalizes the 96 kHz track clock to the 48 kHz AAC sample rate on remux.
+    data = bytearray(out.read_bytes())
+    raw = bytes(data)
+    for kind, body, end in walk(raw):
+        if kind != b"trak":
+            continue
+        is_audio = False
+        mdhd_at: int | None = None
+        for inner, start, _ in walk(raw, body, end):
+            if inner == b"hdlr" and raw[start + 8 : start + 12] == b"soun":
+                is_audio = True
+            elif inner == b"mdhd":
+                mdhd_at = start + (20 if raw[start] == 1 else 12)
+        if is_audio and mdhd_at is not None:
+            struct.pack_into(">I", data, mdhd_at, 96_000)
+    out.write_bytes(bytes(data))
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize("shift_clock", [False, True], ids=["partial", "fallback"])
+def test_timescale_remux_preserves_c608_captions_and_audio(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shift_clock: bool
+) -> None:
+    store = tmp_path / "Video_segments"
+    store.mkdir()
+    spans = []
+    for timescale, caption in ((90_000, "c849"), (10_000, "4fcb")):  # HI, OK
+        scc = store / f"{timescale}.scc"
+        scc.write_text(
+            f"Scenarist_SCC V1.0\n\n00:00:00;00\t9420 94ae {caption} 942f\n\n00:00:00;15\t942c\n",
+            encoding="ascii",
+        )
+        span = store / f"{timescale}.mp4"
+        subprocess.run(
+            [
+                *(str(binaries.FFMPEG), "-nostdin", "-v", "error"),
+                *("-f", "lavfi", "-i", "testsrc2=size=160x90:rate=10:duration=1"),
+                *("-i", str(scc), "-f", "lavfi", "-i", "sine=sample_rate=48000:duration=1"),
+                *("-map", "0:v", "-map", "1:s", "-map", "2:a"),
+                *("-c:v", "libx264", "-bf", "0", "-c:s", "copy", "-c:a", "aac"),
+                *("-video_track_timescale", str(timescale), "-f", "mov", str(span)),
+            ],
+            check=True,
+        )
+        if shift_clock:
+            shift_audio_clock(span)
+        spans.append(span)
+
+    runs = counted_ffmpeg_runs(monkeypatch)
+    save_path = tmp_path / "Video.mp4"
+    HLS.merge_segments(segments=spans, save_path=save_path, durations=[1.0, 1.0])
+
+    assert len(runs) == (3 if shift_clock else 2)
+    assert frames(save_path) == ("", [(k / 10, 160, 90) for k in range(20)])
+    captions = subprocess.run(
+        [
+            *(str(binaries.FFMPEG), "-nostdin", "-v", "error", "-i", str(save_path)),
+            *("-map", "0:s:0", "-c:s", "copy", "-f", "scc", "-"),
+            *("-map", "0:a:0", "-f", "null", os.devnull),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    assert "9420 94ae c849 942f" in captions
+    assert "9420 94ae 4fcb 942f" in captions
+
+
 @needs_ffmpeg
 def test_hvc1_inputs_with_different_parameter_sets_decode_at_their_own_size(tmp_path: Path) -> None:
     """hvc1 keeps parameter sets in the stsd, of which the concat keeps the first, so 320x180 decoded at 160x90 (#162)."""
@@ -1106,22 +1175,7 @@ def test_partial_remux_falls_back_to_remux_skipped_spans_when_audio_clock_shifts
             ],
             check=True,
         )
-        # Set both spans' AAC mdhd timescale to 96000 Hz while FFmpeg remux normalizes 48 kHz AAC to 48000 Hz.
-        data = bytearray(out.read_bytes())
-        raw = bytes(data)
-        for kind, body, end in walk(raw):
-            if kind != b"trak":
-                continue
-            is_audio = False
-            mdhd_at: int | None = None
-            for inner, start, _ in walk(raw, body, end):
-                if inner == b"hdlr" and raw[start + 8 : start + 12] == b"soun":
-                    is_audio = True
-                elif inner == b"mdhd":
-                    mdhd_at = start + (20 if raw[start] == 1 else 12)
-            if is_audio and mdhd_at is not None:
-                struct.pack_into(">I", data, mdhd_at, 96_000)
-        out.write_bytes(bytes(data))
+        shift_audio_clock(out)
         spans.append(out)
 
     runs = counted_ffmpeg_runs(monkeypatch)
