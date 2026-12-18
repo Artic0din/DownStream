@@ -174,7 +174,8 @@ def test_delayed_link_delivery_cannot_move_a_reconnect_to_the_next_visit(tab):
     assert clean and following["offline_events"] == following["online_events"] == 0
 
 
-def test_navigation_rejects_a_reconnect_even_if_the_old_document_loses_its_messages(tab, site):
+@pytest.mark.parametrize("complete", [True, False])
+def test_navigation_rejects_a_reconnect_even_if_the_old_document_loses_its_messages(tab, site, complete):
     def replace():
         tab.evaluate("""() => {
             window.lost = 0;
@@ -185,12 +186,13 @@ def test_navigation_rejects_a_reconnect_even_if_the_old_document_loses_its_messa
         tab.wait_for_function("lost === 2")
         tab.goto(site + "?replacement")
 
-    accepted, sample = attempt(tab, replace, trigger="navigation")
-    assert not accepted and sample["outcome"] == "connectivity-changed"
+    accepted, sample = attempt(tab, replace, READY if complete else "() => false", trigger="navigation", timeout=500)
+    assert not accepted and sample["outcome"] == ("connectivity-changed" if complete else "TimeoutError")
     assert sample["offline_events"] == sample["online_events"] == 1
     assert tab.context.pages == [tab]
     assert tab.evaluate("document.hasFocus() && !document.hidden")
-    assert sample["requests"] == 1
+    if complete:
+        assert sample["requests"] == 1
     assert attempt(tab, lambda: click(tab))[0]
 
 
@@ -231,20 +233,25 @@ def test_interruption_retains_failed_reads_and_available_progress(tab, failure):
     assert "visible_ms" not in sample
 
 
-def test_closed_page_preserves_observed_evidence_without_inventing_final_state(browser, site):
+@pytest.mark.parametrize("trigger", ["click", "navigation"])
+def test_closed_page_preserves_observed_evidence_without_inventing_final_state(browser, site, trigger):
     with browser.new_context() as context:
         page = context.new_page()
         observer.install(page)
         page.goto(site)
 
         def close():
-            click(page)
+            if trigger == "click":
+                click(page)
+            else:
+                page.goto(site + "?new")
             assert page.evaluate("fetch('/failed').then(r => r.status)") == 503
             context.set_offline(True)
             page.wait_for_function("!navigator.onLine")
             page.close()
 
-        accepted, sample = attempt(page, close, ready="() => false")
+        accepted, sample = attempt(page, close, ready="() => false", trigger=trigger)
+        assert not context.pages
         assert not accepted and sample["outcome"] == "TargetClosedError"
         assert sample["online_start"] and sample["offline_events"] == 1
         assert sample["failed_requests"] == 1
