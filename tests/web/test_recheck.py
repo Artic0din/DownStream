@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from aiohttp import web
 
-from downstream.web import recheck
+from downstream.web import recheck, sonarr
 from downstream.web.coordinator import JobCoordinator
 from downstream.web.web import check_settings, checked_config
 
@@ -330,6 +330,82 @@ async def test_saved_schedule_starts_in_coordinator_and_stops_with_app(tmp_path,
         assert not await ui._start_recheck(coord, "tv", coord.settings(), mode="partial")
     assert coord.rechecks["tv"].task.cancelled()
     assert not (tmp_path / "tv_recheck.json").exists()
+
+
+async def test_managed_refresh_does_not_block_schedules_and_queues_one_wakeup(tmp_path, monkeypatch, capsys):
+    from tests.web.test_availability import _reload_web
+
+    ui = _reload_web(tmp_path, monkeypatch)
+    coord = JobCoordinator(data_dir=tmp_path)
+    started, release, retried, stopped = (asyncio.Event() for _ in range(4))
+    scheduled = asyncio.Queue()
+    scans = 0
+
+    async def refresh(owner):
+        nonlocal scans
+        scans += 1
+        if scans == 1:
+            started.set()
+            await release.wait()
+            raise KeyError("private title")
+        retried.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    async def schedule(owner, library, settings):
+        scheduled.put_nowait(library)
+        if library == "movies":
+            raise KeyError("private movie")
+
+    monkeypatch.setattr(ui, "_refresh_managed", refresh)
+    monkeypatch.setattr(ui, "_library_connected", lambda *args: True)
+    monkeypatch.setattr(ui, "_start_recheck", schedule)
+    coord.managed_refresh.set()
+    watcher = asyncio.create_task(ui.watch_rechecks(coord))
+    try:
+        await asyncio.wait_for(started.wait(), 3)
+        coord.managed_refresh.set()
+        coord.managed_refresh.set()
+        for tick in range(2):
+            if tick:
+                loop = asyncio.get_running_loop()
+                clock = loop.time
+                monkeypatch.setattr(loop, "time", lambda: clock() + 61)
+            assert [await asyncio.wait_for(scheduled.get(), 3) for _ in range(2)] == ["movies", "tv"]
+        assert scans == 1
+        release.set()
+        await asyncio.wait_for(retried.wait(), 3)
+        assert scans == 2
+        output = capsys.readouterr().out
+        assert "Could not refresh managed series: KeyError" in output
+        assert output.count("Could not schedule movies rechecks: KeyError") == 2
+        assert "private" not in output
+    finally:
+        watcher.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await watcher
+    assert stopped.is_set()
+
+
+@pytest.mark.parametrize("error", sonarr.SONARR_ERRORS)
+async def test_due_discovery_sonarr_failure_returns_control_to_sync(tmp_path, monkeypatch, capsys, error):
+    from aiohttp.test_utils import TestClient, TestServer
+    from tests.web.test_availability import _reload_web, _seed_fbi_fake_engine
+
+    ui = _reload_web(tmp_path, monkeypatch)
+    coord = JobCoordinator(data_dir=tmp_path, engine=_seed_fbi_fake_engine(tmp_path))
+
+    async def fail(*args):
+        raise error("private response")
+
+    monkeypatch.setattr(ui, "_discover_due", fail)
+    async with TestClient(TestServer(ui.build_app(coordinator=coord, register_loops=False))):
+        await asyncio.to_thread(coord.discover_due, {"tvdbId": 1}, {"managed": True})
+        output = capsys.readouterr().out
+        assert f"Could not refresh due series: {error.__name__}" in output and "private response" not in output
+    assert coord.discover_due is None
 
 
 async def test_aborted_batch_retries_after_one_hour_even_when_titles_were_found(tmp_path):

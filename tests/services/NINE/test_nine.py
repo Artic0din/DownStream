@@ -487,12 +487,16 @@ def test_episode_url_with_a_player_query_or_fragment_lists_the_season() -> None:
 
 
 def test_get_tracks_uses_brightcove_playback_and_adds_captions() -> None:
+    from service_helpers import episode_access
+
+    page_url = "https://www.9now.com.au/chances/season-1/episode-1"
     player_url = "https://players.brightcove.net/4460760524001/default_default/config.json"
     playback_url = "https://edge.api.brightcove.com/playback/v1/accounts/4460760524001/videos/6405468467112"
     manifest_url = "https://media.example.test/manifest.mpd"
     caption_url = "http://media.example.test/captions.vtt"
     session = FakeSession(
         {
+            page_url: FakeResponse(text=flight_page(title_payload())),
             player_url: FakeResponse(payload={"video_cloud": {"policy_key": "policy"}}),
             playback_url: FakeResponse(
                 payload={
@@ -543,8 +547,8 @@ def test_get_tracks_uses_brightcove_playback_and_adds_captions() -> None:
             ),
         }
     )
-    service = service_with("https://www.9now.com.au/chances/season-1/episode-1", session)
-    title = SimpleNamespace(data={"brightcove_id": "6405468467112"}, language=Language.get("en-AU"))
+    service = service_with(page_url, session)
+    title = service.get_titles()[0]
     manifest_tracks = Tracks(
         Subtitle(
             url="https://media.example.test/captions.vtt",
@@ -573,7 +577,8 @@ def test_get_tracks_uses_brightcove_playback_and_adds_captions() -> None:
         ("00:05:00.000", "Chapter 1"),
         ("00:29:00.250", "Credits"),
     ]
-    assert session.calls[1] == ("GET", playback_url, {"headers": {"Accept": "application/json;pk=policy"}})
+    assert episode_access(service, title) == "needs_confirmation"
+    assert session.calls[2] == ("GET", playback_url, {"headers": {"Accept": "application/json;pk=policy"}})
 
 
 def test_playback_chapters_skip_unrepresentable_numeric_metadata() -> None:

@@ -50,6 +50,7 @@ export interface ProfileComparison {
 }
 
 export interface ProfileDecision {
+  listing_id?: string;
   service: string;
   tier: string | number;
   score?: number | null;
@@ -79,6 +80,7 @@ export interface DownloadPreviewBody {
   retry?: boolean;
   replace?: boolean;
   service?: string;
+  listing_id?: string;
   options?: unknown;
   bypass_ladder?: boolean;
   episodeFileIds?: unknown;
@@ -324,14 +326,17 @@ export function buildDownloadGroups(
     const manual = Boolean(index || body.service || body.profile_upgrade);
     const chosen = manual ? report?.matches[Number(index || 0)] : null;
     const service = chosen?.service || body.service || '';
-    let group = groups.get(service);
+    const listing = chosen?.listing_id || body.listing_id;
+    const groupKey = listing ?? service;
+    let group = groups.get(groupKey);
     if (!group) {
       group = {
         ...body,
         episodeIds: [],
         ...(service ? { service } : {}),
+        ...(listing ? { listing_id: listing } : {}),
       };
-      groups.set(service, group);
+      groups.set(groupKey, group);
     }
     group.episodeIds.push(id);
     if (report) {

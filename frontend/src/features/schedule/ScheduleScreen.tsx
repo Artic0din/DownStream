@@ -12,7 +12,7 @@ import {
   say,
   type IconName,
 } from '../../ui/index';
-import { asAppState, uses, weekday } from '../series/seriesHelpers';
+import { asAppState, isManaged as seriesManaged, uses, weekday } from '../series/seriesHelpers';
 import type { SeriesItem } from '../series/types';
 import { useDownloadAsk } from '../series/useDownloadAsk';
 import {
@@ -502,7 +502,7 @@ export function ScheduleScreen() {
                 const series = findSeries(ep.tvdbId, ep.series);
                 const seriesConfig = state?.config.series?.[String(ep.tvdbId)];
                 const isManaged = state?.config.series
-                  ? Boolean(seriesConfig)
+                  ? seriesManaged(seriesConfig)
                   : Boolean(ep.managed);
                 const primaryService = uses(seriesConfig)[0];
                 const movedFrom = movedFromLabel(ep);

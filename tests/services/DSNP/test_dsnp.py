@@ -2524,3 +2524,52 @@ def test_legacy_search_uses_the_service_default_region_and_language(
 
     assert service._legacy_search("series", "dance-moms", "Bearer test-device") == {"HOXlKMzPShW7"}
     assert session.calls[0][1] == url
+
+
+@pytest.mark.parametrize(
+    ("extra", "duplicate", "expected"),
+    [
+        ({}, False, "eligible"),
+        ({}, True, "needs_confirmation"),
+        ({"playbackId": "unrelated"}, False, "needs_confirmation"),
+        ({"errors": [{"code": "not-entitled"}]}, False, "needs_confirmation"),
+        ({"availability": {"access": "denied"}}, False, "denied"),
+        ({"availability": {"paid": True}}, False, "payment_required"),
+        ({"availability": {"access": "unknown"}}, False, "needs_confirmation"),
+    ],
+)
+def test_episode_access_requires_a_complete_authenticated_playback_without_errors(extra, duplicate, expected):
+    from downstream.downloader.core.wire import serialize_title
+    from downstream.web import sources
+
+    item = {
+        "id": "episode-1",
+        "visuals": {"seasonNumber": 1, "episodeNumber": 1},
+        "actions": [{"type": "trailer", "resourceId": "preview"}, playback_action("feature", "avail-1")],
+    }
+    if duplicate:
+        item["actions"].append(playback_action("different-resource", "avail-2"))
+    playback = {
+        "stream": {"sources": [{"complete": {"url": "https://media.example.test/master.m3u8"}}]},
+        **extra,
+    }
+    session = FakeSession(
+        {
+            ("GET", CONFIG["endpoints"]["season"].format(id="season-1")): FakeResponse(
+                payload={"data": {"season": {"items": [item], "pagination": {"hasMore": False, "currentOffset": 0}}}}
+            ),
+            ("GET", CONFIG["endpoints"]["player_experience"].format(id="avail-1")): player_experience("en"),
+            ("POST", CONFIG["endpoints"]["playback"].format(scenario="ctr-regular")): FakeResponse(payload=playback),
+        }
+    )
+    service = service_with(session)
+    [title] = service._episodes("Example", {"seasons": [{"id": "season-1"}]})
+    listing = serialize_title(title, service)
+    assert sources.episode_access([listing]) == "needs_confirmation"
+    with patch("downstream.services.DSNP.load_manifest_tracks", return_value=Tracks()):
+        service.get_tracks(title)
+    assert session.calls[-1][2]["json"]["playbackId"] == "feature"
+    assert session.calls[-1][2]["headers"]["Authorization"] == "Bearer test-session"
+    checked = serialize_title(title, service)
+    assert sources.checked_episode_access([listing], [{"title": checked}]) == expected
+    assert "test-session" not in json.dumps(checked)

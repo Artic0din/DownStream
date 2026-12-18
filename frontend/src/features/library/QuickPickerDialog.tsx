@@ -17,7 +17,7 @@ import {
   type MovieItem,
   type MovieSearchMatch,
 } from '../movies/movieHelpers';
-import { unmonitored, uses } from '../series/seriesHelpers';
+import { isManaged, unmonitored, uses } from '../series/seriesHelpers';
 import type { SeriesConfigEntry, SeriesItem } from '../series/types';
 import { closeNativeDialog, openNativeDialog } from './libraryState';
 
@@ -286,10 +286,10 @@ export function QuickPickerDialog({
 
   const { series, config, statusSummary } = target;
   const serviceTags = uses(config);
-  const managed = Boolean(config);
+  const managed = isManaged(config);
   const missingCount = managed && !unmonitored(series) ? (series.missing ?? 0) : 0;
   const detailHref = `/series/${String(series.tvdbId)}`;
-  const setupHref = `/series/${String(series.tvdbId)}/setup`;
+  const servicesHref = `/series/${String(series.tvdbId)}/setup`;
 
   return (
     <dialog
@@ -363,36 +363,36 @@ export function QuickPickerDialog({
             </a>
             <a
               className="lib-pill-btn"
-              href={`#${setupHref}`}
+              href={`#${servicesHref}`}
               onClick={(event) => {
                 if (onNavigateDetail) {
                   event.preventDefault();
                   handleClose();
-                  onNavigateDetail(setupHref, String(series.tvdbId));
+                  onNavigateDetail(servicesHref, String(series.tvdbId));
                 } else {
                   handleClose();
                 }
               }}
             >
-              Service settings
+              Available Services
             </a>
           </>
         ) : (
           <>
             <a
               className="lib-pill-btn primary"
-              href={`#${setupHref}`}
+              href={`#${servicesHref}`}
               onClick={(event) => {
                 if (onNavigateDetail) {
                   event.preventDefault();
                   handleClose();
-                  onNavigateDetail(setupHref, String(series.tvdbId));
+                  onNavigateDetail(servicesHref, String(series.tvdbId));
                 } else {
                   handleClose();
                 }
               }}
             >
-              Set up service
+              Available Services
             </a>
             <a
               className="lib-pill-btn"

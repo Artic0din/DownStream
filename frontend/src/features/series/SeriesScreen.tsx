@@ -38,6 +38,7 @@ import {
   asAppState,
   episodesPath,
   held,
+  isManaged,
   home,
   pct,
   progress,
@@ -93,7 +94,7 @@ function seriesStatusSummary(
   mine: readonly MergedRunCard[],
   svc: (tag: string) => string,
 ): SeriesStatusBadge {
-  const managed = Boolean(config);
+  const managed = isManaged(config);
   const run = mine.find(running);
   const rel = release(state, s.tvdbId, s.nextAiring);
   const nextLabel = rel && upcoming(rel) ? soon(rel) : '';
@@ -102,10 +103,10 @@ function seriesStatusSummary(
   if (mine.some((c) => Boolean(c.prompt))) {
     return { label: 'Question', tone: 'warn', rank: 0, sub: 'Needs your answer' };
   }
-  if (signInForSeries(state, s)) {
+  if (managed && signInForSeries(state, s)) {
     return { label: 'Needs sign-in', tone: 'bad', rank: 1, sub: 'Sign-in required' };
   }
-  if (state.health[String(s.tvdbId)]) {
+  if (managed && state.health[String(s.tvdbId)]) {
     return {
       label: 'Failing',
       tone: 'bad',
@@ -215,7 +216,8 @@ export function SeriesScreen() {
       return [];
     }
     return state.series.map((s, idx) => {
-      const cfg = state.config.series?.[String(s.tvdbId)];
+      const entry = state.config.series?.[String(s.tvdbId)];
+      const cfg = isManaged(entry) ? entry : undefined;
       const mine = cardsByTvdb.get(s.tvdbId) ?? [];
       const serviceTags = sortServiceTagsAlphabetically(uses(cfg), svc);
       const badge = seriesStatusSummary(state, s, cfg, mine, svc);
@@ -416,22 +418,21 @@ export function SeriesScreen() {
       }
       const missingCount =
         rec.config && !unmonitored(rec.series) ? (rec.series.missing ?? 0) : 0;
-      const serviceNames = rec.services.map((t) => svc(t)).join(' · ');
       const actionable = Boolean(rec.config) && missingCount > 0;
       out.push({
         key: rec.key,
         title: rec.title,
         currentStatus: rec.badge.label,
         targetSummary: actionable
-          ? `Download ${plural(missingCount, 'missing episode', 'missing episodes')}${serviceNames ? ` · ${serviceNames}` : ''}`
+          ? `Download ${plural(missingCount, 'missing episode', 'missing episodes')}`
           : rec.config
             ? 'No missing episodes to queue'
-            : 'Set up a service first',
+            : 'Start managing this series first',
         actionable,
       });
     }
     return out;
-  }, [controller.selectedIds, recordByKey, svc]);
+  }, [controller.selectedIds, recordByKey]);
 
   const handleQueueBatch = useCallback(
     async (items: readonly BatchReviewItem[]) => {

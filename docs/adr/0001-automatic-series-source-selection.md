@@ -88,3 +88,31 @@ Bitrate alone and alphabetical order can break a tie for a first download. Neith
 An existing file can have a release name and group that a streaming listing lacks.
 Keep future release scoring separate from the quality ladder and service priority. A missing score says nothing about quality.
 Streaming profiles score listed tracks and services. They use no release parser or release scoring rules.
+
+## Episode access in bundled services
+
+A series match, account sign-in, catalogue entry, manifest or list of tracks alone cannot establish access.
+The adapters below use the existing signed-in playback response for the requested episode. They make no extra requests.
+The embedded engine serializes the episode after the adapter checks playback. Only `availability.access` and `availability.paid` can cross that boundary.
+
+| Service | Evidence required for automatic selection |
+| --- | --- |
+| Apple TV+ and iTunes | Apple confirms `isEntitledToPlay` for the exact canonical episode ID in the chosen catalogue. A subscription needs Apple-hosted HLS. An iTunes purchase needs an owned redownload offer or a purchase entitlement with Apple-hosted HLS. A show or season purchase alone never qualifies an episode. |
+| Disney+ | A single episode playback action identifies the resource. The signed-in playback request for that resource returns a complete stream. Trailer actions do not qualify. |
+| Stan | The programme lookup identifies that episode. The account receives a stream lease with media for that programme and the session stays current. |
+| Binge | The account receives a playback lock and playback details for the episode asset. |
+| Hayu | The episode's authenticated release response contains a release ID and a complete concurrency lock. Anonymous catalogue availability cannot qualify a title. |
+| Prime Video | Web playback requires an unambiguous full-title action for the episode and a video-on-demand session handoff. TV playback requires the account's playback envelope and the main title in the playlist. Acquisition offers and preview actions do not qualify. |
+| HBO Max | The signed-in playback response for the episode edit contains one main video and its primary manifest. |
+| 7plus | The signed-in on-demand playback response returns media for the exact episode reference. |
+| SBS On Demand | The signed-in stream response for the media ID supplies an episode stream with matching season and episode numbers. |
+| 10 Play | The signed-in playback endpoint issues an `X-DAI-AUTH` authorization for the episode. Stream identifiers alone do not qualify. |
+
+Four adapters still report **Needs Confirmation**. ABC iview signs the programme for a device and 9Now uses a Brightcove player policy.
+Neither response identifies the viewer's entitlement or explicitly marks the episode free.
+Netflix returns manifest data without a separate episode access decision. Paramount+ supplies a catalogue streaming URL without confirming access for the account.
+
+An exact episode check can resolve an unknown listing. A denial always wins. A paid offer needs its own explicit grant.
+Every requested part must match the listing and qualify independently. Sampling one episode leaves the others unchecked.
+Correcting a listing or its numbering changes what gets checked. It never grants access.
+These checks establish eligibility for selection only. They do not test licence issuance or whether a download will finish.

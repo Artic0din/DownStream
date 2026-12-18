@@ -2213,3 +2213,22 @@ def test_title_from_rejects_bool_episode_numbering_and_year() -> None:
     bool_year_movie = {"AssetId": "movie-1", "Type": "Movie", "Title": "Film", "ReleaseYear": True}
     movie = service._title_from(bool_year_movie)
     assert movie.year is None
+
+
+@pytest.mark.parametrize("locked", [False, True])
+def test_episode_access_requires_a_playback_lock(monkeypatch, locked):
+    from service_helpers import episode_access
+
+    session = FakeSession()
+    response = {"PlaybackDetails": [{"ManifestUrl": "https://media.example.test/manifest.mpd"}]}
+    if locked:
+        response["PlaybackLock"] = {"LockId": "lock-id", "UpdateLockIntervalSeconds": 30}
+    session.add("POST", PLAYBACK_URL, FakeResponse(response))
+    service = make_service("episode-1", session)
+    title = service._title_from(episode("episode-1", 1))
+    monkeypatch.setattr(binge_module, "PlaybackLease", lambda *a, **kw: SimpleNamespace(request_close=lambda: None))
+    monkeypatch.setattr(
+        binge_module.DASH, "from_url", lambda url, **kwargs: DASH.from_text(language_manifest(("en", True)), url)
+    )
+    assert service.get_tracks(title).videos
+    assert episode_access(service, title) == ("eligible" if locked else "needs_confirmation")

@@ -1085,10 +1085,9 @@ def test_match_search_results_does_not_misparsed_numeric_show_title_as_release_y
     assert best_remake is None
 
 
-def test_availability_signature_and_probe_select_same_first_attached_url(
+def test_availability_signature_and_probe_include_every_attached_listing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    # Finding 10: duplicate same-service URLs select the FIRST attached URL in BOTH probe and cache signature.
     web_mod = _reload_web(tmp_path, monkeypatch)
     url_first = "https://www.stan.com.au/watch/show-first"
     url_second = "https://www.stan.com.au/watch/show-second"
@@ -1117,7 +1116,7 @@ def test_availability_signature_and_probe_select_same_first_attached_url(
         ],
         title_key_fn=lambda s: s.casefold(),
     )
-    assert probed_urls == [url_first]
+    assert probed_urls == [url_first, url_second]
     assert res["services"][0]["url"] == url_first
 
     sig_base = web_mod._availability_probe_signature(
@@ -1144,7 +1143,7 @@ def test_availability_signature_and_probe_select_same_first_attached_url(
         {},
         {},
     )
-    assert sig_base == sig_second_changed
+    assert sig_base != sig_second_changed
     assert sig_base != sig_first_changed
 
 

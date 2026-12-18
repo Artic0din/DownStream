@@ -128,3 +128,11 @@ class StubHTTPAdapter(BaseAdapter):
             "send",
             lambda _adapter, request, **kwargs: self.send(request, **kwargs),
         )
+
+
+def episode_access(service, title):
+    """Read the evidence the automatic selector can actually see."""
+    from downstream.downloader.core.wire import serialize_title
+    from downstream.web import sources
+
+    return sources.checked_episode_access([], [{"title": serialize_title(title, service)}])

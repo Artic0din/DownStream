@@ -27,6 +27,7 @@ from downstream.downloader.core.session import RnetResponse, RnetSession, sessio
 from downstream.downloader.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from downstream.downloader.core.tracks import Chapters, Tracks
 
+from downstream.services._common.availability import record_episode_access
 from downstream.services._common.payloads import (
     JsonObject,
     PayloadValidator,
@@ -791,6 +792,7 @@ class BINGE(Service):
                 manifest_url = urlunsplit(parsed_manifest._replace(query=urlencode(query)))
 
             title_data = require_object(title.data, "title data")
+            record_episode_access(title, response, playback, granted=lock is not None)
             title_data["playback"] = playback
             manifest = load_manifest(DASH, manifest_url, session=self.session, service="Binge", timeout=30)
             parsed_url = urlsplit(manifest.url)

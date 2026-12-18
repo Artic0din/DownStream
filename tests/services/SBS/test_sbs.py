@@ -717,7 +717,11 @@ def test_get_tracks_uses_direct_hls_and_adds_provider_captions(monkeypatch: pyte
 
     monkeypatch.setattr("downstream.services.SBS.HLS.from_url", fake_from_url)
 
+    from service_helpers import episode_access
+
+    assert episode_access(service, title) == "needs_confirmation"
     tracks = service.get_tracks(title)
+    assert episode_access(service, title) == "eligible"
 
     assert tracks is manifest_tracks
     assert str(parsed.pop("language")) == "unk"
@@ -729,6 +733,18 @@ def test_get_tracks_uses_direct_hls_and_adds_provider_captions(monkeypatch: pyte
     assert tracks.subtitles[0].url == "https://media.example.test/captions.vtt?signature=opaque"
     assert tracks.subtitles[0].cc is True
     assert tracks.subtitles[0].codec.name == "WebVTT"
+
+
+@pytest.mark.parametrize(("number", "expected"), [(1, "eligible"), (2, "needs_confirmation")])
+def test_series_access_needs_the_requested_episode(monkeypatch, number, expected):
+    from service_helpers import episode_access
+
+    stream = dict(stream_payload(), entityType="TV_EPISODE", seasonNumber=1, episodeNumber=number)
+    service = make_service(series_payload(), stream, title_kind="series", title_id="code-of-silence-auslan")
+    title = service.get_titles()[0]
+    stub_manifest(monkeypatch)
+    service.get_tracks(title)
+    assert episode_access(service, title) == expected
 
 
 def stub_manifest(monkeypatch: pytest.MonkeyPatch) -> Tracks:

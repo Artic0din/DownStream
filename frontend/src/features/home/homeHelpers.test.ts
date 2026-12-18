@@ -3,6 +3,7 @@ import type { AppStateData, SeriesItem } from '../series/types';
 import {
   collectHomeServices,
   pickHomeFeature,
+  signInKeyForSeries,
   summarizeCdms,
 } from './homeHelpers';
 
@@ -50,6 +51,17 @@ describe('homeHelpers', () => {
       { tag: 'AMZN', name: 'Prime Video', needsAction: false, signinKey: 'AMZN' },
       { tag: 'STAN', name: 'Stan', needsAction: false, signinKey: 'STAN' },
     ]);
+  });
+
+  it('ignores a stopped series even when its saved service needs sign-in', () => {
+    const series = makeSeries(2, 'Silo');
+    const state = makeState({
+      config: { versions: {}, series: { '2': { managed: false, service: 'NF' } } },
+      authentication: { NF: { needs_user_action: true } },
+      series: [series],
+    });
+    expect(signInKeyForSeries(state, series)).toBe('');
+    expect(pickHomeFeature(state, [], new Map([[2, series]]))).toBeNull();
   });
 
   it('prioritizes hero feature in order: prompt -> sign-in -> failing -> active -> next -> fallback', () => {

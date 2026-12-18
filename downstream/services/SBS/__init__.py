@@ -14,7 +14,9 @@ from urllib.parse import urlsplit
 import click
 from langcodes import Language
 
+from downstream.services._common.availability import record_episode_access
 from downstream.services._common.payloads import (
+    optional_int,
     JsonObject,
     PayloadValidator,
     optional_https_url,
@@ -623,6 +625,15 @@ class SBS(Service):
             require_object(raw_provider, "stream provider")
             for raw_provider in require_list(stream.get("streamProviders"), "stream providers")
         ]
+        if isinstance(title, Episode):
+            record_episode_access(
+                title,
+                stream,
+                granted=any(p.get("type") in (DRM_STREAM, CLEAR_STREAM) for p in providers)
+                and stream.get("entityType") in ("TV_EPISODE", "NEWS_EPISODE", "SPORTS_EPISODE")
+                and optional_int(stream.get("seasonNumber")) == title.season
+                and optional_int(stream.get("episodeNumber")) == title.number,
+            )
         if drm_provider := next((p for p in providers if p.get("type") == DRM_STREAM), None):
             return self._drm_tracks(title, drm_provider)
         provider = next((p for p in providers if p.get("type") == CLEAR_STREAM), None)

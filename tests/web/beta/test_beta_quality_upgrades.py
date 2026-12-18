@@ -8,6 +8,7 @@ import json
 import re
 from datetime import timedelta
 
+import pytest
 from playwright.sync_api import Page, Route, expect
 
 from beta_harness import (
@@ -23,6 +24,7 @@ from beta_harness import (
     wait_until,
     with_files,
 )
+from downstream.web.sources import listing_id
 
 SPREAD = "Spread Rechecks must be between 0 and 90"
 FULL = "Too many downloads requested at once: wait for some to finish"
@@ -55,6 +57,7 @@ def both(config: dict) -> dict:
     config["series"][SERIES[1][1]] = {
         "service": "ATVP",
         "title": SERIES[1][3],
+        "season_map": {1: SERIES[1][4]},
         "since": (NOW - timedelta(days=60)).isoformat(),
     }
     return config
@@ -102,6 +105,7 @@ def test_quality_saves_its_settings_and_a_ladder_renamed_with_whoever_uses_it(do
 
     screen.get_by_role("link", name=re.compile(r"^1080p ")).click()
     expect(heading(screen, "1080p")).to_be_visible()
+    screen.wait_for_function(SETTLED)
     assert_accessible(screen)
     screen.get_by_label("Name").fill("Full HD")
     screen.get_by_role("button", name="Move Step 2 Up").click()
@@ -125,6 +129,7 @@ def test_a_new_ladder_is_created_and_an_unused_one_deleted(downstream, tmp_path,
     expect(heading(page, "New Quality Priority")).to_be_visible()
     create = page.get_by_role("button", name="Create")
     expect(create).to_be_disabled()  # no name yet
+    page.wait_for_function(SETTLED)
     assert_accessible(page)
     page.get_by_label("Name").fill("Small")
     page.get_by_label("Highest Height, Step 1").fill("480")
@@ -183,6 +188,7 @@ def test_a_ladder_refused_keeps_its_edits_under_the_servers_words(downstream, tm
         )
     ).to_be_visible()
     expect(page.get_by_label("Lowest Height, Step 1")).to_have_value("2160")
+    page.wait_for_function(SETTLED)
     assert_accessible(page)
 
 
@@ -227,28 +233,41 @@ def test_upgrades_says_what_it_did_not_check_and_why(downstream, tmp_path, page)
     config["settings"]["quality_ladder"] = ""
     server = opened(downstream, tmp_path, page, "downloads/upgrades", both(config))
     config = page.request.get(f"{server.url}/api/state").json()["config"]
-    expect(page.get_by_role("region", name=re.compile(r"^Not Checked 2"))).to_be_visible()
-    expect(page.get_by_role("link", name=re.compile(r"^Harbor Lights No Quality Priority"))).to_have_attribute(
-        "href", "#/settings/quality"
-    )
+    expect(heading(page, "Not Checked Yet")).to_be_visible()
+    expect(page.get_by_role("region", name=re.compile(r"^Not Checked [0-9]"))).to_have_count(0)
     assert save_config(
         page,
         server.url,
         {"series:900002": {**config["series"]["900002"], "skip_upgrades": True}},
     ).ok
     page.reload()
-    expect(page.get_by_role("link", name=re.compile(r"^The Long Field Upgrades Off"))).to_be_visible()
+    expect(page.get_by_role("region", name=re.compile(r"^Not Checked 1"))).to_be_visible()
+    expect(page.get_by_role("link", name=re.compile(r"^The Long Field Upgrades Off"))).to_have_attribute(
+        "href", "#/settings/quality"
+    )
+    page.get_by_role("button", name="Check for Upgrades").click()
+    expect(pick(page, "Episode 1")).to_be_visible(timeout=SLOW)
+    expect(page.get_by_role("checkbox", name=re.compile(r"^The Long Field "))).to_have_count(0)
     assert_accessible(page)
 
 
-def test_a_season_on_a_service_with_a_ladder_is_checked(downstream, tmp_path, page):
+@pytest.mark.parametrize("ladder", ["1080p", "Archival"])
+def test_a_season_on_a_service_with_a_ladder_is_checked(downstream, tmp_path, page, ladder):
     config = both(upgradable(tmp_path))
     config["settings"]["quality_ladder"] = ""
-    config["service_defaults"] = {"DSNP": {"ladder": "1080p"}}
-    config["series"][900001]["season_pages"] = {"2": {"url": "harbor-lights-2", "service": "DSNP"}}
-    opened(downstream, tmp_path, page, "downloads/upgrades", config)
-    expect(page.get_by_role("region", name=re.compile(r"^Not Checked 1"))).to_be_visible()
-    expect(page.get_by_role("link", name=re.compile(r"^Harbor Lights "))).to_have_count(0)
+    config["service_defaults"] = {"DSNP": {"ladder": ladder}}
+    config["series"][900001]["season_pages"] = {"1": {"url": "harbor-lights", "service": "DSNP"}}
+    server = opened(downstream, tmp_path, page, "downloads/upgrades", config)
+    found = checked(server, page)
+    # The Archival ladder puts 720p and 1080p on the same step. The Long Field has no ladder.
+    expected = {2001: ("ATVP", ""), 2002: ("ATVP", "")}
+    if ladder == "1080p":
+        expected.update({1001: ("DSNP", "1080p"), 1002: ("DSNP", "1080p")})
+    assert {i["episodeId"]: (i["service"], i["ladder"]) for i in found["items"]} == expected
+    page.reload()
+    expect(page.get_by_role("checkbox", name=re.compile(r"^The Long Field Episode 1\b"))).to_be_visible()
+    expect(pick(page, "Episode 1")).to_have_count(1 if ladder == "1080p" else 0)
+    expect(page.get_by_role("region", name=re.compile(r"^Not Checked [0-9]"))).to_have_count(0)
 
 
 def test_upgrades_checked_with_none_found_says_so(downstream, tmp_path, page):
@@ -310,7 +329,7 @@ def test_a_save_ended_after_leaving_quality_reaches_the_next_screen(downstream, 
         re.compile(r"/api/ui/config$"),
         lambda route: held.append(route) if route.request.method == "PUT" else route.continue_(),
     )
-    page.get_by_label("Default").select_option("")
+    page.get_by_role("checkbox", name="Upgrades for Harbor Lights").uncheck()
     page.get_by_role("button", name="Save").click()
     expect(page.locator("#f-quality")).to_have_js_property("inert", True)
     page.evaluate("location.hash = '#/settings'")
@@ -318,13 +337,13 @@ def test_a_save_ended_after_leaving_quality_reaches_the_next_screen(downstream, 
     with page.expect_response(lambda r: r.request.method == "PUT"):
         held[0].continue_()
     page.evaluate("location.hash = '#/downloads/upgrades'")  # reads the config the page holds
-    expect(page.get_by_role("link", name=re.compile(r"^Harbor Lights No Quality Priority"))).to_be_visible()
+    expect(page.get_by_role("link", name=re.compile(r"^Harbor Lights Upgrades Off"))).to_be_visible()
 
 
 def test_a_series_only_in_another_sonarr_is_not_listed_as_not_checked(downstream, tmp_path, page):
     config = upgradable(tmp_path)
-    config["settings"]["quality_ladder"] = ""
-    config["series"][900002] = {"service": "ATVP", "title": SERIES[1][3]}
+    config["series"][900001] = {"managed": True, "skip_upgrades": True}
+    config["series"][900002] = {"service": "ATVP", "title": SERIES[1][3], "skip_upgrades": True}
     server = opened(downstream, tmp_path, page, "settings", config)
 
     def elsewhere(
@@ -337,6 +356,7 @@ def test_a_series_only_in_another_sonarr_is_not_listed_as_not_checked(downstream
     page.route(re.compile(r"/api/state$"), elsewhere)
     page.goto(f"{server.url}/#/downloads/upgrades")
     expect(page.get_by_role("region", name=re.compile(r"^Not Checked 1"))).to_be_visible()
+    expect(page.get_by_role("link", name="Harbor Lights Upgrades Off")).to_be_visible()
     expect(page.get_by_role("link", name=re.compile(r"^The Long Field "))).to_have_count(0)
 
 
@@ -398,6 +418,16 @@ def test_a_check_refused_while_one_runs_says_why(downstream, tmp_path, page):
     server.web.upgrade_scan.update(running=False, series="")
 
 
+def replacement(episode: int, file: int, title: str) -> dict:
+    return {
+        "episodeIds": [episode],
+        "replace": True,
+        "episodeFileIds": {str(episode): file},
+        "service": "ATVP",
+        "listing_id": listing_id({"service": "ATVP", "title": title}),
+    }
+
+
 def test_a_download_refused_part_way_says_what_was_queued(downstream, tmp_path, page):
     server = downstream(both(upgradable(tmp_path)))
     server.log_in(page)
@@ -419,7 +449,7 @@ def test_a_download_refused_part_way_says_what_was_queued(downstream, tmp_path, 
     expect(on_screen(page, "Not Queued")).to_be_visible()
     expect(on_screen(page, FULL)).to_be_visible()
     expect(page.locator("#live")).to_have_text(f"1 episode queued. {FULL}")
-    assert [a["episodeIds"] for a in asked] == [[1001], [2001]] and all(a["replace"] is True for a in asked)
+    assert asked == [replacement(1001, 1501, SERIES[0][3]), replacement(2001, 2501, SERIES[1][3])]
     expect(
         page.get_by_role("checkbox", name=re.compile(r"^The Long Field Episode 1\b"))
     ).to_be_checked()  # still to send
@@ -448,10 +478,7 @@ def test_each_series_sends_its_finds_files_and_a_file_changed_since_is_said(down
     page.get_by_role("alertdialog").get_by_role("button", name="Upgrade").click()
     expect(on_screen(page, CHANGED)).to_be_visible()
     expect(page.locator("#live")).to_have_text(f"1 episode queued. {CHANGED}")
-    assert asked == [
-        {"episodeIds": [1001], "replace": True, "episodeFileIds": {"1001": 1501}},
-        {"episodeIds": [2001], "replace": True, "episodeFileIds": {"2001": 2501}},
-    ]  # each series' own
+    assert asked == [replacement(1001, 1501, SERIES[0][3]), replacement(2001, 2501, SERIES[1][3])]  # each series' own
     wait_until(lambda: jobs_for(server, "S01E01"), 15)
 
 
@@ -480,8 +507,8 @@ def test_upgrades_asks_before_replacing_and_sends_the_files_it_listed(downstream
     confirm.get_by_role("button", name="Upgrade").click()
     expect(page.locator("#live")).to_have_text("2 episodes queued", timeout=15_000)
     assert asked == [
-        {"episodeIds": [1001], "replace": True, "episodeFileIds": {"1001": 1501}},
-        {"episodeIds": [2001], "replace": True, "episodeFileIds": {"2001": 2501}},
+        replacement(1001, 1501, SERIES[0][3]),
+        replacement(2001, 2501, SERIES[1][3]),
     ]  # the files listed when it asked
 
 

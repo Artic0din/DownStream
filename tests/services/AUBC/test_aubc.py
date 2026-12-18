@@ -705,6 +705,8 @@ def test_a_signer_error_status_does_not_carry_the_signed_address(
 
 
 def test_get_tracks_loads_stream_metadata_for_a_catalogue_episode() -> None:
+    from service_helpers import episode_access
+
     selected = season_payload(
         1,
         catalogue_episode("CO1211V001S00", 1, 1, "Copious Totes"),
@@ -722,6 +724,7 @@ def test_get_tracks_loads_stream_metadata_for_a_catalogue_episode() -> None:
     with patch.object(aubc_module.HLS, "from_url", return_value=manifest):
         service.get_tracks(title)
 
+    assert episode_access(service, title) == "needs_confirmation"
     assert service.session.calls[1] == ("https://iview.example.test/api/programs/CO1211V001S00", {})
 
 

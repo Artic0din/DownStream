@@ -1,4 +1,4 @@
-import { act, useRef, useState } from 'react';
+import { act, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import {
   RouterProvider,
@@ -20,21 +20,17 @@ import {
   ServiceOfferList,
   buildSignInHref,
   formatDiskPills,
+  seriesAvailability,
   type ServiceOfferItem,
 } from '../../ui/AvailabilityParts';
 import { resetAnnouncer } from '../../ui/index';
 import { MovieDetailScreen } from '../movies/MovieDetailScreen';
+import { AvailableServices, seasonLines } from './AvailableServices';
 import { EpisodeDetailView } from './EpisodeDetailView';
-import {
-  SeriesMatchPanel,
-  buildMatchSaveEdits,
-  buildSavedMatchDraft,
-  deriveSonarrSeasons,
-  formatLiveMappingPreview,
-  formatMappingSummary,
-  isMatchDraftDirty,
-  validateMatchDraft,
-} from './SeriesMatchPanel';
+import { EpisodeOffers, type EpisodeChoice } from './EpisodeOffers';
+import { SeriesMatchPanel } from './SeriesMatchPanel';
+import { listingEdits, savedListings } from './listingEdits';
+import { orderName } from './seriesHelpers';
 import { SeriesOverviewView } from './SeriesOverviewView';
 import type { AppStateData, SeriesConfigEntry, SeriesEpisode, SeriesItem } from './types';
 
@@ -56,10 +52,11 @@ function mount(element: React.ReactNode): void {
   });
 }
 
-function setSelectValue(select: HTMLSelectElement, value: string): void {
+function fillMap(text: string) {
+  const field = appEl.querySelector<HTMLTextAreaElement>('textarea[name="season_map"]');
   act(() => {
-    select.value = value;
-    select.dispatchEvent(new Event('change', { bubbles: true }));
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(field, text);
+    field?.dispatchEvent(new Event('input', { bubbles: true }));
   });
 }
 
@@ -72,33 +69,6 @@ const SAMPLE_SERIES: SeriesItem = {
   order: 'dvd',
   orders: { official: 'Aired', dvd: 'DVD' },
 };
-
-const SAMPLE_EPISODES: SeriesEpisode[] = [
-  {
-    id: 101,
-    seasonNumber: 1,
-    episodeNumber: 1,
-    title: 'Good News About Hell',
-    hasFile: true,
-    monitored: true,
-  },
-  {
-    id: 102,
-    seasonNumber: 1,
-    episodeNumber: 2,
-    title: 'Half Loop',
-    hasFile: true,
-    monitored: true,
-  },
-  {
-    id: 201,
-    seasonNumber: 2,
-    episodeNumber: 1,
-    title: 'Hello, Ms. Cobel',
-    hasFile: false,
-    monitored: true,
-  },
-];
 
 const SAMPLE_CONFIG: SeriesConfigEntry = {
   service: 'ATVP',
@@ -236,54 +206,54 @@ describe('ServiceOfferList and formatDiskPills', () => {
   });
 });
 
-describe('SeriesMatchPanel pure helpers', () => {
-  it('validates unmapped seasons, computes live preview, and builds clean save edits', () => {
-    const seasons = deriveSonarrSeasons(SAMPLE_SERIES, SAMPLE_EPISODES, SAMPLE_CONFIG, null);
-    expect(seasons).toEqual([
-      { season: 1, count: 2 },
-      { season: 2, count: 1 },
-    ]);
-
-    const saved = buildSavedMatchDraft(SAMPLE_SERIES, SAMPLE_CONFIG, seasons);
-    expect(isMatchDraftDirty(saved, saved, seasons)).toBe(false);
-    expect(validateMatchDraft(saved, seasons)).toBe('');
-    expect(formatLiveMappingPreview(saved, seasons)).toBe('S02E01 → S02E01');
-
-    const unmapped = { ...saved, seasonMap: { '1': '1', '2': '' } };
-    expect(isMatchDraftDirty(unmapped, saved, seasons)).toBe(true);
-    expect(validateMatchDraft(unmapped, seasons)).toBe('Map all seasons before continuing.');
-
-    const shifted = {
-      ...saved,
-      service: 'AMZN',
-      seasonMap: { '1': '1', '2': '3' },
-      fallbackService: 'NF',
-      fallbackTitle: 'Severance Alt',
+describe('Listing corrections', () => {
+  it('keeps legacy numbering and sibling corrections separate, including same-URL catalogs', () => {
+    const config = {
+      ...SAMPLE_CONFIG,
+      season_offset: 3,
+      season_offset_from: 8,
+      episode_offset: 1,
+      season_pages: { 2: { service: 'NF', url: 'page', season: 1 } },
+      episode_map: { S01E02: 'S01E03' },
+      ladder: 'HD',
+      fallback: { service: 'NF', title: 'Another edition', season_map: { 2: 4 } },
     };
-    expect(formatLiveMappingPreview(shifted, seasons)).toBe('S02E01 → S03E01');
-    expect(
-      formatMappingSummary(
-        shifted,
-        seasons,
-        (t) => ({ AMZN: 'Prime Video', NF: 'Netflix' })[t] ?? t,
-      ),
-    ).toBe('Prime Video · S1 → S1 · S2 → S3 · Fallback Netflix');
-
-    expect(buildMatchSaveEdits(shifted, SAMPLE_SERIES, SAMPLE_CONFIG, seasons)).toEqual({
-      service: 'AMZN',
+    const owned = {
+      service: 'ATVP',
       title: 'Severance',
-      season_map: { '2': 3 },
-      sonarr_order: 'dvd',
-      release_time: '',
-      release_day: 0,
-      release_zone: '',
-      fallback: { service: 'NF', title: 'Severance Alt' },
-    });
+      service_options: { '--catalog': 'itunes' },
+    };
+    const row = { service: 'ATVP', url: 'Severance', status: 'found', catalog: 'itunes' };
+    const edits = listingEdits(config, row, owned, 'dvd');
+    expect(edits.sources).toEqual([
+      {
+        service: 'ATVP',
+        title: 'Severance',
+        season_map: { 1: 1, 2: 2 },
+        season_offset: 3,
+        season_offset_from: 8,
+        episode_offset: 1,
+        season_pages: config.season_pages,
+        episode_map: config.episode_map,
+      },
+      config.fallback,
+      owned,
+    ]);
+    expect(edits.sonarr_order).toBe('official');
+    expect(savedListings(listingEdits(edits, row, null, 'dvd'))).toEqual(edits.sources.slice(0, 2));
+    expect(() => listingEdits(edits, { ...row, url: 'other' }, owned, 'dvd')).toThrow('already');
+  });
+
+  it('uses the order suffix once for both Sonarr naming formats', () => {
+    const series = { ...SAMPLE_SERIES, orders: { official: 'Aired Order', dvd: 'DVD order' } };
+    expect(orderName(series, 'official')).toBe('aired order');
+    expect(orderName(series, 'dvd')).toBe('DVD order');
+    expect(orderName(SAMPLE_SERIES, 'dvd')).toBe('DVD order');
   });
 });
 
 describe('SeriesMatchPanel interactions', () => {
-  it('validates unmapped seasons after service switch, confirms save in-panel, and surfaces 409 conflicts', async () => {
+  it('rejects invalid mappings, confirms only this listing and surfaces 409 conflicts', async () => {
     const state = makeState();
     const runtime = makeRuntime(state);
     const saveSpy = vi
@@ -297,11 +267,10 @@ describe('SeriesMatchPanel interactions', () => {
     mount(
       <AppRuntimeProvider runtime={runtime}>
         <SeriesMatchPanel
-          open
+          row={{ service: 'ATVP', url: 'Severance', status: 'found' }}
           state={state}
           series={SAMPLE_SERIES}
           config={SAMPLE_CONFIG}
-          episodes={SAMPLE_EPISODES}
           onClose={onClose}
           onSavedForRecheck={onSavedForRecheck}
           onConfigUpdated={onConfigUpdated}
@@ -311,35 +280,20 @@ describe('SeriesMatchPanel interactions', () => {
 
     const dialog = appEl.querySelector<HTMLDialogElement>('dialog.match-panel');
     expect(dialog).not.toBeNull();
-    expect(dialog?.textContent).toContain('New episodes held');
-
-    // Open manual match and switch service -> clears season mappings
-    act(() => {
-      dialog?.querySelector<HTMLButtonElement>('[data-match-manual]')?.click();
-    });
-    const serviceSelect = dialog?.querySelector<HTMLSelectElement>('select[aria-label="Service"]');
-    expect(serviceSelect).not.toBeNull();
-    if (serviceSelect) {
-      setSelectValue(serviceSelect, 'AMZN');
-    }
-
-    // Reviewing before mapping triggers inline role="alert"
+    expect(dialog?.querySelector('select')).toBeNull();
+    fillMap('1: 3\n1: 4');
     act(() => {
       dialog?.querySelector<HTMLButtonElement>('[data-match-review]')?.click();
     });
-    expect(dialog?.querySelector('[role="alert"]')?.textContent).toContain(
-      'Map all seasons before continuing.',
-    );
+    expect(dialog?.querySelector('[role="alert"]')?.textContent).toContain('distinct mapping');
+    expect(saveSpy).not.toHaveBeenCalled();
 
-    // Use suggested populates mappings -> Review changes enters in-panel confirmation
-    act(() => {
-      dialog?.querySelector<HTMLButtonElement>('[data-match-suggest]')?.click();
-    });
+    fillMap('1: 3');
     act(() => {
       dialog?.querySelector<HTMLButtonElement>('[data-match-review]')?.click();
     });
     expect(dialog?.textContent).toContain('Save this match?');
-    expect(dialog?.textContent).toContain('New episodes will resume.');
+    expect(dialog?.textContent).toContain('Check numbering in Available Services');
 
     // First save fails with 409 -> stays open and renders alert inline
     await act(async () => {
@@ -365,86 +319,55 @@ describe('SeriesMatchPanel interactions', () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
-  it('supports Keep numbering in-panel confirmation and Discard unsaved changes with focus restore', async () => {
+  it('asks before discarding edits and restores focus to the listing button', async () => {
     const state = makeState();
     const runtime = makeRuntime(state);
-    const saveSpy = vi.spyOn(runtime, 'saveConfig').mockResolvedValue(state.config);
-    const onConfigUpdated = vi.fn();
-
     function Harness() {
-      const [open, setOpen] = useState(true);
-      const triggerRef = useRef<HTMLButtonElement | null>(null);
+      const [open, setOpen] = useState(false);
       return (
         <AppRuntimeProvider runtime={runtime}>
           <button
-            ref={triggerRef}
             id="trigger-btn"
             type="button"
             onClick={() => {
               setOpen(true);
             }}
           >
-            Check numbering
+            Edit match
           </button>
-          <SeriesMatchPanel
-            open={open}
-            state={state}
-            series={SAMPLE_SERIES}
-            config={SAMPLE_CONFIG}
-            episodes={SAMPLE_EPISODES}
-            triggerRef={triggerRef}
-            onClose={() => {
-              setOpen(false);
-            }}
-            onSavedForRecheck={vi.fn()}
-            onConfigUpdated={onConfigUpdated}
-          />
+          {open && (
+            <SeriesMatchPanel
+              row={{ service: 'ATVP', url: 'Severance', status: 'found' }}
+              state={state}
+              series={SAMPLE_SERIES}
+              config={SAMPLE_CONFIG}
+              onClose={() => {
+                setOpen(false);
+              }}
+              onSavedForRecheck={vi.fn()}
+              onConfigUpdated={vi.fn()}
+            />
+          )}
         </AppRuntimeProvider>
       );
     }
-
     mount(<Harness />);
-    let dialog = appEl.querySelector<HTMLDialogElement>('dialog.match-panel');
-    expect(dialog).not.toBeNull();
-
-    // Edit season 2 mapping, click Close -> in-panel discard confirmation
-    const s2Select = dialog?.querySelector<HTMLSelectElement>(
-      'select[aria-label="Season 2 mapping"]',
-    );
-    if (s2Select) {
-      setSelectValue(s2Select, '1');
-    }
+    const trigger = appEl.querySelector<HTMLButtonElement>('#trigger-btn');
+    trigger?.focus();
     act(() => {
-      dialog?.querySelector<HTMLButtonElement>('[data-match-close]')?.click();
+      trigger?.click();
     });
-    expect(dialog?.textContent).toContain('Discard unsaved changes?');
-
-    // Confirm Discard closes panel and restores focus to trigger button
+    fillMap('2: 1');
+    act(() => {
+      appEl.querySelector<HTMLButtonElement>('[data-match-close]')?.click();
+    });
+    expect(appEl.textContent).toContain('Discard unsaved changes?');
     await act(async () => {
-      dialog?.querySelector<HTMLButtonElement>('[data-match-confirm-discard]')?.click();
+      appEl.querySelector<HTMLButtonElement>('[data-match-confirm-discard]')?.click();
       await Promise.resolve();
     });
     expect(appEl.querySelector('dialog.match-panel')).toBeNull();
-    expect(document.activeElement?.id).toBe('trigger-btn');
-
-    // Reopen and use Keep numbering -> saves sonarr_order update
-    act(() => {
-      appEl.querySelector<HTMLButtonElement>('#trigger-btn')?.click();
-    });
-    dialog = appEl.querySelector<HTMLDialogElement>('dialog.match-panel');
-    act(() => {
-      dialog?.querySelector<HTMLButtonElement>('[data-match-keep]')?.click();
-    });
-    expect(dialog?.textContent).toContain('Keep saved numbering?');
-
-    await act(async () => {
-      dialog?.querySelector<HTMLButtonElement>('[data-match-confirm-keep]')?.click();
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-    expect(saveSpy).toHaveBeenCalledWith(state.config, 'series:900001', { sonarr_order: 'dvd' });
-    expect(onConfigUpdated).toHaveBeenCalledTimes(1);
-    expect(appEl.querySelector('dialog.match-panel')).toBeNull();
+    expect(document.activeElement).toBe(trigger);
   });
 
   it('saves setup draft before navigating to sign-in when chosen service needs auth', async () => {
@@ -454,11 +377,10 @@ describe('SeriesMatchPanel interactions', () => {
     mount(
       <AppRuntimeProvider runtime={runtime}>
         <SeriesMatchPanel
-          open
+          row={{ service: 'NF', status: 'needs_auth' }}
           state={state}
           series={SAMPLE_SERIES}
           config={SAMPLE_CONFIG}
-          episodes={SAMPLE_EPISODES}
           onClose={vi.fn()}
           onSavedForRecheck={vi.fn()}
           onConfigUpdated={vi.fn()}
@@ -470,27 +392,17 @@ describe('SeriesMatchPanel interactions', () => {
     });
 
     const dialog = appEl.querySelector<HTMLDialogElement>('dialog.match-panel');
-    act(() => {
-      dialog?.querySelector<HTMLButtonElement>('[data-match-manual]')?.click();
-    });
-    const serviceSelect = dialog?.querySelector<HTMLSelectElement>('select[aria-label="Service"]');
-    if (serviceSelect) {
-      setSelectValue(serviceSelect, 'NF');
-    }
-
     const signInBtn = dialog?.querySelector<HTMLButtonElement>('[data-match-signin="NF"]');
     expect(signInBtn?.textContent).toBe('Sign in');
     act(() => {
       signInBtn?.click();
     });
 
-    expect(runtime.drafts.getSetupDraft(900001)).toEqual({
+    expect(runtime.drafts.getSetupDraft(900001)).toMatchObject({
       service: 'NF',
       title: 'Severance',
     });
-    expect(window.location.hash).toBe(
-      '#/services?signin=NF&return=%23%2Fseries%2F900001%2Fsetup',
-    );
+    expect(window.location.hash).toBe('#/services?signin=NF&return=%23%2Fseries%2F900001%2Fsetup');
   });
 });
 
@@ -663,7 +575,22 @@ describe('MovieDetailScreen, SeriesOverviewView, and EpisodeDetailView (details2
         return Promise.resolve(episodes);
       }
       if (url.includes('/availability')) {
-        return Promise.resolve({ services: [] });
+        return Promise.resolve({
+          services: [],
+          episode: {
+            state: 'Available',
+            offers: [
+              {
+                service: 'ATVP',
+                catalog: 'subscription',
+                code: 'S02E01',
+                listing_id: 'apple-1',
+                video: '2160p DV',
+              },
+            ],
+            failures: [],
+          },
+        });
       }
       if (url.includes('/upgrades')) {
         return Promise.resolve({ scan: {}, items: [] });
@@ -684,7 +611,18 @@ describe('MovieDetailScreen, SeriesOverviewView, and EpisodeDetailView (details2
     ));
 
     expect(appEl.querySelector('[data-match-banner]')?.textContent).toContain('New episodes held');
-    expect(appEl.querySelector('[data-open-match]')?.textContent).toBe('Check numbering');
+    const hold = appEl.querySelector<HTMLButtonElement>('[data-match-banner] button');
+    expect(hold?.textContent).toBe('Check numbering');
+    const save = vi.spyOn(runtime, 'saveConfig').mockResolvedValue(state.config);
+    act(() => {
+      hold?.click();
+    });
+    expect(appEl.textContent).toContain('Keep saved numbering?');
+    await act(async () => {
+      appEl.querySelector<HTMLButtonElement>('[role="alertdialog"] button[value="yes"]')?.click();
+      await Promise.resolve();
+    });
+    expect(save).toHaveBeenCalledWith(state.config, 'series:900001', { sonarr_order: 'dvd' });
     expect(appEl.querySelector('[data-season-tab="2"]')?.getAttribute('aria-pressed')).toBe('true');
 
     // Toggle Missing (1) -> enables Review (1) -> opens Review modal grouped under Download missing
@@ -700,8 +638,9 @@ describe('MovieDetailScreen, SeriesOverviewView, and EpisodeDetailView (details2
     expect(appEl.textContent).toContain('Download missing');
 
     // Open episode Quick Picker dialog reusing ServiceOfferList
-    act(() => {
+    await act(async () => {
       appEl.querySelector<HTMLButtonElement>('[data-ep-pick="201"]')?.click();
+      await Promise.resolve();
     });
     expect(appEl.querySelector('[data-offer-action="ATVP"]')?.textContent).toBe('Download');
   });
@@ -738,6 +677,19 @@ describe('MovieDetailScreen, SeriesOverviewView, and EpisodeDetailView (details2
       }
       if (url.includes('/availability')) {
         return Promise.resolve({
+          episode: {
+            state: 'Available',
+            offers: [
+              {
+                service: 'ATVP',
+                catalog: 'subscription',
+                code: 'S02E01',
+                listing_id: 'apple-1',
+                video: '2160p DV',
+              },
+            ],
+            failures: [],
+          },
           services: [
             {
               service: 'ATVP',
@@ -777,6 +729,237 @@ describe('MovieDetailScreen, SeriesOverviewView, and EpisodeDetailView (details2
       await Promise.resolve();
     });
     expect(downloaded).toHaveLength(1);
+    expect(downloaded[0]?.body).toMatchObject({ service: 'ATVP', listing_id: 'apple-1' });
     expect((downloaded[0]?.body as Record<string, unknown>)['episodeIds']).toEqual([201]);
+  });
+});
+
+describe('Available Services', () => {
+  it('restores a sign-in draft once when setup opens on the mounted overview', async () => {
+    const state = makeState();
+    const runtime = makeRuntime(state);
+    const render = (focusServices: boolean) => (
+      <AppRuntimeProvider runtime={runtime}>
+        <AvailableServices
+          state={state}
+          series={SAMPLE_SERIES}
+          config={SAMPLE_CONFIG}
+          tracker={{
+            listing: seriesAvailability(SAMPLE_CONFIG, [], null, null),
+            availability: null,
+            refreshing: false,
+            refresh: vi.fn(),
+            error: '',
+            checking: new Set(),
+            readMainListing: vi.fn(),
+            setUpgrades: vi.fn(),
+            onProbeLoaded: vi.fn(),
+            onProbeChecked: vi.fn(),
+          }}
+          focusServices={focusServices}
+          onSaved={vi.fn()}
+          onSavedForRecheck={vi.fn()}
+        />
+      </AppRuntimeProvider>
+    );
+    const navigate = async (focus: boolean) => {
+      act(() => root?.render(render(focus)));
+      await act(async () => {
+        await new Promise(requestAnimationFrame);
+      });
+    };
+    mount(render(false));
+    const heading = appEl.querySelector('h2');
+    if (heading) heading.scrollIntoView = vi.fn();
+    runtime.drafts.setSetupDraft(900001, { service: 'ATVP', catalog: 'itunes', title: 'Draft URL' });
+    await navigate(true);
+    expect(appEl.querySelector<HTMLInputElement>('[aria-label="Listing URL or ID"]')?.value).toBe('Draft URL');
+    expect(appEl.querySelector('dialog.match-panel')?.textContent).toContain('iTunes');
+    expect(runtime.drafts.getSetupDraft(900001)).toBeNull();
+    fillMap('2: 1');
+    await navigate(false);
+    await navigate(true);
+    expect(appEl.querySelector<HTMLTextAreaElement>('[name="season_map"]')?.value).toBe('2: 1');
+    act(() => appEl.querySelector<HTMLButtonElement>('[data-match-close]')?.click());
+    act(() => appEl.querySelector<HTMLButtonElement>('[data-match-confirm-discard]')?.click());
+    await navigate(false);
+    await navigate(true);
+    expect(appEl.querySelector('dialog.match-panel')).toBeNull();
+  });
+
+  it.each([
+    [{ service: 'ATVP', listing_id: 'owned' }, 'owned'],
+    [{ service: 'ATVP', listing_id: 'removed', display_service: 'ITUNES' }, null],
+    [{ service: 'ATVP', decision: { listing_id: 'owned', comparison: { reason: 'HD', gain: 1 } } }, 'owned'],
+    [{ service: 'ATVP', display_service: 'ITUNES' }, 'owned'],
+    [{ service: 'ITUNES' }, 'owned'],
+    [{ service: 'ATVP' }, 'included'],
+    [{}, null],
+  ] as const)('keeps an upgrade on its own Apple listing for %j', async (upgrade, target) => {
+    const runtime = makeRuntime(makeState());
+    const offer = { service: 'ATVP', code: 'S01E01', video: '2160p' };
+    vi.spyOn(runtime.http, 'request').mockResolvedValue({
+      episode: {
+        state: 'Available',
+        offers: [
+          { ...offer, catalog: 'subscription', listing_id: 'included' },
+          { ...offer, catalog: 'itunes', listing_id: 'owned' },
+        ],
+        failures: [],
+      },
+    });
+    const choices: EpisodeChoice[] = [];
+    mount(
+      <AppRuntimeProvider runtime={runtime}>
+        <EpisodeOffers
+          tvdb={900001}
+          sonarr=""
+          episode={{ id: 1, seasonNumber: 1, episodeNumber: 1, title: 'Pilot', hasFile: true, monitored: true }}
+          upgrade={upgrade}
+          variant="list"
+          onSelect={(choice) => choices.push(choice)}
+        />
+      </AppRuntimeProvider>,
+    );
+    await act(async () => {
+      await Promise.resolve();
+    });
+    const buttons = appEl.querySelectorAll<HTMLButtonElement>('[data-offer-action]');
+    expect(buttons).toHaveLength(2);
+    for (const button of buttons) button.click();
+    expect(choices).toMatchObject(['included', 'owned'].map((listingId) => ({
+      listingId,
+      tag: 'ATVP',
+      kind: listingId === target ? 'upgrade' : 'replace',
+      upgrade: listingId === target ? upgrade : null,
+    })));
+  });
+
+  it('splits estimates at a gap, unknown season or mixed verified quality', () => {
+    const hd = { quality: { video: '1080p' } };
+    const lines = seasonLines({
+      service: 'STAN',
+      status: 'found',
+      seasons: {
+        1: hd,
+        2: hd,
+        4: hd,
+        5: {},
+        6: hd,
+        7: { ...hd, verified: { S07E01: '1080p', S07E02: '720p' } },
+        8: { quality: { video: '720p' } },
+        9: { quality: { video: '720p' } },
+      },
+    });
+    expect(lines.map((l) => [l.seasons, l.label])).toEqual([
+      [[1, 2], '1080p (estimate)'],
+      [[4], '1080p (estimate)'],
+      [[5], 'Quality unknown'],
+      [[6], '1080p (estimate)'],
+      [[7], 'Mixed Quality'],
+      [[8, 9], '720p (estimate)'],
+    ]);
+    expect(lines[4]?.verified).toEqual({ S07E01: '1080p', S07E02: '720p' });
+  });
+
+  it('keeps legacy episode matches for included services when another is excluded', () => {
+    const result = seriesAvailability(
+      { service: 'STAN' },
+      [{ id: 1, seasonNumber: 1, episodeNumber: 1 }, { id: 2, seasonNumber: 1, episodeNumber: 2 }],
+      { available: { 1: { source: 'STAN' }, 2: { source: 'NF' } } },
+      { services: [{ service: 'NF', status: 'found', excluded: true }] },
+    );
+    expect(result.episodes.get(1)?.services.map(s => s.service)).toEqual(['STAN']);
+    expect(result.episodes.get(2)?.services).toEqual([]);
+  });
+
+  it('keeps an older single-source upgrade on its configured service when only another service is cached', () => {
+    const result = seriesAvailability(
+      { service: 'STAN' },
+      [{ id: 1, seasonNumber: 1, episodeNumber: 1, hasFile: true }],
+      null,
+      { services: [{ service: 'NF', status: 'found' }] },
+      [{ episodeId: 1, better: '2160p' }],
+    );
+    expect(result.episodes.get(1)?.services.map((offer) => offer.service)).toEqual(['STAN']);
+  });
+
+  it.each([true, false])('keeps a cached iTunes upgrade on its listing with episode access %s', (checked) => {
+    const result = seriesAvailability(
+      { service: 'ATVP' },
+      [{ id: 1, seasonNumber: 1, episodeNumber: 1, hasFile: true }],
+      null,
+      {
+        services: [
+          {
+            service: 'ATVP',
+            status: 'found',
+            catalog: 'subscription',
+            listing_id: 'included',
+            seasons: { 1: checked ? { access: { S01E01: 'denied' } } : {} },
+          },
+          {
+            service: 'ATVP',
+            status: 'found',
+            catalog: 'itunes',
+            display_service: 'ITUNES',
+            listing_id: 'owned',
+            seasons: { 1: checked ? { access: { S01E01: 'eligible' } } : {} },
+          },
+        ],
+      },
+      [{ episodeId: 1, service: 'ATVP', listing_id: 'owned', better: '2160p' }],
+    );
+    expect(result.episodes.get(1)?.services).toEqual([
+      expect.objectContaining({ service: 'ITUNES', change: 'Upgrade to 2160p' }),
+    ]);
+  });
+
+  it('uses exact catalog numbering, never a sibling sample or title for a missing episode', () => {
+    const result = seriesAvailability(
+      {
+        sources: [
+          {
+            service: 'ATVP',
+            title: '911',
+            service_options: { '--catalog': 'itunes' },
+            season_map: { 10: 9 },
+          },
+        ],
+      },
+      [
+        { id: 1, seasonNumber: 10, episodeNumber: 1, title: 'Premiere' },
+        { id: 2, seasonNumber: 10, episodeNumber: 2, title: 'Second' },
+      ],
+      null,
+      {
+        services: [
+          {
+            service: 'ATVP',
+            status: 'found',
+            catalog: 'subscription',
+            url: '911',
+            seasons: {
+              10: {
+                episode_titles: ['Premiere', 'Second'],
+                access: { S10E02: 'payment_required' },
+              },
+            },
+          },
+          {
+            service: 'ATVP',
+            display_service: 'ITUNES',
+            catalog: 'itunes',
+            status: 'found',
+            url: '911',
+            seasons: { 9: { quality: { video: '2160p' }, access: { S09E01: 'eligible' } } },
+          },
+        ],
+      },
+    );
+    expect(result.episodes.get(1)?.services).toEqual([
+      expect.objectContaining({ service: 'ITUNES', resolution: '' }),
+    ]);
+    expect(result.episodes.get(2)?.services).toEqual([]);
   });
 });

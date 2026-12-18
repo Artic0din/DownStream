@@ -872,7 +872,8 @@ def test_multi_source_combined_episodes_resolved_per_winning_candidate_and_fallt
     assert imported == [(101, [101, 102])]
 
 
-def test_targeted_upgrade_replace_does_not_fallback_to_lower_quality_source(tmp_path, monkeypatch):
+@pytest.mark.parametrize("replace", [False, True])
+def test_targeted_download_does_not_fallback_to_lower_quality_source(tmp_path, monkeypatch, replace):
     sync, _ = _reload(tmp_path, monkeypatch)
     _stub_sync_runtime(sync, tmp_path, monkeypatch)
     config = _fbi_config()
@@ -903,7 +904,7 @@ def test_targeted_upgrade_replace_does_not_fallback_to_lower_quality_source(tmp_
         {},
         [_episode(101, 1, 1)],
         manual=True,
-        replace=True,
+        replace=replace,
         kind="manual",
         target_service="STAN",
     )
@@ -3056,7 +3057,7 @@ def test_multi_source_upgrade_identifies_season_page_override_service(tmp_path, 
     assert found[0]["upgrade_reason"] == "service"
     assert found[0]["current_service"] == "SBS"
 
-    # Without explicit service_priority, fallback order follows season-resolved source order ([SBS, ATVP]).
+    # With no preference, source order alone cannot justify replacing the file.
     fallback_config = {
         "settings": {"upgrade_by_service_priority": True},
         "series": {
@@ -3103,10 +3104,7 @@ def test_multi_source_upgrade_identifies_season_page_override_service(tmp_path, 
 
     assert web.scan_upgrades_in(None, "") is True
     found_fb = web.read_json(web.upgrades_file(""), {}).get("items") or []
-    assert [i["episodeId"] for i in found_fb] == [202]
-    assert found_fb[0]["service"] == "SBS"
-    assert found_fb[0]["upgrade_reason"] == "service"
-    assert found_fb[0]["current_service"] == "ATVP"
+    assert found_fb == []
 
     # Pre-patch cached upgrades_seen decision (old multi-source ladder_stamp without season-tags-v2) is invalidated.
     import hashlib

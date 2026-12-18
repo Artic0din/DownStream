@@ -54,7 +54,7 @@ def write_authentication_setups(sync, sessions):
     sync._write_authentication_checkpoint(sessions, sync._read_authentication_cleanups())
 
 
-def load(tmp_path, monkeypatch):
+def load(tmp_path, monkeypatch, *, verified=()):
     (tmp_path / "config.yaml").write_text(
         "defaults: {--quality: '1080', --noatmos: true}\n"
         "series:\n"
@@ -69,7 +69,16 @@ def load(tmp_path, monkeypatch):
     import downstream.web.sync
 
     module = importlib.reload(downstream.web.sync)
-    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    titles, tracks = {}, {}
+    for service, title, season, number in verified:
+        titles.setdefault((service, title), []).append(
+            {"type": "episode", "season": season, "number": number, "availability": {"access": "granted"}}
+        )
+        tracks[service, title] = {
+            "video": [{"height": 1080, "width": 1920, "range": "SDR", "codec": "AVC"}],
+            "audio": [{"language": "en"}],
+        }
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}), titles=titles, tracks=tracks)
     fake.on_call(
         "jobs.start",
         lambda *a, **kw: (_ for _ in ()).throw(
@@ -262,7 +271,9 @@ def commands():
 @responses.activate
 def test_two_sonarr_episodes_in_one_service_episode_share_one_file(tmp_path, monkeypatch):
     """Paw Patrol S13 on Canal+: its S13E01 is Sonarr's S13E01 and S13E02, its S13E02 Sonarr's S13E03 and S13E04."""
-    sync = load(tmp_path, monkeypatch)
+    sync = load(
+        tmp_path, monkeypatch, verified=[("MLT", "https://canal/paw", 13, 1), ("MLT", "https://canal/paw", 13, 2)]
+    )
     (tmp_path / "config.yaml").write_text(
         f"series:\n  272472: {{service: MLT, title: https://canal/paw, since: '{SINCE}', "
         "episode_map: {S13E02: S13E01, S13E03: S13E02, S13E04: S13E02}}\n"
@@ -329,7 +340,9 @@ def test_an_import_by_hand_of_one_file_for_two_episodes_gives_it_to_both(tmp_pat
 
 @responses.activate
 def test_downloads_mapped_episodes_and_imports_them_by_id(tmp_path, monkeypatch):
-    sync = load(tmp_path, monkeypatch)
+    sync = load(
+        tmp_path, monkeypatch, verified=[("RTLP", "https://rtl/show", 2, 5), ("RTLP", "https://rtl/show", 2, 6)]
+    )
     records = [
         episode(111, 2, 5),
         episode(111, 2, 6),
@@ -391,7 +404,7 @@ def test_downloads_mapped_episodes_and_imports_them_by_id(tmp_path, monkeypatch)
 
 @responses.activate
 def test_maps_the_season_joins_parts_and_renames_after_sonarr(tmp_path, monkeypatch):
-    sync = load(tmp_path, monkeypatch)
+    sync = load(tmp_path, monkeypatch, verified=[("MLT", "https://mlt/koh", 29, 5)])
     (tmp_path / "config.yaml").write_text(
         f"series:\n  222: {{service: MLT, title: https://mlt/koh, since: '{SINCE}', season_map: {{34: 29}}}}\n"
     )
@@ -490,7 +503,7 @@ def test_episode_name_modes(tmp_path, monkeypatch):
 
 @responses.activate
 def test_automatic_sync_takes_new_episodes_only(tmp_path, monkeypatch):
-    sync = load(tmp_path, monkeypatch)
+    sync = load(tmp_path, monkeypatch, verified=[("RTLP", "https://rtl/show", 2, 9)])
     records = [
         episode(111, 1, 1, aired="2020-05-01T20:00:00Z"),  # before the series got its service
         episode(111, 2, 1, aired=days_ago(20)),  # after it, but given up on
@@ -890,7 +903,9 @@ def test_a_job_is_followed_to_its_end(tmp_path, monkeypatch):
 
 @responses.activate
 def test_history_has_the_download_and_the_episode_not_out_yet(tmp_path, monkeypatch):
-    sync = load(tmp_path, monkeypatch)
+    sync = load(
+        tmp_path, monkeypatch, verified=[("RTLP", "https://rtl/show", 2, 5), ("RTLP", "https://rtl/show", 2, 6)]
+    )
     records = [episode(111, 2, 5), episode(111, 2, 6)]
     responses.get(f"{SONARR}/api/v5/calendar", json=records)
     sonarr_imports()
@@ -968,7 +983,7 @@ def test_downloader_yaml_dl_section_comes_first_as_on_the_command_line(tmp_path,
 
 
 def test_a_failure_is_notified_by_its_cause_and_paths_as_sonarr_sees_them(tmp_path, monkeypatch):
-    sync = load(tmp_path, monkeypatch)
+    sync = load(tmp_path, monkeypatch, verified=[("RTLP", "https://rtl/show", 2, 5)])
     job = {  # as serve reported a missing subtitle language
         "status": "failed",
         "error_message": "Worker exited with code 1: Download failed with exit code 1",
@@ -1957,7 +1972,7 @@ def test_parts_whose_sps_differs_in_its_vui_only_are_joined(tmp_path, monkeypatc
 @responses.activate
 def test_an_import_sonarr_did_not_do_is_an_import_left_to_do(tmp_path, monkeypatch):
     # Downloaded whole, only Sonarr's import failed: not a failed download, an import to do (by mj23au, #10)
-    sync = load(tmp_path, monkeypatch)
+    sync = load(tmp_path, monkeypatch, verified=[("RTLP", "https://rtl/show", 2, 5)])
     responses.get(f"{SONARR}/api/v5/calendar", json=[episode(111, 2, 5)])
     responses.post(re.compile(re.escape(WEBHOOK)))
     sonarr_sees_folder()
@@ -2031,7 +2046,7 @@ def test_a_network_hiccup_is_tried_again_a_real_failure_is_not(tmp_path, monkeyp
 
 @responses.activate
 def test_a_login_failure_points_to_the_cookies(tmp_path, monkeypatch):
-    sync = load(tmp_path, monkeypatch)
+    sync = load(tmp_path, monkeypatch, verified=[("RTLP", "https://rtl/show", 2, 5)])
     responses.get(f"{SONARR}/api/v5/calendar", json=[episode(111, 2, 5)])
     responses.post(re.compile(re.escape(WEBHOOK)))
 
@@ -2049,7 +2064,7 @@ def test_a_login_failure_points_to_the_cookies(tmp_path, monkeypatch):
 
 @responses.activate
 def test_a_classified_login_failure_is_kept_as_authentication_evidence(tmp_path, monkeypatch):
-    sync = load(tmp_path, monkeypatch)
+    sync = load(tmp_path, monkeypatch, verified=[("RTLP", "https://rtl/show", 2, 5)])
     responses.get(f"{SONARR}/api/v5/calendar", json=[episode(111, 2, 5)])
     responses.post(re.compile(re.escape(WEBHOOK)))
 
@@ -4035,7 +4050,7 @@ def test_a_replaced_or_abandoned_question_is_done_in_the_bell(tmp_path, monkeypa
 
 @responses.activate
 def test_an_episode_in_two_parts_waits_for_both(tmp_path, monkeypatch):
-    sync = load(tmp_path, monkeypatch)
+    sync = load(tmp_path, monkeypatch, verified=[("MLT", "https://mlt/koh", 29, 5)])
     (tmp_path / "config.yaml").write_text(
         f"series:\n  222: {{service: MLT, title: https://mlt/koh, since: '{SINCE}', season_map: {{34: 29}}, parts: 2}}\n"
     )
@@ -4462,7 +4477,7 @@ def test_shown_commands_hide_a_proxy_password_and_hand_written_dates_count_as_ut
 
 @responses.activate
 def test_a_job_that_fails_after_its_first_part_imports_nothing(tmp_path, monkeypatch):
-    sync = load(tmp_path, monkeypatch)
+    sync = load(tmp_path, monkeypatch, verified=[("RTLP", "https://rtl/show", 2, 5)])
     responses.get(f"{SONARR}/api/v5/calendar", json=[episode(111, 2, 5)])
     responses.post(re.compile(re.escape(WEBHOOK)))
 
@@ -4712,7 +4727,7 @@ def test_an_episode_its_number_misses_is_found_by_its_title(tmp_path, monkeypatc
 
 
 def test_a_bursts_failures_make_one_card_told_once(tmp_path, monkeypatch):
-    sync = load(tmp_path, monkeypatch)
+    sync = load(tmp_path, monkeypatch, verified=[("RTLP", "https://rtl/show", 2, 5)])
     told, causes = (
         [],
         iter(
@@ -4735,7 +4750,7 @@ def test_a_bursts_failures_make_one_card_told_once(tmp_path, monkeypatch):
         "download_request",
         lambda show, config, sx, out, engine=None: {
             "service": "RTLP",
-            "title_id": "t",
+            "title_id": show["title"],
             "wanted": [sx],
             "output_dir": str(out),
         },
@@ -5017,6 +5032,42 @@ def test_a_refused_login_is_tried_again_with_the_fallback_profiles(tmp_path, mon
     )
     sync.sync(config, {}, [episode(111, 2, 6)], manual=True, kind="manual")
     assert tried == ["default"]  # not a login: another profile would not help
+
+
+@responses.activate
+def test_automatic_profile_retries_keep_the_combined_episode_locked_through_import(tmp_path, monkeypatch):
+    sync = load(tmp_path, monkeypatch, verified=[("RTLP", "https://rtl/show", 1, 1)])
+    first, second = episode(111, 1, 1), episode(111, 1, 2)
+    responses.get(f"{SONARR}/api/v5/episode", json=[first, second])
+    config = sync.read_file()
+    config["series"][111].update(episode_map={"S01E02": "S01E01"}, fallback_profiles="alt, backup")
+    attempts, imports = [], []
+    sibling = sync.episode_folder(second)
+
+    def download(payload, run=None):
+        profile = payload.get("profile") or "default"
+        with sync.episode_lock(sibling) as acquired:
+            attempts.append((profile, acquired))
+        if profile != "backup":
+            raise EngineError(APIErrorCode.AUTH_FAILED, "401 Unauthorized: your session has expired", http_status=401)
+        out = Path(payload["output_dir"])
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "Show.S01E01-E02.mkv").touch()
+
+    def imported(ep, out, replace, covered=()):
+        with sync.episode_lock(sibling) as acquired:
+            imports.append(([item["id"] for item in covered], acquired))
+
+    monkeypatch.setattr(sync, "run_job_retrying", download)
+    monkeypatch.setattr(sync, "no_cdm", lambda *a, **k: "")
+    monkeypatch.setattr(sync, "import_episode", imported)
+    for name in ("finalize", "check_audio", "notify"):
+        monkeypatch.setattr(sync, name, lambda *a, **k: None)
+    assert sync.sync(config, {}, [first, second], manual=False, kind="auto") == 0
+    assert attempts == [("default", False), ("alt", False), ("backup", False)]
+    assert imports == [([101, 102], False)]
+    with sync.episode_lock(sibling) as released:
+        assert released
 
 
 def test_a_fallback_profile_with_missing_language_clears_the_authentication_failure(tmp_path, monkeypatch):
@@ -5566,7 +5617,7 @@ def test_a_download_asked_in_one_audio_language_replaces_a_file_only_with_proof_
 
 @responses.activate
 def test_a_download_only_series_is_downloaded_never_imported_nor_cleaned(tmp_path, monkeypatch):
-    sync = load(tmp_path, monkeypatch)
+    sync = load(tmp_path, monkeypatch, verified=[("RTLP", "https://rtl/show", 2, 5)])
     (tmp_path / "config.yaml").write_text(
         (tmp_path / "config.yaml")
         .read_text()
@@ -5600,7 +5651,7 @@ def test_a_download_only_series_is_downloaded_never_imported_nor_cleaned(tmp_pat
 @responses.activate
 def test_a_download_only_episode_in_a_subfolder_is_posted_with_its_subfolder(tmp_path, monkeypatch):
     # finalize renames a file where it is: the after-download script gets the path it has, subfolders kept
-    sync = load(tmp_path, monkeypatch)
+    sync = load(tmp_path, monkeypatch, verified=[("RTLP", "https://rtl/show", 2, 5)])
     (tmp_path / "config.yaml").write_text(
         (tmp_path / "config.yaml")
         .read_text()
@@ -5988,7 +6039,7 @@ def test_untrusted_listing_refuses_non_exact_unlisted_hit_and_uses_fallback(tmp_
 @responses.activate
 def test_another_sonarr_gets_its_own_copy_with_its_own_ladder(tmp_path, monkeypatch):
     # From #10, by mj23au: sonarr for 1080p, sonarr-4k for 4K, the same series set up once
-    sync = load(tmp_path, monkeypatch)
+    sync = load(tmp_path, monkeypatch, verified=[("RTLP", "https://rtl/show", 2, 5)])
     sync.apply_settings(
         {
             **sync.SETTINGS,
@@ -9239,7 +9290,7 @@ def test_the_output_has_debug_only_in_debug_mode(tmp_path, monkeypatch):
 
 @responses.activate
 def test_video_files_refused_are_not_called_expired_cookies(tmp_path, monkeypatch):
-    sync = load(tmp_path, monkeypatch)
+    sync = load(tmp_path, monkeypatch, verified=[("RTLP", "https://rtl/show", 2, 5)])
     responses.get(f"{SONARR}/api/v5/calendar", json=[episode(111, 2, 5)])
     responses.post(re.compile(re.escape(WEBHOOK)))
 
@@ -14607,7 +14658,7 @@ def test_combined_jobs_wait_for_first_owner_before_claiming(tmp_path, monkeypatc
 @responses.activate
 @pytest.mark.parametrize("scheduled", [True, False])
 def test_combined_sibling_wait_is_silent_only_on_scheduled_pass(tmp_path, monkeypatch, scheduled, capsys):
-    sync = load(tmp_path, monkeypatch)
+    sync = load(tmp_path, monkeypatch, verified=[("RTLP", "https://rtl/show", 1, 1)])
     first, second = episode(111, 1, 1), episode(111, 1, 2)
     responses.get(f"{SONARR}/api/v5/episode", json=[first, second])
     out = sync.episode_folder(second)

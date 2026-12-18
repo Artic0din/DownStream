@@ -7,9 +7,10 @@ from urllib.parse import urlsplit
 from playwright.sync_api import Page, expect
 
 from beta_harness import (
+    edit_listing,
     DROPPED_BY_THE_SERVER,
     MOVED_DOWNLOADS,
-    PASTED_TITLE,
+    saved_listing_leaves,
     configured,
     leaves,
     rich,
@@ -28,8 +29,8 @@ def rich_install(downstream, tmp_path, page: Page):
     return server, kept
 
 
-def assert_no_key_lost(server, kept: dict) -> None:
-    after = leaves(server.config())
+def assert_no_key_lost(server, kept: dict, *, migrated: bool = False) -> None:
+    after = saved_listing_leaves(server.config()) if migrated else leaves(server.config())
     assert not {p for p in kept if p not in after}, "keys lost"
     assert not {p: (v, after[p]) for p, v in kept.items() if after[p] != v}, "values changed"
     assert "•••" not in (server.data / "config.yaml").read_text()  # a secret is left out of the save, never sent masked
@@ -42,17 +43,20 @@ def test_saving_a_series_loses_no_key(downstream, tmp_path, page: Page):
     page.get_by_role("navigation", name="DownStream").get_by_role("link", name=re.compile(r"^Library\b")).click()
     expect(page.get_by_role("heading", name="Library", exact=True)).to_be_visible()
     page.get_by_role("link", name=re.compile("Harbor Lights")).click()
-    page.get_by_role("button", name="Series setup", exact=True).click()
-    panel = page.get_by_role("dialog", name="Episode matching")
-    panel.get_by_role("button", name="Match manually", exact=True).click()
-    expect(panel.get_by_label("Title or URL", exact=True)).to_have_value(kept.pop(changed))
-    panel.get_by_label("Title or URL", exact=True).fill(PASTED_TITLE)
-    panel.get_by_role("button", name="Check match", exact=True).click()
+    panel = edit_listing(page)
+    expect(panel.get_by_label("Listing URL or ID")).to_have_value(kept[changed])
+    panel.get_by_text("Advanced numbering").click()
+    expect(panel.get_by_label("Season offset", exact=True)).to_have_value("1")
+    panel.get_by_label("Episode offset").fill("3")
+    with page.expect_request(re.compile(r"/api/probe$")) as checked:
+        panel.get_by_role("button", name="Check match", exact=True).click()
+    assert checked.value.post_data_json["show"]["episode_offset"] == 3
     expect(panel.locator(".m31-good")).to_contain_text(re.compile(r"\d+ episodes"))
     panel.get_by_role("button", name="Review changes", exact=True).click()
     panel.get_by_role("button", name="Save match", exact=True).click()
-    wait_until(lambda: leaves(server.config())[changed] == PASTED_TITLE)
-    assert_no_key_lost(server, kept)
+    wait_until(lambda: server.config()["series"][900001].get("sources"))
+    assert server.config()["series"][900001]["sources"][0]["episode_offset"] == 3
+    assert_no_key_lost(server, kept, migrated=True)
 
 
 def test_saving_settings_loses_no_key(downstream, tmp_path, page: Page):

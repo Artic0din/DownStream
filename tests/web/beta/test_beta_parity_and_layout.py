@@ -26,6 +26,8 @@ import downstream.web
 import downstream.web.sync as web_sync
 import downstream.web.web as web_mod
 from beta_harness import (
+    edit_listing,
+    searchable_services,
     HEADERS,
     NOW,
     PASSWORD,
@@ -361,8 +363,9 @@ def test_series_detail_desktop_layout_and_collapsed_seasons(downstream, tmp_path
     page.goto(f"{server.url}/#/series/900001")
     expect(page.get_by_role("heading", name="Harbor Lights", level=1)).to_be_visible()
     expect(page.get_by_role("button", name="Series Settings", exact=True)).to_be_visible()
-    expect(page.locator("[data-match-banner]")).to_contain_text("Numbering confirmed")
-    expect(page.locator("[data-open-match]")).to_have_text("Series setup")
+    expect(page.get_by_role("region", name="Available Services")).to_be_visible()
+    expect(page.get_by_role("button", name="Edit match and numbering")).to_be_visible()
+    expect(page.locator("[data-match-banner]")).to_have_count(0)
 
     # Seasons render as tabs with batch selection toolbar and episode rows
     season_tab = page.locator("[data-season-tab='1']")
@@ -498,11 +501,10 @@ def test_floating_bars_leave_what_they_reveal_clear_at_375px(downstream, tmp_pat
     server.log_in(page)
     page.set_viewport_size({"width": 375, "height": 812})
     page.goto(f"{server.url}/#/series/900002")
-    page.locator("[data-open-match]").click()
-    panel = page.locator("dialog.match-panel[open]")
-    expect(panel).to_be_visible()
-    panel.get_by_label("Service", exact=True).select_option("ATVP")
-    panel.get_by_label("Title or URL", exact=True).fill("h")
+    searchable_services(server)
+    page.get_by_role("button", name="Start Managing").click()
+    panel = edit_listing(page)
+    panel.get_by_label("Listing URL or ID", exact=True).fill("h")
     panel.locator("[data-match-search]").click()
     last = panel.locator(".m31-result-btn").last
     last.evaluate("el => el.scrollIntoView({ block: 'end' })")

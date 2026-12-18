@@ -829,18 +829,29 @@ def test_get_titles_skips_a_trailer_with_a_null_edit() -> None:
     assert titles[0].data == {"edit_id": "feature-edit"}
 
 
-def test_get_tracks_uses_main_playback_and_keeps_license_with_track() -> None:
+@pytest.mark.parametrize(
+    ("edits", "expected"),
+    [
+        ([{}], "eligible"),
+        ([{"editId": "edit-1"}], "eligible"),
+        ([{"editId": "edit-1"}, {"editId": "edit-1"}], "needs_confirmation"),
+        ([{"editId": "edit-2"}], "needs_confirmation"),
+    ],
+)
+def test_get_tracks_uses_main_playback_and_keeps_license_with_track(edits, expected) -> None:
     playback_url = CONFIG["endpoints"]["playback"]
     playback = {
         "videos": [
             {
                 "type": "main",
+                **edit,
                 "defaultAudioSelection": {"language": "en-AU"},
                 "annotations": [
                     {"type": "skip", "secondaryType": "intro", "start": 10.0, "end": 20.0},
                     {"type": "end-credits", "start": 50.0, "end": 60.0},
                 ],
             }
+            for edit in edits
         ],
         "drm": {"schemes": {"widevine": {"licenseUrl": "https://default.any-apac.prd.api.discomax.com/widevine"}}},
         "manifest": {"url": "https://cdn.example.test/primary.mpd"},
@@ -852,7 +863,17 @@ def test_get_tracks_uses_main_playback_and_keeps_license_with_track() -> None:
         "Authorization": "Bearer private-session-value",
         "x-wbd-session-state": "current-state",
     }
-    title = SimpleNamespace(data={"edit_id": "edit-1"}, language=Language.get("en"))
+    from service_helpers import episode_access
+
+    title = service._episode(
+        {
+            "id": "episode-1",
+            "attributes": {"seasonNumber": 1, "episodeNumber": 1},
+            "relationships": {"edit": {"data": {"id": "edit-1"}}},
+        },
+        "Example",
+    )
+    assert episode_access(service, title) == "needs_confirmation"
     video = Video(url="https://cdn.example.test/video.mp4", language="en", id_="video-1")
     tracks = Tracks(video)
     manifest = SimpleNamespace(to_tracks=lambda **_: tracks)
@@ -862,6 +883,7 @@ def test_get_tracks_uses_main_playback_and_keeps_license_with_track() -> None:
 
     assert result is tracks
     assert title.language == Language.get("en-AU")
+    assert episode_access(service, title) == expected
     assert title.data["annotations"] == playback["videos"][0]["annotations"]
     assert video.data["hmax_license_url"] == "https://default.any-apac.prd.api.discomax.com/widevine"
     from_url.assert_called_once_with(url="https://cdn.example.test/primary.mpd", session=session)

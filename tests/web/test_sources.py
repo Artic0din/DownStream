@@ -207,12 +207,13 @@ def test_priority_normalization_and_precedence_global_vs_series_vs_fallback_orde
     assert sources.normalize_priority_list({"ATVP": 1}) == []
     assert sources.normalize_priority_list(None) == []
 
-    # Per-series overrides global; empty per-series falls back to global.
+    # An explicit empty list gives equal priority regardless of the global order.
     assert sources.effective_service_priority({"service_priority": ["STAN", "BINGE"]}, FBI_CONFIG) == [
         "STAN",
         "BINGE",
     ]
-    assert sources.effective_service_priority({"service_priority": []}, FBI_CONFIG) == [
+    assert sources.effective_service_priority({"service_priority": []}, FBI_CONFIG) == []
+    assert sources.effective_service_priority({}, FBI_CONFIG) == [
         "ATVP",
         "PMTP",
         "BINGE",
@@ -622,7 +623,7 @@ def test_checked_config_sources_validation_primary_sync_and_legacy_roundtrip(tmp
     }
     s7004 = web.checked_config(no_prio_body, previous, known)["series"][7004]
     assert s7004["service"] == "BINGE" and s7004["title"] == "https://binge/first"
-    assert "service_priority" not in s7004
+    assert s7004["service_priority"] == []
 
     # 3. Invalid sources / per-series priority / toggle rejected with 400.
     bad_series_cases = [

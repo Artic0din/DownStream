@@ -499,6 +499,8 @@ def test_get_titles_maps_movie_metadata() -> None:
 
 
 def test_get_titles_maps_series_episodes() -> None:
+    from service_helpers import episode_access
+
     service = make_service(
         FakeResponse(
             {
@@ -529,6 +531,7 @@ def test_get_titles_maps_series_episodes() -> None:
 
     assert isinstance(titles, Series)
     assert len(titles) == 1
+    assert episode_access(service, titles[0]) == "needs_confirmation"
     assert titles[0].id == 80123456
     assert titles[0].season == 1
     assert titles[0].number == 2

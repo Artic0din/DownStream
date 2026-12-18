@@ -14,6 +14,7 @@ export interface AskDownloadOptions {
   replace?: boolean;
   files?: (episodeIds: number[]) => Record<string, number>;
   service?: string;
+  listingId?: string;
   options?: Record<string, unknown>;
   bypassLadder?: boolean;
   upgrade?: boolean;
@@ -100,6 +101,7 @@ export function useDownloadAsk() {
           ...(retry ? { retry } : {}),
           ...(replace ? { replace } : {}),
           ...(service ? { service } : {}),
+          ...(opts.listingId ? { listing_id: opts.listingId } : {}),
           ...(options ? { options } : {}),
           ...(bypassLadder ? { bypass_ladder: true } : {}),
           ...(files ? { episodeFileIds: files(episodeIds) } : {}),
