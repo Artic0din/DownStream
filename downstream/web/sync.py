@@ -7259,15 +7259,17 @@ def release_groups_stamp(show: dict, config: dict, season: int | None = None) ->
     return release_group_of(page, config)[0]
 
 
-def series_ladder_of(show: dict, config: dict) -> dict | None:
-    """Resolve the shared quality ladder for a series (including multi-source series without top-level service)."""
+def series_ladder_of(show: dict, config: dict, season: int | None = None) -> dict | None:
+    """Resolve the shared ladder using the service that carries each listing's requested season."""
+    if season is not None:
+        show = season_page(show, season)
     if show.get("asked_video") or show.get("ladder") or not is_multi_source(show):
         return ladder_of(show, config)
     settings_name = (config.get("settings") or {}).get("quality_ladder") or ""
     if settings_name and settings_name != "off":
         return ladder_of({"ladder": settings_name}, config)
     attached = sources.series_sources(show)
-    resolved = [ladder_of(src, config) for src in attached]
+    resolved = [ladder_of(season_page(src, season) if season is not None else src, config) for src in attached]
     non_null = [lad for lad in resolved if lad is not None]
     if len(non_null) == len(attached) and non_null and len({lad["name"] for lad in non_null}) == 1:
         return non_null[0]
@@ -7277,10 +7279,10 @@ def series_ladder_of(show: dict, config: dict) -> dict | None:
 def episode_profiles(show: dict, config: dict, season: int | None = None) -> list[dict]:
     if not any("profile" in ladder for ladder in ladders(config)):
         return []
-    current = season_page(show, season) if season is not None else show
-    shared = series_ladder_of(current, config)
+    shared = series_ladder_of(show, config, season)
     if shared and "profile" in shared:
         return [shared]
+    current = season_page(show, season) if season is not None else show
     if current.get("ladder") == "off":
         return []
     return [
@@ -7596,7 +7598,7 @@ def _probe_and_rank_episode_sources(
         ]
     else:
         ordered_pairs = resolved_pairs
-    series_ladder = series_ladder_of(season_page(show, ep["seasonNumber"]), config)
+    series_ladder = series_ladder_of(show, config, ep["seasonNumber"])
     base_sxxeyy = f"S{ep['seasonNumber']:02}E{ep['episodeNumber']:02}"
     candidates: list[dict] = []
     probe_errors: list[tuple[dict, str, Exception]] = []

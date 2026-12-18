@@ -5349,7 +5349,7 @@ async def series_tracks(request):
                 }
                 continue
 
-            shared = sonarr_sync.series_ladder_of(sonarr_sync.season_page(show, season), config)
+            shared = sonarr_sync.series_ladder_of(show, config, season)
             page = sonarr_sync.profile_page(page, shared, config)
             normalized = tracks.build_season_tracks(
                 parts,
@@ -12530,7 +12530,7 @@ def _season_qualities_multi(
     asked, failed = 0, 0
     gap = SERVICE_LIST_PAUSE if pause is None else pause
     for season in sorted(all_seasons):
-        series_ladder = sonarr_sync.series_ladder_of(sonarr_sync.season_page(show, season), config)
+        series_ladder = sonarr_sync.series_ladder_of(show, config, season)
         season_candidates: list[dict] = []
         for src in ordered:
             tag = src["service"]
@@ -15210,7 +15210,7 @@ def upgrade_candidates(
                 continue
             file = files[e["episodeFileId"]]
             effective = sonarr_sync.season_page(show, e["seasonNumber"])
-            active = sonarr_sync.series_ladder_of(effective, config)
+            active = sonarr_sync.series_ladder_of(show, config, e["seasonNumber"])
             if policies := sonarr_sync.episode_profiles(show, config, e["seasonNumber"]):
                 if enabled := next((p for p in policies if p["profile"].get("upgrades")), None):
                     track = ladder_track(file.get("mediaInfo") or {})
