@@ -102,15 +102,37 @@ def test_final_git_failure_keeps_the_observation_and_rejects_the_run(browser_cli
         scorecard([report], report)
 
 
+def test_interrupt_during_final_verification_saves_the_report_before_propagating(browser_cli, monkeypatch):
+    sys.argv.extend(["--state", "cold", "--only", "movies"])
+    sample = {"outcome": "ok", "visible_ms": 20, "overflow_px": 0}
+    interrupt = KeyboardInterrupt()
+
+    def collect(args, folder, report):
+        report["cells"]["cold/movies"] = {"samples": [sample.copy()]}
+
+    monkeypatch.setenv("TZ", "Australia/Melbourne")
+    monkeypatch.setattr(runner, "provenance", Mock(side_effect=[{"instrumentation": "before"}, interrupt]))
+    monkeypatch.setattr(runner, "benchmark", collect)
+    with pytest.raises(KeyboardInterrupt) as exc:
+        runner.main()
+    assert exc.value is interrupt
+    report = json.loads(browser_cli.read_text())
+    assert report["aborted"] == "checkout-unverified"
+    assert report["cells"]["cold/movies"]["samples"] == [sample]
+
+
 @pytest.mark.parametrize(
     "final_check, checkout_error",
     [
         (FileNotFoundError("private-checkout"), "checkout-unverified"),
         (PermissionError("private-bundle"), "checkout-unverified"),
+        (UnicodeDecodeError("utf-8", b"\xff", 0, 1, "private-input"), "checkout-unverified"),
         ({"instrumentation": "before", "bundle": None}, "checkout-changed"),
     ],
 )
-def test_final_checkout_error_does_not_mask_driver_failure(browser_cli, monkeypatch, final_check, checkout_error):
+def test_final_checkout_error_does_not_mask_driver_failure(
+    browser_cli, monkeypatch, capfd, final_check, checkout_error
+):
     sys.argv.extend(["--state", "cold", "--only", "tv", "movies"])
     driver_error = RuntimeError("Browser driver exited")
 
@@ -128,7 +150,8 @@ def test_final_checkout_error_does_not_mask_driver_failure(browser_cli, monkeypa
         runner.main()
     assert exc.value is driver_error
     raw = browser_cli.read_text()
-    assert "private-" not in raw
+    out, err = capfd.readouterr()
+    assert "private-" not in raw + out + err
     report = json.loads(raw)
     assert report["aborted"] == "driver-exit"
     assert report["checkout_error"] == checkout_error
