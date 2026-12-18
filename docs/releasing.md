@@ -67,7 +67,7 @@ You can also run the workflow by hand from **Actions › Release**. It releases 
 ## The deploy key
 
 The workflow pushes with `RELEASE_DEPLOY_KEY`, a write deploy key stored in the `release` environment, which only `main` can use.
-GitHub credits a push with a deploy key to the account that added the key. CircleCI needs that, because it doesn't give a bot's push the token that publishes the image.
+GitHub credits a push with a deploy key to the person who added it. A bot's push would risk CircleCI refusing the token that publishes the image.
 
 To replace it:
 
@@ -79,3 +79,4 @@ rm release-key release-key.pub
 ```
 
 Then delete the old key under **Settings › Deploy keys**.
+GitHub also removes a key added this way if you sign the GitHub CLI out of your account, so replace it then too.

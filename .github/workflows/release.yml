@@ -42,8 +42,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-          # CircleCI gives its registry token only to pushes from a person's account. A push with this key counts
-          # as its owner's; one with github.token counts as a bot's.
+          # CircleCI can refuse its registry token to a bot's push. GitHub credits a push with this key to the
+          # person who added it, and one with github.token to a bot.
           ssh-key: ${{ secrets.RELEASE_DEPLOY_KEY }}
 
       - name: Choose the version and write the changelog

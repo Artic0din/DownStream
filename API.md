@@ -6,6 +6,8 @@ renamed or removed without a new version (`/api/v2`).
 
 The page itself uses other `/api/...` routes. Those change with the page: don't build on them.
 
+The downloader has its own REST API, described in [docs/downloader/dev/rest-api](docs/downloader/dev/rest-api/index.md).
+
 ## The key
 
 Create it in **Settings › General › Account & Backups › API key**. It is shown once: copy it then. DownStream keeps
@@ -92,7 +94,7 @@ for this download only, one or both:
 {"tvdbId": 361753, "episodes": ["S02E05"], "vcodec": "H.264", "quality": 1080}
 ```
 
-With a [streaming profile](streaming-profiles.md), an explicit codec or height narrows the eligible tracks.
+With a [streaming profile](docs/web/streaming-profiles.md), an explicit codec or height narrows the eligible tracks.
 The profile still checks compatibility, languages and minimum score. A remote server that cannot list tracks
 cannot verify a profile selection.
 
