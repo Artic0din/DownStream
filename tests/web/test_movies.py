@@ -3046,7 +3046,7 @@ def test_movie_scan_retries_incomplete_search_and_keeps_the_last_recommendation(
     assert [item["tmdbId"] for item in saved["items"]] == [603]
 
     on_services(fake, {"AA": [video(720)], "BB": [video(720)]})
-    fake.fail_next("catalogue.list_tracks", EngineError(APIErrorCode.SERVICE_ERROR, "offline"))
+    fake.fail_next("catalogue.list_tracks", EngineError(APIErrorCode.SERVICE_ERROR, "Access denied"))
     assert not web.scan_upgrades()
     assert web.upgrade_scan["errors"] == 1
     retry = json.loads(web.UPGRADES_FILE.read_text())
