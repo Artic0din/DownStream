@@ -15682,26 +15682,9 @@ def test_a_refusing_sonarr_is_notified_once_without_being_called_unreachable(tmp
 
 
 @responses.activate
-def test_sonarr_classifier_handles_bad_gzip_non_dict_json_unicode_key_and_named_routes(tmp_path, monkeypatch):
-    import asyncio
-    from aiohttp.test_utils import TestClient, TestServer
-
+def test_sonarr_classifier_handles_bad_gzip_non_dict_json_and_unicode_key(tmp_path, monkeypatch):
     monkeypatch.setenv("SONARR_URL", "http://sonarr:8989")
     web = reloaded_web(tmp_path, monkeypatch)
-    cfg = web.read_config()
-    cfg = {
-        **cfg,
-        "auth": {"password": web.hash_password("password1"), "secret": "s1"},
-        "settings": {
-            **cfg.get("settings", {}),
-            "sonarrs": [{"name": "cinema", "url": "http://cinema:8989", "api_key": "k"}],
-        },
-        "series": {7: {"service": "TEST", "title": "https://example.com/show"}},
-    }
-    web.write_config(cfg)
-    web.sonarr_sync.apply_settings(web.sonarr_sync.load_settings(cfg))
-    monkeypatch.setattr(web, "list_titles", lambda show: [])
-
     # Malformed gzip (ContentDecodingError) and truncated response (ChunkedEncodingError) with response=None are answered errors
     for err in (
         requests.exceptions.ContentDecodingError("bad gzip"),
@@ -15733,46 +15716,30 @@ def test_sonarr_classifier_handles_bad_gzip_non_dict_json_unicode_key_and_named_
     assert web.sonarr_answered(unicode_err) is False
     assert "Can't reach Sonarr" in web.sonarr_failure(unicode_err)
 
-    # Old clients must not send a different library's episode IDs to the configured Sonarr.
-    async def go():
-        async with TestClient(TestServer(web.app)) as client:
-            page = {"X-DownStream": "1"}
-            await client.post("/api/login", json={"password": "password1"}, headers=page)
-            api_key = (
-                await (await client.post("/api/api-key/new", json={"password": "password1"}, headers=page)).json()
-            )["key"]
-            r_ep = await client.get("/api/series/1/episodes?sonarr=cinema")
-            r_miss = await client.get("/api/missing?sonarr=cinema")
-            r_probe = await client.post(
-                "/api/probe",
-                json={
-                    "show": {"service": "TEST", "title": "https://example.com/show"},
-                    "seriesId": 1,
-                    "sonarr": "cinema",
-                },
-                headers=page,
-            )
-            r_v1 = await client.post(
-                "/api/v1/downloads",
-                json={"tvdbId": 7, "episodes": ["S01E01"], "sonarr": "cinema"},
-                headers={"X-Api-Key": api_key},
-            )
-            r_cdm = await client.post(
-                "/api/v1/downloads",
-                json={"episodeIds": [1], "sonarr": "cinema"},
-                headers={"X-Api-Key": api_key},
-            )
-            return (
-                (r_ep.status, await r_ep.text()),
-                (r_miss.status, await r_miss.text()),
-                (r_probe.status, await r_probe.text()),
-                (r_v1.status, await r_v1.text()),
-                (r_cdm.status, await r_cdm.text()),
-            )
 
-    for code, message in asyncio.run(go()):
-        assert code == 400, (code, message)
-    assert all("cinema:8989" not in call.request.url for call in responses.calls)
+@responses.activate
+async def test_obsolete_sonarr_selectors_are_rejected_before_contacting_a_library(tmp_path, monkeypatch):
+    from aiohttp.test_utils import TestClient, TestServer
+
+    web = reloaded_web(tmp_path, monkeypatch)
+    app = web.web.Application()
+    app.router.add_get("/api/series/{series_id}/episodes", web.episodes)
+    app.router.add_get("/api/series/{tvdb}/availability", web.series_availability)
+    app.router.add_get("/api/missing", web.missing)
+    app.router.add_post("/api/probe", web.probe)
+    app.router.add_post("/api/v1/downloads", web.v1_start_download)
+    async with TestClient(TestServer(app)) as client:
+        for url in ("/api/series/1/episodes", "/api/series/7/availability?episode=1", "/api/missing"):
+            response = await client.get(url, params={"sonarr": "cinema"})
+            assert response.status == 400 and "sonarr field" in await response.text()
+        for url, body in (
+            ("/api/probe", {"show": {"service": "TEST", "title": "https://example.com/show"}, "seriesId": 1}),
+            ("/api/v1/downloads", {"tvdbId": 7, "episodes": ["S01E01"]}),
+            ("/api/v1/downloads", {"episodeIds": [1]}),
+        ):
+            response = await client.post(url, json={**body, "sonarr": "cinema"})
+            assert response.status == 400 and "sonarr field" in await response.text()
+    assert not responses.calls
 
 
 @responses.activate

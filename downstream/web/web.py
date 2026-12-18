@@ -3791,6 +3791,7 @@ def _merge_availability_batch(
 
 async def series_availability(request):
     """Live multi-service season & quality availability for one Sonarr series, cached 24 hours."""
+    _reject_sonarr_selector(request.query)
     coord = _coordinator(request)
     tvdb = _parse_positive_int_id(request.match_info["tvdb"], "series ID")
     tvdb_str = str(tvdb)
@@ -3864,7 +3865,6 @@ async def series_availability(request):
     )
     if "episode" in request.query:
         episode_id = _parse_positive_int_id(request.query["episode"], "episode ID")
-        _reject_sonarr_selector(request.query)
         result["episode"] = await _run_ui_sync(_check_episode, coord, tvdb, episode_id, config, result["services"])
     return web.json_response(result)
 
