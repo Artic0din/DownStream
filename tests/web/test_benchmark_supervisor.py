@@ -102,8 +102,15 @@ def test_final_git_failure_keeps_the_observation_and_rejects_the_run(browser_cli
         scorecard([report], report)
 
 
-@pytest.mark.parametrize("failure", [FileNotFoundError("private-checkout"), PermissionError("private-bundle")])
-def test_final_checkout_error_does_not_mask_driver_failure(browser_cli, monkeypatch, failure):
+@pytest.mark.parametrize(
+    "final_check, checkout_error",
+    [
+        (FileNotFoundError("private-checkout"), "checkout-unverified"),
+        (PermissionError("private-bundle"), "checkout-unverified"),
+        ({"instrumentation": "before", "bundle": None}, "checkout-changed"),
+    ],
+)
+def test_final_checkout_error_does_not_mask_driver_failure(browser_cli, monkeypatch, final_check, checkout_error):
     sys.argv.extend(["--state", "cold", "--only", "tv", "movies"])
     driver_error = RuntimeError("Browser driver exited")
 
@@ -114,7 +121,8 @@ def test_final_checkout_error_does_not_mask_driver_failure(browser_cli, monkeypa
         raise driver_error
 
     monkeypatch.setenv("TZ", "Australia/Melbourne")
-    monkeypatch.setattr(runner, "provenance", Mock(side_effect=[{"instrumentation": "before"}, failure]))
+    initial = {"instrumentation": "before", "bundle": "present"}
+    monkeypatch.setattr(runner, "provenance", Mock(side_effect=[initial, final_check]))
     monkeypatch.setattr(runner, "benchmark", collect)
     with pytest.raises(RuntimeError) as exc:
         runner.main()
@@ -123,6 +131,7 @@ def test_final_checkout_error_does_not_mask_driver_failure(browser_cli, monkeypa
     assert "private-" not in raw
     report = json.loads(raw)
     assert report["aborted"] == "driver-exit"
+    assert report["checkout_error"] == checkout_error
     assert report["cells"]["cold/tv"]["samples"] == [{"outcome": "ok", "visible_ms": 20, "overflow_px": 0}]
     assert report["cells"]["cold/movies"]["samples"] == [{"outcome": "driver-exit"}]
 
