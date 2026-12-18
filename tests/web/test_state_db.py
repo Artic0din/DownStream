@@ -1822,7 +1822,7 @@ def test_api_runs_paginated_batch_and_bare_endpoints(tmp_path: Path, monkeypatch
                     "series": "Harbor Lights",
                     "tvdbId": 900001,
                     "sxxeyy": f"S01E{i:02d}",
-                    "episodeId": 1000 + i,
+                    "episodeId": 1004 if i == 0 else 1000 + i,
                     "instance": "cinema" if i == 0 else "",
                     "outcome": "failed" if i % 2 == 0 else "downloaded",
                     "started": f"2026-12-17T12:00:{i:02d}+00:00",
@@ -1833,6 +1833,8 @@ def test_api_runs_paginated_batch_and_bare_endpoints(tmp_path: Path, monkeypatch
             for i in range(6)
         ]
     )
+    # The retired run and the current library's S01E04 have the same local episode ID.
+    retry_at = web.defer_retry({"episodeIds": [1004], "retry": True}, coord)
     coord.waiting["waiting-9999"] = {
         "id": "waiting-9999",
         "series": "Harbor Lights",
@@ -1871,8 +1873,13 @@ def test_api_runs_paginated_batch_and_bare_endpoints(tmp_path: Path, monkeypatch
             assert body["counts"]["failed"] == 3 and body["counts"]["downloaded"] == 3
             assert body["selected"]["id"] == "20261217-120000-000001-900001-S01E00"
             assert body["selected"]["episodeId"] is None
+            assert "retry_at" not in body["selected"]
+            assert body["items"][1]["retry_at"] == retry_at
             assert body["batch_failures"]["batch-a"] == [1002]
             assert [q["id"] for q in body["queued"]] == ["waiting-9999"]
+
+            last_page = await client.get("/api/runs?paginated=1&limit=1&offset=5")
+            assert (await last_page.json())["items"] == [body["selected"]]
 
             # Multi-batch query includes matching queued_cards() + DB history rows.
             by_batch = await client.get("/api/runs?batch=batch-a")
