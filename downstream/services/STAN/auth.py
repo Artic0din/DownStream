@@ -627,12 +627,18 @@ class StanSession:
                         self._state = previous_state
                         self._generation += 1
                 return False
-            self.mark_stored_session_rejected(
-                token=previous_state.session_value,
-                profile_id=previous_state.paired_profile_id,
-                client_id=previous_state.device_id,
-                device_id=previous_state.paired_device_id,
-            )
+            try:
+                self.mark_stored_session_rejected(
+                    token=previous_state.session_value,
+                    profile_id=previous_state.paired_profile_id,
+                    client_id=previous_state.device_id,
+                    device_id=previous_state.paired_device_id,
+                )
+            except UnsafeSessionFileError as error:
+                logging.getLogger("STAN").warning(
+                    "Stan could not record the rejected session after cookie fallback: %s",
+                    error,
+                )
             self._lifecycle.fallback("pairing", "cookies")
             self._lifecycle.authenticated("cookies")
         finally:
