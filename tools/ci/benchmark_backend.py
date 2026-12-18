@@ -4,14 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import json
-import resource
 import sqlite3
 import sys
 from collections import Counter
 from contextvars import ContextVar
-from time import perf_counter_ns
+from time import perf_counter_ns, process_time_ns
 
 from aiohttp import web
+
+try:
+    import resource
+except ImportError:
+    resource = None
 
 _active: ContextVar[dict | None] = ContextVar("benchmark_request", default=None)
 
@@ -110,6 +114,10 @@ def install(app, beta, engine):
     app.middlewares.insert(0, metrics)
 
 
+def process_usage():
+    return resource.getrusage(resource.RUSAGE_SELF) if resource is not None else None
+
+
 @web.middleware
 async def metrics(request, handler):
     if not request.path.startswith("/api/") or request.path == "/api/runs/live":
@@ -127,19 +135,21 @@ async def metrics(request, handler):
         engine=Counter(),
     )
     token = _active.set(row)
-    before = resource.getrusage(resource.RUSAGE_SELF)
+    before = process_usage()
+    cpu_start = process_time_ns()
     start = perf_counter_ns()
     try:
         response = await handler(request)
         duration = _elapsed(start)
-        after = resource.getrusage(resource.RUSAGE_SELF)
+        cpu_ms = (process_time_ns() - cpu_start) / 1_000_000
+        after = process_usage()
         row.update(
             unique_episode_lists=len(row.pop("_episode_ids")),
             server_ms=duration,
-            cpu_ms=((after.ru_utime - before.ru_utime) + (after.ru_stime - before.ru_stime)) * 1000,
-            peak_rss_bytes=after.ru_maxrss * (1 if sys.platform == "darwin" else 1024),
-            input_blocks=after.ru_inblock - before.ru_inblock,
-            output_blocks=after.ru_oublock - before.ru_oublock,
+            cpu_ms=cpu_ms,
+            process_peak_rss_bytes=after.ru_maxrss * (1 if sys.platform == "darwin" else 1024) if after else None,
+            input_blocks=after.ru_inblock - before.ru_inblock if before and after else None,
+            output_blocks=after.ru_oublock - before.ru_oublock if before and after else None,
         )
         if not response.prepared:
             response.headers["X-Benchmark"] = json.dumps(row, separators=(",", ":"))
@@ -148,32 +158,33 @@ async def metrics(request, handler):
         _active.reset(token)
 
 
-def reads(dataset):
-    return {
-        "state": lambda data: (
-            len(data["series"]) == dataset["series"] and data["services"] and not data["downloader_error"]
-        ),
-        "movies": lambda data: data["radarr"] and len(data["movies"]) == dataset["movies"],
-        "series/1/episodes": lambda data: len(data) == 20 and data[2]["id"] == 1003,
-        "cdm": lambda data: len(data["devices"]) == dataset["devices"] and not data["details_error"],
-        "counts": lambda data: data["unread"] == dataset["inbox"] // 2,
-        "runs": lambda data: len(data) == dataset["runs"],
-        "inbox": lambda data: len(data["items"]) == dataset["inbox"],
-        "stats": lambda data: len(data["weeks"]) == 8 and data["services"],
-        "upgrades": lambda data: data["checked"] and data["items"][0]["episodeId"] == 1002,
-        "schedule": lambda data: data["missing"] and data["nextSync"],
-        "status": lambda data: all(data[name]["ok"] for name in ("sonarr", "radarr", "downloader")),
-        "status?auth=1": lambda data: "DSNP" in data["authentication_methods"],
-        "missing": lambda data: data["items"],
-        "leftovers": lambda data: len(data["items"]) == 2,
-        "ui/config": lambda data: data["config"]["quality_ladders"][1]["profile"],
-    }
+READS = {
+    "state": lambda data, dataset: (
+        len(data["series"]) == dataset["series"] and data["services"] and not data["downloader_error"]
+    ),
+    "movies": lambda data, dataset: data["radarr"] and len(data["movies"]) == dataset["movies"],
+    "series/1/episodes": lambda data, _: len(data) == 20 and data[2]["id"] == 1003,
+    "cdm": lambda data, dataset: len(data["devices"]) == dataset["devices"] and not data["details_error"],
+    "counts": lambda data, dataset: data["unread"] == dataset["inbox"] // 2,
+    "runs": lambda data, dataset: len(data) == dataset["runs"],
+    "inbox": lambda data, dataset: len(data["items"]) == dataset["inbox"],
+    "stats": lambda data, _: len(data["weeks"]) == 8 and data["services"],
+    "upgrades": lambda data, _: data["checked"] and data["items"][0]["episodeId"] == 1002,
+    "schedule": lambda data, _: data["missing"] and data["nextSync"],
+    "status": lambda data, _: all(data[name]["ok"] for name in ("sonarr", "radarr", "downloader")),
+    "status?auth=1": lambda data, _: "DSNP" in data["authentication_methods"],
+    "missing": lambda data, _: data["items"],
+    "leftovers": lambda data, _: len(data["items"]) == 2,
+    "ui/config": lambda data, _: data["config"]["quality_ladders"][1]["profile"],
+}
 
 
-def collect(client, server, dataset, runs, cells):
+def collect(client, server, dataset, runs, cells, paths):
     """Time through receipt of the whole HTTP body. Validation and JSON decoding follow the timer."""
+    process_peak = None
+    selected = [(path, READS[path]) for path in paths]
     for index in range(runs + 1):
-        for path, valid in reads(dataset).items():
+        for path, valid in selected:
             if index:
                 cell = cells.setdefault("warm/api/" + path, {"budget_ms": 30, "samples": []})
             start = perf_counter_ns()
@@ -181,9 +192,10 @@ def collect(client, server, dataset, runs, cells):
             try:
                 body = response.body()
                 duration = _elapsed(start)
-                if response.status != 200 or not valid(json.loads(body)):
+                if response.status != 200 or not valid(json.loads(body), dataset):
                     raise ValueError(f"Incorrect fixture response for {path} (HTTP {response.status})")
                 details = json.loads(response.headers["x-benchmark"])
+                process_peak = details.pop("process_peak_rss_bytes")
                 if index:
                     cell["samples"].append(
                         {
@@ -197,3 +209,4 @@ def collect(client, server, dataset, runs, cells):
                     )
             finally:
                 response.dispose()
+    return process_peak

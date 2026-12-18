@@ -6,6 +6,7 @@ import math
 from statistics import median
 
 MINIMUM_SAMPLES = 30
+OPTIONAL = {"long_tasks", "dropped_frames", "transfer_bytes", "input_blocks", "output_blocks"}
 
 
 def _duration(value):
@@ -14,10 +15,12 @@ def _duration(value):
 
 def summarize(samples, metric="visible_ms"):
     times = sorted(row[metric] for row in samples if row.get("outcome") == "ok" and _duration(row.get(metric)))
+    unavailable = sum(metric in OPTIONAL and row.get("outcome") == "ok" and row.get(metric) is None for row in samples)
     overflows = [row["overflow_px"] for row in samples if _duration(row.get("overflow_px"))]
     return {
         "attempts": len(samples),
-        "failed": len(samples) - len(times),
+        "failed": len(samples) - len(times) - unavailable,
+        "unavailable": unavailable,
         "median": median(times) if times else None,
         "p95": times[math.ceil(0.95 * len(times)) - 1] if times else None,
         "worst": max(times, default=None),
@@ -83,10 +86,12 @@ def scorecard(before, after):
         any(not run.get("bundle") for run in runs) or len({run["bundle"] for run in before}) != 1
     ):
         raise ValueError("Missing browser bundle or mismatched baseline bundles")
-    if len({row["build"] for row in before}) != 1:
+    if len({row.get("build") for row in before}) != 1:
         raise ValueError("Baseline builds must be unchanged")
     if not all(row.get("run_id") for row in runs) or len({r["run_id"] for r in runs}) != len(runs):
         raise ValueError("Expected independent runs")
+    if not all(run.get("build") for run in runs) or before[0]["build"] == after["build"]:
+        raise ValueError("The comparison requires different application builds")
     names = sorted(set().union(*(r["cells"] for r in runs)))
     if not names:
         raise ValueError("No benchmark observations")
@@ -123,7 +128,7 @@ def scorecard(before, after):
             "long_tasks",
             "server_ms",
             "cpu_ms",
-            "peak_rss_bytes",
+            "dropped_frames",
             "workers",
             "queue_ms",
             "json_response_ms",

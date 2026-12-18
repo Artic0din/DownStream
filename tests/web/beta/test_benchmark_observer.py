@@ -347,9 +347,12 @@ def test_library_contract_checks_the_populated_shelf_and_exact_count(tab: Page):
     tab.evaluate("""() => {
         location.hash = '#/movies';
         document.querySelector('main').innerHTML = `
-          <input aria-label="Filter Movies"><a class="lib-open">Movies</a>
+          <input aria-label="Filter Movies">
+          ${'<a class="lib-open"><img alt="">Movies</a>'.repeat(48)}
           <small class="lib-pos-text">Title 1 of 1</small>`;
     }""")
     assert not tab.evaluate(movies.ready_js())
     tab.evaluate("""document.querySelector('.lib-pos-text').innerText = 'Title 1 of 1101'""")
+    assert tab.evaluate(movies.ready_js())
+    tab.evaluate("document.querySelector('.lib-open').remove()")
     assert not tab.evaluate(movies.ready_js())

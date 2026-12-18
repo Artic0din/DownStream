@@ -15,3 +15,20 @@ def test_router_and_journeys_cover_the_same_paths():
     assert len({j.name for j in journeys}) == len(journeys)
     assert {j.url for j in journeys if j.path.endswith("/$episodeId")} == {"#/series/900001/episodes/1003"}
     assert all(j.selector and j.budget in {50, 100, 300} for j in journeys)
+
+
+def test_cold_reports_preserve_each_destination_budget(monkeypatch):
+    from types import SimpleNamespace
+
+    from tools.ci import benchmark_frontend as runner
+
+    events = []
+    page = SimpleNamespace(context=SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(runner, "open_page", lambda *args: page)
+    monkeypatch.setattr(runner, "visit", lambda *args: {"outcome": "ok"})
+    args = SimpleNamespace(state="cold", profile="desktop", runs=30, timeout=500)
+    runner.sweep(None, None, journey_table("run"), SimpleNamespace(send=events.append), args)
+    budgets = {name: limit for kind, name, limit in events if kind == "start"}
+    assert budgets["cold/home"] == 300
+    assert budgets["cold/movie"] == 100
+    assert budgets["cold/tv"] == 50

@@ -258,3 +258,35 @@ def test_reports_need_a_version_and_browser_bundle():
         del run["conditions"]["schema"]
     with pytest.raises(ValueError, match="schema"):
         scorecard([before], after)
+
+
+def test_same_application_build_cannot_prove_an_improvement():
+    from tools.ci.benchmark_scorecard import scorecard
+
+    before = browser_run("current", 600)
+    after = dict(browser_run("current", 100), run_id="second")
+    with pytest.raises(ValueError, match="different application"):
+        scorecard([before], after)
+
+
+def test_unknown_optional_diagnostics_are_distinct_from_failures():
+    from tools.ci.benchmark_scorecard import scorecard
+
+    before = browser_run("old", 500, long_tasks=None, dropped_frames=None)
+    after = browser_run("new", 100, long_tasks=None, dropped_frames=None)
+    row = scorecard([before], after)["cold/home"]
+    for metric in ("long_tasks", "dropped_frames"):
+        measurements = row["metrics"][metric][-1]
+        assert measurements["failed"] == 0
+        assert measurements["unavailable"] == 30
+        assert measurements["median"] is None
+    assert row["verdict"] == "pass"
+    assert summarize([sample(None)])["failed"] == 1
+
+
+def test_noise_calibration_is_required_per_fast_statistic():
+    before = summarize([sample(10)] * 27 + [sample(300)] * 3)
+    row = compare([before], batch(5), 50)
+    assert row["median"]["verdict"] == "inconclusive"
+    assert row["p95"]["verdict"] == "pass"
+    assert row["verdict"] == "inconclusive"

@@ -6,13 +6,13 @@ import contextlib
 import hashlib
 import json
 import os
-import select
 import sqlite3
 import struct
 import subprocess  # nosec B404
 import sys
 import zlib
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from functools import cache
@@ -68,6 +68,7 @@ def start_offline_server(
         cwd=ROOT,
         env={
             "PATH": os.defpath,
+            **({"SYSTEMROOT": os.environ["SYSTEMROOT"]} if "SYSTEMROOT" in os.environ else {}),
             "TZ": ZONE.key,
             "HOME": str(data),
             "DOWNSTREAM_DATA": str(data),
@@ -89,9 +90,12 @@ def start_offline_server(
             child.stdout.close()
 
     try:
-        if not select.select([child.stdout], [], [], 90)[0]:
-            raise TimeoutError("Offline fixture did not start in 90 seconds")
-        line = child.stdout.readline()
+        with ThreadPoolExecutor(max_workers=1) as reader:
+            try:
+                line = reader.submit(child.stdout.readline).result(timeout=90)
+            except TimeoutError:
+                child.kill()
+                raise TimeoutError("Offline fixture did not start in 90 seconds") from None
         if not line:
             raise RuntimeError("Offline fixture exited before startup")
         return OfflineServer(data=data, pid=child.pid, **json.loads(line)), cleanup

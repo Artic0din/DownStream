@@ -91,7 +91,7 @@ def sweep(browser, server, journeys, cells, args):
                 record(
                     cells,
                     "cold/" + journey.name,
-                    300,
+                    journey.budget,
                     lambda j=journey, p=page: visit(p, server, j, "navigation", args.timeout),
                 )
         return
@@ -342,12 +342,15 @@ def benchmark(args, folder, report):
                     "schema": 1,
                     "dataset": dataset,
                     "mode": "isolated-profiled-http",
+                    "reads": args.only,
                     "system": platform.platform(),
                     "python": platform.python_version(),
                     "host": hashlib.sha256(platform.node().encode()).hexdigest(),
                     "timezone": "Australia/Melbourne",
                 }
-                collect(client.request, server, dataset, args.runs, report["cells"])
+                report["server_process_peak_rss_bytes"] = collect(
+                    client.request, server, dataset, args.runs, report["cells"], args.only
+                )
             return
         supervise(run_browser, args, server, report, deadline=max(30, args.timeout / 1000 * 3))
     finally:
@@ -383,6 +386,10 @@ def provenance():
     }
 
 
+def host_load():
+    return os.getloadavg() if hasattr(os, "getloadavg") else None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--browser", choices=["chromium", "webkit"])
@@ -395,8 +402,13 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.state == "api":
-        if args.only or args.browser or args.profile:
-            parser.error("API measures isolated HTTP reads, without a browser or filter.")
+        from tools.ci.benchmark_backend import READS
+
+        if args.browser or args.profile:
+            parser.error("API reads do not take a browser or profile.")
+        args.only = args.only or list(READS)
+        if len(args.only) != len(set(args.only)) or set(args.only).difference(READS):
+            parser.error("Choose unique API reads from " + ", ".join(READS))
     elif not args.browser or not args.profile:
         parser.error("Browser and profile are required for UI runs.")
     if args.runs < 1 or args.timeout < 1 or (args.only and args.state in {"library", "keyboard", "workflows"}):
@@ -409,7 +421,7 @@ def main():
         **identity,
         "runs": args.runs,
         "cells": {},
-        "load": os.getloadavg(),
+        "load": host_load(),
     }
     os.environ["TZ"] = "Australia/Melbourne"
     with args.output.open("x") as output, tempfile.TemporaryDirectory(prefix="downstream-bench-") as folder:
@@ -423,7 +435,7 @@ def main():
                 report["conditions"]["instrumentation"] = identity["instrumentation"]
             if identity != provenance():
                 report["aborted"] = "checkout-changed"
-            report["load_end"] = os.getloadavg()
+            report["load_end"] = host_load()
             json.dump(report, output, indent=2, allow_nan=False)
     failed = bool(report.get("aborted"))
     for name, cell in report["cells"].items():
