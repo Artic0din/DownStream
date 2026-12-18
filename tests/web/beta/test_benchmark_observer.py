@@ -110,6 +110,7 @@ def test_incomplete_attempt_retains_link_and_progress_then_rearms(tab, site, off
     assert not accepted
     assert sample == {
         "outcome": "TimeoutError",
+        "failed_requests": 0,
         "online_start": True,
         "online_end": not offline,
         "offline_events": int(offline),
@@ -148,6 +149,88 @@ def test_recovery_before_completion_is_not_an_ordinary_timing(tab, site, trigger
     assert sample["offline_events"] == sample["online_events"] == 1
     accepted, clean = attempt(tab, lambda: click(tab))
     assert accepted and clean["offline_events"] == clean["online_events"] == 0
+
+
+def test_delayed_link_delivery_cannot_move_a_reconnect_to_the_next_visit(tab):
+    tab.evaluate("""() => {
+        window.deferred = [];
+        const deliver = window.__benchmarkLink;
+        window.__benchmarkLink = (...args) => deferred.push(() => deliver(...args));
+    }""")
+
+    def reconnect():
+        click(tab)
+        tab.context.set_offline(True)
+        tab.context.set_offline(False)
+        tab.wait_for_function("deferred.length === 2")
+        tab.evaluate("window.ready = true")
+
+    def next_visit():
+        click(tab)
+        tab.evaluate("Promise.all(deferred.map(deliver => deliver()))")
+
+    accepted, interrupted = attempt(tab, reconnect, ready="() => window.ready === true")
+    clean, following = attempt(tab, next_visit)
+    assert not accepted and interrupted["outcome"] == "connectivity-changed"
+    assert interrupted["offline_events"] == interrupted["online_events"] == 1
+    assert clean and following["offline_events"] == following["online_events"] == 0
+
+
+def test_navigation_counts_changes_on_both_sides_of_document_replacement(tab, site):
+    def navigate():
+        for url in (site + "?next", None):
+            tab.context.set_offline(True)
+            tab.wait_for_function("!navigator.onLine")
+            tab.context.set_offline(False)
+            tab.wait_for_function("navigator.onLine")
+            if url:
+                tab.goto(url)
+        tab.evaluate("window.ready = true")
+
+    accepted, sample = attempt(tab, navigate, ready="() => window.ready === true", trigger="navigation")
+    assert not accepted and sample["outcome"] == "connectivity-changed"
+    assert sample["offline_events"] == sample["online_events"] == 2
+
+
+@pytest.mark.parametrize("failure", ["timeout", "browser"])
+def test_interruption_retains_failed_reads_and_available_progress(tab, failure):
+    def activate():
+        click(tab)
+        assert tab.evaluate("fetch('/failed?private').then(r => r.status)") == 503
+        tab.context.set_offline(True)
+        assert tab.evaluate("fetch('/offline?private').then(() => false, () => true)")
+        if failure == "browser":
+            tab.evaluate("""Object.defineProperty(window.__benchmarkObserver, 'result', {
+                get() { throw Error('private') }, set(value) {}
+            })""")
+
+    accepted, sample = attempt(tab, activate, ready="() => false", timeout=250)
+    assert not accepted and sample["outcome"] == ("TimeoutError" if failure == "timeout" else "Error")
+    assert sample["failed_requests"] == 2
+    assert sample["online_start"] and not sample["online_end"] and sample["offline_events"] == 1
+    assert sample["triggered"] and not sample["dom_ready"]
+    assert "private" not in json.dumps(sample)
+    assert "visible_ms" not in sample
+
+
+def test_closed_page_preserves_observed_evidence_without_inventing_final_state(browser, site):
+    with browser.new_context() as context:
+        page = context.new_page()
+        observer.install(page)
+        page.goto(site)
+
+        def close():
+            click(page)
+            assert page.evaluate("fetch('/failed').then(r => r.status)") == 503
+            context.set_offline(True)
+            page.wait_for_function("!navigator.onLine")
+            page.close()
+
+        accepted, sample = attempt(page, close, ready="() => false")
+        assert not accepted and sample["outcome"] == "TargetClosedError"
+        assert sample["online_start"] and sample["offline_events"] == 1
+        assert sample["failed_requests"] == 1
+        assert "online_end" not in sample and "visible_ms" not in sample
 
 
 def test_usable_frame_while_already_offline_is_rejected(tab):
