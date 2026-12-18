@@ -58,6 +58,10 @@ On a `TimeoutError`, check `triggered`, `dom_ready`, `visible_ready` and `settle
 
 Check `online_start`, `online_end`, `offline_events` and `online_events` together. The browser can reconnect before the screen becomes usable. These signals describe the browser's connection state. They cannot establish whether the server was reachable.
 
+Full navigations use a temporary blank page in the same browser context to observe connection changes while one document replaces another. The runner brings the measured page to the front before navigation and closes the blank page at the end of the attempt. In-page actions use the measured document alone. Use an explicit `browser.new_context()` when calling the observer directly.
+
+The CLI and scorecard report `failed_requests` for ordinary visits. For excluded visits, `excluded_failed_requests` counts observed failures and `excluded_request_counts_missing` counts visits with no request evidence. On an interruption the observer counts failures seen since it was armed. Pending requests can still fail after observation stops.
+
 Keep outage and recovery probes separate. The comparator excludes disconnected attempts, connection changes and older browser samples without connection evidence. Collect both sides with the same observer.
 
 ## Production boundary

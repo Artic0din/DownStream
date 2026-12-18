@@ -22,7 +22,7 @@ from contextlib import ExitStack, suppress
 from dataclasses import dataclass, field
 from itertools import count
 from pathlib import Path
-from weakref import WeakKeyDictionary
+from weakref import WeakKeyDictionary, ref
 
 from playwright.sync_api import Error as BrowserError
 from playwright.sync_api import Page, Request, Response
@@ -30,8 +30,6 @@ from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 _SCRIPT = Path(__file__).with_suffix(".js").read_text(encoding="utf-8")
 _TRIGGERS = {"navigation", "click", "keydown", "input", "hashchange"}
-
-
 _attempts = count()
 
 
@@ -55,6 +53,23 @@ class _Sample:
     online_start: bool | None = None
     attempt: int = field(default_factory=_attempts.__next__)
     links: dict[bool, tuple[int, int]] = field(default_factory=dict)
+    monitor_counts: tuple[int, int] = (0, 0)
+
+    def watch_navigation(self, page: Page, stack: ExitStack) -> None:
+        # Neither document owns the full interval while the browser replaces the page.
+        monitor = stack.enter_context(page.context.new_page())
+        page.bring_to_front()
+        monitor.evaluate("""() => {
+            window.changes = { offline: 0, online: 0 };
+            addEventListener("offline", () => changes.offline++);
+            addEventListener("online", () => changes.online++);
+        }""")
+
+        def snapshot() -> None:
+            counts = monitor.evaluate("window.changes")
+            self.monitor_counts = counts["offline"], counts["online"]
+
+        stack.callback(snapshot)
 
     def observe_link(self, link: dict) -> None:
         if link["attempt"] != self.attempt:
@@ -64,10 +79,13 @@ class _Sample:
         self.links[incoming] = max(offline, link["offline"]), max(online, link["online"])
 
     def connectivity(self) -> dict:
+        online = sum(online for _, online in self.links.values())
+        offline = sum(offline for offline, _ in self.links.values())
+        monitor_offline, monitor_online = self.monitor_counts
         return {
             "online_start": self.online_start,
-            "online_events": sum(online for _, online in self.links.values()),
-            "offline_events": sum(offline for offline, _ in self.links.values()),
+            "online_events": max(online, monitor_online),
+            "offline_events": max(offline, monitor_offline),
         }
 
     def failures(self, requests: list[Request]) -> int:
@@ -118,24 +136,18 @@ class _Sample:
         }
 
 
-_samples: WeakKeyDictionary[Page, _Sample] = WeakKeyDictionary()
-_closed: WeakKeyDictionary[Page, dict] = WeakKeyDictionary()
+# Page listeners own the active sample. Its cleanup stack holds the page in return.
+_samples: WeakKeyDictionary[Page, ref[_Sample]] = WeakKeyDictionary()
 
 
 def install(page: Page) -> None:
-    """Install before the first navigation, including on the initial blank document."""
-
-    def forget(closed: Page) -> None:
-        if sample := _samples.pop(closed, None):
-            _closed[closed] = sample.interrupted()
+    """Install on a page created with browser.new_context() before its first navigation."""
 
     def link_changed(source, link: dict) -> None:
-        sample = _samples.get(source["page"])
-        if sample is None or source["frame"] != source["page"].main_frame:
-            return
-        sample.observe_link(link)
+        active = _samples.get(source["page"])
+        if active and (sample := active()) and source["frame"] == source["page"].main_frame:
+            sample.observe_link(link)
 
-    page.once("close", forget)
     page.expose_binding("__benchmarkLink", link_changed)
     page.add_init_script(script=_SCRIPT)
     page.evaluate(_SCRIPT)
@@ -155,11 +167,12 @@ def arm(page: Page, ready_js: str, trigger: str) -> None:
         page.on("response", sample.response)
         stack.callback(page.remove_listener, "response", sample.response)
 
-        _samples[page] = sample
+        _samples[page] = ref(sample)
         stack.callback(_samples.pop, page, None)
 
         # Compile as Playwright script source. Page-side eval/Function would violate strict CSP.
         if trigger == "navigation":
+            sample.watch_navigation(page, stack)
             # Init scripts can execute in either order.
             script = f"""if (window === top) {{
                 window.__benchmarkNavigation = {{ ready: ({ready_js}), attempt: {sample.attempt} }};
@@ -184,18 +197,19 @@ def _cancel(page: Page, sample: _Sample) -> dict:
 
 def cancel(page: Page) -> dict:
     """Release an armed observation if the action failed before finish."""
-    sample = _samples.get(page)
-    if sample is None:
-        return _closed.pop(page, {})
-    with sample.cleanup:
-        return _cancel(page, sample)
+    active = _samples.get(page)
+    if not active or not (sample := active()):
+        return {}
+    with suppress(BrowserError):
+        sample.cleanup.close()
+    return _cancel(page, sample)
 
 
 def finish(page: Page, timeout_ms: int = 10000) -> dict:
     """Return numeric diagnostics or raise TimeoutError, leaving the page ready to rearm."""
-    if page in _closed:
-        raise ObservationError("TargetClosedError", _closed.pop(page))
-    sample = _samples[page]
+    sample = _samples[page]()
+    if sample is None:
+        raise RuntimeError("Missing active benchmark observation")
     try:
         with sample.cleanup:
             handle = page.wait_for_function("() => window.__benchmarkObserver?.result", timeout=timeout_ms)
@@ -205,7 +219,7 @@ def finish(page: Page, timeout_ms: int = 10000) -> dict:
             network = sample.network(result.pop("start"), result.pop("end"), result["resource_entries"])
             if network["requests"] and not result["resource_entries"]:
                 result["transfer_bytes"] = None
-            return result | network | sample.connectivity()
+        return result | network | sample.connectivity()
     except PlaywrightTimeoutError:
         raise ObservationTimeout(_cancel(page, sample)) from None
     except BrowserError as exc:

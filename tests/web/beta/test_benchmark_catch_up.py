@@ -1,5 +1,6 @@
 """Catch-up has independent responses for the episode list and the cards' artwork."""
 
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -28,12 +29,14 @@ def catch_up(browser: Browser, library):
     server, _ = library
 
     # Only the response-order and failure controls intercept requests.
+    @contextmanager
     def open_page(profile):
-        page = browser.new_page(**PROFILES[profile], service_workers="block")
-        server.log_in(page)
-        page.set_default_timeout(5000)
-        observer.install(page)
-        return page
+        with browser.new_context(**PROFILES[profile], service_workers="block") as context:
+            page = context.new_page()
+            server.log_in(page)
+            page.set_default_timeout(5000)
+            observer.install(page)
+            yield page
 
     return open_page
 
