@@ -11,7 +11,6 @@ import {
 import { lazy, Suspense, useEffect, type ComponentType, type ReactNode } from 'react';
 import { AppShell } from '../app/AppShell';
 import { useNavigation } from '../app/NavigationContext';
-import type { DownloaderScreenProps } from '../features/downloader/index';
 import type { DownloadsScreenProps } from '../features/downloads/index';
 import type { MovieDetailScreenProps, MoviesScreenProps } from '../features/movies/index';
 import type { ProfilesScreenProps, QualityScreenProps } from '../features/quality/index';
@@ -159,7 +158,7 @@ const AudioScreen = lazyScreen(() =>
 const OptionsScreen = lazyScreen(() =>
   import('../features/options/index').then((m) => m.OptionsScreen),
 );
-const DownloaderScreen = lazyScreen<DownloaderScreenProps>(() =>
+const DownloaderScreen = lazyScreen(() =>
   import('../features/downloader/index').then((m) => m.DownloaderScreen),
 );
 const BackupsScreen = lazyScreen(() =>
@@ -556,18 +555,7 @@ const downloaderRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: '/settings/downloader',
   loader: DownloaderScreen.load,
-  component: function DownloaderRouteComponent() {
-    return <DownloaderScreen.Component />;
-  },
-});
-
-const downloaderYamlRoute = createRoute({
-  getParentRoute: () => rootRoute,
-  path: '/settings/downloader/yaml',
-  loader: DownloaderScreen.load,
-  component: function DownloaderYamlRouteComponent() {
-    return <DownloaderScreen.Component view="yaml" />;
-  },
+  component: DownloaderScreen.Component,
 });
 
 const backupsRoute = createRoute({
@@ -644,7 +632,6 @@ export const routeTree = rootRoute.addChildren([
   audioRoute,
   optionsRoute,
   downloaderRoute,
-  downloaderYamlRoute,
   backupsRoute,
   notificationsRoute,
   inboxRoute,

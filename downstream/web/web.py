@@ -5881,7 +5881,7 @@ def _check_embedded_yaml(conf: Path) -> None:
     except yaml.YAMLError as exc:
         mark = getattr(exc, "problem_mark", None)
         where = f" at line {mark.line + 1}" if mark else ""
-        raise cdm.BrokenYaml(f"downstream.yaml has a syntax error{where}: fix it in Settings or in the file") from exc
+        raise cdm.BrokenYaml(f"downstream.yaml has a syntax error{where}: check the file on disk") from exc
 
 
 def _is_embedded_config_dir(conf: Path) -> bool:
@@ -7080,7 +7080,7 @@ def yaml_problem(text: str) -> str | None:
 
 
 def keep_downloader_yaml(old: str) -> None:
-    """downstream.yaml as it was before a change, in the editor's history."""
+    """downstream.yaml as it was before a change, in the settings history."""
     stamp_format = "%Y%m%d-%H%M%S-%f"
     stamp = datetime.now(timezone.utc).strftime(stamp_format)
     latest = max(
@@ -7319,78 +7319,224 @@ async def downloader_settings(request):
     return web.json_response({**(await asyncio.to_thread(_read_downloader_settings, read_path)), **res})
 
 
+def _downloader_fields(text: str) -> dict:
+    """Represent Downloader's settings in a form without exposing the source document."""
+    from downstream.downloader.core.config import restore_bool_languages
+
+    def form_value(value):
+        if isinstance(value, dict):
+            converted = {str(key): form_value(item) for key, item in value.items()}
+            if len(converted) != len(value):
+                raise ValueError
+            return converted
+        if isinstance(value, list):
+            return [form_value(item) for item in value]
+        if isinstance(value, date):
+            return value.isoformat()
+        if isinstance(value, int) and abs(value) > 2**53 - 1:
+            raise ValueError
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ValueError
+        if value is None or isinstance(value, (str, int, float)):
+            return value
+        raise ValueError
+
+    try:
+        data = yaml.safe_load(text)
+        if data is None:
+            return {}
+        if not isinstance(data, dict):
+            raise ValueError
+        return restore_bool_languages(form_value(data))
+    except (yaml.YAMLError, TypeError, ValueError, RecursionError) as exc:
+        raise web.HTTPBadRequest(text="Cannot read these settings safely. Check downstream.yaml on disk.") from exc
+
+
+def _apply_downloader_fields(text: str, fields: dict, removed: list[list[str]] | None = None) -> str:
+    """Patch the round-trip document so unchanged settings keep their formatting and comments."""
+    from io import StringIO
+
+    from ruamel.yaml import YAML
+    from ruamel.yaml.error import YAMLError
+
+    from downstream.downloader.core.config import Config, restore_bool_languages
+    from downstream.downloader.core.server_runtime import prepare_serve_config
+
+    def same(old, new) -> bool:
+        """The browser sends 10.0 as 10, but a switch must remain distinct from 0 and 1."""
+        if type(old) is not type(new):
+            return {type(old), type(new)} == {int, float} and old == new
+        if isinstance(old, dict):
+            return old.keys() == new.keys() and all(same(value, new[key]) for key, value in old.items())
+        if isinstance(old, list):
+            return len(old) == len(new) and all(same(a, b) for a, b in zip(old, new, strict=True))
+        return old == new
+
+    if not isinstance(fields, dict):
+        raise web.HTTPBadRequest(text="Expected a group of settings.")
+    if removed is not None and (
+        not isinstance(removed, list)
+        or any(
+            not isinstance(path, list) or not path or not all(isinstance(key, str) for key in path) for path in removed
+        )
+    ):
+        raise web.HTTPBadRequest(text="Invalid list edit.")
+    for name in ("audio", "subtitle", "credentials", "services"):
+        if fields.get(name) is not None and not isinstance(fields[name], dict):
+            raise web.HTTPBadRequest(text=f"{name} must be a group of settings.")
+    if any(not isinstance(entry, dict) for entry in (fields.get("services") or {}).values()):
+        raise web.HTTPBadRequest(text="Each service must be a group of settings.")
+    for name in ("title_cache_time", "title_cache_max_retention"):
+        if name in fields and (type(fields[name]) is not int or fields[name] < 0):
+            raise web.HTTPBadRequest(text=f"{name} must be a non-negative number of seconds.")
+    serve = fields.get("serve", {})
+    if not isinstance(serve, dict):
+        raise web.HTTPBadRequest(text="Serve must be a group of settings.")
+    for name, (low, high, _) in DOWNLOADER_SERVE_INTS.items():
+        if name in serve and (type(serve[name]) is not int or not low <= serve[name] <= high):
+            raise web.HTTPBadRequest(text=f"serve.{name} must be between {low} and {high}")
+    for name, (kind, default) in DOWNLOADER_SETTINGS_SCALARS.items():
+        if name not in fields or fields[name] is None:
+            continue
+        value = fields[name]
+        if name == "decryption":
+            choices = value if isinstance(value, dict) else {"default": value}
+            if any(v not in ("shaka", "mp4decrypt") for k, v in choices.items() if k.lower() != "concurrency"):
+                raise web.HTTPBadRequest(text="Choose Shaka Packager or mp4decrypt.")
+        elif type(value) is not type(default) or (kind == "int" and value < 0):
+            raise web.HTTPBadRequest(text=f"Invalid value for {name}.")
+    if fields.get("tvdb_order") not in (None, "", "official", "dvd", "absolute", "alternate", "regional"):
+        raise web.HTTPBadRequest(text="Unknown TVDB order.")
+    try:
+        candidate = Config(**restore_bool_languages(fields))
+        prepare_serve_config(candidate.serve, app_config=candidate, validate_accounts=False)
+    except (AttributeError, TypeError, ValueError, RuntimeError, SystemExit, OverflowError) as exc:
+        raise web.HTTPBadRequest(
+            text="Downloader cannot use these settings. Check the field types and values."
+        ) from exc
+
+    before = _downloader_fields(text)
+    if same(before, fields):
+        return text
+
+    def merge(node, old, new, deletions):
+        if same(old, new):
+            return node
+        if isinstance(node, (dict, list)) and node.yaml_anchor():
+            node = copy.deepcopy(node)
+        if isinstance(new, dict):
+            target = node if isinstance(node, dict) else {}
+            previous = old if isinstance(old, dict) else {}
+            keys = {}
+            for key in list(target):
+                name = str(key)
+                if type(key) is str and name not in previous and name.lower() in ("yes", "no", "on", "off"):
+                    name = str(yaml.safe_load(name))
+                if name in new:
+                    keys[name] = key
+                else:
+                    del target[key]
+            for name, value in new.items():
+                key = keys[name] if name in keys else _yaml11_safe_str(name)
+                nested = [path[1:] for path in deletions if len(path) > 1 and path[0] == name]
+                target[key] = merge(target.get(key), previous.get(name), value, nested)
+            return target
+        if isinstance(new, list):
+            target = node if isinstance(node, list) else []
+            previous = list(old) if isinstance(old, list) else []
+            nested = [[] for _ in previous]
+            for path in deletions:
+                if not path[0].isdecimal() or len(path[0]) > 10:
+                    raise web.HTTPBadRequest(text="Invalid list index.")
+                index = int(path[0])
+                if index >= len(previous):
+                    continue
+                if len(path) == 1:
+                    del target[index], previous[index], nested[index]
+                else:
+                    nested[index].append(path[1:])
+            del target[len(new) :]
+            for i, value in enumerate(new):
+                if i < len(target):
+                    target[i] = merge(target[i], previous[i], value, nested[i])
+                else:
+                    target.append(merge(None, None, value, []))
+            return target
+        return _yaml11_safe_str(new) if isinstance(new, str) else new
+
+    rt = YAML(typ="rt")
+    rt.preserve_quotes = True
+    try:
+        doc = rt.load(text)
+        buf = StringIO()
+        if doc is None and text:
+            for line in text.splitlines():
+                if not line.strip() or line.lstrip().startswith("#"):
+                    buf.write(line + "\n")
+        rt.dump(merge(doc, before, fields, removed or []), buf)
+        result = buf.getvalue()
+        if not same(_downloader_fields(result), fields):
+            raise ValueError
+        return result
+    except (YAMLError, ValueError, RecursionError) as exc:
+        raise web.HTTPBadRequest(text="Cannot save these settings without changing other values.") from exc
+
+
+def _downloader_version(version: str) -> str:
+    if VERSION_ID.fullmatch(version):
+        try:
+            return (CONFIG_HISTORY / f"{version}.yaml").read_text(encoding="utf8")
+        except FileNotFoundError:
+            pass
+    raise web.HTTPNotFound(text="That saved version is no longer available. Reload settings to refresh the list.")
+
+
 async def downloader_yaml(request):
-    action = request.match_info["action"]
     body = await json_object(request)
     await reauth(request, str(body.get("password") or ""))
     try:
         path = (await asyncio.to_thread(cdm_paths))[0]
-    except (
-        yaml.YAMLError,
-        cdm.BrokenYaml,
-    ):  # the folders are read from the file: a syntax error is what the editor is there to fix
-        raw_dir = sonarr_sync.SETTINGS.get("downloader_config_dir")
-        path = _configured_downloader_yaml(str(raw_dir)) if raw_dir else _engine(request).system.paths().config
-    except (EngineError, cdm.CdmError) as e:
-        raise web.HTTPBadRequest(text=no_credentials(e))
-    if action in ("open", "version"):
-        if not path.exists():
-            raise web.HTTPNotFound(text=f"No downstream.yaml in {path.parent}")
-        try:
-            cdm.regular(path)
-        except cdm.CdmError as e:
-            raise web.HTTPBadRequest(text=no_credentials(e))
-    if action == "open":
-        text = await asyncio.to_thread(path.read_text, encoding="utf8")
-        return web.json_response(
-            {
-                "text": text,
-                "base": fingerprint(text),
-                "path": str(path),
-                "versions": config_versions(),
-            }
-        )
-    if action == "version":
-        version = str(body.get("id") or "")
-        if not VERSION_ID.fullmatch(version) or not (CONFIG_HISTORY / f"{version}.yaml").exists():
-            raise web.HTTPNotFound(
-                text="That saved version is no longer available. Reopen downstream.yaml to refresh the list."
-            )
-        return web.json_response({"text": (CONFIG_HISTORY / f"{version}.yaml").read_text(encoding="utf8")})
-    new = str(body.get("text") or "")
-    if len(new) > 1_000_000:
-        raise web.HTTPBadRequest(text="That is too large for downstream.yaml")
+    except (EngineError, cdm.CdmError) as exc:
+        raise web.HTTPBadRequest(text=no_credentials(exc)) from exc
+    version = str(body.get("id") or "")
 
-    def save() -> tuple[Path, bool] | dict:
+    def read() -> str:
+        try:
+            return cdm.regular(path).read_text(encoding="utf8")
+        except cdm.CdmError as exc:
+            raise web.HTTPBadRequest(text=no_credentials(exc)) from exc
+        except FileNotFoundError as exc:
+            raise web.HTTPNotFound(text=f"No downstream.yaml in {path.parent}") from exc
+
+    if request.match_info["action"] == "fields":
+        text = await asyncio.to_thread(read)
+        source = await asyncio.to_thread(_downloader_version, version) if version else text
+        fields = await asyncio.to_thread(_downloader_fields, source)
+        return web.json_response({"fields": fields, "base": fingerprint(text), "versions": config_versions()})
+
+    def save() -> tuple[Path, bool, str] | None:
         with cdm.ROUTE_LOCK:
-            conflict = (
-                "downstream.yaml changed since you opened it (Services › Devices writes to it too): open it again"
-            )
-            try:
-                text = cdm.regular(path).read_text(encoding="utf8")
-            except cdm.CdmError as e:
-                raise web.HTTPBadRequest(text=no_credentials(e)) from e
-            except FileNotFoundError as e:
-                raise web.HTTPNotFound(text=f"No downstream.yaml in {path.parent}") from e
+            text = read()
             if body.get("base") != fingerprint(text):
-                raise web.HTTPConflict(text=conflict)
-            if problem := yaml_problem(new):
-                raise web.HTTPBadRequest(text=problem)
-            if new != text:
-                return _write_downloader_yaml_file(path, text, new)
-            return {
-                "saved": False,
-                "base": fingerprint(text),
-                "versions": config_versions(),
-                "restart": False,
-            }
+                raise web.HTTPConflict(text="Downloader settings changed since you opened them. Reload and try again.")
+            source = _downloader_version(version) if version else text
+            new = _apply_downloader_fields(source, body.get("fields"), body.get("removed"))
+            if len(new) > 1_000_000:
+                raise web.HTTPBadRequest(text="That is too large for downstream.yaml")
+            if new == text:
+                return None
+            write_path, broken_before = _write_downloader_yaml_file(path, text, new)
+            return write_path, broken_before, new
 
     saved_file = await asyncio.to_thread(save)
-    if isinstance(saved_file, dict):
-        return web.json_response(saved_file)
-    write_path, broken_before = saved_file
-    outcome = await _reload_config_async(_engine(request), write_path)
-    return web.json_response(_build_yaml_save_response(write_path, new, outcome, broken_before=broken_before))
+    if saved_file is None:
+        result = {"saved": False, "restart": False}
+        write_path = path
+    else:
+        write_path, broken_before, new = saved_file
+        outcome = await _reload_config_async(_engine(request), write_path)
+        result = _build_yaml_save_response(write_path, new, outcome, broken_before=broken_before)
+    return web.json_response({**result, **(await asyncio.to_thread(_read_downloader_settings, write_path))})
 
 
 async def allow_proxies(_):
@@ -17850,7 +17996,7 @@ UI_ROUTES = [
     web.get("/api/changelog", release_notes),
     web.post("/api/cookies", save_cookies),
     web.post("/api/cookies/delete", delete_cookies),
-    web.post(r"/api/downloader/config-file/{action:open|version|save}", downloader_yaml),
+    web.post(r"/api/downloader/config-file/{action:fields|apply}", downloader_yaml),
     web.get("/api/downloader/settings", downloader_settings),
     web.put("/api/downloader/settings", downloader_settings),
     web.get("/api/cdm", list_cdm),

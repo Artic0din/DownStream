@@ -3054,7 +3054,7 @@ def test_cdm_route_uneditable_line_syntax_is_read_only(cdm_routes, source):
     original = "cdm:\n" + source
     conf.write_text(original)
     assert cdm.get_route(*cdm_routes, "NF").advanced
-    with pytest.raises(CdmError, match="change it in downstream.yaml"):
+    with pytest.raises(CdmError, match="change it in Downloader’s Advanced Settings"):
         cdm.set_route(*cdm_routes, "NF", widevine="new")
     assert conf.read_text() == original
 

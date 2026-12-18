@@ -229,6 +229,7 @@ def test_read_only_and_not_described(downstream, tmp_path, screen: Page):
 
     server = visit(downstream, tmp_path, page, before=broken)
     expect(on_screen(page, "Read Only")).to_be_visible()
+    expect(page.get_by_role("link", name="Open Downloader")).to_have_attribute("href", "#/settings/downloader")
     expect(on_screen(page, page.request.get(f"{server.url}/api/cdm").json()["details_error"])).to_be_visible()
     expect(page.get_by_role("button", name="Add Remote")).to_be_disabled()
     expect(card(page, WIDEVINE).get_by_role("button", name=f"Delete {WIDEVINE}")).to_be_disabled()

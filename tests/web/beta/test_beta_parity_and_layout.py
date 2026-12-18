@@ -920,13 +920,14 @@ def test_devices_dual_drm_routing_search_bulk_test_and_advanced_readonly(downstr
     expect(page.get_by_role("region", name=WIDEVINE, exact=True)).to_contain_text("Passed")
     expect(page.get_by_role("region", name=PLAYREADY, exact=True)).to_contain_text("Passed")
 
-    # In Use: ATVP dual-DRM route has zero "In downstream.yaml" link and saves via POST /api/cdm/route
+    # Apple TV+ is editable here. The nested Disney+ route belongs in Advanced Settings.
     in_use_tab = page.get_by_role("radio", name=re.compile(r"^In Use"))
     if in_use_tab.is_visible():
         in_use_tab.check()
-    expect(page.get_by_role("link", name=re.compile(r"^Apple TV\+.*In downstream\.yaml"))).to_have_count(0)
-    # Advanced nested dict counterexample stays explicitly read-only
-    expect(page.get_by_role("link", name=re.compile(r"^Disney\+.*In downstream\.yaml"))).to_be_visible()
+    expect(page.get_by_role("link", name=re.compile(r"^Apple TV\+.*Advanced Settings"))).to_have_count(0)
+    advanced = page.get_by_role("link", name=re.compile(r"^Disney\+.*Advanced Settings"))
+    expect(advanced).to_be_visible()
+    expect(advanced).to_have_attribute("href", "#/settings/downloader")
 
     # Edit ATVP preferred DRM order via dual-DRM controls
     atvp_pref = page.get_by_label(re.compile(r"Preferred DRM for Apple TV\+", re.I))
