@@ -1,0 +1,101 @@
+"""Catch-up has independent responses for the episode list and the cards' artwork."""
+
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import pytest
+from playwright.sync_api import Browser
+
+from tools.ci import benchmark_observer as observer
+from tools.ci.benchmark_fixture import start_offline_server
+from tools.ci.benchmark_frontend import PROFILES
+from tools.ci.benchmark_journeys import journey_table
+
+
+@pytest.fixture(scope="module", params=[1, 3])
+def library(request):
+    with TemporaryDirectory() as folder:
+        server, stop = start_offline_server(Path(folder), scale=request.param)
+        try:
+            journey = next(j for j in journey_table(server.failed_run, scale=request.param) if j.name == "catch-up")
+            yield server, journey
+        finally:
+            stop()
+
+
+@pytest.fixture
+def catch_up(browser: Browser, library):
+    server, _ = library
+
+    # Only the response-order and failure controls intercept requests.
+    def open_page(profile):
+        page = browser.new_page(**PROFILES[profile], service_workers="block")
+        server.log_in(page)
+        page.set_default_timeout(5000)
+        observer.install(page)
+        return page
+
+    return open_page
+
+
+@pytest.mark.parametrize("profile", ["desktop", "mobile"])
+@pytest.mark.parametrize(("late", "early"), [("state", "missing"), ("missing", "state")])
+def test_both_answers_are_required(library, catch_up, profile, late, early):
+    server, journey = library
+    with catch_up(profile) as page:
+        held = []
+        page.route("**/api/" + late + "*", lambda route: held.append(route))
+        observer.arm(page, journey.ready_js(), "navigation")
+        with page.expect_request("**/api/" + late + "*"), page.expect_response("**/api/" + early + "*") as first:
+            page.goto(server.url + "/" + journey.url, wait_until="domcontentloaded")
+        assert first.value.ok
+        if late == "state":
+            page.locator(".scard .sc-name").first.wait_for()
+            assert page.locator(".sc-art img").count() == 0
+        assert not page.evaluate(journey.ready_js())
+        for route in held:
+            route.continue_()
+        sample = observer.finish(page)
+        assert sample["visible_images"] > 0
+        assert sample["failed_requests"] == 0
+        page.locator("[data-expand]").first.click()
+        assert page.locator(".sc-rows").first.is_visible()
+
+
+def test_wrong_artwork_and_unusable_controls_do_not_qualify(library, catch_up):
+    server, journey = library
+    with catch_up("desktop") as page:
+        page.goto(server.url + "/" + journey.url)
+        page.locator(".sc-art img").first.wait_for()
+        assert page.evaluate(journey.ready_js())
+        for selector, change in (
+            ("#cu-days", "el.disabled = true"),
+            ("[data-expand]", "el.disabled = true"),
+            (".sc-art img", "el.style.visibility = 'hidden'"),
+            (".sc-art img", "el.src = document.querySelectorAll('.sc-art img')[1].src"),
+        ):
+            element = page.locator(selector).first
+            element.evaluate(f"el => {{ window.saved = el.cloneNode(true); {change} }}")
+            assert not page.evaluate(journey.ready_js()), selector
+            element.evaluate("el => el.replaceWith(window.saved)")
+
+
+@pytest.mark.parametrize("case", ["no-art", "empty", "error"])
+def test_other_catch_up_states_do_not_count_as_populated(library, catch_up, case):
+    server, journey = library
+    with catch_up("desktop") as page:
+        if case == "no-art":
+            state = page.request.get(server.url + "/api/state").json()
+            for series in state["series"]:
+                series["fanart"] = None
+            page.route("**/api/state", lambda route: route.fulfill(json=state))
+        elif case == "empty":
+            page.route("**/api/missing", lambda route: route.fulfill(json={"items": []}))
+        else:
+            page.route("**/api/missing", lambda route: route.fulfill(status=502, body="Unavailable"))
+        page.goto(server.url + "/" + journey.url)
+        if case == "no-art":
+            page.locator(".sc-ph").first.wait_for()
+        else:
+            page.get_by_text("Caught Up" if case == "empty" else "Can’t Load Missing Episodes", exact=True).wait_for()
+        assert not page.evaluate(journey.ready_js())
