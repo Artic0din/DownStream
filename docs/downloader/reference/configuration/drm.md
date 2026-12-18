@@ -146,11 +146,11 @@ styles: `Device Type`/`device_type`, `System ID`/`system_id`, `Security Level`/`
     request, not when downstream loads the CDM. On a redirect to a different host or port,
     downstream removes the `secret` from the request.
 
-!!! warning "PlayReady `host` needs a `/playready` suffix"
-    pyplayready's `RemoteCdm` treats `host` as a base URL and appends its own endpoint paths,
-    so a PlayReady entry's `host` must include the trailing `/playready` segment (for example
-    `https://cdm.example.com/playready`). Without it the server returns `404` rather than a
-    configuration error.
+!!! note "PlayReady `host` base path"
+    pyplayready's `RemoteCdm` treats `host` as a base URL and appends `/{device_name}/...`.
+    DownStream's own `serve` server mounts PlayReady at `/playready` (for example
+    `https://cdm.example.com/playready`), so omitting that segment returns `404`. Other
+    servers mount PlayReady at their own base path (for example `https://api.unidlapp.com/cdm`).
 
 ### `decrypt_labs` fields { #remote-cdm-decrypt-labs }
 

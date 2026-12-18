@@ -556,7 +556,9 @@ def test_cdm_devices_and_downloader_yaml_are_edited_safely(tmp_path):
     assert (wv["host"], wv["secret"]) == ("https://cdm2.example/", "k2")
     assert conf.read_text().split("remote_cdm:")[0] == before  # everything before it as it was
     for bad in (
-        {"name": "x", "type": "playready", "host": "https://h/", "secret": "s"},
+        {"name": "x", "type": "playready", "host": "ftp://h/", "secret": "s"},
+        {"name": "x2", "type": "playready", "host": "https://?", "secret": "s"},
+        {"name": "x3", "type": "playready", "host": "https://cdm.example:99999/", "secret": "s"},
         {"name": "old_l1", "type": "decrypt_labs"},
         {"name": "y", "type": "custom_api"},
         {"name": "z", "type": "widevine", "host": "ftp://h", "secret": "s"},
@@ -3723,3 +3725,47 @@ def test_cdm_rule_resolves_bare_integer_quality_keys():
 
     assert cdm._rule_resolves({1080: "wv_l1", "widevine": ""}) is True
     assert cdm._rule_resolves({True: "wv_l1", "widevine": ""}) is False
+
+
+def test_playready_remote_cdm_allows_host_without_playready_suffix(tmp_path):
+    from downstream.web import cdm
+
+    conf = tmp_path / "downstream.yaml"
+    conf.write_text("cdm: {}\nremote_cdm: []\n", encoding="utf8")
+
+    cdm.remote_save(
+        conf,
+        {
+            "name": "pr_sl2_main",
+            "type": "playready",
+            "host": "https://api.unidlapp.com/cdm",
+            "secret": "test-secret",
+            "device_name": "pr_sl2_main",
+            "security_level": 2000,
+        },
+        None,
+    )
+    saved = next(e for e in cdm.read(conf)["remote_cdm"] if e["name"] == "pr_sl2_main")
+    assert saved == {
+        "name": "pr_sl2_main",
+        "device_type": "PLAYREADY",
+        "security_level": 2000,
+        "host": "https://api.unidlapp.com/cdm",
+        "secret": "test-secret",
+        "device_name": "pr_sl2_main",
+    }
+
+    cdm.remote_save(
+        conf,
+        {
+            "name": "pr_sl2_main",
+            "type": "playready",
+            "host": "https://api.unidlapp.com/cdm",
+            "secret": "",
+            "device_name": "pr_sl2_alt",
+            "security_level": 2000,
+        },
+        "pr_sl2_main",
+    )
+    edited = next(e for e in cdm.read(conf)["remote_cdm"] if e["name"] == "pr_sl2_main")
+    assert (edited["device_name"], edited["secret"]) == ("pr_sl2_alt", "test-secret")
