@@ -7136,3 +7136,233 @@ def test_episode_access_uses_the_matching_stream_allocation(monkeypatch, program
     instance.get_tracks(title)
     assert instance.session.calls[1][2]["params"]["programId"] == "7777"
     assert episode_access(instance, title) == expected
+
+
+def _make_auth_only_service(
+    tmp_path: Path,
+    responses: list[StubResponse],
+    *,
+    with_session_file: bool = True,
+    interactive: bool = True,
+) -> STAN:
+    import click
+
+    from downstream.downloader.core.api.input_bridge import InputBridge, NoUserBridge
+
+    instance = paired_service(tmp_path, responses)
+    if not with_session_file:
+        instance.config.pop("session_file", None)
+    parent = click.Context(click.Command("dl"))
+    parent.params["auth_only"] = True
+    instance.ctx = click.Context(STAN.cli, parent=parent)
+    instance._input_bridge = InputBridge() if interactive else NoUserBridge()
+    return instance
+
+
+def test_cookie_fallback_marks_rejected_paired_session_on_disk(tmp_path: Path) -> None:
+    expiry = int(time.time()) + 3600
+    paired = encoded_session(expiry + 7200)
+    cookie_value = encoded_session(expiry)
+    exchanged = encoded_session(expiry + 10800)
+    session_file = tmp_path / "stan-session.json"
+    write_paired_state(session_file, paired)
+    instance = paired_service(
+        tmp_path,
+        [
+            StubResponse(login_endpoints()),
+            StubResponse(login_endpoints()),
+            StubResponse(profiles_response()),
+            StubResponse({"jwToken": exchanged}),
+        ],
+    )
+    instance.authenticate(cookie_jar(cookie_value), None)
+
+    assert instance._auth.fallback_to_cookies(paired) is True
+    stored = json.loads(session_file.read_text(encoding="utf-8"))
+    assert stored["jwToken"] == paired
+    assert stored["rejected"] is True
+
+
+def test_auth_only_sign_in_validates_unexpired_paired_session_and_pairs_on_denial_despite_cookies(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    expiry = int(time.time()) + 3600
+    paired = encoded_session(expiry + 86400 * 90)
+    cookie_value = encoded_session(expiry)
+    session_file = tmp_path / "stan-session.json"
+    write_paired_state(session_file, paired)
+    instance = _make_auth_only_service(
+        tmp_path,
+        [
+            StubResponse(login_endpoints()),
+            StubResponse({"errors": [{"code": "Streamco.Login.InvalidLogin"}]}, status_code=403),
+        ],
+    )
+    paired_calls: list[bool] = []
+
+    def fake_pair() -> None:
+        stored_before_pair = json.loads(session_file.read_text(encoding="utf-8"))
+        assert stored_before_pair["rejected"] is True
+        paired_calls.append(True)
+
+    monkeypatch.setattr(instance._auth, "pair_interactively", fake_pair)
+    instance.authenticate(cookie_jar(cookie_value), None)
+
+    assert paired_calls == [True]
+
+
+def test_auth_only_sign_in_renews_healthy_paired_session_without_re_pairing(tmp_path: Path, monkeypatch: Any) -> None:
+    expiry = int(time.time()) + 3600
+    paired = encoded_session(expiry + 86400 * 90)
+    renewed = encoded_session(expiry + 86400 * 120)
+    cookie_value = encoded_session(expiry)
+    session_file = tmp_path / "stan-session.json"
+    write_paired_state(session_file, paired)
+    instance = _make_auth_only_service(
+        tmp_path,
+        [
+            StubResponse(login_endpoints()),
+            StubResponse({"jwToken": renewed}),
+        ],
+    )
+    monkeypatch.setattr(
+        instance._auth,
+        "pair_interactively",
+        lambda: pytest.fail("healthy paired session should not re-pair"),
+    )
+    observed: list[Any] = []
+    monkeypatch.setattr(instance, "observe_authentication", observed.append)
+
+    instance.authenticate(cookie_jar(cookie_value), None)
+
+    assert instance._auth.snapshot.paired is True
+    assert instance._auth.snapshot.session_value == renewed
+    assert json.loads(session_file.read_text(encoding="utf-8"))["jwToken"] == renewed
+    assert all(event.state.value != "session_expired" for event in observed)
+
+
+def test_auth_only_sign_in_starts_pairing_when_only_cookies_exist_and_session_file_configured(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    cookie_value = encoded_session(int(time.time()) + 3600)
+    instance = _make_auth_only_service(tmp_path, [])
+    paired_calls: list[bool] = []
+    monkeypatch.setattr(instance._auth, "pair_interactively", lambda: paired_calls.append(True))
+
+    instance.authenticate(cookie_jar(cookie_value), None)
+
+    assert paired_calls == [True]
+
+
+@pytest.mark.parametrize(
+    ("with_session_file", "interactive"),
+    [(True, False), (False, True)],
+    ids=["non-interactive", "no-session-file"],
+)
+def test_auth_only_sign_in_falls_back_to_cookies_when_pairing_unavailable(
+    tmp_path: Path, monkeypatch: Any, with_session_file: bool, interactive: bool
+) -> None:
+    expiry = int(time.time()) + 3600
+    cookie_value = encoded_session(expiry)
+    exchanged = encoded_session(expiry + 7200)
+    instance = _make_auth_only_service(
+        tmp_path,
+        [
+            StubResponse(login_endpoints()),
+            StubResponse(profiles_response()),
+            StubResponse({"jwToken": exchanged}),
+        ],
+        with_session_file=with_session_file,
+        interactive=interactive,
+    )
+    monkeypatch.setattr(
+        instance._auth,
+        "pair_interactively",
+        lambda: pytest.fail("cookie fallback should run when interactive pairing is unavailable"),
+    )
+
+    instance.authenticate(cookie_jar(cookie_value), None)
+
+    assert instance._auth.snapshot.paired is False
+    assert instance._auth.snapshot.playback_token == exchanged
+
+
+def test_non_auth_only_falls_back_to_cookies_with_interactive_bridge(tmp_path: Path, monkeypatch: Any) -> None:
+    import click
+
+    from downstream.downloader.core.api.input_bridge import InputBridge
+
+    expiry = int(time.time()) + 3600
+    cookie_value = encoded_session(expiry)
+    exchanged = encoded_session(expiry + 7200)
+    instance = paired_service(
+        tmp_path,
+        [
+            StubResponse(login_endpoints()),
+            StubResponse(profiles_response()),
+            StubResponse({"jwToken": exchanged}),
+        ],
+    )
+    parent = click.Context(click.Command("dl"))
+    parent.params["auth_only"] = False
+    instance.ctx = click.Context(STAN.cli, parent=parent)
+    instance._input_bridge = InputBridge()
+    monkeypatch.setattr(
+        instance._auth,
+        "pair_interactively",
+        lambda: pytest.fail("non-auth-only run must defer to cookies"),
+    )
+
+    instance.authenticate(cookie_jar(cookie_value), None)
+
+    assert instance._auth.snapshot.paired is False
+    assert instance._auth.snapshot.playback_token == exchanged
+
+
+def test_cookie_fallback_leaves_stored_session_unmarked_when_denied_and_survives_unsafe_file(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    from downstream.services._common.session_files import UnsafeSessionFileError
+
+    expiry = int(time.time()) + 3600
+    paired = encoded_session(expiry + 7200)
+    cookie_value = encoded_session(expiry)
+    exchanged = encoded_session(expiry + 10800)
+    session_file = tmp_path / "stan-session.json"
+    write_paired_state(session_file, paired)
+
+    denied_instance = paired_service(
+        tmp_path,
+        [
+            StubResponse(login_endpoints()),
+            StubResponse(login_endpoints()),
+            StubResponse(profiles_response()),
+            StubResponse({"errors": [{"code": "Streamco.Login.InvalidLogin"}]}, status_code=403),
+        ],
+    )
+    denied_instance.authenticate(cookie_jar(cookie_value), None)
+    assert denied_instance._auth.fallback_to_cookies(paired) is False
+    assert "rejected" not in json.loads(session_file.read_text(encoding="utf-8"))
+
+    unsafe_instance = paired_service(
+        tmp_path,
+        [
+            StubResponse(login_endpoints()),
+            StubResponse(login_endpoints()),
+            StubResponse(profiles_response()),
+            StubResponse({"jwToken": exchanged}),
+        ],
+    )
+    unsafe_instance.authenticate(cookie_jar(cookie_value), None)
+    observed: list[Any] = []
+    monkeypatch.setattr(unsafe_instance, "observe_authentication", observed.append)
+    monkeypatch.setattr(
+        unsafe_instance._auth,
+        "mark_stored_session_rejected",
+        lambda **_kwargs: (_ for _ in ()).throw(UnsafeSessionFileError("unsafe session file")),
+    )
+
+    assert unsafe_instance._auth.fallback_to_cookies(paired) is True
+    assert unsafe_instance._auth.snapshot.paired is False
+    assert unsafe_instance._auth.snapshot.playback_token == exchanged
+    assert [event.state.value for event in observed[-2:]] == ["fallback", "authenticated"]

@@ -49,6 +49,7 @@ from downstream.services._common.session_files import (
     SessionFileLockError,
     SessionStore,
     UnsafeSessionFileError,
+    ensure_user_present,
 )
 
 from .pairing import FORM_CONTENT_TYPE, DevicePairing, SessionDeniedError, _is_login_denial, renew_paired_token
@@ -289,6 +290,8 @@ class StanSession:
         cookies: CookieJar | None,
         allow_cookie_defer: bool,
         had_prior_state: bool = False,
+        verify_saved_session: bool = False,
+        prefer_interactive_pairing: bool = False,
     ) -> tuple[Path | None, JsonObject | None, bool]:
         locked_info: dict[str, Any] = {
             "session_path": None,
@@ -329,8 +332,18 @@ class StanSession:
                 state,
                 endpoints_loaded=locked_info["endpoints_loaded"],
                 renewal_due=locked_info["renewal_due"],
+                verify_session=verify_saved_session,
                 emit_rejected=False,
             )
+
+        def _interactive_pairing_preferred() -> bool:
+            if not prefer_interactive_pairing or locked_info["session_path"] is None:
+                return False
+            try:
+                ensure_user_present(self._input_bridge())
+            except RuntimeError:
+                return False
+            return True
 
         def _usable_cookie_present() -> bool:
             if not allow_cookie_defer:
@@ -349,7 +362,7 @@ class StanSession:
             nonlocal deferred_cookies
             if reason not in {FallbackReason.NO_SAVED_SESSION, FallbackReason.SESSION_REJECTED}:
                 return None
-            if _usable_cookie_present():
+            if _usable_cookie_present() and not _interactive_pairing_preferred():
                 deferred_cookies = True
                 return FallbackOutcome("cookies", failure=None, authenticated_already_emitted=True)
             if locked_info["session_path"] is None:
@@ -386,7 +399,14 @@ class StanSession:
         ).authenticate(emit_ready=False)
         return locked_info["session_path"], locked_info["state"], deferred_cookies
 
-    def authenticate(self, cookies: CookieJar | None = None, credential: Credential | None = None) -> None:
+    def authenticate(
+        self,
+        cookies: CookieJar | None = None,
+        credential: Credential | None = None,
+        *,
+        verify_saved_session: bool = False,
+        prefer_interactive_pairing: bool = False,
+    ) -> None:
         self._lifecycle.ready()
         fallback = CookieJar()
         for cookie in cookies or []:
@@ -408,6 +428,8 @@ class StanSession:
         session_path, state, deferred_cookies = self._authenticate_paired_pass(
             cookies=cookies,
             allow_cookie_defer=True,
+            verify_saved_session=verify_saved_session,
+            prefer_interactive_pairing=prefer_interactive_pairing,
         )
         if not deferred_cookies:
             return
@@ -605,6 +627,18 @@ class StanSession:
                         self._state = previous_state
                         self._generation += 1
                 return False
+            try:
+                self.mark_stored_session_rejected(
+                    token=previous_state.session_value,
+                    profile_id=previous_state.paired_profile_id,
+                    client_id=previous_state.device_id,
+                    device_id=previous_state.paired_device_id,
+                )
+            except UnsafeSessionFileError as error:
+                logging.getLogger("STAN").warning(
+                    "Stan could not record the rejected session after cookie fallback: %s",
+                    error,
+                )
             self._lifecycle.fallback("pairing", "cookies")
             self._lifecycle.authenticated("cookies")
         finally:
@@ -685,14 +719,17 @@ class StanSession:
         *,
         endpoints_loaded: bool = False,
         renewal_due: bool | None = None,
+        verify_session: bool = False,
         emit_rejected: bool = True,
     ) -> bool:
-        """Adopt the stored paired session, renewing it first when expired.
+        """Adopt the stored paired session, renewing it first when expired or verifying.
 
         ``endpoints_loaded`` means the caller already fetched the endpoint
         groups outside the session lock, so no configuration request is made
         while the lock is held. ``renewal_due`` is the caller's decision for
-        this state; None decides from the clock now.
+        this state; None decides from the clock now. ``verify_session`` forces
+        a live login-service renewal check even when the local JWT expiry is
+        still in the future, without emitting ``session_expired``.
         """
         if self.is_rejected_session(state):
             if emit_rejected:
@@ -702,8 +739,9 @@ class StanSession:
         renewed = False
         if renewal_due is None:
             renewal_due = self.renewal_due(state)
-        if renewal_due:
-            self._lifecycle.session_expired("pairing")
+        if renewal_due or verify_session:
+            if renewal_due:
+                self._lifecycle.session_expired("pairing")
             # The stored token is inside its refresh margin: renew through the
             # login service before adopting it.
             if not endpoints_loaded:

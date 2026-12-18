@@ -151,8 +151,20 @@ class STAN(Service):
             initial_state=initial_state,
         )
 
+    def _is_auth_only(self) -> bool:
+        ctx = getattr(self, "ctx", None)
+        parent = getattr(ctx, "parent", None)
+        params = getattr(parent, "params", None)
+        return bool(isinstance(params, Mapping) and params.get("auth_only"))
+
     def authenticate(self, cookies: CookieJar | None = None, credential: Credential | None = None) -> None:
-        self._auth.authenticate(cookies, credential)
+        auth_only = self._is_auth_only()
+        self._auth.authenticate(
+            cookies,
+            credential,
+            verify_saved_session=auth_only,
+            prefer_interactive_pairing=auth_only,
+        )
 
     def _load_endpoints(self) -> None:
         """Fetch the flat service configuration and its endpoint groups."""
