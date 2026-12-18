@@ -315,6 +315,7 @@ async def test_monitor_change_survives_cache_write_failure_and_retries(db, tmp_p
     shelf = catalogue.Shelf(db, "movies", lambda: "one", lambda: data, artwork.Artwork(tmp_path))
     await shelf.read()
     with monkeypatch.context() as patch:
+
         def fail(*args):
             raise OSError("disk full")
 
