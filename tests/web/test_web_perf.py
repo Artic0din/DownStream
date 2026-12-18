@@ -37,9 +37,7 @@ def test_executor_scales_worker_count_with_cpus(tmp_path, monkeypatch):
 def test_networks_concurrent_preserves_cache_deduplicates_and_does_not_starve_busy(tmp_path, monkeypatch):
     web = _reload_web(tmp_path, monkeypatch)
     web.write_config({"settings": {"country": "AU"}, "auth": {}, "series": {}})
-    web.PROVIDERS_CACHE.write_text(json.dumps({"AU": {"checked": "2099-01-01T00:00:00+00:00", "logos": {}}}))
     web.tmdb_key = lambda: "fake-key"
-    web.service_domains = lambda: {}
     from downstream.downloader.core.engine import FakeEngine
 
     web.sonarr_sync.set_engine(FakeEngine())
@@ -54,7 +52,6 @@ def test_networks_concurrent_preserves_cache_deduplicates_and_does_not_starve_bu
             "name": f"Net{tid}",
             "logo": None,
             "network_country": "US",
-            "providers": {"AU": []},
         }
 
     monkeypatch.setattr(web, "tmdb_network", slow_tmdb)
@@ -134,7 +131,7 @@ def test_networks_persists_lookup_when_request_is_cancelled(tmp_path, monkeypatc
         def fetch(tmdb_id):
             loop.call_soon_threadsafe(started.set)
             assert release.wait(5), "TMDB lookup was never released"
-            return {"name": "Network", "network_country": "US", "providers": {}}
+            return {"name": "Network", "network_country": "US"}
 
         monkeypatch.setattr(web, "tmdb_network", fetch)
         async with asynccontextmanager(web.flush_networks_on_cleanup)(None):
@@ -172,7 +169,7 @@ def test_networks_cleanup_cancels_queued_lookups_and_saves_completed(tmp_path, m
                     loop.call_soon_threadsafe(saturated.set)
             if tmdb_id > 1:
                 assert release.wait(5), "TMDB lookups were never released"
-            return {"name": f"Net{tmdb_id}", "network_country": "US", "providers": {}}
+            return {"name": f"Net{tmdb_id}", "network_country": "US"}
 
         monkeypatch.setattr(web, "tmdb_network", fetch)
         async with asynccontextmanager(web.configure_executor)(None):
@@ -199,8 +196,6 @@ def test_networks_cleanup_cancels_queued_lookups_and_saves_completed(tmp_path, m
 def test_networks_older_batch_does_not_overwrite_newer_lookup(tmp_path, monkeypatch):
     web = _reload_web(tmp_path, monkeypatch)
     monkeypatch.setattr(web, "tmdb_key", lambda: "fake-key")
-    monkeypatch.setattr(web, "brand_logos", lambda country: {})
-    monkeypatch.setattr(web, "service_domains", lambda: {})
     release = threading.Event()
     calls = 0
 
@@ -217,7 +212,7 @@ def test_networks_older_batch_does_not_overwrite_newer_lookup(tmp_path, monkeypa
             else:
                 calls += 1
                 name = "Old" if calls == 1 else "New"
-            return {"name": name, "network_country": "US", "providers": {}}
+            return {"name": name, "network_country": "US"}
 
         monkeypatch.setattr(web, "tmdb_network", fetch)
         async with asynccontextmanager(web.flush_networks_on_cleanup)(None):
@@ -252,7 +247,6 @@ def test_networks_newer_lookup_survives_in_progress_cache_write(tmp_path, monkey
         lambda tid: {
             "name": next(names),
             "network_country": "US",
-            "providers": {},
         },
     )
     release = threading.Event()
@@ -288,13 +282,11 @@ def test_networks_newer_lookup_survives_in_progress_cache_write(tmp_path, monkey
 def test_networks_error_does_not_drop_successful_lookups(tmp_path, monkeypatch, failure):
     web = _reload_web(tmp_path, monkeypatch)
     monkeypatch.setattr(web, "tmdb_key", lambda: "fake-key")
-    monkeypatch.setattr(web, "brand_logos", lambda country: {})
-    monkeypatch.setattr(web, "service_domains", lambda: {})
 
     def fetch(tmdb_id):
         if failure == "lookup" and tmdb_id == 1:
             raise ValueError("unexpected TMDB response")
-        return {"name": "Network", "network_country": "US", "providers": {}}
+        return {"name": "Network", "network_country": "US"}
 
     monkeypatch.setattr(web, "tmdb_network", fetch)
     if failure == "cache-write":
@@ -316,8 +308,6 @@ def test_networks_error_does_not_drop_successful_lookups(tmp_path, monkeypatch, 
 def test_networks_cold_batch_starts_eight_lookups_at_once(tmp_path, monkeypatch):
     web = _reload_web(tmp_path, monkeypatch)
     monkeypatch.setattr(web, "tmdb_key", lambda: "fake-key")
-    monkeypatch.setattr(web, "brand_logos", lambda country: {})
-    monkeypatch.setattr(web, "service_domains", lambda: {})
     started, release = threading.Event(), threading.Event()
     lock = threading.Lock()
     active = 0
@@ -329,7 +319,7 @@ def test_networks_cold_batch_starts_eight_lookups_at_once(tmp_path, monkeypatch)
             if active == 8:
                 started.set()
         assert release.wait(5), "TMDB lookups were never released"
-        return {"name": "Network", "network_country": "US", "providers": {}}
+        return {"name": "Network", "network_country": "US"}
 
     monkeypatch.setattr(web, "tmdb_network", fetch)
 
@@ -353,12 +343,10 @@ def test_networks_cold_batch_starts_eight_lookups_at_once(tmp_path, monkeypatch)
 def test_networks_coalesces_cold_cache_writes(tmp_path, monkeypatch):
     web = _reload_web(tmp_path, monkeypatch)
     monkeypatch.setattr(web, "tmdb_key", lambda: "fake-key")
-    monkeypatch.setattr(web, "brand_logos", lambda country: {})
-    monkeypatch.setattr(web, "service_domains", lambda: {})
     monkeypatch.setattr(
         web,
         "tmdb_network",
-        lambda tid: {"name": f"Net{tid}", "network_country": "US", "providers": {}},
+        lambda tid: {"name": f"Net{tid}", "network_country": "US"},
     )
     ids = {str(i) for i in range(1, 21)}
     writes = 0
@@ -389,12 +377,10 @@ def test_networks_retries_failed_write_without_another_request(tmp_path, monkeyp
     web = _reload_web(tmp_path, monkeypatch)
     monkeypatch.setattr(web, "NETWORKS_RETRY_DELAY", 0.01)
     monkeypatch.setattr(web, "tmdb_key", lambda: "fake-key")
-    monkeypatch.setattr(web, "brand_logos", lambda country: {})
-    monkeypatch.setattr(web, "service_domains", lambda: {})
     monkeypatch.setattr(
         web,
         "tmdb_network",
-        lambda tid: {"name": "Network", "network_country": "US", "providers": {}},
+        lambda tid: {"name": "Network", "network_country": "US"},
     )
     write_networks = web._write_tmdb_networks
     attempts = 0
@@ -427,12 +413,10 @@ def test_networks_retries_cache_flush_after_storage_failure(tmp_path, monkeypatc
     web = _reload_web(tmp_path, monkeypatch)
     monkeypatch.setattr(web, "NETWORKS_RETRY_DELAY", 0.01)
     monkeypatch.setattr(web, "tmdb_key", lambda: "fake-key")
-    monkeypatch.setattr(web, "brand_logos", lambda country: {})
-    monkeypatch.setattr(web, "service_domains", lambda: {})
     monkeypatch.setattr(
         web,
         "tmdb_network",
-        lambda tid: {"name": f"Net{tid}", "network_country": "US", "providers": {}},
+        lambda tid: {"name": f"Net{tid}", "network_country": "US"},
     )
     existing = {"1": {"name": "Existing"}}
     assert web._write_tmdb_networks(existing) is True
@@ -470,39 +454,6 @@ def test_networks_retries_cache_flush_after_storage_failure(tmp_path, monkeypatc
 
     asyncio.run(run())
     assert web._read_tmdb_network("2")["name"] == "Net2"
-
-
-def test_suggest_prefers_pending_network_over_disk_cache(tmp_path, monkeypatch):
-    web = _reload_web(tmp_path, monkeypatch)
-    monkeypatch.setattr(web, "service_domains", lambda: {"bbc.co.uk": "iP"})
-    link = {
-        "service": "iP",
-        "url": "https://www.bbc.co.uk/iplayer/episodes/show",
-        "country": "GB",
-        "kind": "native",
-        "found_by": "homepage",
-    }
-    web.TMDB_CACHE.write_text(
-        json.dumps(
-            {
-                "1": {
-                    "countries": web.read_config()["tmdb_countries"],
-                    "checked": web.datetime.now(web.timezone.utc).isoformat(),
-                    "map": web.SUGGEST_MAP,
-                    "links": [link],
-                }
-            }
-        )
-    )
-    web.NETWORKS_CACHE.write_text(json.dumps({"1": {"name": "PBS"}}))
-
-    async def run():
-        lookups = web._get_network_lookups(asyncio.get_running_loop(), create=True)
-        lookups.pending["1"] = {"name": "BBC One"}
-        return await web.suggest(SimpleNamespace(match_info={"tmdb_id": "1"}, query={}))
-
-    response = asyncio.run(run())
-    assert json.loads(response.text)["links"] == [link]
 
 
 def test_runs_live_skips_scanning_completed_history_files(tmp_path, monkeypatch):

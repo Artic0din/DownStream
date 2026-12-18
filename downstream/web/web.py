@@ -198,22 +198,11 @@ SITES = {
     "m6.fr": ("M6",),
     "m6plus.fr": ("M6",),
     "channel4.com": ("ALL4", "C4"),
-    # JustWatch/TMDB still links 10 Play as 10play.com.au; the Downloader TEN service uses 10.com.au.
     "10play.com.au": ("TEN",),
     "10.com.au": ("TEN",),
-    # 9Now: JustWatch AU often wraps www.9now.com.au behind 9now.app.link Branch redirects.
     "9now.com.au": ("NINE",),
 }
-CHANNEL_NAME = re.compile(r"\b(?:amazon\s+channel|apple\s+tv\s+channel|channels)\b", re.IGNORECASE)
-# The host a Channel name sells through, and that host's own brand key (provider_brand).
-CHANNEL_HOSTS = {
-    r"\bamazon\s+channel\b": "primevideo",
-    r"\bapple\s+tv\s+channel\b": "appletv",
-}
-# Amazon's and Apple's stores sell seasons; Prime Video and Apple TV+ subscriptions are ordinary services.
-PURCHASE_NAME = re.compile(r"^(?:amazon\s+video|apple\s+tv\s+store|itunes)$", re.IGNORECASE)
-# A network's own catch-up service, by its name's first words (Sonarr's network): what a series TMDB links to
-# nowhere is offered, best code first. Extend per country.
+# Map each network to its catch-up service codes in preference order.
 NETWORKS = {
     "bbc": ("iP",),
     "cbbc": ("iP",),
@@ -251,181 +240,6 @@ NETWORKS = {
 SHARED_NETWORK_NAMES = {"abc": "au", "sbs": "au"}  # ABC (US); SBS (KR), Korea's
 
 
-def provider_kind(name: str) -> str:
-    """How TMDB names a watch offer: a service (Prime Video and Apple TV+ included), a channel inside
-    Amazon/Apple, or a purchase from Amazon's or Apple's store."""
-    text = str(name or "").strip()
-    if CHANNEL_NAME.search(text):
-        return "channel"
-    if PURCHASE_NAME.fullmatch(text):
-        return "purchase"
-    return "native"
-
-
-def provider_brand(name: str) -> str:
-    """Collapse 'Paramount Plus' and 'Paramount+ Amazon Channel' to one brand key."""
-    bare = CHANNEL_NAME.sub(" ", str(name or ""))
-    text = re.sub(
-        r"\b(?:amazon|apple\s*tv|with ads|premium|basic|standard|free)\b",
-        " ",
-        bare,
-        flags=re.IGNORECASE,
-    )
-    key = lambda t: re.sub(r"[^a-z0-9]+", "", t.replace("+", " plus ").casefold())
-    # Apple TV's own name is all host words: "Apple TV", "Apple TV+" and "Apple TV Amazon Channel" share one key.
-    return k if (k := key(text)) not in ("", "plus") else key(bare).removesuffix("plus")
-
-
-def site_name(host: str) -> str:
-    """A site's own name, without subdomain or suffix: binge for binge.com.au, stan for play.stan.com.au."""
-    parts = host.lower().split(".")
-    second_level = len(parts) >= 3 and len(parts[-1]) == 2 and parts[-2] in ("com", "co", "net", "org")
-    return re.sub(
-        r"[^a-z0-9]",
-        "",
-        parts[-3] if second_level else parts[-2] if len(parts) >= 2 else parts[0],
-    )
-
-
-def service_for_brand(name: str, domains: dict[str, str]) -> tuple[str, str] | None:
-    """The installed service, and its site, of the brand a provider row names ("Binge Amazon Channel": BINGE at
-    binge.com.au): a site whose own name is the brand, else one the brand starts with (Foxtel Now: foxtel)."""
-    brand = provider_brand(name)
-    if len(brand.removesuffix("plus")) < 3:  # too short to name a site safely
-        return None
-    sites = [(host, tag, site_name(host)) for host, tag in domains.items()]
-    exact = {brand, brand.removesuffix("plus")}  # RTL+ at rtl.de
-    for same in (
-        lambda label: label in exact,
-        lambda label: len(label) >= 4 and brand.startswith(label),
-    ):
-        if hit := next(((tag, host) for host, tag, label in sites if same(label)), None):
-            return hit
-    return None
-
-
-def rank_watch_providers(providers: list[dict], logos: dict[str, dict] | None = None) -> list[dict]:
-    """Calendar logos: each service in TMDB's order, never a Channel (a brand sold inside Amazon or Apple).
-
-    A Channel row shows as its brand: dropped beside the brand's own row, else after the services with the brand's
-    own logo from `logos` (provider_logos) or, unknown there, its name. Purchase rows never show.
-    The schedule UI slices logos to three; this returns every ranked row for the tooltip.
-    """
-    rows = [
-        {
-            "name": p.get("name") or "",
-            "logo": p.get("logo"),
-            "kind": provider_kind(p.get("name") or ""),
-            "brand": provider_brand(p.get("name") or ""),
-            "section": p.get("section"),
-        }
-        for p in providers
-    ]
-    promos = channel_promos(rows)
-    natives = [p for p in rows if p["kind"] == "native" and p["brand"] not in promos]
-    brands = [
-        {
-            "name": (logos or {}).get(p["brand"], {}).get("name") or CHANNEL_NAME.sub("", p["name"]).strip(),
-            "logo": (logos or {}).get(p["brand"], {}).get("logo"),
-            "brand": p["brand"],
-        }
-        for p in rows
-        if p["kind"] == "channel"
-    ]
-    out: list[dict] = []
-    seen: set[str] = set()
-    for p in natives + brands:  # TMDB order within each; a brand's own row wins over its Channel
-        key = p["brand"] or p["name"]
-        if key not in seen:
-            seen.add(key)
-            out.append({"name": p["name"], "logo": p["logo"]})
-    return out
-
-
-def channel_hosts(rows: list[dict]) -> set[str]:
-    """The hosts (provider_brand keys: primevideo, appletv) that sell a Channel among these rows (name, kind)."""
-    return {
-        brand
-        for r in rows
-        if r["kind"] == "channel"
-        for host, brand in CHANNEL_HOSTS.items()
-        if re.search(host, r["name"], re.I)
-    }
-
-
-def channel_promos(rows: list[dict]) -> set[str]:
-    """For the schedule, which has no links: the hosts whose own rows here are a Channel's free episode, Amazon or
-    Apple listed only in the free section beside a Channel they host (Stick, Dexter: Resurrection on Prime Video).
-    A subscription, an ad-supported tier (Prime Video with Ads) or any Stream listing is the host's own."""
-    return {
-        brand
-        for brand in channel_hosts(rows)
-        if all(r.get("section") == "free" for r in rows if r["kind"] == "native" and provider_brand(r["name"]) == brand)
-    }
-
-
-def provider_logos(providers: list[dict]) -> dict[str, dict]:
-    """Each brand's own name and logo from TMDB's provider list (/watch/providers/tv), for a Channel-only brand."""
-    out: dict[str, dict] = {}
-    for p in providers:
-        name = str(p.get("provider_name") or "")
-        if provider_kind(name) == "native" and (brand := provider_brand(name)):
-            out.setdefault(brand, {"name": name, "logo": logo_url(p.get("logo_path"))})
-    return out
-
-
-def prefer_download_links(links: list[dict], network: str = "") -> list[dict]:
-    """The suggestions to show: never a Channel (only its brand, see brand_fallbacks), a purchase, or an
-    audio-described or Auslan edition (its service is offered to find, see brand_fallbacks).
-
-    TMDB homepage links are kept only when they are the series' network's catch-up service.
-    Distinct URLs stay distinct chips, in JustWatch / first-country scrape order (a service linking several titles
-    has them together, its series' own first: named_titles).
-    """
-    tagged = [
-        {**link, "kind": "native"}
-        for link in links
-        # by its link too: a cache from before editions were flagged, kept while TMDB cannot be reached
-        if link.get("kind") not in ("purchase", "channel")
-        and not link.get("edition")
-        and not accessible_edition(str(link.get("url") or ""))
-    ]
-    # TMDB's homepage is any page of any country's site: trusted only as the series' own network's catch-up.
-    tagged = [l for l in tagged if l.get("found_by") != "homepage" or l.get("service") in network_services(network)]
-    homes = {l["service"] for l in tagged if l.get("found_by") == "homepage" and not l.get("episode")}
-    tagged = [l for l in tagged if not (l.get("episode") and l.get("service") in homes)]
-    unique: dict[tuple, dict] = {}
-    for link in tagged:
-        key = (link.get("service"), link.get("url"))
-        seen = unique.setdefault(key, link)
-        seen["country"] = joined_countries(seen, link)
-    return list(unique.values())
-
-
-def joined_countries(*links: dict) -> str:
-    """Their countries ("AU", "AU, GB"), each once, in first-seen order."""
-    return ", ".join(dict.fromkeys(c for l in links for c in str(l.get("country") or "").split(", ") if c))
-
-
-def brand_fallbacks(links: list[dict], shown: list[dict], domains: dict[str, str]) -> list[str]:
-    """Installed services that a Channel row names, or that link only another edition of the show (audio-described,
-    Auslan), and that no shown suggestion already covers: offered to find by hand. Resolved against the services
-    installed now, so one added later is offered."""
-    have = {l["service"] for l in shown}
-    found = {
-        b[0] for l in links if l.get("kind") == "channel" and (b := service_for_brand(l.get("provider") or "", domains))
-    }
-    # by its link too, as prefer_download_links: a cache from before editions were flagged
-    found |= {
-        t
-        for l in links
-        if (l.get("edition") or accessible_edition(str(l.get("url") or "")))
-        and l.get("site")
-        and (t := service_for(f"https://{l['site']}/", domains))
-    }
-    return sorted(found - have)
-
-
 def network_services(network: str) -> tuple[str, ...]:
     """The service codes a network's catch-up may be under (BBC One: iP), by the network's first words."""
     return _network_services(str(network or "").lower().strip())
@@ -448,48 +262,6 @@ def _network_services(name: str) -> tuple[str, ...]:
     return next((tags for key, tags in NETWORKS.items() if fits(key)), ())
 
 
-def with_network_service(
-    providers: list[dict], network: str, logos: dict[str, dict], domains: dict[str, str]
-) -> list[dict]:
-    """The schedule's services plus, first, the series' network's own installed catch-up service (Nine Network:
-    9Now), as the series page offers it. Its logo is the TMDB provider whose site is that service's (brand_logos)."""
-    installed = set(domains.values())
-    tag = service_for_network(network, installed)
-    if not tag:
-        return providers
-    # its sites' names: the site's own (abc for iview.abc.net.au) only whole, since ABC News shares it; the host's
-    # first label (iview, 9now) also at either end of the provider's name (ABC iview)
-    hosts = [host for host, t in domains.items() if t == tag]
-    whole = {site_name(host) for host in hosts}
-    ends = {re.sub(r"[^a-z0-9]", "", host.removeprefix("www.").split(".")[0]) for host in hosts}
-
-    def fit(
-        brand: str,
-    ) -> int:  # the longest of its labels the provider's name is, or starts or ends with
-        return max(
-            (
-                len(label)
-                for label in whole | ends
-                if brand == label
-                or label in ends
-                and len(label) >= 3
-                and (brand.startswith(label) or brand.endswith(label))
-            ),
-            default=0,
-        )
-
-    # the most specific match: ABC iview by "iview" over ABC News by the generic "abc"
-    score, own = max(
-        ((fit(brand), p) for brand, p in logos.items()),
-        key=lambda m: m[0],
-        default=(0, None),
-    )
-    shown = {provider_brand(p.get("name") or "") for p in providers}
-    if not score or provider_brand(own["name"]) in shown:
-        return providers
-    return [{"name": own["name"], "logo": own["logo"]}, *providers]
-
-
 def service_for_network(network: str, installed: set[str]) -> str | None:
     """The installed service a network's catch-up is on (BBC One: iP)."""
     return next((t for t in network_services(network) if t in installed), None)
@@ -498,8 +270,7 @@ def service_for_network(network: str, installed: set[str]) -> str | None:
 # A site's streaming brand, for services whose help names only their site (or an old brand). Extend per country.
 def service_domains(services: list[dict] | None = None) -> dict[str, str]:
     """Map each site to the installed service for it: what the services name in their help (e.g. "https://crave.ca")
-    first, then the SITES the help leaves out, under the code this Downloader has for them. A site with no installed
-    service for it maps to nothing: a suggestion never names a service Downloader does not have."""
+    first, then the SITES the help leaves out. Skip sites with no installed service."""
     services = sonarr_sync.all_services() if services is None else services
     installed = {s["tag"] for s in services}
     domains = {}
@@ -522,27 +293,9 @@ def service_domains(services: list[dict] | None = None) -> dict[str, str]:
     return domains
 
 
-_DEFAULT_SERVICE_DOMAINS = service_domains
-
-
-async def _service_domains_async(request: web.Request | None = None) -> dict[str, str]:
-    """Compute site->service domains directly on the event loop unless tests monkeypatched ``service_domains``."""
-    if service_domains is not _DEFAULT_SERVICE_DOMAINS:
-        return await _run_ui_sync(service_domains)
-    return service_domains(await _async_all_services(request))
-
-
 def on_site(url: str, *sites: str) -> bool:
     host = (urlparse(url).hostname or "").removeprefix("www.")
     return any(host == site or host.endswith("." + site) for site in sites)
-
-
-def service_for(url: str, domains: dict[str, str]) -> str | None:
-    host = (urlparse(url).hostname or "").removeprefix("www.")
-    return next(
-        (tag for domain, tag in domains.items() if host == domain or host.endswith("." + domain)),
-        None,
-    )
 
 
 def series_title(url: str) -> str:
@@ -558,7 +311,7 @@ def series_title(url: str) -> str:
         return f"https://play.hbomax.com/{show.group(1)}/{show.group(2)}"
     if on_site(url, "canalplus.com"):  # tracking and episode parameters; the /h/<id> path is what counts
         return url.split("?")[0]
-    if on_site(url, "disneyplus.com"):  # drop the locale (/fr-fr/, /en-ca/…): one entity, one suggestion
+    if on_site(url, "disneyplus.com"):  # drop the locale (/fr-fr/, /en-ca/…)
         return re.sub(r"(disneyplus\.com)/[a-z]{2}-[a-z]{2}/", r"\1/", url)
     if on_site(url, "primevideo.com", "amazon.com", "amazon.fr", "amazon.de") and query.get(
         "gti"
@@ -607,10 +360,8 @@ def series_title(url: str) -> str:
         if match := re.match(rf"/{ten_reserved}([a-z0-9-]+)/(mv[a-z0-9]+)/video/[a-z0-9]+/?$", path):
             return f"https://10.com.au/movie/{match.group(1)}/{match.group(2)}"
         if show := re.match(rf"/{ten_reserved}([a-z0-9-]+)(?:/|$)", path):
-            # JustWatch episode links on 10play.com.au; TEN wants the 10.com.au show page.
             return f"https://10.com.au/{show.group(1)}"
     if on_site(url, "9now.com.au") and (show := re.match(r"/([a-z0-9-]+)(?:/|$)", path)):
-        # JustWatch may link a season or episode; NINE wants the show page.
         return f"https://www.9now.com.au/{show.group(1)}"
     return url
 
@@ -620,7 +371,7 @@ bbc_programmes: dict[str, str] = {}  # an iPlayer episode's pid -> its brand's (
 
 def bbc_programme(pid: str) -> str:
     """The programme an iPlayer episode belongs to, from bbc.co.uk/programmes/<pid>.json: its brand, else its series;
-    the episode itself when the page can't tell (then flagged as an episode link: see episode_link)."""
+    the episode itself when the page cannot tell."""
     if pid not in bbc_programmes:
         try:
             node = requests.get(f"https://www.bbc.co.uk/programmes/{pid}.json", timeout=10).json()["programme"]
@@ -636,235 +387,8 @@ def bbc_programme(pid: str) -> str:
     return bbc_programmes[pid]
 
 
-def episode_link(url: str) -> bool:
-    """A link that still opens one episode once normalised: HBO Max's /video/watch/<id> (its show can't be told
-    without logging in), an iPlayer episode whose programme page couldn't be read."""
-    path = urlparse(url).path
-    return (on_site(url, "hbomax.com", "max.com") and path.startswith("/video/watch/")) or (
-        on_site(url, "bbc.co.uk") and path.startswith("/iplayer/episode/")
-    )
-
-
-def unwrap(url: str) -> str:
-    """The service's own URL behind an affiliate redirect.
-
-    Disney+ links go through disneyplus.bn5x.net/c/…?u=<the real URL>, a domain no
-    service claims; without this, Disney+ never showed up in the suggestions.
-    9Now JustWatch links go through 9now.app.link with $desktop_url / $canonical_url.
-    """
-    for _ in range(3):
-        query = parse_qs(urlparse(url).query)
-        # $desktop_url before $canonical_url: Branch's desktop target is the show page we want.
-        inner = next(
-            (
-                query[k][0]
-                for k in ("u", "url", "murl", "$desktop_url", "$canonical_url")
-                if query.get(k) and query[k][0].startswith("http")
-            ),
-            None,
-        )
-        if not inner:
-            break
-        url = inner
-    return url
-
-
-TMDB_PAGES = threading.Lock()  # TMDB's site answers 429 to a burst: its pages are fetched one at a time
-TMDB_GAP = 0.4  # seconds between two of them
-# Its own name: TMDB's site answers 403 to a client calling itself a browser ("Mozilla/5.0") that does not
-# talk like one, and lets an honest one through
 BUILD = sonarr_sync.env("BUILD").strip()  # a test build of a branch ("features-aed807a"); a release: empty
-TMDB_HEADERS = {"User-Agent": f"DownStream/{__version__} (+https://github.com/threadalus/DownStream)"}
-tmdb_last = 0.0
-
-
-def tmdb_page(url: str, params: dict) -> requests.Response:
-    """A page of TMDB's site, politely: one at a time, a short gap between them, and on a
-    429 a wait (its Retry-After, else a growing one) before asking again."""
-    global tmdb_last
-    for attempt in range(4):
-        with TMDB_PAGES:
-            time.sleep(max(0.0, tmdb_last + TMDB_GAP - time.monotonic()))
-            r = requests.get(url, params=params, headers=TMDB_HEADERS, timeout=20)
-            tmdb_last = time.monotonic()
-            if r.status_code != 429 or attempt == 3:
-                r.raise_for_status()
-                return r
-            wait = r.headers.get("Retry-After", "")
-            time.sleep(min(float(wait), 30) if wait.replace(".", "", 1).isdigit() else 2 * (attempt + 1))
-
-
-CRAVE_LOCK = threading.Lock()
-crave_ids: dict[str, str] = {}  # series slug: id, from Crave's sitemap
-crave_read = 0.0
-
-
-def crave_sitemap() -> dict[str, str]:
-    """Crave's series, slug to id, from its sitemap: readable from anywhere, unlike its API."""
-    global crave_ids, crave_read
-    with CRAVE_LOCK:
-        if crave_ids and time.monotonic() - crave_read < 86400:
-            return crave_ids
-        try:
-            index = requests.get("https://www.crave.ca/sitemap.xml", timeout=20).text
-            found: dict[str, str] = {}
-            for part in re.findall(
-                r"<loc>(https://www\.crave\.ca/crave-media-sitemap-\d+\.xml)</loc>",
-                index,
-            ):
-                page = requests.get(part, timeout=20)
-                page.raise_for_status()
-                for slug, id_ in re.findall(r"/en/series/([a-z0-9-]+)-(\d+)</loc>", page.text):
-                    found.setdefault(slug, id_)  # ponytail: two series with one slug take the first; none seen so far
-        except requests.RequestException:
-            return crave_ids  # the last good list, never an empty one
-        if found:
-            crave_ids, crave_read = found, time.monotonic()
-        return crave_ids
-
-
-def crave_series(url: str) -> str | None:
-    """The series page of a Crave episode link: …/play/<series>/<episode>-<id> names the series."""
-    slug = re.search(r"/play/([a-z0-9-]+)/", url)
-    series_id = slug and crave_sitemap().get(slug.group(1))
-    lang = "fr" if "/fr/" in url else "en"
-    return f"https://www.crave.ca/{lang}/series/{slug.group(1)}-{series_id}" if series_id else None
-
-
-# TMDB's watch page groups JustWatch clicks under <h3>Stream</h3> / Free / Ads vs Buy / Rent.
-# Buy and Rent are purchases, not Downloader subscription downloads; Channel packaging sits under Stream.
-STREAM_SECTIONS = frozenset({"stream", "free", "ads"})
-# Anchor title="Watch Fire Country on Paramount+ Amazon Channel" (or Buy/Rent/Stream … on …).
 CLOCK_TIME = re.compile(r"([01]\d|2[0-3]):[0-5]\d")  # HH:MM, 24-hour
-OFFER_ON = re.compile(r"\b(?:Watch|Stream|Buy|Rent)\s+.+\s+on\s+(.+)$", re.IGNORECASE)
-
-
-def usable_title_url(url: str) -> bool:
-    """Drop bare site homes (JustWatch's Apple Channel row often links only tv.apple.com)."""
-    parsed = urlparse(url)
-    if not parsed.scheme or not parsed.hostname:
-        return False
-    path = (parsed.path or "").rstrip("/")
-    return bool(path or parsed.query)
-
-
-def offer_provider_name(title: str) -> str:
-    """Provider name from a TMDB JustWatch anchor title, else the whole title."""
-    text = str(title or "").strip()
-    match = OFFER_ON.search(text)
-    return match.group(1).strip() if match else text
-
-
-def tmdb_links(tmdb_id: int, country: str, domains: dict[str, str]) -> list[dict]:
-    """Service URLs from TMDB's "where to watch" page: its JustWatch links carry them in `r`.
-
-    Only Stream / Free / Ads rows: Buy and Rent are ignored (same split as TMDB's watch/providers API).
-    Kind comes from the anchor title ("… on Paramount+ Amazon Channel"), falling back to the URL host.
-    """
-    r = tmdb_page(f"https://www.themoviedb.org/tv/{tmdb_id}/watch", {"locale": country})
-    links = []
-    sections = re.findall(
-        r'<div class="ott_provider">\s*<h3>([^<]+)</h3>(.*?)(?=<div class="ott_provider">|$)',
-        r.text,
-        flags=re.S | re.I,
-    )
-    # No ott_provider headings: skip rather than mix Buy into Stream (markup change).
-    for section, body in sections:
-        if section.strip().casefold() not in STREAM_SECTIONS:
-            continue
-        for attrs in re.findall(r"<a\b([^>]*)>", body, flags=re.I):
-            href = re.search(r'href="(https://click\.justwatch\.com/[^"]+)"', attrs)
-            if not href:
-                continue
-            url = unwrap(parse_qs(urlparse(href.group(1).replace("&amp;", "&")).query).get("r", [""])[0])
-            title_attr = re.search(r'title="([^"]*)"', attrs)
-            name = offer_provider_name(title_attr.group(1)) if title_attr else ""
-            kind = provider_kind(name) if name else "native"
-            if kind == "purchase":
-                continue
-            if kind == "channel":
-                # Amazon/Apple refuse a Channel title without that add-on: never offered, only its brand, which is
-                # searched on its own service (searched_in_place) or offered to find (brand_fallbacks)
-                link = {
-                    "service": service_for(url, domains),
-                    "url": series_title(url),
-                    "country": country,
-                    "site": urlparse(url).hostname,
-                    "kind": "channel",
-                    "provider": name,
-                }
-                if brand := service_for_brand(name, domains):
-                    link.update(brand_service=brand[0], brand_site=brand[1])
-                links.append(link)
-                continue
-            if not usable_title_url(url):
-                continue
-            service = service_for(url, domains)
-            if service:
-                # its site kept: the code for it may change (another Downloader, a service renamed), the site does not
-                link = {
-                    "service": service,
-                    "url": series_title(url),
-                    "country": country,
-                    "provider": name,
-                    "site": urlparse(url).hostname,
-                    "kind": kind,
-                    "section": section.strip().casefold(),
-                }
-                if on_site(url, "crave.ca") and "/play/" in url:
-                    # Crave's link opens one episode and holds no series id (…/series/<slug>-<id>)
-                    if series := crave_series(url):
-                        link["url"] = series
-                    else:  # the page asks for the series URL
-                        link["needs_series_url"] = True
-                elif still_episode(link["url"]):
-                    link["episode"] = True  # dropped below when the same service also links the series
-                if accessible_edition(
-                    url
-                ):  # searched by title as an episode link is; never shown (prefer_download_links)
-                    link.update(edition=True, episode=True)
-                links.append(link)
-    # A Channel's free episode listed as its host's own (Stick's as "Amazon Prime Video"): a host title listed only in
-    # Free beside a Channel it hosts. Judged per title, as links tell titles apart (Prime's own title in Stream stays),
-    # and on this country's page alone so that another country's subscription cannot be mistaken for it.
-    hosts = channel_hosts([{**l, "name": l["provider"]} for l in links])
-    sections: dict[tuple, set] = {}
-    for l in links:
-        if l["kind"] == "native":
-            sections.setdefault((l["service"], l["url"]), set()).add(l.get("section"))
-    links = [
-        l
-        for l in links
-        if not (
-            l["kind"] == "native"
-            and provider_brand(l["provider"]) in hosts
-            and sections[(l["service"], l["url"])] == {"free"}
-        )
-    ]
-    # TMDB's own Homepage link: often the network's catch-up (Paramedics: 9now.com.au) that JustWatch omits.
-    anchor = re.search(r'<a\b[^>]*title="Visit Homepage"[^>]*>', r.text, flags=re.I)
-    homepage = re.search(r'href="([^"]+)"', anchor.group(0)) if anchor else None
-    try:  # TMDB's users type the homepage: one that will not parse is ignored
-        url = unwrap(homepage.group(1).replace("&amp;", "&")) if homepage else ""
-        service = service_for(url, domains) if url and usable_title_url(url) else None
-    except ValueError:
-        service = None
-    if service and service not in series_linked([l for l in links if not l.get("needs_series_url")]):
-        link = {
-            "service": service,
-            "url": series_title(url),
-            "country": country,
-            "site": urlparse(url).hostname,
-            "kind": "native",
-            "found_by": "homepage",
-        }
-        if still_episode(link["url"]):
-            link["episode"] = True
-        if accessible_edition(url):
-            link.update(edition=True, episode=True)
-        links.append(link)
-    return links
-
 
 # Another edition of the show on its service (Binge's audio-description-<show>, SBS's and iview's <show>-auslan),
 # by a whole word of its link: Downloader would download that edition, so it is never filled in.
@@ -873,61 +397,6 @@ ACCESSIBLE_EDITION = re.compile(r"(?:^|[/_-])(?:auslan|audio[_-]descri(?:ption|b
 
 def accessible_edition(url: str) -> bool:
     return bool(ACCESSIBLE_EDITION.search(unquote(urlparse(url).path).lower()))  # audio%2Ddescription too
-
-
-def still_episode(url: str) -> bool:
-    """A link that opens one episode even once normalised."""
-    return (
-        bool(re.search(r"-episode-\d+|episodeId=", url))
-        or (on_site(url, "hayu.com") and bool(re.match(r"/show/episode/\d+", urlparse(url).path)))
-        or episode_link(url)
-    )
-
-
-def merge_countries(found: list[list[dict]]) -> list[dict]:
-    """One link per service and URL across the countries' scrapes, listing its countries. A JustWatch listing
-    outranks the same URL found only as a TMDB homepage, so the homepage check cannot drop it."""
-    unique: dict[tuple, dict] = {}
-    for link in (link for links in found for link in links):
-        # Channels on one shared link (a bare tv.apple.com) are different brands
-        key = (
-            link["service"],
-            link["url"],
-            link.get("provider") if link.get("kind") == "channel" else None,
-        )
-        seen = unique.setdefault(key, {**link, "country": ""})
-        seen["country"] = joined_countries(seen, link)
-        if seen.get("found_by") == "homepage" and link.get("found_by") != "homepage":
-            unique[key] = {
-                **link,
-                "country": seen["country"],
-            }  # JustWatch's own row: kind, episode flags
-    return list(unique.values())
-
-
-def series_linked(links: list[dict]) -> set[str]:
-    """Services that link the series itself. A Channel row links its host, not the series. A TMDB homepage does
-    not count: it is trusted only after the network check (prefer_download_links), so an episode link stays to be
-    searched until then."""
-    return {
-        l["service"]
-        for l in links
-        if not l.get("episode") and l.get("found_by") != "homepage" and l.get("kind") != "channel"
-    }
-
-
-def without_covered_episodes(links: list[dict]) -> list[dict]:
-    """Drop an episode link once its service also links the series."""
-    covered = series_linked(links)
-    return [l for l in links if not (l.get("episode") and l["service"] in covered)]
-
-
-def series_network(tmdb_id: str, given: str, *, pending: dict | None = None) -> str:
-    """Sonarr's network for the series, else the TMDB network the calendar cached."""
-    if given:
-        return given
-    entry = pending if pending is not None else _read_tmdb_network(tmdb_id)
-    return str((entry or {}).get("name") or "")
 
 
 _json_cache: dict[Path, tuple[tuple, object]] = {}
@@ -1590,7 +1059,7 @@ def series_entry(s: dict) -> dict:
         "title": s["title"],
         "year": s.get("year"),
         "monitored": s.get("monitored"),
-        "status": s.get("status"),  # continuing, ended, upcoming: Suggest services looks at the living ones
+        "status": s.get("status"),
         "runtime": s.get("runtime"),  # minutes: the gap between two episodes of an evening, when none is set
         "network": s.get("network"),  # its channel: its catch-up service when TMDB links to none
         "missing": max(0, stats.get("episodeCount", 0) - stats.get("episodeFileCount", 0)),
@@ -3966,13 +3435,7 @@ async def sent_notifications(request):
     )
 
 
-TMDB_CACHE = sonarr_sync.DATA / "tmdb_cache.json"  # legacy path (migrated to state.db cache_entries)
-TMDB_SUGGEST_STORE = state_db.TMDB_SUGGEST_STORE
 TMDB_NETWORKS_STORE = state_db.TMDB_NETWORKS_STORE
-TMDB_PROVIDERS_STORE = state_db.TMDB_PROVIDERS_STORE
-TMDB_CACHE_DAYS = 7
-# Bump when SITES, NETWORKS, unwrap or scrape rules change so week-old caches re-scrape.
-SUGGEST_MAP = 9
 
 
 def _checked_updated_at(entry: object) -> str:
@@ -4059,27 +3522,6 @@ def _write_tmdb_cache_entries(
         return False
 
 
-def _read_tmdb_suggest(
-    tmdb_id: int | str,
-    target: JobCoordinator | state_db.StateDB | Path | None = None,
-) -> dict[str, object] | None:
-    return _read_tmdb_cache_entry(TMDB_SUGGEST_STORE, "tmdb_cache.json", tmdb_id, target)
-
-
-def _read_tmdb_suggests(
-    target: JobCoordinator | state_db.StateDB | Path | None = None,
-) -> dict[str, dict[str, object]]:
-    return _read_tmdb_cache_entries(TMDB_SUGGEST_STORE, "tmdb_cache.json", None, target)
-
-
-def _write_tmdb_suggest(
-    tmdb_id: int | str,
-    entry: Mapping[str, object],
-    target: JobCoordinator | state_db.StateDB | Path | None = None,
-) -> bool:
-    return _write_tmdb_cache_entries(TMDB_SUGGEST_STORE, "tmdb_cache.json", {str(tmdb_id): entry}, target)
-
-
 def _read_tmdb_network(
     tmdb_id: int | str,
     target: JobCoordinator | state_db.StateDB | Path | None = None,
@@ -4099,98 +3541,6 @@ def _write_tmdb_networks(
     target: JobCoordinator | state_db.StateDB | Path | None = None,
 ) -> bool:
     return _write_tmdb_cache_entries(TMDB_NETWORKS_STORE, "tmdb_networks.json", batch, target)
-
-
-def _read_tmdb_provider(
-    country: str,
-    target: JobCoordinator | state_db.StateDB | Path | None = None,
-) -> dict[str, object] | None:
-    return _read_tmdb_cache_entry(TMDB_PROVIDERS_STORE, "tmdb_providers.json", country, target)
-
-
-def _write_tmdb_provider(
-    country: str,
-    entry: Mapping[str, object],
-    target: JobCoordinator | state_db.StateDB | Path | None = None,
-) -> bool:
-    return _write_tmdb_cache_entries(TMDB_PROVIDERS_STORE, "tmdb_providers.json", {country: entry}, target)
-
-
-async def suggest(request):
-    """TMDB's where-to-watch links, cached a week per series: opening a series costs no request."""
-    coord = _coordinator(request)
-    tmdb_id_int = _parse_positive_int_id(request.match_info["tmdb_id"], "TMDB ID")
-    tmdb_id = str(tmdb_id_int)
-    with sonarr_sync.on_coordinator(coord):
-        countries = read_config()["tmdb_countries"]
-    hit = await asyncio.to_thread(_read_tmdb_suggest, tmdb_id, coord)
-
-    def suggest_stale(entry: dict | None) -> bool:
-        if not entry or entry.get("countries") != countries:
-            return True
-        try:
-            age = datetime.now(timezone.utc) - datetime.fromisoformat(entry["checked"])
-        except (KeyError, TypeError, ValueError):
-            return True
-        if age >= timedelta(days=TMDB_CACHE_DAYS):
-            return True
-        if entry.get("map") != SUGGEST_MAP:
-            return True  # new site/network/unwrap mapping; re-scrape
-        if age >= NAMING_RETRY and any((link or {}).get("naming_retry") for link in entry.get("links") or []):
-            return True  # a service's titles couldn't be named then (named_titles)
-        # Before Stream/Buy split and kind labels: refresh so Buy rows and unlabelled chips do not linger.
-        return any("kind" not in (link or {}) for link in entry.get("links") or [])
-
-    if suggest_stale(hit) or request.query.get("refresh"):
-        # Only links checked for the saved countries may stand in for a failed lookup: another region's mislead.
-        kept = hit if hit and hit.get("countries") == countries else None
-        try:
-            domains = await _service_domains_async(request)
-            with sonarr_sync.on_coordinator(coord):
-                found = await asyncio.gather(
-                    *(asyncio.to_thread(tmdb_links, tmdb_id_int, c, domains) for c in countries)
-                )
-        except EngineError as e:
-            if not kept:
-                raise web.HTTPBadGateway(text=no_credentials(e))
-            found = None
-        except requests.RequestException as e:
-            if not kept:
-                raise web.HTTPBadGateway(text=tmdb_error(e))
-            found = None  # keep the old links rather than show nothing
-        if found is not None:
-            links = without_covered_episodes(merge_countries(found))
-            with sonarr_sync.on_coordinator(coord):
-                links = await _run_ui_sync(searched_in_place, links, tmdb_id_int)
-                links = await _run_ui_sync(named_titles, links, tmdb_id_int)
-            # Prefer at read time only: cache keeps Channel rows so a later-uninstalled home still leaves them.
-            hit = {
-                "countries": countries,
-                "checked": datetime.now(timezone.utc).isoformat(),
-                "map": SUGGEST_MAP,
-                "links": links,
-            }
-            await asyncio.to_thread(_write_tmdb_suggest, tmdb_id, hit, coord)
-    try:
-        domains = await _service_domains_async(request)
-    except EngineError:
-        domains = {}
-    lookups = _get_network_lookups(asyncio.get_running_loop(), coord, create=False)
-    pending = lookups.pending.get(tmdb_id) if lookups is not None else None
-    with sonarr_sync.on_coordinator(coord):
-        shown = await _run_ui_sync(
-            lambda: prefer_download_links(
-                installed_links(hit["links"]),
-                series_network(tmdb_id, request.query.get("network", ""), pending=pending),
-            )
-        )
-    return web.json_response(
-        {
-            "links": shown,
-            "brands": brand_fallbacks(hit["links"], shown, domains),
-            "checked": hit["checked"],
-        }
-    )
 
 
 AVAILABILITY_CACHE = sonarr_sync.DATA / "availability_cache.json"
@@ -5391,146 +4741,6 @@ def title_key(title: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", title.casefold().replace("&", "and"))  # Kath & Kim, Kath and Kim
 
 
-def searched_in_place(links: list[dict], tmdb_id: int) -> list[dict]:
-    """A service TMDB links only by an episode (HBO Max's /video/watch/<id>) is searched with
-    Sonarr's title; the one result with that title takes the episode link's place. No match, several, or a service
-    that can't be searched: the episode link stays.
-    A brand listed only as an Amazon/Apple Channel is searched the same way on the brand's own service; what is found
-    is added as a home link."""
-    linked = series_linked(links)
-    alone = {l["service"] for l in links if l.get("episode")} - linked
-    channels = {
-        l["brand_service"]: l for l in links if l.get("brand_service") and l["brand_service"] not in linked | alone
-    }
-    if not alone and not channels:
-        return links
-    try:
-        series = next((s for s in sonarr_series() if s.get("tmdbId") == tmdb_id), None)
-    except sonarr.SONARR_ERRORS:
-        return links
-    if not series:
-        return links
-    out = list(links)
-    for service in sorted(alone):
-        if url := search_series_url(service, series["title"]):
-            episodes = [l for l in out if l["service"] == service and l.get("episode")]
-            episode = {
-                **episodes[0],
-                "country": ", ".join(
-                    dict.fromkeys(country for link in episodes for country in link["country"].split(", "))
-                ),
-            }
-            out = [l for l in out if not (l["service"] == service and l.get("episode"))]
-            out.append(
-                {
-                    **{k: v for k, v in episode.items() if k not in ("episode", "edition", "needs_series_url")},
-                    "url": url,
-                    "found_by": "search",
-                }
-            )
-    for service, channel in sorted(channels.items()):
-        if url := search_series_url(service, series["title"]):
-            countries = dict.fromkeys(
-                c for l in links if l.get("brand_service") == service for c in l["country"].split(", ")
-            )
-            out.append(
-                {
-                    "service": service,
-                    "url": url,
-                    "country": ", ".join(countries),
-                    "site": channel["brand_site"],
-                    "kind": "native",
-                    "found_by": "search",
-                    "via": channel.get("provider"),
-                }
-            )
-    return out
-
-
-NAMING_AT_ONCE = 4  # a service's titles listed at once, so several fit the page's wait
-NAMING_FAILED = object()
-NAMING_RETRY = timedelta(hours=1)  # a suggestion whose titles couldn't be named is scraped again after this
-
-
-def title_name(service: str, url: str) -> object:
-    """A title's name on its service: its episodes' series, else the film's own (a special listed as a film);
-    None when it lists neither, NAMING_FAILED when the service can't be asked."""
-    try:  # the listing read inside: an answer without a list ("titles": null) is a failure too, asked again
-        titles = list_titles({"service": service, "title": url})
-        return next((str(t["series_title"]) for t in titles if t.get("series_title")), None) or next(
-            (str(t["name"]) for t in titles if t.get("type") == "movie" and t.get("name")),
-            None,
-        )
-    except (
-        EngineError,
-        requests.RequestException,
-        KeyError,
-        TypeError,
-        AttributeError,
-    ) as e:
-        print(f"Naming {service}'s title {url}: {no_credentials(e)}", flush=True)
-        return NAMING_FAILED
-
-
-def named_titles(links: list[dict], tmdb_id: int) -> list[dict]:
-    """A service linking several titles (Netflix: Kath & Kim, and its 20th Anniversary Specials): each named by the
-    service. The one with Sonarr's title goes first; the others are marked other_title, never picked for the series
-    by Suggest services. A service that can't be asked keeps its links as they are."""
-    # as prefer_download_links shows them; a TMDB homepage is shown only for its network: not asked about
-    shown = lambda l: (
-        l.get("kind") not in ("channel", "purchase")
-        and not l.get("edition")
-        and not l.get("episode")
-        and l.get("found_by") != "homepage"
-    )
-    urls: dict[str, set[str]] = {}
-    for l in filter(shown, links):
-        urls.setdefault(l["service"], set()).add(l["url"])
-    several = {s for s, u in urls.items() if len(u) > 1}
-    if not several:
-        return links
-    pairs = [(s, u) for s in sorted(several) for u in sorted(urls[s])]
-    with ThreadPoolExecutor(max_workers=min(len(pairs), NAMING_AT_ONCE)) as pool:  # each listing may take a minute
-        asked = list(pool.map(lambda p: (p, title_name(*p)), pairs))
-    failed = {p[0] for p, name in asked if name is NAMING_FAILED}
-    names = {p: name for p, name in asked if isinstance(name, str) and p[0] not in failed}
-    series = None
-    if names:
-        try:
-            series = next((s for s in sonarr_series() if s.get("tmdbId") == tmdb_id), None)
-        except sonarr.SONARR_ERRORS:
-            failed = several  # named, but not which is the series': asked again (naming_retry)
-    # a service that couldn't be asked keeps its links, marked to be asked again within the hour, not in a week
-    links = [{**l, "naming_retry": True} if shown(l) and l["service"] in failed else l for l in links]
-    if not names:
-        return links
-    wanted = (
-        {
-            title_key(series["title"]),
-            title_key(TITLE_QUALIFIER.sub("", series["title"])),
-        }
-        if series
-        else set()
-    )
-    own = {s for (s, u), n in names.items() if title_key(n) in wanted}
-    out = [
-        {**l, "name": names[(l["service"], l["url"])]} if shown(l) and (l["service"], l["url"]) in names else l
-        for l in links
-    ]
-    out = [
-        {**l, "other_title": True}
-        if l.get("name") and l["service"] in own and title_key(l["name"]) not in wanted
-        else l
-        for l in out
-    ]
-    # a service's links together, where its first one was: the series' own title first, its other titles after
-    first = {}
-    for i, l in enumerate(out):
-        first.setdefault(l["service"], i)
-    rank = lambda il: (first[il[1]["service"]], bool(il[1].get("other_title")), il[0])
-    return [l for _, l in sorted(enumerate(out), key=rank)]
-
-
 def search_series_url(service: str, title: str, limited_raises: bool = False) -> str | None:
     """The series' address on its service when its search has exactly one result of that title. serve's limit
     raised when asked (a background pass then stops, rather than keep a search that was never made)."""
@@ -5553,29 +4763,6 @@ def search_series_url(service: str, title: str, limited_raises: bool = False) ->
         and not accessible_edition(str(r.get("url") or r.get("id")))
     ]
     return str(same[0].get("url") or same[0].get("id")) if len(same) == 1 else None
-
-
-def installed_links(links: list[dict]) -> list[dict]:
-    """Suggestions under the code of the service installed now for their site (one kept under MAX shows as HMAX
-    where the service is HMAX), none for a site no service takes any more. Downloader out of reach: as kept."""
-    try:
-        domains = service_domains()
-    except EngineError:
-        return links
-    out = []
-    for link in links:
-        site = link.get("site") or (urlparse(link["url"]).hostname if link["url"].startswith("http") else None)
-        service = service_for(f"https://{site}/", domains) if site else link["service"]
-        if service:
-            brand = service_for(f"https://{link['brand_site']}/", domains) if link.get("brand_site") else None
-            out.append(
-                {
-                    **link,
-                    "service": service,
-                    **({"brand_service": brand} if link.get("brand_site") else {}),
-                }
-            )
-    return out
 
 
 def next_sync(now: datetime) -> datetime:
@@ -9559,7 +8746,7 @@ async def calendar(request):
 
 
 NETWORKS_CACHE = sonarr_sync.DATA / "tmdb_networks.json"  # legacy path (migrated to state.db cache_entries)
-NETWORKS_DAYS = 7  # streaming catalogues move faster than networks
+NETWORKS_DAYS = 7
 
 
 def logo_url(path: str | None) -> str | None:
@@ -9567,60 +8754,20 @@ def logo_url(path: str | None) -> str | None:
 
 
 def tmdb_network(tmdb_id: int) -> dict:
-    """The series' original network on TMDB (FX, Apple TV+…) and, per country, the
-    subscription services that carry it: one request with append_to_response."""
+    """The original broadcaster of a series, as listed by TMDB."""
     r = requests.get(
         f"https://api.themoviedb.org/3/tv/{tmdb_id}",
-        params={"api_key": tmdb_key(), "append_to_response": "watch/providers"},
+        params={"api_key": tmdb_key()},
         timeout=15,
     )
     r.raise_for_status()
     data = r.json()
     first = (data.get("networks") or [{}])[0]
-    by_country = (data.get("watch/providers") or {}).get("results") or {}
     return {
         "name": first.get("name"),
         "logo": logo_url(first.get("logo_path")),
-        "network_country": first.get("origin_country") or "",  # M6: FR, a channel watched there anyway
-        "providers": {
-            country: [
-                {
-                    "name": p["provider_name"],
-                    "logo": logo_url(p.get("logo_path")),
-                    "kind": provider_kind(p["provider_name"]),
-                    "section": section,
-                }
-                for section in ("flatrate", "free", "ads")
-                for p in offers.get(section) or []
-            ]
-            for country, offers in by_country.items()
-        },
+        "network_country": first.get("origin_country") or "",
     }
-
-
-PROVIDERS_CACHE = sonarr_sync.DATA / "tmdb_providers.json"  # legacy path (migrated to state.db cache_entries)
-
-
-def brand_logos(country: str) -> dict[str, dict]:
-    """Each brand's own name and logo in a country (provider_logos), from TMDB's provider list asked once a week:
-    what a Channel-only brand shows in the schedule. TMDB unreachable: the last list, else none."""
-    coord = sonarr_sync.current_coordinator()
-    entry = _read_tmdb_provider(country, coord) or {}
-    fresh_after = (datetime.now(timezone.utc) - timedelta(days=NETWORKS_DAYS)).isoformat()
-    if str(entry.get("checked") or "") >= fresh_after:
-        return entry.get("logos") or {}
-    try:
-        r = requests.get(
-            "https://api.themoviedb.org/3/watch/providers/tv",
-            params={"api_key": tmdb_key(), "watch_region": country},
-            timeout=15,
-        )
-        r.raise_for_status()
-        logos = provider_logos(r.json().get("results") or [])
-    except (requests.RequestException, ValueError):
-        return entry.get("logos") or {}
-    _write_tmdb_provider(country, {"checked": datetime.now(timezone.utc).isoformat(), "logos": logos}, coord)
-    return logos
 
 
 NETWORKS_FLUSH_DELAY = 0.05  # seconds to collect nearby completions before writing the cache batch
@@ -9769,7 +8916,7 @@ async def flush_networks_on_cleanup(app: web.Application | None) -> AsyncIterato
 
 
 async def networks(request):
-    """Network and local services of the series asked for, cached a week: TMDB is asked once per series."""
+    """Original broadcaster metadata, cached for a week per series."""
     coord = _coordinator(request)
     raw_ids = [part.strip() for part in request.query.get("tmdb", "").split(",") if part.strip()]
     ids = sorted({_parse_positive_int_id(part, "tmdb") for part in raw_ids})[:200]
@@ -9782,15 +8929,7 @@ async def networks(request):
     fresh_after = (datetime.now(timezone.utc) - timedelta(days=NETWORKS_DAYS)).isoformat()
 
     def stale(entry: dict) -> bool:
-        providers = (entry.get("providers") or {}).get(country) or next(
-            iter((entry.get("providers") or {}).values()), []
-        )
-        return (
-            entry.get("checked", "") < fresh_after
-            or "providers" not in entry
-            or "network_country" not in entry
-            or any("kind" not in (p or {}) or "section" not in (p or {}) for p in providers)  # before kind/section
-        )
+        return entry.get("checked", "") < fresh_after or "network_country" not in entry
 
     with sonarr_sync.on_coordinator(coord):
         has_tmdb_key = bool(tmdb_key())
@@ -9810,12 +8949,6 @@ async def networks(request):
             **cache,
             **{str(tid): data for tid, data in results if data is not None},
         }
-    with sonarr_sync.on_coordinator(coord):
-        logos = await asyncio.to_thread(brand_logos, country) if has_tmdb_key else {}
-    try:
-        domains = await _service_domains_async(request)
-    except EngineError:
-        domains = {}
     return web.json_response(
         {
             i: {
@@ -9823,15 +8956,9 @@ async def networks(request):
                 "logo": cache[str(i)].get("logo"),
                 "country": country,
                 "network_country": cache[str(i)].get("network_country") or "",
-                "providers": with_network_service(
-                    rank_watch_providers((cache[str(i)].get("providers") or {}).get(country, []), logos),
-                    cache[str(i)].get("name") or "",
-                    logos,
-                    domains,
-                ),
             }
             for i in ids
-            if str(i) in cache and "providers" in cache[str(i)]
+            if str(i) in cache and "name" in cache[str(i)]
         }
     )
 
@@ -19351,7 +18478,6 @@ UI_ROUTES = [
     web.get("/api/state", state),
     web.get("/artwork/{key}", artwork.serve),
     web.get("/api/services/{tag}", service_options),
-    web.get(r"/api/suggest/{tmdb_id:\d+}", suggest),
     web.get("/api/ui/config", saved_config),
     web.put("/api/ui/config", save_config),
     web.post("/api/hidden", hide_series),
