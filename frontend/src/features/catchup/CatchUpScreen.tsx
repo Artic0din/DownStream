@@ -1,3 +1,5 @@
+import { BulkReview, BulkTabs } from '../../ui/journeys/BulkReview';
+import { Button } from '../../ui/journeys/Board';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { LiveRunCard } from '../../api/index';
 import { useAppRuntime, useAppState } from '../../app/index';
@@ -80,9 +82,12 @@ export function CatchUpScreen() {
   const [sentIds, setSentIds] = useState<Set<number>>(() => new Set());
   const [downloading, setDownloading] = useState(false);
   const [filterDisabled, setFilterDisabled] = useState(true);
+  const [review, setReview] = useState<MissingEpisode[] | null>(null);
+  const [result, setResult] = useState('');
   const [reviewPending, setReviewPending] = useState<ProfileReviewPending | null>(null);
 
   const mountedRef = useRef(true);
+  const isMounted = () => mountedRef.current;
   const askedRef = useRef(0);
   const staleRef = useRef(false);
   const itemsRef = useRef<MissingEpisode[] | null>(null);
@@ -447,28 +452,43 @@ export function CatchUpScreen() {
     [runtime.http],
   );
 
-  const handleDownload = useCallback(async () => {
-    if (downloading || effectiveSelected.size === 0) {
+  const handleDownload = async (approved: MissingEpisode[]) => {
+    if (downloading || !approved.length) {
       return;
     }
+    setReview(null);
+    setResult('');
     setDownloading(true);
     const ran = new Set(goingRef.current);
     seenDuringDownloadRef.current = ran;
-    const episodeIds = [...effectiveSelected];
+    const episodeIds = approved.map((item) => item.episodeId);
     const queued: number[] = [];
-    let job: string | undefined;
+    const jobById = new Map<number, string | undefined>();
     let no = '';
+    let invalidCount = 0;
 
     try {
-      const body: DownloadPreviewBody = { episodeIds };
-      const groups = hasProfileLadder ? await reviewDownload(body) : [body];
+      const current = await runtime.http.request<MissingResponse>(
+        `/api/missing${days ? `?days=${encodeURIComponent(days)}` : ''}`,
+      );
+      if (!isMounted()) return;
+      const missing = new Set(current.items.map((item) => item.episodeId));
+      const valid = episodeIds.filter((id) => missing.has(id) && !ran.has(id) && !sentRef.current.has(id));
+      invalidCount = episodeIds.length - valid.length;
+      if (invalidCount && days === daysRef.current) setItems(current.items);
+      const body: DownloadPreviewBody = { episodeIds: valid };
+      const groups = !valid.length ? [] : hasProfileLadder ? await reviewDownload(body) : [body];
       for (const group of groups) {
+        if (!mountedRef.current) return;
+        if (group.episodeIds.some((id) => ran.has(Number(id)) || sentRef.current.has(Number(id)))) {
+          throw new Error('The selection changed. Review the missing episodes again.');
+        }
         const res = await runtime.http.request<{ job_id?: string } | null>('/api/ui/download', {
           method: 'POST',
           body: group,
         });
-        job = res?.job_id;
         for (const id of group.episodeIds) {
+          jobById.set(Number(id), res?.job_id);
           queued.push(Number(id));
         }
       }
@@ -484,7 +504,7 @@ export function CatchUpScreen() {
     let sentMutated = false;
     for (const id of queued) {
       if (!ran.has(id)) {
-        sentRef.current.set(id, job);
+        sentRef.current.set(id, jobById.get(id));
         sentMutated = true;
       }
     }
@@ -501,6 +521,8 @@ export function CatchUpScreen() {
       return next;
     });
     scheduleSentCheck();
+    const skipped = (review?.length ?? approved.length) - approved.length + invalidCount;
+    if (queued.length || skipped) setResult(`${String(queued.length)} queued · ${String(skipped)} skipped`);
     setRefusal(no);
     setDownloading(false);
 
@@ -524,7 +546,7 @@ export function CatchUpScreen() {
     if (words) {
       say(words);
     }
-  }, [downloading, effectiveSelected, hasProfileLadder, reviewDownload, runtime.http, scheduleSentCheck, selected]);
+  };
 
   const backNav = (
     <div className="navrow narrow-only">
@@ -552,12 +574,16 @@ export function CatchUpScreen() {
   }
 
   const showToolbar = offered === null || offered.length > 0 || downloading;
-  const selCount = effectiveSelected.size;
+  const eligible = offered ?? [];
+  const chosen = eligible.filter((item) => effectiveSelected.has(item.episodeId));
+  const selCount = chosen.length;
   const daysLabel = DAYS.find(([v]) => v === days)?.[1] ?? 'All Time';
 
   return (
-    <>
+    <div className="board-screen">
       {backNav}
+      <BulkTabs tab="Catch-up" />
+      {result && <div role="status" className="board-note">{result}</div>}
       <div className="titlebar">
         <h1 ref={headingRef} className="large" id="view-h" tabIndex={-1}>
           Catch-Up
@@ -568,26 +594,14 @@ export function CatchUpScreen() {
               <span data-count="" role="status">
                 {selCount > 0 ? `${String(selCount)} Selected` : 'Select Episodes'}
               </span>
-              <button
-                className="btn primary"
-                type="button"
-                data-get=""
-                disabled={selCount === 0 && !downloading}
-                aria-busy={downloading ? 'true' : undefined}
-                aria-label={downloading ? 'Downloading' : undefined}
-                onClick={() => {
-                  void handleDownload();
-                }}
-              >
-                {downloading ? (
-                  <span className="spin" />
-                ) : (
-                  <>
-                    <Icon name="down" />
-                    Download
-                  </>
-                )}
-              </button>
+              <Button variant="secondary" disabled={!eligible.length || downloading}
+                onClick={() => { setSelected(new Set(selCount === eligible.length ? [] : eligible.map((row) => row.episodeId))); }}>
+                {selCount === eligible.length && selCount > 0 ? 'Clear selection' : 'Select eligible'}
+              </Button>
+              <Button data-get="" disabled={selCount === 0 || downloading}
+                aria-busy={downloading} onClick={() => { setReview(chosen); }}>
+                {downloading ? 'Queueing…' : `Review ${String(selCount)}`}
+              </Button>
             </div>
           ) : null}
         </div>
@@ -815,6 +829,12 @@ export function CatchUpScreen() {
         )}
       </div>
 
+      {review && <BulkReview items={review} onBack={() => { setReview(null); }}
+        onQueue={(valid) => { void handleDownload(valid); }}
+        poster={(item) => seriesByTvdb.get(item.tvdbId)?.poster}
+        detail={() => 'Available to download'}
+        skipped={(item) => effectiveSelected.has(item.episodeId) ? null : 'No longer missing or already queued'}
+      />}
       <ProfileReviewSheet
         open={reviewPending !== null}
         body={reviewPending?.body ?? null}
@@ -831,6 +851,6 @@ export function CatchUpScreen() {
           pending?.resolve([]);
         }}
       />
-    </>
+    </div>
   );
 }

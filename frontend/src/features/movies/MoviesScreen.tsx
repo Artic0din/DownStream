@@ -413,11 +413,10 @@ function MoviesShelfView() {
           title: hit.title,
           ...(hit.catalog ? { catalog: hit.catalog } : {}),
           ...(hit.decision?.stamp !== undefined ? { profile_stamp: hit.decision.stamp } : {}),
-          ...(hit.decision?.movieFileId !== undefined
-            ? { movieFileId: hit.decision.movieFileId }
+          ...(imported
+            ? { replace: true, movieFileId: hit.decision?.movieFileId ?? rec.movie.movieFileId }
             : {}),
           ...(isUpgradeHit(hit) ? { profile_upgrade: true } : {}),
-          ...(imported ? { replace: true } : {}),
         };
         await runtime.http.request(`/api/movies/${String(rec.movie.tmdbId)}/download`, {
           method: 'POST',

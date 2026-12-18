@@ -42,6 +42,8 @@ export interface MovieSetup {
 }
 
 export interface MovieItem {
+  monitored?: boolean;
+  movieFileId?: number | null;
   id?: number;
   tmdbId: number;
   title: string;

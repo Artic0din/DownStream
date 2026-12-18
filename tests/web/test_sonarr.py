@@ -574,3 +574,35 @@ def test_sonarr_protocol_error_is_handled_by_schedule_and_scan_upgrades(tmp_path
         asyncio.run(web.schedule(SimpleNamespace(query={})))
 
     assert web.scan_upgrades() is False
+
+
+@responses.activate
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_episode_monitor_verifies_an_empty_write_response_without_repeating_it(confirmed):
+    responses.put(f"{URL}/api/v5/episode/monitor", status=204)
+    episode = {"id": 55, "seriesId": 10, "monitored": confirmed}
+    responses.get(f"{URL}/api/v5/episode/55", json=episode)
+    client = HttpSonarrClient()
+    if confirmed:
+        assert client.monitor_episode(_target(), 55, True) == episode
+    else:
+        with pytest.raises(sonarr.SonarrProtocolError):
+            client.monitor_episode(_target(), 55, True)
+    assert [call.request.method for call in responses.calls] == ["PUT", "GET"]
+
+
+@responses.activate
+@pytest.mark.parametrize("reply", ["confirmed", "empty", "mismatch"])
+def test_series_monitor_updates_only_the_flag_and_verifies_unclear_replies(reply):
+    series = {"id": 10, "monitored": False}
+    responses.put(f"{URL}/api/v5/series/editor", json=[series] if reply == "confirmed" else [])
+    if reply != "confirmed":
+        responses.get(f"{URL}/api/v5/series/10", json={**series, "monitored": reply == "mismatch"})
+    client = HttpSonarrClient()
+    if reply == "mismatch":
+        with pytest.raises(sonarr.SonarrProtocolError):
+            client.monitor_series(_target(), 10, False)
+    else:
+        assert client.monitor_series(_target(), 10, False) == series
+    assert json.loads(responses.calls[0].request.body) == {"seriesIds": [10], "monitored": False}
+    assert [call.request.method for call in responses.calls] == (["PUT"] if reply == "confirmed" else ["PUT", "GET"])

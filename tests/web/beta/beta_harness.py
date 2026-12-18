@@ -205,6 +205,8 @@ class FakeSonarr:
         self.downloads = downloads  # the app's downloads folder, which Sonarr sees as SONARR_DOWNLOADS
         self.imports: list[dict] = []
         self.stored: dict[str, bytes] = {}  # what reached the offsite WebDAV folder, by file name
+        self.monitored: dict[int, bool] = {}
+        self.series_edits: list[dict] = []
         self.files: dict[int, int] = {}  # episode id -> the file an import gave it
         self.added: list[dict] = []  # episodes a test adds to the series' own, as airing_this_week does
         self.changed: dict[int, dict] = {}  # series id -> fields a test sets on it (seasonType, monitored: Sonarr 5's)
@@ -214,7 +216,11 @@ class FakeSonarr:
 
     def episodes(self, sid: int) -> list[dict]:
         return [
-            {**e, "hasFile": True, "episodeFileId": self.files[e["id"]]} if e["id"] in self.files else e
+            {
+                **e,
+                **({"hasFile": True, "episodeFileId": self.files[e["id"]]} if e["id"] in self.files else {}),
+                **({"monitored": self.monitored[e["id"]]} if e["id"] in self.monitored else {}),
+            }
             for e in episodes(sid) + [e for e in self.added if e["seriesId"] == sid]
         ]
 
@@ -269,8 +275,16 @@ class FakeSonarr:
             if url == f"{RADARR_URL}/api/v3/movie":
                 tmdb = (params or {}).get("tmdbId")
                 return response(url, [m for m in self.radarr if not tmdb or m["tmdbId"] == int(tmdb)])
+            if url == f"{RADARR_URL}/api/v3/movie/editor" and method.upper() == "PUT":
+                assert set(json) == {"movieIds", "monitored"}
+                rows = [m for m in self.radarr if m["id"] in json["movieIds"]]
+                for movie in rows:
+                    movie["monitored"] = json["monitored"]
+                return response(url, rows)
             if m := re.fullmatch(rf"{re.escape(RADARR_URL)}/api/v3/movie/(\d+)", url):
                 found = next((x for x in self.radarr if x.get("id") == int(m[1])), None)
+                if found and method.upper() == "PUT":
+                    found.update(json)
                 return response(url, found, 200) if found else response(url, {"message": "NotFound"}, 404)
             if url == f"{RADARR_URL}/api/v3/manualimport":
                 folder = str((params or {}).get("folder") or "").rstrip("/")
@@ -345,8 +359,19 @@ class FakeSonarr:
         if path == "series":
             found = [self.series(sid) for sid, *_ in SERIES]
             return [s for s in found if s["tvdbId"] == int(params["tvdbId"])] if "tvdbId" in params else found
+        if path == "series/editor" and method == "PUT":
+            self.series_edits.append(body)
+            for sid in body["seriesIds"]:
+                self.changed.setdefault(sid, {})["monitored"] = body["monitored"]
+            return [self.series(sid) for sid in body["seriesIds"]]
         if path.startswith("series/"):
-            return self.series(int(path.split("/")[1]))
+            sid = int(path.split("/")[1])
+            if method == "PUT":
+                self.changed.setdefault(sid, {})["monitored"] = body["monitored"]
+            return self.series(sid)
+        if path == "episode/monitor" and method == "PUT":
+            self.monitored.update(dict.fromkeys(body["episodeIds"], body["monitored"]))
+            return [{**e, "monitored": body["monitored"]} for e in everything if e["id"] in body["episodeIds"]]
         if path == "episode" and "seriesId" in params:
             found = self.episodes(int(params["seriesId"]))
             if params.get("includeSubresources") == "episodeFile":  # each file with its picture: what Upgrades reads

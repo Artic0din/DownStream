@@ -256,7 +256,7 @@ async def test_movie_request_rejects_connection_changed_before_shelf_read(db, tm
         lambda: {"art": {}, "movies": []},
         artwork.Artwork(tmp_path),
     )
-    request = SimpleNamespace(app={catalogue.SHELVES: {"movies": shelf}})
+    request = SimpleNamespace(app={catalogue.SHELVES: {"movies": shelf}}, query={})
     monkeypatch.setattr(server.movies, "listing", lambda *args, **kwargs: [])
     with pytest.raises(web.HTTPServiceUnavailable):
         await server.movie_list(request)
@@ -308,6 +308,24 @@ async def test_refresh_callback_failure_keeps_catalogue_available(db, tmp_path, 
     assert shelf.published == (0 if restore else 1)
     assert await shelf.read() == data
     assert "ValueError" in caplog.text
+
+
+async def test_monitor_change_survives_cache_write_failure_and_retries(db, tmp_path, monkeypatch):
+    data = {"art": {}, "movies": [{"id": 1, "monitored": True}]}
+    shelf = catalogue.Shelf(db, "movies", lambda: "one", lambda: data, artwork.Artwork(tmp_path))
+    await shelf.read()
+    with monkeypatch.context() as patch:
+
+        def fail(*args):
+            raise OSError("disk full")
+
+        patch.setattr(db, "set_cache_entry", fail)
+        await shelf.set_monitored("one", 1, False)
+    assert (await shelf.read())["movies"][0]["monitored"] is False
+    assert shelf.wake.is_set()
+    data["movies"][0]["monitored"] = False
+    await shelf.read(refresh=True)
+    assert db.get_cache_entry("catalogue.v1", "movies")["data"]["movies"][0]["monitored"] is False
 
 
 async def test_cached_only_read_does_not_wait_on_locked_cold_refresh(db, tmp_path):

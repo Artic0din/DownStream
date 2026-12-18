@@ -197,6 +197,8 @@ export interface ProbeResult extends ProbeListing {
 }
 
 export interface VerifiedOffer {
+  audio?: string[];
+  subtitles?: string[];
   service: string;
   listing_id: string;
   catalog: string;

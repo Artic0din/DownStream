@@ -196,7 +196,7 @@ describe('ServiceOfferList and formatDiskPills', () => {
     expect(onUpgrade).toHaveBeenCalledTimes(1);
 
     const signInBtn = appEl.querySelector<HTMLButtonElement>('[data-signin="NF"]');
-    expect(signInBtn?.className).toContain('warn-pill');
+    expect(signInBtn?.getAttribute('aria-label')).toBe('Sign in to Netflix');
     expect(signInBtn?.textContent).toBe('Sign in');
     act(() => {
       signInBtn?.click();
@@ -450,6 +450,7 @@ describe('MovieDetailScreen, SeriesOverviewView, and EpisodeDetailView (details2
         {
           id: 5,
           tmdbId: 550,
+          movieFileId: 567,
           title: 'Dune: Part Two',
           year: 2024,
           status: 'imported',
@@ -518,6 +519,10 @@ describe('MovieDetailScreen, SeriesOverviewView, and EpisodeDetailView (details2
     });
     const dialog = appEl.querySelector<HTMLDialogElement>('dialog.detail-dialog');
     expect(dialog?.open).toBe(true);
+    expect(dialog?.textContent).toContain('Choose tracks');
+    act(() => {
+      dialog?.querySelector<HTMLButtonElement>('.board-actions button:last-child')?.click();
+    });
     expect(dialog?.textContent).toContain('Upgrade preview');
     expect(dialog?.textContent).toContain('Replace 1080p · Dolby Digital+ 5.1 with');
 
@@ -722,6 +727,10 @@ describe('MovieDetailScreen, SeriesOverviewView, and EpisodeDetailView (details2
     });
     const dialog = appEl.querySelector<HTMLDialogElement>('dialog.detail-dialog');
     expect(dialog?.open).toBe(true);
+    expect(dialog?.textContent).toContain('Choose tracks');
+    act(() => {
+      dialog?.querySelector<HTMLButtonElement>('.board-actions button:last-child')?.click();
+    });
     expect(dialog?.textContent).toContain('Download preview');
 
     await act(async () => {
@@ -813,7 +822,7 @@ describe('Available Services', () => {
       <AppRuntimeProvider runtime={runtime}>
         <EpisodeOffers
           tvdb={900001}
-          episode={{ id: 1, seasonNumber: 1, episodeNumber: 1, title: 'Pilot', hasFile: true, monitored: true }}
+          episode={{ id: 1, seasonNumber: 1, episodeNumber: 1, title: 'Pilot', hasFile: true, episodeFileId: 32, monitored: true }}
           upgrade={upgrade}
           variant="list"
           onSelect={(choice) => choices.push(choice)}
