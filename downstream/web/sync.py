@@ -4918,6 +4918,8 @@ def wanted_automatically(
 ) -> bool:
     """New episodes only: aired since the series got its service, not too long ago, and
     past the series' release time when it has one (the service publishes it then, not at airing)."""
+    if show.get("managed") is False:
+        return False
     since, aired = show.get("since"), ep.get("airDateUtc")
     if not since or not aired:
         return False  # no start date: nothing is safe to take without being asked
@@ -4999,7 +5001,7 @@ def broadcast_plans(
 ) -> list[tuple[dict, list[dict], dict[int, datetime]]]:
     """Each series with its own schedule: Sonarr's series, its episodes, and the dates the schedule gives them.
     The episodes are kept 5 minutes; fresh (the sync, which goes by their files) asks Sonarr again."""
-    shows = {tvdb: s for tvdb, s in (config.get("series") or {}).items() if s.get("service") and s.get("broadcast")}
+    shows = {tvdb: s for tvdb, s in (config.get("series") or {}).items() if sources.managed(s) and s.get("broadcast")}
     if not shows:
         return []
     with on_coordinator(coordinator) as coord:
@@ -5208,7 +5210,7 @@ def early_episodes(
     """Episodes a service puts out before they air (release_day -N), once their release time has
     come: Sonarr's wanted list only holds aired ones. Shaped like its records."""
     ahead = max(
-        (-release_day(s) for s in (config.get("series") or {}).values() if s.get("service")),
+        (-release_day(s) for s in (config.get("series") or {}).values() if s.get("managed", s.get("service"))),
         default=0,
     )
     if ahead <= 0:
@@ -5225,7 +5227,9 @@ def early_episodes(
         slot_kw: dict = {"inst": inst} if inst is not None else {}
         for ep in episodes:
             show = (config.get("series") or {}).get(ep["series"]["tvdbId"]) or {}
-            slot = show.get("service") and release_day(show) < 0 and release_slot(show, ep, **slot_kw)
+            slot = (
+                show.get("managed", show.get("service")) and release_day(show) < 0 and release_slot(show, ep, **slot_kw)
+            )
             if (
                 slot
                 and slot <= now < parse_time(ep["airDateUtc"])
@@ -5351,8 +5355,7 @@ def service_listing(show: dict, ep: dict, run, *, inst: Mapping | None = None) -
     tvdb = (
         _inst_name(active_inst),
         ep["series"]["tvdbId"],
-        show.get("service"),
-        str(show.get("title")),  # per Sonarr: its own ids
+        sources.listing_key(show),  # per Sonarr: its own ids
         json.dumps({k: show.get(k) for k in NUMBERING}, sort_keys=True, default=str),
     )
     with title_matches_lock:
@@ -6589,11 +6592,11 @@ def file_source_service(file: Mapping | None, candidate_services: Iterable[str])
 
 
 def is_multi_source(show: Mapping | None) -> bool:
-    """True when ``show`` explicitly configures 2+ distinct streaming sources via ``sources``."""
+    """Use the ranking path for multiple listings or any selection that needs verification."""
     return (
         isinstance(show, Mapping)
         and isinstance(show.get("sources"), (list, tuple))
-        and len(sources.series_sources(show)) > 1
+        and (len(sources.series_sources(show)) > 1 or bool(show.get("_selection") and show["sources"]))
     )
 
 
@@ -7451,6 +7454,103 @@ class _WrongNumberError(ValueError):
         self.card_hint = card_hint
 
 
+def selection_for_series(show: dict, tvdb: int, coord: JobCoordinator, *, automatic: bool = False) -> dict:
+    """Use the discovery cache for identities only. The episode check always reads fresh evidence."""
+    if show.get("_selection") or not sources.managed(show):
+        return show
+    entry = (
+        coord.series_availability(str(tvdb))
+        if coord.series_availability
+        else coord.state_db().get_cache_entry(state_db.AVAILABILITY_STORE, str(tvdb))
+    )
+    if not entry and not (
+        automatic or coord.series_availability or show.get("managed") or show.get("excluded_services")
+    ):
+        return show
+    rows = (entry or {}).get("services") or []
+    result = sources.selection_show(show, rows)
+    result["_unchecked"] = [
+        (row["service"], "Needs Confirmation" if row.get("match") == "needs_confirmation" else "Check incomplete")
+        for row in rows
+        if row.get("service") not in (show.get("excluded_services") or ())
+        and (row.get("status") in ("error", "needs_auth") or row.get("match") == "needs_confirmation")
+    ]
+    return result
+
+
+def _listed_episode(page: dict, code: str, config: dict, engine: SyncEngine) -> list[dict]:
+    listed = engine.catalogue.list_titles(
+        page["service"], str(page["title"]), options=serve_params(page, config, engine)
+    ).titles
+    return [
+        item
+        for item in listed
+        if item.get("type") == "episode"
+        and f"S{int(item.get('season') or 0):02}E{int(item.get('number') or 0):02}" == code.partition(".")[0]
+    ]
+
+
+def _keep_verified(coord: JobCoordinator, ep: dict, candidates: list[dict]) -> None:
+    """Retain only display facts for checked episodes, never track payloads or account details."""
+    tvdb = str(ep["series"]["tvdbId"])
+    store = state_db.AVAILABILITY_STORE
+    by_listing = {sources.listing_key(c["show"]): c for c in candidates}
+    db = coord.state_db()
+    with db.write() as conn:
+        entry = db.get_cache_entry_in(conn, store, tvdb)
+        if not entry:
+            return
+        changed = False
+        for row in entry.get("services", ()):
+            if not (candidate := by_listing.get(sources.listing_key(row))):
+                continue
+            code = candidate["service_sxxeyy"]
+            season = str(int(code[1 : code.index("E")]))
+            info = row.setdefault("seasons", {}).setdefault(season, {})
+            info.setdefault("verified", {})[code] = quality.track_label(candidate["track"])
+            info.setdefault("access", {})[code] = "eligible"
+            row["status"] = "found"
+            changed = True
+        if changed:
+            db.upsert_cache_entries_in(conn, store, {tvdb: entry}, updated_at=entry.get("checked"))
+
+
+def _episode_rejection(page: dict, ep: dict, config: dict, code: str, listed: list, parts: list) -> str:
+    for part in parts:
+        title = part.get("title")
+        if isinstance(title, Mapping) and "season" in title and "number" in title:
+            if (
+                str(title["season"]).zfill(2) != code[1 : code.index("E")]
+                or str(title["number"]).zfill(2) != code.partition("E")[2].partition(".")[0]
+            ):
+                return "Needs Confirmation · Episode number differs"
+    if page.get("_selection") or any(
+        isinstance(item, Mapping) and item.get("availability") for part in parts for item in (part, part.get("title"))
+    ):
+        access = sources.episode_access([*listed, *parts])
+        if access != "eligible":
+            return {
+                "denied": "Access denied",
+                "payment_required": "Payment required",
+                "needs_confirmation": "Needs Confirmation · Episode access unknown",
+            }[access]
+    if not page.get("_selection"):
+        return ""
+    required = {
+        "audio": accepted_audio(page, config, ep.get("series"))
+        if page.get("audio_accept") or (config.get("settings") or {}).get("audio_accept")
+        else [],
+        "subtitles": accepted_subs(page, config),
+    }
+    for kind, languages in required.items():
+        if languages and any(
+            not speaks([t.get("language") for t in part.get(kind) or [] if not t.get("forced")], languages)
+            for part in parts
+        ):
+            return f"Required {kind} unavailable"
+    return ""
+
+
 def _probe_and_rank_episode_sources(
     show: dict,
     ep: dict,
@@ -7479,6 +7579,12 @@ def _probe_and_rank_episode_sources(
         )
         for src in priority_ordered
     ]
+    resolved_pairs = [
+        (raw, page)
+        for raw, page in resolved_pairs
+        if page["service"] not in (show.get("excluded_services") or ())
+        and (not show.get("_listing_id") or sources.listing_id(page) == show["_listing_id"])
+    ]
     fallback_order = [p["service"] for _, p in resolved_pairs]
     if target and strict_target:
         ordered_pairs = [(raw_p, p) for raw_p, p in resolved_pairs if p["service"] == target]
@@ -7494,7 +7600,15 @@ def _probe_and_rank_episode_sources(
     probe_errors: list[tuple[dict, str, Exception]] = []
     absent_services: list[str] = []
     transient_probe_error = False
+    for service, reason in show.get("_unchecked", ()):
+        if (not target or target == service) and service not in fallback_order:
+            probe_errors.append(({"service": service}, "", ValueError(reason)))
+            transient_probe_error = True
 
+    if strict_target and target and not ordered_pairs:
+        probe_errors.append(
+            ({"service": target}, "", ValueError("Selected source unavailable. Choose another listing."))
+        )
     for raw_page, page in ordered_pairs:
         wrong_match: dict | None = None
         wrong_checked = False
@@ -7563,7 +7677,7 @@ def _probe_and_rank_episode_sources(
             probe_errors.append((page, ep_code, err))
             continue
 
-        if req.get("remote") and src_ladder and "profile" in src_ladder:
+        if req.get("remote") and (page.get("_selection") or src_ladder and "profile" in src_ladder):
             probe_errors.append((page, ep_code, ValueError("Cannot verify remote tracks")))
             continue
         if req.get("remote"):
@@ -7586,9 +7700,26 @@ def _probe_and_rank_episode_sources(
             )
             continue
 
+        listed = []
         try:
+            if page.get("_selection") and not page.get("programmes"):
+                listed = _listed_episode(page, ep_code, config, active_engine)
+                if not listed:
+                    absent_services.append(page["service"])
+                    continue
+                if (
+                    any(item.get("availability") for item in listed)
+                    and (access := sources.episode_access(listed)) != "eligible"
+                ):
+                    reason = {
+                        "denied": "Access denied",
+                        "payment_required": "Payment required",
+                        "needs_confirmation": "Needs Confirmation · Episode access unknown",
+                    }[access]
+                    probe_errors.append((page, ep_code, ValueError(reason)))
+                    continue
             parts = list_tracks(page, config, req, src_ladder, active_engine)
-        except (EngineError, JobFailed, ValueError, requests.RequestException) as err:
+        except (EngineError, JobFailed, TypeError, ValueError, OSError, requests.RequestException) as err:
             if isinstance(err, JobFailed) and err.status == "cancelled":
                 raise
             transient_probe_error = True
@@ -7598,6 +7729,7 @@ def _probe_and_rank_episode_sources(
         title_match: dict | None = None
         if (
             not parts
+            and not page.get("_selection")
             and find_by_title is not None
             and not page.get("programmes")
             and int(page.get("parts") or 0) <= 1
@@ -7623,6 +7755,9 @@ def _probe_and_rank_episode_sources(
             absent_services.append(page["service"])
             continue
 
+        if reason := _episode_rejection(page, ep, config, ep_code, listed, parts):
+            probe_errors.append((page, ep_code, ValueError(reason)))
+            continue
         gen_dv = bool(req.get("generate_dv"))
         step: int | None = None
         track: dict | None = None
@@ -7636,6 +7771,11 @@ def _probe_and_rank_episode_sources(
         elif src_ladder is not None:
             climbed = quality.climb(src_ladder, parts, gen_dv)
             if climbed is None:
+                if page.get("_selection"):
+                    have = quality.best_video_track(parts)
+                    message = f"{quality.eq_height(have)}p · Below minimum" if have else "Check incomplete"
+                    probe_errors.append((page, ep_code, ValueError(message)))
+                    continue
                 blind = quality.blind_step(src_ladder, parts, None)
                 if blind is None:
                     have = sorted({quality.track_label(t) for p in parts for t in (p.get("video") or [])})
@@ -7677,6 +7817,9 @@ def _probe_and_rank_episode_sources(
                 else:
                     step = None
 
+        if page.get("_selection") and (not track or series_ladder and not step):
+            probe_errors.append((page, ep_code, ValueError("No acceptable video")))
+            continue
         candidates.append(
             {
                 "service": page["service"],
@@ -7707,6 +7850,9 @@ def _probe_and_rank_episode_sources(
         preferred = [c for c in ranked if c["service"] == target]
         if preferred:
             ranked = preferred + [c for c in ranked if c["service"] != target]
+    if show.get("_selection") and ranked:
+        with contextlib.suppress(OSError):
+            _keep_verified(coord, ep, ranked)
     all_probed_cleanly = (not transient_probe_error) and (len(ordered_pairs) == len(resolved_pairs))
     return ranked, probe_errors, absent_services, all_probed_cleanly
 
@@ -9359,9 +9505,7 @@ def sync(
         if kind != "auto":  # picked by hand: the ones after the first show as queued in Activity
             for ep in episodes:
                 show = series.get(ep["series"]["tvdbId"]) or {}
-                if (show.get("service") or bool(sources.series_sources(show))) and (
-                    key := queued_id(job["sonarr"], ep["id"])
-                ) not in coord.waiting:
+                if sources.managed(show) and (key := queued_id(job["sonarr"], ep["id"])) not in coord.waiting:
                     card = {
                         **queued_card(ep, show, kind, batch, replace, proxy, video, audio, service=service, **inst_kw),
                         **({"paused": True} if batch in coord.paused_jobs else {}),
@@ -10661,6 +10805,7 @@ def _run_episodes_in_context(
     inst_name = _inst_name(inst)
     inst_kw = {"inst": inst} if inst is not None else {}
     imported_map = coord.imported_at
+    refreshed: set[int] = set()
     series = config.get("series") or {}
     saved_series = series if saved_series is None else saved_series  # the series before this download's numbering
     failures, started = 0, time.monotonic()
@@ -10875,13 +11020,37 @@ def _run_episodes_in_context(
             durable = coord.durable_child(batch, ep["id"], inst_name or None)
             if durable and durable.state in jobs.TERMINAL_CHILD_STATES:
                 continue
-            raw_show = series.get(ep["series"]["tvdbId"])
+            tvdb = ep["series"]["tvdbId"]
+            raw_show = series.get(tvdb)
+            if raw_show and not (durable and (durable.attempt_job_id or durable.submission)):
+                if not sources.managed(raw_show) or ((not manual or kind == "burst") and ep.get("hasFile")):
+                    raw_show = None
+                else:
+                    if not manual and coord.discover_due and tvdb not in refreshed:
+                        if not wanted_automatically(raw_show, ep, datetime.now(timezone.utc), **inst_kw):
+                            continue
+                        refreshed.add(tvdb)
+                        coord.discover_due(ep["series"], raw_show)
+                    raw_show = selection_for_series(raw_show, tvdb, coord, automatic=not manual or kind == "burst")
+                    if listing_id := (extra or {}).get("listing_id"):
+                        raw_show = {**raw_show, "_listing_id": listing_id}
             multi = is_multi_source(raw_show) or bool(
                 raw_show
                 and raw_show.get("fallback")
                 and len(sources.series_sources(raw_show)) > 1
                 and episode_profiles(raw_show, config, ep["seasonNumber"])
             )
+            if (
+                raw_show
+                and not multi
+                and target_service
+                and season_page(sources.materialize_single_source(raw_show), ep["seasonNumber"]).get("service")
+                != target_service
+            ):
+                if batch and durable:
+                    coord.job_store().fail_child(batch, durable.id, jobs.FailureClassification("child", "title"))
+                failures += 1
+                continue
             if raw_show and not multi and isinstance(raw_show.get("sources"), (list, tuple)) and raw_show["sources"]:
                 raw_show = sources.materialize_single_source(raw_show)
             if not raw_show or (
@@ -10925,17 +11094,9 @@ def _run_episodes_in_context(
                     _page_with_numbering(s, ep["seasonNumber"], numbering, default_service=target_service)
                     for s in ordered_initial
                 ]
-                strict_upgrade = bool(
-                    target_service
-                    and (
-                        replace
-                        or multi_show.get("_bypass_track_defaults")
-                        or bool((extra or {}).get("profile_stamps"))
-                        or multi_show.get("_strict_target_service") == target_service
-                    )
-                )
+                strict_target = bool(target_service)
                 scoped_pages = (
-                    [p for p in initial_pages if p["service"] == target_service] if strict_upgrade else initial_pages
+                    [p for p in initial_pages if p["service"] == target_service] if strict_target else initial_pages
                 )
                 show = next(
                     (p for p in scoped_pages if target_service and p["service"] == target_service),
@@ -10998,7 +11159,9 @@ def _run_episodes_in_context(
                     )
                 continue  # the episode offset puts it before the service's first episode
             base_ep, base_sxxeyy, base_label = ep, sxxeyy, label
-            if multi:
+            # With a single listing, lock the combined file before opening an automatic run.
+            combined_known = multi and len(initial_pages) == 1 and not (manual or durable)
+            if multi and not combined_known:
                 group = [base_ep]
                 if durable and durable.covered_items and (durable.attempt_job_id or durable.submission):
                     try:
@@ -11541,10 +11704,10 @@ def _run_episodes_in_context(
                     saved_top = saved_series.get(base_ep["series"]["tvdbId"]) or {}
                     for saved_src in sources.series_sources(saved_top):
                         saved_page = season_page(saved_src, base_ep["seasonNumber"])
-                        if saved_page.get("service") == cand_show.get("service") and str(
-                            saved_page.get("title") or ""
-                        ) == str(cand_show.get("title") or ""):
+                        if sources.listing_key(saved_page) == sources.listing_key(cand_show):
                             return saved_page
+                    if cand_show.get("_selection"):
+                        return cand_show
                     return season_page(sources.materialize_single_source(saved_top), base_ep["seasonNumber"])
 
                 missed = None  # its own service has it in none of the languages accepted: the fallback's turn
@@ -11565,7 +11728,7 @@ def _run_episodes_in_context(
                                 config,
                                 out,
                                 target_service=target_service,
-                                strict_target=strict_upgrade,
+                                strict_target=strict_target,
                                 numbering=numbering,
                                 saved_source_fn=_saved_source_for,
                                 run=run,
@@ -11581,7 +11744,7 @@ def _run_episodes_in_context(
                                 target_service=target_service,
                                 coordinator=coord,
                             )
-                            if strict_upgrade:
+                            if strict_target:
                                 ranked_candidates = [c for c in ranked_candidates if c.get("service") == target_service]
                     except JobFailed as e:
                         if e.status == "cancelled":
@@ -11680,7 +11843,8 @@ def _run_episodes_in_context(
                         )
                         multi_any_dv = any(bool(c.get("generate_dv")) for c in ranked_candidates)
                         for cand_idx, cand in enumerate(ranked_candidates):
-                            _reset_multi_attempt()
+                            if not combined_known:
+                                _reset_multi_attempt()
                             cand_show = cand["show"]
                             cand_sxxeyy = cand["service_sxxeyy"]
                             cand_parts = cand.get("cached_parts")
@@ -11699,7 +11863,7 @@ def _run_episodes_in_context(
                                 run.card.pop("numbering", None)
                             run.card.update(service=cand_show["service"], serviceEpisode=cand_sxxeyy)
                             try:
-                                if combined_why := _prepare_combined_for(cand_show):
+                                if not combined_known and (combined_why := _prepare_combined_for(cand_show)):
                                     if handled_meanwhile or lost_lock:
                                         break
                                     raise ValueError(combined_why)
@@ -12329,7 +12493,7 @@ def _run_episodes_in_context(
                         missing = output_state.missing_suffix
                         target_names = (
                             target_service
-                            if multi and strict_upgrade
+                            if multi and strict_target
                             else (
                                 ", ".join(s["service"] for s in sources.ordered_sources(multi_show, config))
                                 if multi

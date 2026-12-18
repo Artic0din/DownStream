@@ -367,9 +367,9 @@ export function listed(titles: readonly ProbeTitleEntry[] | undefined): string {
 export function effectiveOrder<T extends { service: string }>(
   state: AppStateData | undefined,
   list: readonly T[],
-  prio: readonly string[] = [],
+  prio?: readonly string[],
 ): T[] {
-  const order = prio.length ? prio : state?.config.settings?.service_priority ?? [];
+  const order = prio ?? state?.config.settings?.service_priority ?? [];
   const rank = (tag: string) => {
     const idx = order.indexOf(tag);
     return idx >= 0 ? idx : order.length;
@@ -412,6 +412,21 @@ export function sonarrPageUrl(state: AppStateData | undefined, s: SeriesItem): s
   return `${url.replace(/\/+$/, '')}/series/${encodeURIComponent(s.titleSlug)}`;
 }
 
+export function upgradeBatches(ids: readonly number[], upgrades: ReadonlyMap<number, UpgradeCandidate>) {
+  const groups = new Map<string, { ids: number[]; service: string; listingId?: string; upgrade: boolean }>();
+  for (const id of ids) {
+    const item = upgrades.get(id);
+    const upgrade = Boolean(item?.decision);
+    const service = upgrade ? '' : item?.service ?? '';
+    const listingId = upgrade ? undefined : item?.listing_id;
+    const key = upgrade ? 'profile' : 'service:' + (listingId ?? service);
+    const group = groups.get(key);
+    if (group) group.ids.push(id);
+    else groups.set(key, { ids: [id], service, ...(listingId ? { listingId } : {}), upgrade });
+  }
+  return [...groups.values()];
+}
+
 export function sameUpgrade(
   a: UpgradeCandidate | null | undefined,
   b: UpgradeCandidate | null | undefined,
@@ -419,6 +434,7 @@ export function sameUpgrade(
   return (
     !b?.running &&
     a?.service === b?.service &&
+    a?.listing_id === b?.listing_id &&
     a?.better === b?.better &&
     a?.episodeFileId === b?.episodeFileId
   );

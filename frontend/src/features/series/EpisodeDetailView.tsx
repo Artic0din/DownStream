@@ -10,16 +10,10 @@ import {
 import { HttpError } from '../../api/index';
 import { useAppRuntime, useAppState, useNavigation } from '../../app/index';
 import {
-  ServiceOfferList,
-  buildSignInHref,
   formatDiskPills,
   offerActionLabel,
-  qualitySummaryFromSample,
-  type ServiceOfferActionKind,
-  type ServiceOfferItem,
 } from '../../ui/AvailabilityParts';
 import {
-  EmptyState,
   FailedScreen,
   Icon,
   SafeImage,
@@ -29,8 +23,8 @@ import {
   say,
   seat,
   unseatFrom,
-  type UpgradeCandidate,
 } from '../../ui/index';
+import { EpisodeOffers, type EpisodeChoice } from './EpisodeOffers';
 import { getEpisodeTrailNode } from './SeriesHero';
 import {
   aired,
@@ -40,10 +34,8 @@ import {
   home,
   later,
   release,
-  uses,
 } from './seriesHelpers';
 import type {
-  AvailabilityResponse,
   MergedRunCard,
   SeriesConfigEntry,
   SeriesEpisode,
@@ -57,14 +49,6 @@ import { useQualityTracker } from './useQualityTracker';
 export interface EpisodeDetailViewProps {
   tvdb: string;
   episodeId: string;
-}
-
-interface PendingEpisodeOffer {
-  readonly tag: string;
-  readonly serviceName: string;
-  readonly kind: ServiceOfferActionKind;
-  readonly targetQuality: string;
-  readonly upgrade: UpgradeCandidate | null;
 }
 
 const EMPTY_CONFIG: SeriesConfigEntry = {};
@@ -117,21 +101,19 @@ function EpisodeDetailLoaded({
   config,
 }: EpisodeDetailLoadedProps) {
   const runtime = useAppRuntime();
-  const { svc } = useAppState();
   const { setActiveTitleLabel, goBackTo } = useNavigation();
   const { ask, reviewSheet } = useDownloadAsk();
   const allLiveCards = useLiveMergedRuns();
 
   const where = useMemo(() => home(state, series), [state, series]);
-  const managed = Boolean(config?.service || config?.sources?.length);
+  const managed = config?.managed ?? Boolean(config?.service || config?.sources?.length);
 
   const [episodes, setEpisodes] = useState<SeriesEpisode[] | null>(null);
   const [episodesError, setEpisodesError] = useState('');
-  const [availRows, setAvailRows] = useState<AvailabilityResponse['services']>([]);
   const [sentIds, setSentIds] = useState<Set<number>>(() => new Set());
   const [busyTag, setBusyTag] = useState<string | null>(null);
   const [downloadError, setDownloadError] = useState('');
-  const [pendingOffer, setPendingOffer] = useState<PendingEpisodeOffer | null>(null);
+  const [pendingOffer, setPendingOffer] = useState<EpisodeChoice | null>(null);
 
   const mountedRef = useRef(true);
   const episodesSeqRef = useRef(0);
@@ -179,16 +161,6 @@ function EpisodeDetailLoaded({
 
   useEffect(() => {
     fetchEpisodes();
-    void runtime.http
-      .request<AvailabilityResponse>(`/api/series/${String(series.tvdbId)}/availability?cached=1`)
-      .then(
-        (res) => {
-          if (mountedRef.current && Array.isArray(res.services)) {
-            setAvailRows(res.services);
-          }
-        },
-        () => {},
-      );
     if (managed) {
       void qtRef.current
         .readMainListing()
@@ -327,83 +299,10 @@ function EpisodeDetailLoaded({
 
   const diskPills = formatDiskPills(episode.file);
   const epAvail = qt.listing.episodes.get(episode.id);
-  const seasonAvail = qt.listing.seasons.get(episode.seasonNumber);
   const epTrail = getEpisodeTrailNode(episode, cardMap, sentIds);
   const isBusy = Boolean(epTrail) || Boolean(epAvail?.upgrade?.running);
   const isAired = aired(episode);
   const epRel = episode.airDateUtc ? release(state, series.tvdbId, episode.airDateUtc) : null;
-  const returnHash = `#/series/${encodeURIComponent(tvdb)}/episodes/${String(episode.id)}`;
-
-  const seenTags = new Set<string>();
-  const offerItems: ServiceOfferItem[] = [];
-
-  const pushOffer = (
-    tag: string,
-    qualityFact: string,
-    secondaryLine: string | null,
-    forceSignIn = false,
-  ) => {
-    if (!tag || seenTags.has(tag)) {
-      return;
-    }
-    seenTags.add(tag);
-    const needsSignIn =
-      forceSignIn || Boolean(state.authentication?.[tag]?.needs_user_action);
-    const up = epAvail?.upgrade ?? null;
-    const isUp =
-      Boolean(up) && (!up?.service || up.service === tag || up.display_service === tag);
-    const kind: ServiceOfferActionKind = !episode.hasFile
-      ? 'download'
-      : isUp
-        ? 'upgrade'
-        : 'replace';
-    const disabled = isBusy || !managed || !isAired;
-
-    offerItems.push({
-      key: `${String(episode.id)}-${tag}`,
-      tag,
-      facts: qualityFact ? [qualityFact] : [],
-      secondaryLine,
-      needsSignIn,
-      signInHref: buildSignInHref(tag, returnHash),
-      actionKind: kind,
-      actionDisabled: disabled,
-      actionBusy: busyTag === tag,
-      onAction: () => {
-        setPendingOffer({
-          tag,
-          serviceName: svc(tag),
-          kind,
-          targetQuality: qualityFact || svc(tag),
-          upgrade: isUp ? up : null,
-        });
-      },
-    });
-  };
-
-  for (const offer of epAvail?.services ?? []) {
-    const qText = qualitySummaryFromSample(offer.sample, offer.resolution);
-    const changeNote = typeof offer.change === 'string' ? offer.change : null;
-    pushOffer(offer.service, qText, changeNote);
-  }
-
-  for (const row of availRows) {
-    if (row.status === 'needs_auth') {
-      pushOffer(row.service, 'Sign in to check availability', null, true);
-    } else if (row.status === 'found' && row.seasons?.[String(episode.seasonNumber)]) {
-      const seasonInfo = row.seasons[String(episode.seasonNumber)];
-      const tag = row.display_service || row.service;
-      pushOffer(tag, qualitySummaryFromSample(seasonInfo?.quality ?? null), null);
-    }
-  }
-
-  if (!offerItems.length && config) {
-    for (const tag of [...new Set(uses(config))]) {
-      const sample = seasonAvail?.samples.get(tag);
-      pushOffer(tag, qualitySummaryFromSample(sample), null);
-    }
-  }
-
   const handleConfirmOffer = async () => {
     if (!pendingOffer) {
       return;
@@ -417,7 +316,8 @@ function EpisodeDetailLoaded({
     const opts: AskDownloadOptions = {
       sonarr: where.sonarr,
       ...(isReplace ? { replace: true } : {}),
-      ...(chosen.upgrade?.decision ? { upgrade: true } : { service: chosen.tag }),
+      service: chosen.tag, listingId: chosen.listingId,
+      ...(chosen.upgrade?.decision ? { upgrade: true } : {}),
       ...(isReplace && fid ? { files: () => ({ [String(episode.id)]: fid }) } : {}),
     };
     const res = await ask([episode.id], opts);
@@ -504,21 +404,9 @@ function EpisodeDetailLoaded({
           ) : null}
         </div>
 
-        {offerItems.length > 0 ? (
-          <ServiceOfferList items={offerItems} variant="cards" resolveServiceName={svc} />
-        ) : (
-          <EmptyState
-            icon="search"
-            title={managed ? 'No Available Offers Yet' : 'Series Not Set Up'}
-            action={
-              !managed ? (
-                <a className="btn primary" href={`#/series/${encodeURIComponent(tvdb)}/setup`}>
-                  Set up service
-                </a>
-              ) : undefined
-            }
-          />
-        )}
+        <EpisodeOffers key={episode.id} tvdb={series.tvdbId} sonarr={where.sonarr}
+          episode={episode} upgrade={epAvail?.upgrade ?? null} onSelect={setPendingOffer}
+          variant="cards" disabled={isBusy || !managed || !isAired} busyTag={busyTag} />
 
         {downloadError ? (
           <p className="fnote bad" role="alert">

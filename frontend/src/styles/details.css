@@ -930,3 +930,35 @@ dialog.match-panel::backdrop {
 .d24-mb-12 { margin-bottom: 12px; }
 .d24-mb-14 { margin-bottom: 14px; }
 .d24-mt-12 { margin-top: 12px; }
+
+.series-services .sec, .series-service-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.series-services h2, .series-service h3 {
+  margin: 0 auto 0 0;
+}
+.series-service {
+  padding: 14px 16px;
+  overflow-wrap: anywhere;
+}
+.series-service + .series-service {
+  border-top: 1px solid var(--line);
+}
+.series-listing, .series-listing form {
+  display: grid;
+  gap: 8px;
+  margin-top: 10px;
+  line-height: 1.4;
+}
+.series-listing summary {
+  cursor: pointer;
+  padding-block: 6px;
+}
+.series-listing input, .series-listing textarea {
+  display: block;
+  width: 100%;
+  margin-top: 4px;
+}

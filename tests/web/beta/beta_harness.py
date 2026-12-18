@@ -764,6 +764,7 @@ class FakeDownloader:
                     "number": n,
                     "name": f"Episode {n}",
                     "series_title": title,
+                    "availability": {"access": "granted"},
                 }
                 for n, days in enumerate(AIRED_DAYS_AGO, 1)
                 if days > 0

@@ -405,7 +405,7 @@ export function UpgradesScreen() {
 
     const groupsMap = new Map<string, UpgradeItem[]>();
     for (const item of chosen) {
-      const key = `${String(item.tvdbId)}\0${item.decision ? 'profile' : item.service || ''}`;
+      const key = `${String(item.tvdbId)}\0${item.decision ? 'profile' : item.listing_id || item.service || ''}`;
       const list = groupsMap.get(key) ?? [];
       list.push(item);
       groupsMap.set(key, list);
@@ -439,6 +439,7 @@ export function UpgradesScreen() {
         episodeFileIds: filesFor(ids),
         ...(first.decision ? { profile_upgrade: true } : {}),
         ...(svcTag ? { service: svcTag } : {}),
+        ...(svcTag && first.listing_id ? { listing_id: first.listing_id } : {}),
       };
       try {
         const sendGroups = hasProfileLadder ? await reviewDownload(body) : [body];

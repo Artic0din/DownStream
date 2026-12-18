@@ -86,7 +86,7 @@ function seriesStatusSummary(
   mine: readonly MergedRunCard[],
   svc: (tag: string) => string,
 ): SeriesStatusBadge {
-  const managed = Boolean(config);
+  const managed = config?.managed ?? Boolean(config);
   const run = mine.find(running);
   const rel = release(state, s.tvdbId, s.nextAiring);
   const nextLabel = rel && upcoming(rel) ? soon(rel) : '';

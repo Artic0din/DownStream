@@ -253,7 +253,7 @@ export function SeriesDetailScreen({ tvdb, view }: SeriesDetailScreenProps) {
 
   const seriesConfig = state.config.series?.[tvdb];
 
-  if (view === 'episodes' && seriesConfig) {
+  if (view === 'episodes' && seriesConfig && seriesConfig.managed !== false) {
     return (
       <SeriesEpisodesView
         key={`episodes-${tvdb}`}

@@ -181,6 +181,8 @@ interface SettingsFormState {
   since: string;
   ladder: string;
   skip_upgrades: boolean;
+  service_priority: string;
+  excluded_services: string;
   upgrade_by_service_priority: string;
   download_only: string;
   audio_accept: string;
@@ -245,6 +247,8 @@ function buildInitialForm(
     since: (u.since ?? '').slice(0, 10),
     ladder: u.ladder ?? '',
     skip_upgrades: Boolean(u.skip_upgrades),
+    service_priority: u.service_priority?.join(',') ?? '*',
+    excluded_services: (u.excluded_services ?? []).join(','),
     upgrade_by_service_priority:
       u.upgrade_by_service_priority === true
         ? 'true'
@@ -327,6 +331,7 @@ export interface SeriesSettingsSheetProps {
   open: boolean;
   series: SeriesItem;
   config: SeriesConfigEntry;
+  available?: string[];
   onClose: () => void;
   onSaved: () => void;
 }
@@ -334,6 +339,7 @@ export interface SeriesSettingsSheetProps {
 function SeriesSettingsSheetContent({
   series,
   config: u,
+  available = [],
   onClose,
   onSaved,
 }: Omit<SeriesSettingsSheetProps, 'open'>) {
@@ -705,6 +711,8 @@ function SeriesSettingsSheetContent({
       broadcast,
       ladder: curForm.ladder,
       skip_upgrades: curForm.skip_upgrades,
+      service_priority: curForm.service_priority === '*' ? null : curForm.service_priority.split(',').filter(Boolean),
+      excluded_services: curForm.excluded_services.split(',').filter(Boolean),
       upgrade_by_service_priority:
         curForm.upgrade_by_service_priority === 'true'
           ? true
@@ -1110,6 +1118,9 @@ function SeriesSettingsSheetContent({
     };
   }, []);
 
+  const excluded = formState.excluded_services.split(',').filter(Boolean);
+  const priority = formState.service_priority === '*' ? state?.config.settings?.service_priority ?? [] : formState.service_priority.split(',').filter(Boolean);
+  const tags = [...new Set([...priority, ...available, ...excluded, ...(u.sources ?? []).map(s => s.service), u.service ?? ''].filter(Boolean))];
   const setField = <K extends keyof SettingsFormState>(
     name: K,
     value: SettingsFormState[K],
@@ -1321,6 +1332,35 @@ function SeriesSettingsSheetContent({
           ) : null}
 
           <div ref={panelRef} className="series-settings" inert={panelInert}>
+          {tags.length > 0 && <section className="group" aria-label="Service priority">
+            <div className="cell">
+              <strong>Service priority</strong>
+              <button type="button" className="btn sm" disabled={formState.service_priority === '*'}
+                onClick={() => { setField('service_priority', '*'); }}>Use global order</button>
+              <button type="button" className="btn sm" disabled={!formState.service_priority}
+                onClick={() => { setField('service_priority', ''); }}>Equal priority</button>
+            </div>
+            {tags.map((tag, index) => <div key={tag} className="cell">
+              <label>
+                <input type="checkbox" checked={!excluded.includes(tag)} aria-label={'Include ' + svc(tag)}
+                  onChange={event => { setField('excluded_services',
+                    (event.target.checked ? excluded.filter(t => t !== tag) : [...excluded, tag]).join(',')); }} />
+                {svc(tag)}
+              </label>
+              {[-1, 1].map(delta => {
+                const target = index + delta;
+                const direction = delta < 0 ? 'up' : 'down';
+                return <button type="button" className="btn sm" key={delta}
+                  disabled={target < 0 || target >= tags.length}
+                  aria-label={'Move ' + svc(tag) + ' ' + direction}
+                  onClick={() => {
+                    const order = tags.filter(t => t !== tag);
+                    order.splice(target, 0, tag);
+                    setField('service_priority', order.join(','));
+                  }}>{delta < 0 ? 'Up' : 'Down'}</button>;
+              })}
+            </div>)}
+          </section>}
           <div className="group">
             {renderToggle('hide_schedule', 'Hide from Schedule')}
             <Field

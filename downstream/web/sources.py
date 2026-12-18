@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from . import options, quality
 
@@ -163,11 +165,14 @@ def _option_fields_for(layers: tuple[dict[str, Any], ...]) -> dict[str, Any]:
     return fields
 
 
-def _clean_pair(entry: Mapping[str, Any]) -> tuple[str, str] | None:
+def _clean_pair(entry: Mapping[str, Any], *, allow_programmes: bool = False) -> tuple[str, str] | None:
     raw_service = entry.get("service")
     raw_title = entry.get("title")
     if not isinstance(raw_service, str):
         return None
+    if allow_programmes and entry.get("programmes") is True and raw_service.strip() and not raw_title:
+        # Each episode resolves its own programme ID before the account check.
+        return raw_service.strip(), ""
     if raw_title is None or isinstance(raw_title, (bool, Mapping, list, tuple)):
         return None
     service = raw_service.strip()
@@ -204,11 +209,9 @@ def effective_service_priority(
     show: Mapping[str, Any] | None,
     config: Mapping[str, Any] | None,
 ) -> list[str]:
-    """Per-series service_priority if non-empty, else global settings.service_priority, else []."""
-    if isinstance(show, Mapping):
-        own = normalize_priority_list(show.get("service_priority"))
-        if own:
-            return own
+    """An explicit empty order means equal priority. Only an omitted order inherits settings."""
+    if isinstance(show, Mapping) and show.get("service_priority") is not None:
+        return normalize_priority_list(show["service_priority"])
     if isinstance(config, Mapping):
         settings = config.get("settings")
         if isinstance(settings, Mapping):
@@ -236,18 +239,88 @@ def priority_rank(
     return len(eff) + len(fb)
 
 
+def managed(show: Mapping[str, Any] | None) -> bool:
+    """Legacy links imply intent until the user explicitly changes it."""
+    return bool(show and show.get("managed", show.get("sources") or show.get("service")))
+
+
+def listing_key(entry: Mapping[str, Any]) -> tuple[str, str, str]:
+    service = str(entry.get("service") or "").strip()
+    catalog = entry.get("catalog") or (entry.get("service_options") or {}).get("--catalog")
+    if not catalog and entry.get("display_service") == "ITUNES":
+        catalog = "itunes"
+    locator = entry.get("url") if "url" in entry else entry.get("title")
+    return service, str(catalog or DEFAULT_CATALOGS.get(service, "")), str(locator or "").strip()
+
+
+def listing_id(entry: Mapping[str, Any]) -> str:
+    return hashlib.sha256(json.dumps(listing_key(entry)).encode()).hexdigest()
+
+
+Access = Literal["eligible", "needs_confirmation", "payment_required", "denied"]
+
+
+def episode_access(items: Iterable[Mapping[str, Any]]) -> Access:
+    """Combine account evidence from the exact listing and its track response. A denial always wins."""
+    granted = False
+    for item in items:
+        for row in (item, item.get("title")):
+            if not isinstance(row, Mapping) or not isinstance(data := row.get("availability"), Mapping):
+                continue
+            access = data.get("access")
+            if access == "denied":
+                return "denied"
+            if access == "unknown" or access not in (None, "granted"):
+                return "needs_confirmation"
+            if access == "granted" or data.get("paid") is False:
+                granted = True
+            elif data.get("paid") is True:
+                return "payment_required"
+    return "eligible" if granted else "needs_confirmation"
+
+
+def selection_show(show: Mapping[str, Any], rows: Sequence[Mapping[str, Any]]) -> dict:
+    """Join discoveries to the user's corrections for this request only. Never save the result."""
+    saved = show.get("sources") or [show, show.get("fallback")]
+    entries = {}
+    for src in saved:
+        if not isinstance(src, Mapping) or not _clean_pair(src, allow_programmes=True):
+            continue
+        own = {k: _thaw(src[k]) for k in SOURCE_OWN_KEYS if k in src}
+        if src is show:
+            # The legacy primary shares these with every listing.
+            own.pop("options", None)
+            own.pop("ladder", None)
+        entries[listing_key(src)] = {**own, "_saved": True}
+    for row in rows:
+        tag, catalog, url = key = listing_key(row)
+        if not tag or not url or url.startswith("-") or row.get("status") not in ("found", "empty"):
+            continue
+        if row.get("match") != "confident" or row.get("configured") or key in entries:
+            continue
+        entries[key] = {
+            "service": tag,
+            "title": url,
+            "service_options": catalog_service_options(tag, catalog) if catalog else {},
+        }
+    excluded = set(show.get("excluded_services") or ())
+    items = [item for key, item in entries.items() if key[0] not in excluded]
+    shared = {k: _thaw(v) for k, v in show.items() if k not in _SOURCE_EXCLUDED_SHARED_KEYS or k == "options"}
+    return {**shared, "_selection": True, "sources": items}
+
+
 def series_sources(show: Mapping[str, Any] | None) -> list[dict[str, Any]]:
     """Materialize every configured source of ``show`` as a single-source show-compatible dict.
 
     Supports both multi-service ``sources`` lists and legacy ``service``/``title`` (+ optional
-    ``fallback``) configs. Deduplicates by ``(service, str(title))`` preserving order.
+    ``fallback``) configs. Deduplicates by service, catalog and listing preserving order.
     """
     if not isinstance(show, Mapping):
         return []
 
     raw_sources = show.get("sources")
     out: list[dict[str, Any]] = []
-    seen: set[tuple[str, str]] = set()
+    seen: set[tuple[str, str, str]] = set()
 
     base_layers = _option_layers_of(show)
 
@@ -256,10 +329,10 @@ def series_sources(show: Mapping[str, Any] | None) -> list[dict[str, Any]]:
         for entry in raw_sources:
             if not isinstance(entry, Mapping):
                 continue
-            pair = _clean_pair(entry)
-            if pair is None or pair in seen:
+            pair = _clean_pair(entry, allow_programmes=bool(show.get("_selection")))
+            if pair is None or listing_key(entry) in seen:
                 continue
-            seen.add(pair)
+            seen.add(listing_key(entry))
             service, title = pair
             entry_layers = _option_layers_of(entry)
             entry_svc_options = (
@@ -272,6 +345,8 @@ def series_sources(show: Mapping[str, Any] | None) -> list[dict[str, Any]]:
                 **_option_fields_for((*base_layers, *entry_layers)),
                 "service_options": entry_svc_options,
             }
+            if entry.get("_saved"):
+                materialized["_saved"] = True
             for key in SOURCE_NUMBERING_KEYS:
                 if entry.get(key):
                     materialized[key] = _thaw(entry[key])
@@ -302,7 +377,7 @@ def series_sources(show: Mapping[str, Any] | None) -> list[dict[str, Any]]:
 
     primary_pair = _clean_pair(show)
     if primary_pair is not None:
-        seen.add(primary_pair)
+        seen.add(listing_key(show))
         service, title = primary_pair
         primary = {
             k: _thaw(v)
@@ -320,8 +395,8 @@ def series_sources(show: Mapping[str, Any] | None) -> list[dict[str, Any]]:
     alt = show.get("fallback")
     if isinstance(alt, Mapping):
         alt_pair = _clean_pair(alt)
-        if alt_pair is not None and alt_pair not in seen:
-            seen.add(alt_pair)
+        if alt_pair is not None and listing_key(alt) not in seen:
+            seen.add(listing_key(alt))
             alt_service, alt_title = alt_pair
             own = {k: _thaw(v) for k, v in show.items() if k not in _FALLBACK_EXCLUDED_KEYS}
             fallback_dict: dict[str, Any] = {
@@ -365,6 +440,7 @@ def source_key(
     title: object,
     *,
     unique_services: Iterable[str] | None = None,
+    catalog: str = "",
 ) -> str:
     """Stable storage key for a per-source cache entry.
 
@@ -374,6 +450,8 @@ def source_key(
     """
     svc = service.strip() if isinstance(service, str) else ""
     ttl = str(title or "").strip()
+    if catalog and catalog != DEFAULT_CATALOGS.get(svc):
+        return f"{svc}:{catalog}:{ttl}"
     if unique_services is not None and svc in unique_services:
         return svc
     return f"{svc}:{ttl}" if ttl else svc
@@ -395,6 +473,7 @@ def lookup_source_entry(
     title: object,
     *,
     unique_services: Iterable[str] | None = None,
+    catalog: str = "",
 ) -> Mapping[str, Any] | None:
     """Look up a per-source cache entry by composite ``(service, title)`` key with bare-tag fallback."""
     if not isinstance(per_source, Mapping):
@@ -403,6 +482,9 @@ def lookup_source_entry(
     ttl = str(title or "").strip()
     if not svc:
         return None
+    if catalog and catalog != DEFAULT_CATALOGS.get(svc):
+        exact = per_source.get(source_key(svc, ttl, catalog=catalog))
+        return exact if isinstance(exact, Mapping) else None
     composite = per_source.get(source_key(svc, ttl))
     if isinstance(composite, Mapping):
         return composite
@@ -481,13 +563,12 @@ def rank_candidates(
 ) -> list[dict[str, Any]]:
     """Return copies of ``candidates`` ordered best-first by quality, then service priority."""
     scored = any(c.get("decision") for c in candidates)
-    if scored:
-        candidates = sorted(candidates, key=lambda c: c["service"])
-        fallback_order = ()
+    # Stable ordering breaks only exact quality/priority ties. Config order is not a preference.
+    candidates = sorted(candidates, key=lambda c: (c["service"], not (c.get("show") or {}).get("_saved")))
     ranked = quality.rank_candidates(
         candidates,
         ladder=ladder,
-        priority_fn=lambda svc: priority_rank(svc, show, config, fallback_order=fallback_order),
+        priority_fn=lambda svc: priority_rank(svc, show, config),
     )
     if scored:
         from .profiles import rank
@@ -513,8 +594,8 @@ def should_upgrade_candidate(
     """
     cur_svc = current_service.strip() if isinstance(current_service, str) else ""
     cand_svc = candidate_service.strip() if isinstance(candidate_service, str) else ""
-    cur_prio = priority_rank(cur_svc, show, config, fallback_order=fallback_order) if cur_svc else None
-    cand_prio = priority_rank(cand_svc, show, config, fallback_order=fallback_order) if cand_svc else None
+    cur_prio = priority_rank(cur_svc, show, config) if cur_svc else None
+    cand_prio = priority_rank(cand_svc, show, config) if cand_svc else None
     return quality.should_upgrade_candidate(
         current_step=current_step,
         candidate_step=candidate_step,

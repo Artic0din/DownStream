@@ -34,6 +34,7 @@ export interface EpisodeFileInfo {
 }
 
 export interface UpgradeCandidate {
+  listing_id?: string;
   episodeId?: number;
   episodeFileId?: number | null;
   service?: string | null;
@@ -54,6 +55,12 @@ export interface UpgradeCandidate {
 }
 
 export interface SeriesSourceConfig {
+  service_options?: Record<string, unknown>;
+  season_map?: Record<string, number | string>;
+  season_offset?: number;
+  season_offset_from?: number;
+  episode_map?: Record<string, string>;
+  episode_offset?: number;
   service?: string | null;
   title?: string | number | null;
   sources?: SeriesSourceConfig[] | null;
@@ -61,6 +68,7 @@ export interface SeriesSourceConfig {
 }
 
 export interface AvailabilityEpisode {
+  episodeNumber?: number;
   id: number;
   seasonNumber: number;
   title?: string | null;
@@ -92,6 +100,9 @@ export interface ProbeListing {
 }
 
 export interface CachedAvailabilityService {
+  url?: string | null;
+  excluded?: boolean;
+  catalog?: string;
   status?: string | null;
   service: string;
   display_service?: string | null;
@@ -99,6 +110,8 @@ export interface CachedAvailabilityService {
     string | number,
     {
       episode_titles?: string[] | null;
+      access?: Record<string, string>;
+      verified?: Record<string, string>;
       quality?: QualitySample | null;
       sample_episode?: string | null;
     } | undefined
@@ -263,7 +276,7 @@ export function seriesAvailability(
   const seasons = new Map<number, SeasonAvailability>();
   const episodes = new Map<number, EpisodeAvailability>();
   const catalogEps = new Map<string, Set<number>>();
-  const found = (cached?.services ?? []).filter((r) => r.status === 'found');
+  const found = (cached?.services ?? []).filter((r) => r.status === 'found' && !r.excluded);
 
   const catalogs = (tag: string, n: number, epId?: number): string[] => {
     const rows = found.filter((r) => r.service === tag);
@@ -606,6 +619,26 @@ export function seriesAvailability(
 
     for (const tag of entry.byEpisodeId.get(e.id) ?? []) {
       addOffer(tag);
+    }
+
+    // New listings identify exact episode numbers. A season sample or title match
+    // cannot supply an episode that was never listed, including on a sibling catalog.
+    if (e.episodeNumber !== undefined && cached?.services?.some(row => row.excluded ||
+      Object.values(row.seasons ?? {}).some(season => season?.access))) {
+      offers.clear();
+      for (const row of found) {
+        const source = configs.find(c => c.service === row.service && String(c.title) === row.url &&
+          (c.service_options?.['--catalog'] ?? (row.service === 'ATVP' ? 'subscription' : '')) === (row.catalog ?? ''));
+        const pad = (value: number) => String(value).padStart(2, '0');
+        const mapped: string | undefined = source?.episode_map?.['S' + pad(n) + 'E' + pad(e.episodeNumber)];
+        const season = Number(source?.season_map?.[n] ?? (n + (n >= (source?.season_offset_from ?? 1) ? source?.season_offset ?? 0 : 0)));
+        const code = mapped ?? ('S' + pad(season) + 'E' + pad(e.episodeNumber + (source?.episode_offset ?? 0)));
+        const info = row.seasons?.[Number(code.slice(1, code.indexOf('E')))];
+        if (info?.access?.[code] !== 'eligible') continue;
+        const service = row.display_service || row.service;
+        const video = info.verified?.[code];
+        offers.set(service, { service, change: undefined, resolution: video?.match(/^[0-9]+p/)?.[0] ?? '', sample: video ? { video } : null });
+      }
     }
 
     if (upgrade) {

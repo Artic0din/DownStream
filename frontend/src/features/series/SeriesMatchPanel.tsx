@@ -274,14 +274,25 @@ export function buildMatchSaveEdits(
     : config?.fallback
       ? { fallback: null }
       : {};
-  return {
+  const edits = {
     service: draft.service,
     title: draft.title.trim(),
     season_map: mapped,
+    ...(changedPage && config?.title ? {
+      season_pages: {}, episode_map: {}, season_offset: 0, season_offset_from: 1, episode_offset: 0,
+      service_options: changedService ? {} : config.service_options,
+    } : {}),
     ...(hasHiddenNumbering ? {} : { sonarr_order: series.order || 'official' }),
     ...(changedService ? { release_time: '', release_day: 0, release_zone: '' } : {}),
     ...fallbackEdit,
   };
+  if (!config?.sources?.length) return edits;
+  const next = config.sources.map(src =>
+    src.service === config.service && src.title === config.title &&
+    src.service_options?.['--catalog'] === config.service_options?.['--catalog']
+      ? { ...src, ...edits }
+      : src);
+  return { ...edits, sources: next };
 }
 
 export function formatMappingSummary(

@@ -11,13 +11,8 @@ import { useNavigate } from '@tanstack/react-router';
 import { useAppRuntime, useAppState, useNavigation } from '../../app/index';
 import { queryKeys, type StatePayload } from '../../query/index';
 import {
-  ServiceOfferList,
-  buildSignInHref,
   formatDiskPills,
   offerActionLabel,
-  qualitySummaryFromSample,
-  type ServiceOfferActionKind,
-  type ServiceOfferItem,
 } from '../../ui/AvailabilityParts';
 import {
   Glyph,
@@ -34,7 +29,9 @@ import {
   type EpisodeOffer,
   type UpgradeCandidate,
 } from '../../ui/index';
+import { EpisodeOffers, type EpisodeChoice } from './EpisodeOffers';
 import { getEpisodeTrailNode } from './SeriesHero';
+import { AvailableServices } from './AvailableServices';
 import { SeriesMatchPanel } from './SeriesMatchPanel';
 import { SeriesSettingsSheet } from './SeriesSettingsSheet';
 import {
@@ -46,16 +43,15 @@ import {
   home,
   later,
   listed,
-  noLadder,
   numbering,
   orderName,
   release,
   sameUpgrade,
+  upgradeBatches,
   sonarrPageUrl,
   unmonitored,
   upcoming,
   upgradeLabel,
-  uses,
 } from './seriesHelpers';
 import type {
   AppStateData,
@@ -97,13 +93,7 @@ interface EpisodeRowStatus {
 
 interface QuickPickerState {
   readonly episode: SeriesEpisode;
-  readonly preview: {
-    readonly tag: string;
-    readonly serviceName: string;
-    readonly kind: ServiceOfferActionKind;
-    readonly targetQuality: string;
-    readonly upgrade: UpgradeCandidate | null;
-  } | null;
+  readonly preview: EpisodeChoice | null;
 }
 
 type BatchModalMode = 'closed' | 'all-seasons' | 'review';
@@ -162,7 +152,7 @@ export function SeriesOverviewView({
   const allLiveCards = useLiveMergedRuns();
 
   const where = useMemo(() => home(state, series), [state, series]);
-  const managed = Boolean(u?.service || u?.sources?.length);
+  const managed = u?.managed ?? Boolean(u?.service || u?.sources?.length);
   const trackerConfig = u ?? EMPTY_CONFIG;
 
   const [episodes, setEpisodes] = useState<SeriesEpisode[] | null>(null);
@@ -220,6 +210,7 @@ export function SeriesOverviewView({
   const qt = useQualityTracker({
     series,
     config: trackerConfig,
+    discover: true,
     where,
     episodes,
   });
@@ -378,7 +369,7 @@ export function SeriesOverviewView({
 
   const executeProbeCheck = useCallback(
     (manual = false) => {
-      if (!u) {
+      if (!u?.service) {
         return;
       }
       const myProbe = ++probeSeqRef.current;
@@ -426,7 +417,7 @@ export function SeriesOverviewView({
   );
 
   useEffect(() => {
-    if (!managed) {
+    if (!managed || !u?.service) {
       return;
     }
     if (autoCheck && didAutoCheckRef.current !== series.tvdbId) {
@@ -646,6 +637,7 @@ export function SeriesOverviewView({
 
   const closeQuickPicker = useCallback(() => {
     setQuickPicker(null);
+    qtRef.current.refresh('?cached=1');
     const trigger = pickerTriggerRef.current;
     pickerTriggerRef.current = null;
     if (trigger?.isConnected) {
@@ -809,29 +801,16 @@ export function SeriesOverviewView({
       }
     }
 
-    const upGroups = new Map<string | null, number[]>();
-    for (const id of sel.up) {
-      const up = upgrades.get(id);
-      const key = up?.decision ? null : up?.service ?? '';
-      const list = upGroups.get(key);
-      if (list) {
-        list.push(id);
-      } else {
-        upGroups.set(key, [id]);
-      }
-    }
-
     const asks: Array<[number[], AskDownloadOptions]> = [
       [sel.miss, { sonarr: where.sonarr, retry: Boolean(health) }],
       [sel.disk, { sonarr: where.sonarr, replace: true, files: () => diskFiles }],
-      ...[...upGroups.entries()].map(
-        ([service, ids]): [number[], AskDownloadOptions] => [
+      ...upgradeBatches(sel.up, upgrades).map(
+        ({ ids, ...target }): [number[], AskDownloadOptions] => [
           ids,
           {
             sonarr: where.sonarr,
             replace: true,
-            service: service ?? '',
-            upgrade: service === null,
+            ...target,
             files: (targetIds) => {
               const out: Record<string, number> = {};
               for (const id of targetIds) {
@@ -849,75 +828,6 @@ export function SeriesOverviewView({
 
     setBatchModal('closed');
     await executeDownloadBatches(asks, 'batch');
-  };
-
-  const buildEpisodeOffers = (ep: SeriesEpisode): ServiceOfferItem[] => {
-    const st = epStatusMap.get(ep.id);
-    const seasonAvail = qt.listing.seasons.get(ep.seasonNumber);
-    const seen = new Set<string>();
-    const items: ServiceOfferItem[] = [];
-    const returnHash = `#/series/${String(series.tvdbId)}`;
-
-    const pushOffer = (
-      tag: string,
-      qualityFact: string,
-      changeNote: string,
-      upgrade: UpgradeCandidate | null,
-    ) => {
-      if (!tag || seen.has(tag)) {
-        return;
-      }
-      seen.add(tag);
-      const needsSignIn = Boolean(state.authentication?.[tag]?.needs_user_action);
-      const isUp =
-        Boolean(upgrade) &&
-        (!upgrade?.service || upgrade.service === tag || upgrade.display_service === tag);
-      const kind: ServiceOfferActionKind = !ep.hasFile
-        ? 'download'
-        : isUp
-          ? 'upgrade'
-          : 'replace';
-      const facts = [qualityFact, changeNote].filter(Boolean);
-      items.push({
-        key: `${String(ep.id)}-${tag}`,
-        tag,
-        facts,
-        needsSignIn,
-        signInHref: buildSignInHref(tag, returnHash),
-        actionKind: kind,
-        onAction: () => {
-          setQuickPicker((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  preview: {
-                    tag,
-                    serviceName: svc(tag),
-                    kind,
-                    targetQuality: qualityFact || svc(tag),
-                    upgrade: isUp ? upgrade : null,
-                  },
-                }
-              : prev,
-          );
-        },
-      });
-    };
-
-    for (const offer of st?.offers ?? []) {
-      const qText = qualitySummaryFromSample(offer.sample, offer.resolution);
-      pushOffer(offer.service, qText, typeof offer.change === 'string' ? offer.change : '', st?.upgrade ?? null);
-    }
-
-    if (!items.length && u) {
-      const configuredTags = [...new Set(uses(u))];
-      for (const tag of configuredTags) {
-        const sample = seasonAvail?.samples.get(tag);
-        pushOffer(tag, qualitySummaryFromSample(sample), '', st?.upgrade ?? null);
-      }
-    }
-
-    return items;
   };
 
   const handleUpgradeAction = (kind: 'check' | 'stop') => {
@@ -987,7 +897,8 @@ export function SeriesOverviewView({
     const opts: AskDownloadOptions = {
       sonarr: where.sonarr,
       ...(isReplace ? { replace: true } : { retry: Boolean(health) }),
-      ...(preview.upgrade?.decision ? { upgrade: true } : { service: preview.tag }),
+      service: preview.tag, listingId: preview.listingId,
+      ...(preview.upgrade?.decision ? { upgrade: true } : {}),
       ...(isReplace && fid ? { files: () => ({ [String(episode.id)]: fid }) } : {}),
     };
     closeQuickPicker();
@@ -1027,7 +938,7 @@ export function SeriesOverviewView({
         .map((x) => svc(x.service))
         .join(', ');
     }
-    return u.service ? svc(u.service) : 'Not set up';
+    return u.service ? svc(u.service) : 'Automatic';
   })();
 
   const positiveSeasonsCount =
@@ -1097,7 +1008,7 @@ export function SeriesOverviewView({
       Boolean(upgradesSeries) &&
       !upgradesSeries?.scanned &&
       (!upgradesAll?.checked || (u.since ?? '') > upgradesAll.checked);
-    if (neverChecked && !noLadder(state, series, u)) {
+    if (neverChecked) {
       return (
         <button
           className="btn sm"
@@ -1118,7 +1029,7 @@ export function SeriesOverviewView({
 
   const sonarrUrl = sonarrPageUrl(state, series);
   const quickPickerDisk = quickPicker ? formatDiskPills(quickPicker.episode.file) : null;
-  const quickPickerOffers = quickPicker ? buildEpisodeOffers(quickPicker.episode) : [];
+
 
   return (
     <div ref={rootRef} className="detail-page">
@@ -1164,7 +1075,7 @@ export function SeriesOverviewView({
                 {probeListingText}
               </span>
             ) : null}
-            {managed && u ? (
+            {managed && u?.service ? (
               <button
                 className="btn sm"
                 type="button"
@@ -1249,6 +1160,8 @@ export function SeriesOverviewView({
         </div>
       ) : null}
 
+      <AvailableServices state={state} series={series} config={u} tracker={qt} onSaved={onConfigUpdated} />
+
       <div
         id="wrap31"
         className={isHeld ? 'match-banner warn' : 'match-banner'}
@@ -1262,17 +1175,10 @@ export function SeriesOverviewView({
                 {`Sonarr changed from ${orderName(series, u?.sonarr_order)} to ${orderName(series, series.order)}.`}
               </small>
             </>
-          ) : !managed ? (
-            <>
-              <strong>Set up service</strong>
-              <small>Match this series to a streaming service to download episodes.</small>
-            </>
           ) : (
             <>
-              <strong>Numbering confirmed</strong>
-              <small>
-                {configuredNumbering || `${serviceSummary} · New episodes can download automatically.`}
-              </small>
+              {u?.service && <strong>Numbering confirmed</strong>}
+              {configuredNumbering && <small>{configuredNumbering}</small>}
             </>
           )}
         </div>
@@ -1751,12 +1657,10 @@ export function SeriesOverviewView({
                   Close
                 </button>
               </header>
-              <ServiceOfferList
-                items={quickPickerOffers}
-                variant="list"
-                resolveServiceName={svc}
-                emptyMessage="No configured service options available."
-              />
+              <EpisodeOffers key={quickPicker.episode.id} tvdb={series.tvdbId}
+                sonarr={where.sonarr} episode={quickPicker.episode} variant="list"
+                upgrade={epStatusMap.get(quickPicker.episode.id)?.upgrade ?? null}
+                onSelect={preview => { setQuickPicker(current => current ? { ...current, preview } : null); }} />
             </>
           )
         ) : null}
@@ -1783,6 +1687,7 @@ export function SeriesOverviewView({
       {u ? (
         <SeriesSettingsSheet
           open={settingsOpen}
+          available={qt.availability?.services.map(s => s.service) ?? []}
           series={series}
           config={u}
           onClose={() => {

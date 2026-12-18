@@ -26,6 +26,7 @@ import {
   release,
   replaceNote,
   sameUpgrade,
+  upgradeBatches,
   upgradeLabel,
 } from './seriesHelpers';
 import type {
@@ -479,7 +480,7 @@ export function SeriesEpisodesView({ state, series, config: u }: SeriesEpisodesV
   ): Promise<{
     up: Record<string, number>;
     disk: Record<string, number>;
-    groups: Map<string | null, number[]>;
+    groups: ReturnType<typeof upgradeBatches>;
   } | null> => {
     const picked = (Object.entries(sel) as Array<[SelectableKind, number[]]>).filter(
       ([, ids]) => ids.length > 0,
@@ -568,17 +569,7 @@ export function SeriesEpisodesView({ state, series, config: u }: SeriesEpisodesV
       }
     }
 
-    const groups = new Map<string | null, number[]>();
-    for (const id of sel.up) {
-      const up = upgrades.get(id);
-      const key = up?.decision ? null : up?.service ?? '';
-      const list = groups.get(key);
-      if (list) {
-        list.push(id);
-      } else {
-        groups.set(key, [id]);
-      }
-    }
+    const groups = upgradeBatches(sel.up, upgrades);
     return { up: upFiles, disk: diskFiles, groups };
   };
 
@@ -639,14 +630,13 @@ export function SeriesEpisodesView({ state, series, config: u }: SeriesEpisodesV
     if (!files || !mountedRef.current) {
       return;
     }
-    const upAsks: Array<[number[], AskDownloadOptions]> = [...files.groups.entries()].map(
-      ([service, ids]) => [
+    const upAsks: Array<[number[], AskDownloadOptions]> = files.groups.map(
+      ({ ids, ...target }) => [
         ids,
         {
           sonarr: where.sonarr,
           replace: true,
-          service: service ?? '',
-          upgrade: service === null,
+          ...target,
           files: (selectedIds) => {
             const out: Record<string, number> = {};
             for (const id of selectedIds) {

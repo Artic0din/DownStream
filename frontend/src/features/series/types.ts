@@ -59,6 +59,8 @@ export interface SeriesSourceEntry extends Omit<SeriesSourceConfig, 'sources'> {
 }
 
 export interface SeriesConfigEntry extends SeriesSourceConfig {
+  managed?: boolean;
+  excluded_services?: string[];
   service?: string;
   title?: string;
   sources?: SeriesSourceEntry[];
@@ -217,7 +219,27 @@ export interface ProbeResult extends ProbeListing {
   season_map?: Record<string, number | string>;
 }
 
+export interface VerifiedOffer {
+  service: string;
+  listing_id: string;
+  catalog: string;
+  video: string;
+  code: string;
+}
+
+export interface EpisodeCheck {
+  state: string;
+  offers: VerifiedOffer[];
+  failures: { service: string; reason: string }[];
+}
+
 export interface AvailabilityServiceRow {
+  listing_id?: string;
+  catalog?: string;
+  eligibility?: string;
+  excluded?: boolean;
+  configured?: boolean;
+  candidates?: { title: string; id: string; url: string; label: string }[];
   service: string;
   display_service?: string;
   name?: string;
@@ -229,6 +251,9 @@ export interface AvailabilityServiceRow {
     string,
     {
       episode_titles?: string[] | null;
+      verified?: Record<string, string>;
+      access?: Record<string, string>;
+      quality_stale?: boolean;
       quality?: {
         video?: string | null;
         audio?: string | null;
@@ -250,6 +275,8 @@ export interface AvailabilityWinnerEntry {
 }
 
 export interface AvailabilityResponse extends CachedAvailability {
+  episode?: EpisodeCheck;
+  priority?: string[];
   services: AvailabilityServiceRow[];
   winners?: Record<string, AvailabilityWinnerEntry | undefined>;
   configured_winners?: Record<string, AvailabilityWinnerEntry | undefined>;

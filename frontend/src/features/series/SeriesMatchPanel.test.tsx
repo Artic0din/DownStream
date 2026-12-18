@@ -20,10 +20,12 @@ import {
   ServiceOfferList,
   buildSignInHref,
   formatDiskPills,
+  seriesAvailability,
   type ServiceOfferItem,
 } from '../../ui/AvailabilityParts';
 import { resetAnnouncer } from '../../ui/index';
 import { MovieDetailScreen } from '../movies/MovieDetailScreen';
+import { seasonLines } from './AvailableServices';
 import { EpisodeDetailView } from './EpisodeDetailView';
 import {
   SeriesMatchPanel,
@@ -271,6 +273,12 @@ describe('SeriesMatchPanel pure helpers', () => {
 
     expect(buildMatchSaveEdits(shifted, SAMPLE_SERIES, SAMPLE_CONFIG, seasons)).toEqual({
       service: 'AMZN',
+      service_options: {},
+      season_pages: {},
+      episode_map: {},
+      season_offset: 0,
+      season_offset_from: 1,
+      episode_offset: 0,
       title: 'Severance',
       season_map: { '2': 3 },
       sonarr_order: 'dvd',
@@ -663,7 +671,11 @@ describe('MovieDetailScreen, SeriesOverviewView, and EpisodeDetailView (details2
         return Promise.resolve(episodes);
       }
       if (url.includes('/availability')) {
-        return Promise.resolve({ services: [] });
+        return Promise.resolve({ services: [], episode: {
+            state: 'Available',
+            offers: [{ service: 'ATVP', catalog: 'subscription', code: 'S02E01', listing_id: 'apple-1', video: '2160p DV' }],
+            failures: [],
+          } });
       }
       if (url.includes('/upgrades')) {
         return Promise.resolve({ scan: {}, items: [] });
@@ -700,8 +712,9 @@ describe('MovieDetailScreen, SeriesOverviewView, and EpisodeDetailView (details2
     expect(appEl.textContent).toContain('Download missing');
 
     // Open episode Quick Picker dialog reusing ServiceOfferList
-    act(() => {
+    await act(async () => {
       appEl.querySelector<HTMLButtonElement>('[data-ep-pick="201"]')?.click();
+      await Promise.resolve();
     });
     expect(appEl.querySelector('[data-offer-action="ATVP"]')?.textContent).toBe('Download');
   });
@@ -738,6 +751,11 @@ describe('MovieDetailScreen, SeriesOverviewView, and EpisodeDetailView (details2
       }
       if (url.includes('/availability')) {
         return Promise.resolve({
+          episode: {
+            state: 'Available',
+            offers: [{ service: 'ATVP', catalog: 'subscription', code: 'S02E01', listing_id: 'apple-1', video: '2160p DV' }],
+            failures: [],
+          },
           services: [
             {
               service: 'ATVP',
@@ -777,6 +795,44 @@ describe('MovieDetailScreen, SeriesOverviewView, and EpisodeDetailView (details2
       await Promise.resolve();
     });
     expect(downloaded).toHaveLength(1);
+    expect(downloaded[0]?.body).toMatchObject({ service: 'ATVP', listing_id: 'apple-1' });
     expect((downloaded[0]?.body as Record<string, unknown>)['episodeIds']).toEqual([201]);
+  });
+});
+
+
+describe('Available Services', () => {
+  it('splits estimates at a gap, unknown season or mixed verified quality', () => {
+    const hd = { quality: { video: '1080p' } };
+    const lines = seasonLines({
+      service: 'STAN', status: 'found',
+      seasons: {
+        1: hd, 2: hd, 4: hd, 5: {}, 6: hd,
+        7: { ...hd, verified: { S07E01: '1080p', S07E02: '720p' } },
+        8: { quality: { video: '720p' } }, 9: { quality: { video: '720p' } },
+      },
+    });
+    expect(lines.map(l => [l.seasons, l.label])).toEqual([
+      [[1, 2], '1080p (estimate)'], [[4], '1080p (estimate)'], [[5], 'Quality unknown'],
+      [[6], '1080p (estimate)'], [[7], 'Mixed Quality'], [[8, 9], '720p (estimate)'],
+    ]);
+    expect(lines[4]?.verified).toEqual({ S07E01: '1080p', S07E02: '720p' });
+  });
+
+  it('uses exact catalog numbering, never a sibling sample or title for a missing episode', () => {
+    const result = seriesAvailability(
+      { sources: [{ service: 'ATVP', title: '911', service_options: { '--catalog': 'itunes' }, season_map: { 10: 9 } }] },
+      [{ id: 1, seasonNumber: 10, episodeNumber: 1, title: 'Premiere' },
+       { id: 2, seasonNumber: 10, episodeNumber: 2, title: 'Second' }],
+      null,
+      { services: [
+        { service: 'ATVP', status: 'found', catalog: 'subscription', url: '911',
+          seasons: { 10: { episode_titles: ['Premiere', 'Second'], access: { S10E02: 'payment_required' } } } },
+        { service: 'ATVP', display_service: 'ITUNES', catalog: 'itunes', status: 'found', url: '911',
+          seasons: { 9: { quality: { video: '2160p' }, access: { S09E01: 'eligible' } } } },
+      ] },
+    );
+    expect(result.episodes.get(1)?.services).toEqual([expect.objectContaining({ service: 'ITUNES', resolution: '' })]);
+    expect(result.episodes.get(2)?.services).toEqual([]);
   });
 });

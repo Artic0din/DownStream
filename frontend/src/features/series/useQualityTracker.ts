@@ -2,12 +2,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useAppRuntime } from '../../app/index';
 import {
   seriesAvailability,
-  type CachedAvailability,
   type SeriesAvailabilityResult,
   type UpgradeCandidate,
 } from '../../ui/index';
 import { aired, missingQualSeasons } from './seriesHelpers';
-import type { ProbeResult, SeriesConfigEntry, SeriesEpisode, SeriesItem } from './types';
+import type { AvailabilityResponse, ProbeResult, SeriesConfigEntry, SeriesEpisode, SeriesItem } from './types';
 
 export interface QualityTrackerOptions {
   series: SeriesItem;
@@ -15,10 +14,15 @@ export interface QualityTrackerOptions {
   where: { id: number; sonarr: string };
   episodes: readonly SeriesEpisode[] | null;
   probeIfMissing?: boolean;
+  discover?: boolean;
 }
 
 export interface QualityTrackerHandle {
   listing: SeriesAvailabilityResult;
+  availability: AvailabilityResponse | null;
+  refresh: (query?: string) => void;
+  refreshing: boolean;
+  error: string;
   checking: ReadonlySet<number>;
   readMainListing: () => Promise<ProbeResult | null>;
   setUpgrades: (items: UpgradeCandidate[]) => void;
@@ -32,10 +36,13 @@ export function useQualityTracker({
   where,
   episodes,
   probeIfMissing = false,
+  discover = false,
 }: QualityTrackerOptions): QualityTrackerHandle {
   const runtime = useAppRuntime();
   const [probe, setProbe] = useState<ProbeResult | null>(null);
-  const [cached, setCached] = useState<CachedAvailability | null>(null);
+  const [cached, setCached] = useState<AvailabilityResponse | null>(null);
+  const [refreshing, setRefreshing] = useState(true);
+  const [error, setError] = useState('');
   const [upgrades, setUpgrades] = useState<UpgradeCandidate[]>([]);
   const [checking, setChecking] = useState<Set<number>>(() => new Set());
   const [probeLoaded, setProbeLoaded] = useState(false);
@@ -66,31 +73,37 @@ export function useQualityTracker({
     (query = '') => {
       const mine = ++lookupRef.current;
       void runtime.http
-        .request<CachedAvailability>(
+        .request<AvailabilityResponse>(
           `/api/series/${String(series.tvdbId)}/availability${query}`,
         )
         .then(
           (a) => {
-            if (!mountedRef.current || mine !== lookupRef.current || !a.services) {
+            if (!mountedRef.current || mine !== lookupRef.current) {
               return;
             }
             setCached(a);
           },
-          () => {},
-        );
+          (cause: unknown) => {
+            if (mountedRef.current && mine === lookupRef.current) {
+              setError(cause instanceof Error ? cause.message : 'Check incomplete');
+            }
+          },
+        ).finally(() => {
+          if (mountedRef.current && mine === lookupRef.current) setRefreshing(false);
+        });
     },
     [runtime, series.tvdbId],
   );
 
   useEffect(() => {
-    loadServices('?cached=1');
-  }, [loadServices]);
+    loadServices(discover ? '' : '?cached=1');
+  }, [discover, loadServices]);
 
   const fetchQualities = useCallback(
     (seasons: number[] = [], refresh = false) => {
       const p = probeRef.current;
       const eps = episodesRef.current;
-      if (!p && !probeIfMissing) {
+      if ((!config.service && !config.sources?.length) || (!p && !probeIfMissing)) {
         return;
       }
       const avail = p?.available;
@@ -214,6 +227,14 @@ export function useQualityTracker({
 
   return {
     listing,
+    availability: cached,
+    refresh(query) {
+      setRefreshing(true);
+      setError('');
+      loadServices(query);
+    },
+    refreshing,
+    error,
     checking,
     readMainListing,
     setUpgrades,
