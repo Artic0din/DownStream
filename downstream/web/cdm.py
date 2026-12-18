@@ -65,7 +65,7 @@ REMOTE_FIELDS = (
 KINDS = {".wvd": ("Widevine", b"WVD"), ".prd": ("PlayReady", b"PRD")}
 
 
-UNSAFE_EDIT = "Could not change downstream.yaml safely: change it by hand"
+UNSAFE_EDIT = "Could not update these devices safely. Review them in Downloader’s Advanced Settings."
 YAML_STR = yaml.resolver.BaseResolver.DEFAULT_SCALAR_TAG
 YAML_MAP = yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG
 YAML_NULL = "tag:yaml.org,2002:null"
@@ -122,7 +122,7 @@ class CdmError(ValueError):
 
 
 class BrokenYaml(CdmError):
-    """downstream.yaml cannot be read: the panes say so, and its editor opens it to fix."""
+    """The device and cookie settings cannot be read until downstream.yaml is repaired."""
 
 
 class _MultipleDocuments(CdmError):
@@ -140,7 +140,7 @@ def directory(yaml_file: Path, key: str, default: str) -> Path:
     except yaml.YAMLError as e:
         mark = getattr(e, "problem_mark", None)
         where = f" at line {mark.line + 1}" if mark else ""
-        raise BrokenYaml(f"downstream.yaml has a syntax error{where}: fix it in Settings or in the file") from e
+        raise BrokenYaml(f"downstream.yaml has a syntax error{where}: check the file on disk") from e
     name = Path(str(named)).name
     if name in ("", ".", ".."):  # "..", "/" or ".": not a folder next to downstream.yaml
         raise CdmError(f"downstream.yaml's directories: {key}: {named!r} is not a folder next to it")
@@ -189,7 +189,7 @@ def _route_document(text: str) -> tuple[dict, _RouteSection | None]:
         finally:
             loader.dispose()
     except yaml.YAMLError as exc:
-        raise BrokenYaml("downstream.yaml has a syntax error: fix it in Settings or in the file") from exc
+        raise BrokenYaml("downstream.yaml has a syntax error: check the file on disk") from exc
     config = docs[0] if docs else None
     if config is not None and not isinstance(config, dict):
         raise CdmError(UNSAFE_EDIT)
@@ -815,7 +815,7 @@ def save_route_state(
         current = routes.get(existing_name, CdmRoute(existing_name))
         if current.advanced:
             raise CdmError(
-                f"{service} has a rule by profile, quality or DRM: change it in downstream.yaml",
+                f"{service} has a rule by profile, quality or DRM: change it in Downloader’s Advanced Settings",
                 code="advanced_route",
             )
         wv = current.widevine if not no_cdm and widevine is UNSET else widevine
@@ -1334,7 +1334,9 @@ def choose(yaml_file: Path, wvds: Path, prds: Path, service: str, device: str | 
         routes = _configured_routes(config, section, kinds, secrets=secrets)
         current = routes.get(existing_name, CdmRoute(existing_name))
         if current.advanced or (device is not None and not isinstance(mapping.get(existing_name), (str, type(None)))):
-            raise CdmError(f"{service} has a rule by profile, quality or DRM: change it in downstream.yaml")
+            raise CdmError(
+                f"{service} has a rule by profile, quality or DRM: change it in Downloader’s Advanced Settings"
+            )
         edited = _edit_route(text, section, current, device, None)
         _, _, before = _write_route(yaml_file, text, edited, config, current.service, device, kinds)
         return before
@@ -1409,7 +1411,7 @@ def remote_save(yaml_file: Path, form: dict, was: str | None) -> str | None:
             raise CdmError("A remote CDM's name: letters, digits, _ . - @")
         if kind not in REMOTE_KINDS:
             raise CdmError(
-                "Here, a remote CDM can be Widevine (pywidevine serve), PlayReady or Decrypt Labs. Add other kinds in downstream.yaml"
+                "Here, a remote CDM can be Widevine (pywidevine serve), PlayReady or Decrypt Labs. Add other kinds in Advanced Settings."
             )
         old = next((e for e in entries if str(e.get("name")) == was), None) if was else None
         if was and old is None:
@@ -1421,7 +1423,7 @@ def remote_save(yaml_file: Path, form: dict, was: str | None) -> str | None:
             # The translation catalog records the expressions used in the error template.
             was = "***" if _has_secret(str(was), secrets) else was
             old = {"type": remote_view(old, secrets)["type"] or "custom"}
-            raise CdmError(f"{was} is a {remote_kind(old)} remote CDM: change it in downstream.yaml")
+            raise CdmError(f"{was} is a {remote_kind(old)} remote CDM: change it in Downloader’s Advanced Settings")
         taken = {str(e.get("name")) for e in entries if e is not old} | {
             d["name"] for d in scan_local_devices(*folders(yaml_file), inspect=False)
         }
@@ -1533,7 +1535,7 @@ def write_remote(yaml_file: Path, text: str, config: dict, entries: list[dict]) 
     if after.get("remote_cdm") != entries or {k: v for k, v in after.items() if k != "remote_cdm"} != {
         k: v for k, v in config.items() if k != "remote_cdm"
     }:
-        raise CdmError("Could not change downstream.yaml safely: change it by hand")
+        raise CdmError(UNSAFE_EDIT)
     write_atomic(yaml_file, new)
     return text
 
