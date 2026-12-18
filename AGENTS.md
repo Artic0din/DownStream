@@ -1,5 +1,7 @@
 # DownStream
 
+Feature, UI or behaviour change: read `docs/adr/` first. Those decisions are settled; code that contradicts one is a bug.
+
 Netflix TV pairing, PlayReady SL3000 licensing, Apple TV+ QR pairing, Netflix playback-stop events, or Stan UHD profiles: read `docs/services/IMPOSSIBLE.md` before changing those adapters.
 
 Stan Android TV service discovery or device-pairing QR: read `docs/reference/stan-androidtv-contract.md` before changing the Stan adapter.
