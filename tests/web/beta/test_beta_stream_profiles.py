@@ -117,6 +117,23 @@ def test_try_profile_and_save(downstream, tmp_path, screen):
     wait_until(lambda: server.config()["settings"].get("movie_quality_ladder") == "1080p Quality HDR")
 
 
+def test_editing_profile_points_preserves_the_exact_audio_codec(downstream, tmp_path, page):
+    cfg = {**configured(tmp_path), **templates()}
+    rule = next(r for r in cfg["scoring_rules"] if r["id"] == "plus")
+    rule.update(name="Custom DD mix", value="E-AC-3")
+    server = downstream(cfg)
+    server.log_in(page)
+    page.goto(f"{server.url}/#/settings/profiles")
+    page.get_by_role("region", name="Saved Profiles").get_by_role("link", name="1080p Balanced").click()
+    row = page.get_by_role("listitem").filter(has=page.get_by_label("Custom DD mix points"))
+    row.get_by_text("Shared rule settings").click()
+    expect(row.get_by_label("Value", exact=True)).to_have_value("Dolby Digital+")
+    row.get_by_label("Custom DD mix points").fill("250")
+    page.get_by_role("button", name="Save", exact=True).click()
+    wait_until(lambda: any(r["id"] == "plus" and r["points"] == 250 for r in server.config()["scoring_rules"]))
+    assert next(r for r in server.config()["scoring_rules"] if r["id"] == "plus") == {**rule, "points": 250}
+
+
 def test_preview_and_queue_agree(downstream, tmp_path, page):
     server = server_with_tracks(downstream, tmp_path, page, "series/900001/episodes", active=True)
     page.locator('.tick[value="1003"]').check()
