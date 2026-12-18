@@ -3,6 +3,15 @@ from playwright.sync_api import expect
 
 from beta_harness import SERIES, assert_accessible, configured, jobs_for, on_screen, wait_until
 from downstream.web.profiles import templates
+from downstream.web.sources import listing_id
+
+
+def second_listing(server, service):
+    """A distinct Harbor Lights listing with explicit access to the episodes under review."""
+    server.downloader.titles_by_source[service, "harbor"] = [
+        {"type": "episode", "season": 1, "number": n, "availability": {"access": "granted"}}
+        for n in (1, 2, 3)
+    ]
 
 
 def server_with_tracks(downstream, tmp_path, page, route, *, active=False):
@@ -151,6 +160,7 @@ def test_same_tier_audio_upgrade_waits_for_approval(downstream, tmp_path, page, 
             for ladder in cfg["quality_ladders"]:
                 ladder["profile"]["audio_upgrades"] = False
         server = downstream(cfg)
+        second_listing(server, "ATVP" if same else "DSNP")
         for src in cfg["series"][900001]["sources"]:
             hdr = same and src["title"] == "harbor"
             server.downloader.tracks_payload_by_source[src["service"], src["title"]] = {
@@ -187,10 +197,18 @@ def test_same_tier_audio_upgrade_waits_for_approval(downstream, tmp_path, page, 
     if alternatives == "same":
         expect(dialog.get_by_text("Audio upgrades disabled", exact=False)).to_be_visible()
         expect(dialog.get_by_text("Recommended · Tier 1 · 1,400 points")).to_be_visible()
-    dialog.get_by_role("button", name="Redownload", exact=True).click()
+    assert not server.downloader.jobs
+    with page.expect_request("**/api/ui/download") as sent:
+        dialog.get_by_role("button", name="Redownload", exact=True).click()
+    target = "DSNP" if alternatives == "different" else "ATVP"
+    body = sent.value.post_data_json
+    assert body["profile_upgrade"] is True and body["replace"] is True
+    assert body["episodeFileIds"] == {"1001": 1501}
+    assert body["service"] == target
+    assert body["listing_id"] == listing_id({"service": target, "title": "harbor" if alternatives else SERIES[0][3]})
     wait_until(lambda: bool(server.downloader.jobs), 10)
     job_id = next(iter(server.downloader.jobs))
-    assert server.downloader.jobs[job_id]["service"] == ("DSNP" if alternatives == "different" else "ATVP")
+    assert server.downloader.jobs[job_id]["service"] == target
     if alternatives == "same":
         assert server.downloader.job_options[job_id]["range"] == ["HDR10P"]
 
@@ -238,6 +256,7 @@ def test_manual_episode_source_survives_revalidation(downstream, tmp_path, page,
         {"service": second, "title": "harbor"},
     ]
     server = downstream(cfg)
+    second_listing(server, second)
     started = []
     start = server.downloader._start_job
 
@@ -261,7 +280,10 @@ def test_manual_episode_source_survives_revalidation(downstream, tmp_path, page,
     dialog = page.get_by_role("dialog", name="Review Download")
     expect(dialog.get_by_text("Recommended · Tier 1 · 950 points")).to_be_visible()
     dialog.get_by_label("Source").select_option(label="Disney+" if second == "DSNP" else "Apple TV+ · Listing 2")
-    dialog.get_by_role("button", name="Download", exact=True).click()
+    with page.expect_request("**/api/ui/download") as sent:
+        dialog.get_by_role("button", name="Download", exact=True).click()
+    assert sent.value.post_data_json["service"] == second
+    assert sent.value.post_data_json["listing_id"] == listing_id({"service": second, "title": "harbor"})
     wait_until(lambda: jobs_for(server, "S01E03"), 10)
     job = jobs_for(server, "S01E03")[0]
     assert job["service"] == second and started == [(second, "harbor")]
@@ -395,6 +417,7 @@ def test_saved_fallback_and_source_profiles_agree_with_review(downstream, tmp_pa
         cfg["settings"]["quality_ladder"] = "1080p Quality HDR"
         show["fallback"] = alt
     server = downstream(cfg)
+    second_listing(server, "DSNP")
     for service, title in (("ATVP", SERIES[0][3]), ("DSNP", "harbor")):
         server.downloader.tracks_payload_by_source[service, title] = {
             "video": [{"codec": "HEVC", "range": "HDR10", "height": 1080, "bitrate": 5000}],
@@ -419,7 +442,13 @@ def test_saved_fallback_and_source_profiles_agree_with_review(downstream, tmp_pa
         expect(dialog.get_by_text("Required subtitles unavailable", exact=False)).to_be_visible()
     if mode == "manual":
         dialog.get_by_label("Source").select_option(label="Disney+")
-    dialog.get_by_role("button", name="Download", exact=True).click()
+    with page.expect_request("**/api/ui/download") as sent:
+        dialog.get_by_role("button", name="Download", exact=True).click()
+    body = sent.value.post_data_json
+    if mode == "manual":
+        assert body["service"] == "DSNP" and body["listing_id"] == listing_id(alt)
+    else:
+        assert "service" not in body and "listing_id" not in body
     wait_until(lambda: jobs_for(server, "S01E03"), 10)
     assert jobs_for(server, "S01E03")[0]["service"] == "DSNP"
 

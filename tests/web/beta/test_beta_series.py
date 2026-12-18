@@ -2377,7 +2377,7 @@ def test_library_opens_the_same_available_services_section(downstream, tmp_path,
     expect(screen.get_by_role("button", name=action, exact=True)).to_have_count(1)
     expect(services.get_by_role("button", name=action)).to_be_visible()
     expect(screen.get_by_role("dialog")).to_have_count(0)
-    expect(screen.get_by_text(re.compile("Set up service|Series setup", re.I))).to_have_count(0)
+    expect(on_screen(screen, re.compile("Set up service|Series setup", re.I))).to_have_count(0)
 
 
 @pytest.mark.parametrize("bad", ["S01E01: bad", "missing-separator", "S01E01: S02E01\nS01E01: S02E02"])
@@ -2441,8 +2441,8 @@ def test_detail_and_set_up_read_as_the_design(downstream, tmp_path, screen):
     server = opened(downstream, tmp_path, screen, "/900002")
     start = screen.get_by_role("button", name="Start Managing")
     expect(start).to_have_count(1)
-    expect(screen.get_by_text("Set up service")).to_have_count(0)
-    expect(screen.get_by_text("Series setup")).to_have_count(0)
+    expect(on_screen(screen, "Set up service")).to_have_count(0)
+    expect(on_screen(screen, "Series setup")).to_have_count(0)
     start.click()
     expect(screen.get_by_role("button", name="Stop Managing")).to_be_visible()
     assert not server.config()["series"][900002].get("service")
@@ -3069,8 +3069,8 @@ def test_matching_does_not_repeat_order(downstream, tmp_path, page):
     server = signed_in(downstream, tmp_path, page)
     changed(page, "state", airing(None, orders={"official": "Aired Order"}))
     page.goto(f"{server.url}/#/series/900001")
-    dialog = open_match(page)
-    expect(dialog).to_contain_text("Aired order")
+    dialog = edit_listing(page)
+    expect(dialog).to_contain_text("Sonarr · aired order")
     expect(dialog).not_to_contain_text(re.compile("order order", re.I))
 
 
