@@ -21,13 +21,12 @@ import {
 import {
   Banner,
   DecisionView,
+  DetailPoster,
   EmptyState,
   FailedScreen,
   Icon,
-  SafeImage,
   Skeleton,
   day,
-  posterHue,
   qualityName,
   say,
   seat,
@@ -59,14 +58,6 @@ interface PendingMovieAction {
 }
 
 const AUTH_FAILURE_RE = /sign\s*in|auth|cookie|login|expired|credential/i;
-
-function titleInitials(title: string): string {
-  const words = title.trim().split(/\s+/).filter(Boolean);
-  return words
-    .slice(0, 2)
-    .map((word) => word[0]?.toUpperCase() ?? '')
-    .join('');
-}
 
 function formatCalendarDate(raw: string): string {
   const dateOnly = /^(\d{4})-(\d{2})-(\d{2})/.exec(raw);
@@ -576,19 +567,7 @@ export function MovieDetailScreen({ tmdb }: MovieDetailScreenProps) {
       </div>
 
       <section className="detail-head" aria-labelledby="view-h">
-        <div className="detail-poster">
-          {movie.poster ? (
-            <SafeImage src={movie.poster} alt={`${movie.title} poster`} />
-          ) : (
-            <div
-              className="detail-poster-faux"
-              data-hue={posterHue(movie.tmdbId)}
-              aria-hidden="true"
-            >
-              {titleInitials(movie.title)}
-            </div>
-          )}
-        </div>
+        <DetailPoster src={movie.poster} title={movie.title} titleId={movie.tmdbId} />
         <div className="detail-head-body">
           <h1 id="view-h" tabIndex={-1}>
             {movie.title}

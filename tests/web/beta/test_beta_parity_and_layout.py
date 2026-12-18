@@ -28,6 +28,7 @@ import downstream.web.web as web_mod
 from beta_harness import (
     edit_listing,
     searchable_services,
+    FILM,
     HEADERS,
     NOW,
     PASSWORD,
@@ -39,6 +40,7 @@ from beta_harness import (
     devised,
     on_screen,
     wait_until,
+    with_radarr,
 )
 
 ROOT = Path(downstream.web.__file__).resolve().parent
@@ -242,8 +244,8 @@ def _answer(page: Page, path: str, body, status: int = 200) -> None:
 
 def _seed_art_svg(page: Page) -> str:
     svg = (
-        '<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="720">'
-        '<rect width="1280" height="720" fill="#1d3557"/></svg>'
+        '<svg xmlns="http://www.w3.org/2000/svg" width="960" height="720">'
+        '<rect width="960" height="720" fill="#1d3557"/></svg>'
     )
     url = "/services/fanart.png"
     page.route("**" + url, lambda route: route.fulfill(body=svg, content_type="image/svg+xml"))
@@ -265,20 +267,15 @@ def _with_fanart(server, fanart_url: str) -> None:
         )
 
 
-def _banner_boxes(page: Page, card: str, art: str):
-    # A redraw can detach the visible element before a second call measures it.
-    # Wait only for layout. Compare the actual dimensions outside the wait.
-    return page.wait_for_function(
-        """([card, art]) => {
-            const cards = document.querySelectorAll(card);
-            if (cards.length !== 1) return false;
-            const images = cards[0].querySelectorAll(art);
-            if (images.length !== 1 || getComputedStyle(images[0]).visibility !== 'visible') return false;
-            const boxes = [cards[0], images[0]].map(el => el.getBoundingClientRect().toJSON());
-            return boxes.every(box => box.width > 0 && box.height > 0) && boxes;
-        }""",
-        arg=[card, art],
-    ).json_value()
+def _assert_artwork_fits(page: Page, selector: str) -> None:
+    image = page.locator(f"{selector} img").first
+    expect(image).to_be_visible()
+    width, height, ratio = image.evaluate("""async img => {
+        await img.decode();
+        const box = img.parentElement.getBoundingClientRect();
+        return [box.width, box.height, img.naturalWidth / img.naturalHeight];
+    }""")
+    assert height == pytest.approx(width / ratio, abs=0.5), selector
 
 
 def _assert_accessible_settled(page: Page) -> None:
@@ -286,24 +283,66 @@ def _assert_accessible_settled(page: Page) -> None:
     assert_accessible(page)
 
 
+@pytest.mark.browser_context_args(service_workers="block")
 def test_hero_banners_full_bleed_no_veil_no_split_slab(downstream, tmp_path, screen: Page):
     page = screen
     fanart = _seed_art_svg(page)
     server = downstream(configured(tmp_path))
     _with_fanart(server, fanart)
     server.log_in(page)
+    page.goto(server.url)
+    _assert_artwork_fits(page, ".home-hero-bg")
+
     page.goto(f"{server.url}/#/series")
     expect(page.get_by_role("heading", name="Library", level=1)).to_be_visible()
     expect(page.locator(".veil")).to_have_count(0)
     expect(page.locator("article").first).to_be_visible()
+    _assert_artwork_fits(page, ".lib-poster")
+    _assert_accessible_settled(page)
+    page.get_by_role("button", name="List view").click()
+    _assert_artwork_fits(page, ".lib-row-poster")
+    row_poster = page.locator(".lib-row-poster img").first
+    expect(row_poster).to_have_attribute("width", "960")
+    expect(row_poster).to_have_attribute("height", "720")
     _assert_accessible_settled(page)
 
     page.goto(f"{server.url}/#/series/900001")
     expect(page.locator(".detail-head.series-head")).to_be_visible()
     expect(page.locator(".detail-head .veil")).to_have_count(0)
-    poster_img = page.locator(".detail-head .detail-poster img")
-    expect(poster_img).to_be_visible()
+    _assert_artwork_fits(page, ".detail-head .detail-poster")
     _assert_accessible_settled(page)
+
+    page.goto(f"{server.url}/#/downloads/catchup")
+    _assert_artwork_fits(page, ".sc-art")
+
+
+@pytest.mark.parametrize(
+    "route,initials",
+    [("series/900001", "HL"), ("series/900001/episodes/1001", "HL"), (f"movies/{FILM['tmdbId']}", "TL")],
+)
+@pytest.mark.parametrize("missing", [False, True])
+def test_detail_poster_uses_its_image_or_initials(downstream, tmp_path, screen: Page, route, initials, missing):
+    server = downstream(with_radarr(tmp_path))
+    url = "/services/missing-artwork.png" if missing else "/services/DSNP.png"
+    images = [{"coverType": "poster", "remoteUrl": url}, {"coverType": "fanart", "remoteUrl": "/services/ATVP.png"}]
+    server.sonarr.changed[1] = {"images": images}
+    server.sonarr.radarr = [{**FILM, "images": images}]
+    server.log_in(screen)
+
+    detail = f"{server.url}/#/{route}"
+    poster = screen.locator(".detail-poster")
+    if not missing:
+        screen.goto(detail)
+        expect(poster.locator("img")).to_have_attribute("src", url)
+        _assert_artwork_fits(screen, ".detail-poster")
+        return
+
+    with screen.expect_response("**" + url) as response:
+        screen.goto(detail)
+    assert response.value.status == 404
+    expect(poster).to_have_text(initials)
+    rect = poster.bounding_box()
+    assert rect["height"] == pytest.approx(rect["width"] * 1.5, abs=0.5)
 
 
 @pytest.mark.parametrize("motion", ["reduce", "no-preference"])
