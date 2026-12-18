@@ -41,6 +41,21 @@ def test_clock_edge_cannot_hide_a_pending_or_repeated_request(stamp, uncertain, 
     assert transfer_total(row) == (None if uncertain else known)
 
 
+@pytest.mark.parametrize("stamp, untimed, total", [(0, 1, None), (-1, 1, None), (110, 0, 812)])
+def test_completed_request_needs_a_usable_start_time_for_verified_bytes(stamp, untimed, total):
+    visit = observer._Sample()
+    request = Mock(timing={"startTime": stamp}, url="https://example.invalid/art", method="GET", failure=None)
+    visit.request(request)
+    visit.request_finished(request)
+
+    counts = visit.network(100, 120, [request.url])
+    assert counts["requests"] == counts["completed_requests"] == counts["matched_entries"] == 1
+    assert counts["untimed_requests"] == untimed
+    assert counts["boundary_requests"] == 0
+    row = dict(counts, resource_entries=1, unknown_transfer_entries=0, known_transfer_bytes=812)
+    assert transfer_total(row) == total
+
+
 @pytest.fixture
 def browser_cli(monkeypatch, tmp_path):
     output = tmp_path / "result.json"
