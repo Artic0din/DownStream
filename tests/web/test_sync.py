@@ -7083,6 +7083,16 @@ def test_an_import_sonarr_does_not_answer_is_asked_again(tmp_path, monkeypatch):
         pass
     assert len(posts) == 3
 
+    def switch_connection_during_retry_wait(_seconds):
+        sync.apply_settings({**sync.SETTINGS, "sonarr_url": "http://changed.invalid"})
+
+    posts.clear()
+    answers[:] = [locked_err, {"id": 7}]
+    monkeypatch.setattr(sync.time, "sleep", switch_connection_during_retry_wait)
+    with pytest.raises(RuntimeError, match="Sonarr connection changed"):
+        sync.import_episode(dict(ep), out)
+    assert len(posts) == 1
+
 
 def test_subtitles_asked_for_that_the_episode_lacks_do_not_stop_its_download(tmp_path, monkeypatch):
     # By mj23au (#16): s_lang en (here from downstream.yaml's dl:) on an episode with no English subtitles: Downloader
