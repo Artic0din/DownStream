@@ -21,6 +21,8 @@ from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 import beta_harness as harness
 import downstream.web.sync as web_sync
 import downstream.web.web as web_mod
+from xdist_guard import guard_mixed_beta_xdist, guard_mixed_beta_xdist_args
+
 
 # shortcut: short so the xfailed paths fail fast; raise it if the new UI needs longer offline
 expect.set_options(timeout=2_000)
@@ -45,11 +47,21 @@ HERE = Path(__file__).parent
 ELSEWHERE = re.compile(r"^https?://(?!127\.0\.0\.1[:/])")  # any address but the app under test
 
 
+def pytest_configure(config: pytest.Config) -> None:
+    """Under xdist the controller never runs collection_modifyitems; catch mixed CLI args before workers spawn."""
+    guard_mixed_beta_xdist_args(config, beta_root=HERE)
+
+
 @pytest.hookimpl(trylast=True)  # after pytest's own reordering by parametrized fixtures (browser_name)
-def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
     """These go last: Playwright's sync API keeps an event loop running in this thread from its first test to the end
-    of the session (its playwright fixture is session-wide), and the rest of the suite calls asyncio.run."""
-    items.sort(key=lambda item: item.path.is_relative_to(HERE))
+    of the session (its playwright fixture is session-wide), and the rest of the suite calls asyncio.run.
+
+    Under pytest-xdist that order is not enough: a worker can run a beta test then an async unit test and hit
+    ``RuntimeError: Runner.run() cannot be called from a running event loop``. Fail fast when both kinds are
+    collected with ``-n``; CI already runs ``tests/web/beta/`` in its own pytest process.
+    """
+    guard_mixed_beta_xdist(config, items, beta_root=HERE)
 
 
 @pytest.fixture(scope="session")

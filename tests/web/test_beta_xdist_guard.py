@@ -1,0 +1,87 @@
+"""Guard: sync-Playwright beta tests must not share a pytest-xdist run with async unit tests (#518)."""
+
+from __future__ import annotations
+
+import importlib.util
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+GUARD = Path(__file__).resolve().parent / "beta" / "xdist_guard.py"
+HERE = GUARD.parent
+
+
+def _load_guard():
+    spec = importlib.util.spec_from_file_location("_beta_xdist_guard", GUARD)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+guard = _load_guard()
+
+
+class _Item:
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+
+def _items() -> list[_Item]:
+    return [
+        _Item(HERE.parent / "test_episode_cache.py"),
+        _Item(HERE / "test_beta_navigation.py"),
+        _Item(HERE.parent / "test_catalogue.py"),
+    ]
+
+
+def _config(*, numprocesses=None, worker: bool = False, args: list[str] | None = None) -> SimpleNamespace:
+    config = SimpleNamespace(
+        option=SimpleNamespace(numprocesses=numprocesses),
+        args=args or [],
+        rootpath=HERE.parents[2],
+    )
+    if worker:
+        config.workerinput = {"workerid": "gw0"}
+    return config
+
+
+def test_mixed_beta_and_unit_under_xdist_raises_usage_error():
+    items = _items()
+    with pytest.raises(pytest.UsageError, match=r"no:asyncio.*no:aiohttp|own pytest process"):
+        guard.guard_mixed_beta_xdist(_config(numprocesses=2), items)
+
+
+def test_mixed_beta_and_unit_on_xdist_worker_raises_usage_error():
+    items = _items()
+    with pytest.raises(pytest.UsageError, match=r"tests/web/beta"):
+        guard.guard_mixed_beta_xdist(_config(worker=True), items)
+
+
+def test_mixed_cli_args_under_xdist_raises_usage_error_on_controller():
+    config = _config(
+        numprocesses=2,
+        args=[
+            "tests/web/beta/test_beta_harness.py::test_a_held_sweep_is_the_sync_the_server_runs",
+            "tests/web/test_catalogue.py",
+        ],
+    )
+    with pytest.raises(pytest.UsageError, match=r"no:asyncio.*no:aiohttp|own pytest process"):
+        guard.guard_mixed_beta_xdist_args(config)
+
+
+def test_beta_only_cli_args_under_xdist_are_allowed():
+    guard.guard_mixed_beta_xdist_args(_config(numprocesses=2, args=["tests/web/beta/test_beta_harness.py"]))
+
+
+def test_beta_only_under_xdist_is_allowed():
+    items = [_Item(HERE / "test_beta_navigation.py"), _Item(HERE / "test_beta_movies.py")]
+    guard.guard_mixed_beta_xdist(_config(numprocesses=2), items)
+    assert [item.path.name for item in items] == ["test_beta_navigation.py", "test_beta_movies.py"]
+
+
+def test_mixed_without_xdist_sorts_beta_last():
+    items = _items()
+    guard.guard_mixed_beta_xdist(_config(numprocesses=0), items)
+    assert [item.path.is_relative_to(HERE) for item in items] == [False, False, True]
