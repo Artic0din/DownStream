@@ -436,10 +436,14 @@ def main():
             if "conditions" in report:
                 report["conditions"]["instrumentation"] = identity["instrumentation"]
             try:
-                if identity != provenance():
-                    report["aborted"] = "checkout-changed"
+                checkout_error = "checkout-changed" if identity != provenance() else None
             except (OSError, subprocess.SubprocessError, UnicodeError):
-                report.setdefault("aborted", "checkout-unverified")
+                checkout_error = "checkout-unverified"
+            if checkout_error:
+                if "aborted" in report:
+                    report["checkout_error"] = checkout_error
+                else:
+                    report["aborted"] = checkout_error
             report["load_end"] = host_load()
             json.dump(report, output, indent=2, allow_nan=False)
     failed = bool(report.get("aborted"))
