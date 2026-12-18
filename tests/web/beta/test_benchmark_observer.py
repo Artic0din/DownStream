@@ -1,0 +1,375 @@
+"""Offline browser checks for the benchmark's public API, including the wrong-content control."""
+
+import asyncio
+import json
+
+import pytest
+from aiohttp import web
+from conftest import serve
+from playwright.sync_api import Browser, Page
+
+from tools.ci import benchmark_observer as observer
+
+READY = "() => document.querySelector('main h1')?.textContent === 'Correct'"
+DOCUMENT = """<!doctype html><link rel="icon" href="data:,">
+<main><h1>Correct</h1><button>Go</button><input></main>"""
+
+
+@pytest.fixture
+def site():
+    async def index(request):
+        return web.Response(
+            text=DOCUMENT,
+            content_type="text/html",
+            headers={"Content-Security-Policy": "script-src 'self'; object-src 'none'"},
+        )
+
+    async def asset(request):
+        if request.path == "/events":
+            stream = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
+            await stream.prepare(request)
+            await stream.write(b"data: ready\n\n")
+            await asyncio.Event().wait()
+        if request.path == "/failed":
+            raise web.HTTPServiceUnavailable()
+        if request.path == "/slow":
+            await asyncio.sleep(0.12)
+        return web.Response(
+            text='<svg xmlns="http://www.w3.org/2000/svg" width="20" height="30"><rect width="20" height="30"/></svg>',
+            content_type="image/svg+xml",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    app = web.Application()
+    app.router.add_get("/", index)
+    app.router.add_get("/{asset}", asset)
+    url, stop = serve(app)
+    try:
+        yield url
+    finally:
+        stop()
+
+
+@pytest.fixture
+def tab(browser: Browser, site: str):
+    # The beta suite adds a route to its page fixture. Keep the observer's cache behaviour intact.
+    page = browser.new_page()
+    try:
+        page.add_init_script("""window.violations = 0;
+            addEventListener("securitypolicyviolation", () => window.violations++);""")
+        observer.install(page)
+        page.goto(site)
+        yield page
+        assert page.evaluate("window.violations") == 0
+    finally:
+        page.close()
+
+
+def test_csp_navigation_starts_in_the_next_document(tab: Page, site: str):
+    for _ in range(2):
+        observer.arm(tab, READY, "navigation")
+        tab.goto(site + "/?private=value")
+        sample = observer.finish(tab)
+        assert sample["requests"] == 1
+        assert sample["transfer_bytes"] >= len(DOCUMENT)
+        assert 0 <= sample["dom_ms"] <= sample["visible_ms"] <= sample["settled_ms"]
+        assert sample["visible_lower_ms"] == sample["visible_ms"] < sample["visible_upper_ms"]
+        assert sample["overflow_px"] == 0
+        assert sample["dropped_frames"] is None
+        assert "private" not in json.dumps(sample)
+        assert site not in json.dumps(sample)
+
+
+@pytest.mark.parametrize(
+    "markup",
+    [
+        "<h1>Wrong record</h1>",
+        "<h1 data-lazy-fallback>Correct</h1>",
+        "<h1>Correct</h1><i class=sk>placeholder</i>",
+        "<h1>Correct</h1><div class=spin>waiting</div>",
+        "<h1>Correct</h1><section aria-busy=true>waiting</section>",
+        "<h1>Correct</h1><p>Checking quality…</p>",
+        "<h1>Correct</h1><p role=status>Checking configured services</p>",
+        "<h1>Correct</h1><div class=empty><span class='eicon bad'></span>Failed</div>",
+        "<h1>Correct</h1><p role=alert>Failed</p>",
+        "<h1>Correct</h1><img width=20 height=30 src='data:image/png,broken'>",
+    ],
+)
+def test_false_success_times_out_and_can_be_rearmed(tab: Page, markup: str):
+    observer.arm(tab, READY, "click")
+    tab.evaluate(
+        """html => {
+        document.body.addEventListener("click", () => document.querySelector("main").innerHTML = html);
+        document.querySelector('button').click();
+    }""",
+        markup,
+    )
+    with pytest.raises(TimeoutError):
+        observer.finish(tab, timeout_ms=200)
+    observer.arm(tab, READY, "hashchange")
+    tab.evaluate("""() => {
+        document.querySelector('main').innerHTML = '<h1>Correct</h1><div hidden class="sk">hidden</div>';
+        location.hash = 'new';
+    }""")
+    assert observer.finish(tab)["requests"] == 0
+
+
+@pytest.mark.parametrize("trigger", ["click", "keydown", "input", "hashchange"])
+def test_waits_for_its_own_event_and_excludes_setup(tab: Page, trigger: str):
+    observer.arm(tab, "() => window.activated === true", trigger)
+    tab.evaluate(
+        """async trigger => {
+        await (await fetch('/before')).text();
+        await new Promise(resolve => setTimeout(resolve, 80));
+        addEventListener(trigger, event => {
+            window.expectedStart = event.timeStamp;
+            window.activated = true;
+            requestAnimationFrame(() => window.firstFrame = performance.now());
+        }, {once: true});
+    }""",
+        trigger,
+    )
+    if trigger == "click":
+        tab.locator("button").click()
+    elif trigger == "keydown":
+        tab.keyboard.press("Enter")
+    elif trigger == "input":
+        tab.locator("input").fill("text")
+    else:
+        tab.evaluate("location.hash = 'changed'")
+    sample = observer.finish(tab)
+    assert sample["requests"] == 0
+    assert sample["transfer_bytes"] == 0
+    first_frame = tab.evaluate("window.firstFrame - window.expectedStart")
+    # The next rAF confirms the observation. Billing that frame would fail this bound.
+    assert sample["visible_ms"] <= first_frame + 2
+    assert sample["visible_upper_ms"] >= first_frame
+    assert sample["visible_ms"] == sample["settled_ms"]
+
+
+@pytest.mark.parametrize("trigger", ["keydown", "navigation"])
+def test_untriggered_sample_cannot_return_previous_result(tab: Page, trigger: str):
+    observer.arm(tab, READY, "click")
+    tab.evaluate("document.querySelector('button').click()")
+    observer.finish(tab)
+    observer.arm(tab, READY, trigger)
+    tab.evaluate("document.querySelector('button').click()")
+    with pytest.raises(TimeoutError):
+        observer.finish(tab, timeout_ms=200)
+
+
+def test_blocked_controls_delay_usability_but_not_dom_readiness(tab: Page):
+    observer.arm(tab, READY, "click")
+    tab.evaluate("""() => {
+        document.querySelector('button').onclick = event => {
+            const main = document.querySelector('main');
+            main.inert = true;
+            const entrance = main.animate([{opacity: 0}, {opacity: 1}], 150);
+            entrance.finished.then(() => {
+                main.inert = false;
+                window.enabledAt = performance.now() - event.timeStamp;
+            });
+        };
+        document.querySelector('button').click();
+    }""")
+    sample = observer.finish(tab)
+    enabled = tab.evaluate("window.enabledAt")
+    assert sample["dom_ms"] < enabled <= sample["visible_ms"]
+
+
+def test_noop_after_document_replacement(tab: Page):
+    tab.set_content(DOCUMENT)
+    observer.arm(tab, READY, "click")
+    tab.evaluate("""() => {
+        const button = document.querySelector("button");
+        button.onclick = event => requestAnimationFrame(() => window.first = performance.now() - event.timeStamp);
+        button.click();
+    }""")
+    sample = observer.finish(tab, timeout_ms=1000)
+    assert sample["visible_ms"] <= tab.evaluate("window.first") <= sample["visible_upper_ms"]
+
+
+def test_open_stream_does_not_block_and_failed_read_is_counted(tab: Page):
+    observer.arm(tab, "() => window.streamReady === true", "click")
+    tab.evaluate("""() => {
+        document.querySelector('button').onclick = async () => {
+            await (await fetch('/failed')).text();
+            const stream = new EventSource('/events');
+            stream.onmessage = () => window.streamReady = true;
+        };
+        document.querySelector('button').click();
+    }""")
+    sample = observer.finish(tab, timeout_ms=1500)
+    assert sample["requests"] == 2
+    assert sample["failed_requests"] == 1
+    assert sample["resource_entries"] == 1
+
+
+def test_immediate_request_survives_document_clock_rounding(tab: Page):
+    # Browser timestamps lose sub-millisecond precision independently of the network process.
+    tab.evaluate("""() => {
+        Object.defineProperty(performance, 'timeOrigin', { value: performance.timeOrigin + 0.9 });
+        document.querySelector('button').onclick = async () => {
+            await (await fetch('/immediate')).text();
+            window.readComplete = true;
+        };
+    }""")
+    observer.arm(tab, "() => window.readComplete === true", "click")
+    tab.evaluate("document.querySelector('button').click()")
+    sample = observer.finish(tab)
+    assert sample["requests"] == sample["resource_entries"] == 1
+
+
+def test_needs_decode_and_tracks_the_current_image_only(tab: Page):
+    observer.arm(tab, READY, "click")
+    tab.evaluate("""() => {
+        document.querySelector("button").onclick = event => {
+            const poster = new Image(20, 30);
+            poster.src = '/slow';
+            const decode = poster.decode.bind(poster);
+            poster.decode = async () => {
+                await decode();
+                await new Promise(resolve => setTimeout(resolve, 60));
+                window.decoded = performance.now() - event.timeStamp;
+            };
+            document.querySelector("main").append(poster);
+            document.body.insertAdjacentHTML("beforeend",
+                '<img hidden src="data:,bad"><img style="position:absolute;top:200vh" width=40 height=50 src="data:,bad">');
+        };
+        document.querySelector('button').click();
+    }""")
+    sample = observer.finish(tab)
+    assert sample["dom_ms"] < tab.evaluate("window.decoded") <= sample["visible_ms"]
+    assert sample["visible_images"] == 1
+    assert sample["requests"] == 1
+    assert sample["transfer_bytes"] > 0
+
+
+def test_replacing_artwork_while_decode_is_pending(tab: Page):
+    observer.arm(tab, READY, "click")
+    tab.evaluate("""() => {
+        document.querySelector('button').onclick = event => {
+            const poster = new Image(20, 30);
+            const decode = poster.decode.bind(poster);
+            poster.decode = async () => {
+                await decode();
+                if (poster.src.endsWith('/first')) {
+                    poster.src = '/slow';
+                } else {
+                    window.replacementDecoded = performance.now() - event.timeStamp;
+                }
+            };
+            poster.src = '/first';
+            document.body.append(poster);
+        };
+        document.querySelector('button').click();
+    }""")
+    sample = observer.finish(tab)
+    assert sample["requests"] == 2
+    assert tab.evaluate("window.replacementDecoded") <= sample["visible_ms"]
+
+
+def test_measures_downstream_scroll_container_overflow(tab: Page):
+    tab.evaluate("""() => {
+        const scroller = document.createElement('div');
+        scroller.className = 'scroll';
+        scroller.style.cssText = 'width: 320px; overflow:auto';
+        document.body.append(scroller);
+        scroller.append(document.querySelector("main"));
+    }""")
+    observer.arm(tab, READY, "click")
+    tab.evaluate("""() => {
+        document.querySelector("main").style.width = "349px";
+        document.querySelector("button").click();
+    }""")
+    assert observer.finish(tab)["overflow_px"] == 29
+
+
+def test_view_transition_does_not_report_the_outgoing_snapshot(tab: Page):
+    observer.arm(tab, "() => document.querySelector('h1')?.textContent === 'New'", "click")
+    tab.evaluate("""() => {
+        document.querySelector('button').onclick = event => {
+            const transition = document.startViewTransition(() => {
+                document.querySelector('h1').textContent = 'New';
+            });
+            transition.finished.then(() => window.done = performance.now() - event.timeStamp);
+        };
+        document.querySelector('button').click();
+    }""")
+    sample = observer.finish(tab)
+    assert sample["dom_ms"] <= tab.evaluate("window.done") <= sample["visible_ms"]
+
+
+def test_motion_stalls_overflow_and_duplicate_reads(tab: Page):
+    observer.arm(tab, "() => window.responseCount === 2", "click")
+    tab.evaluate("""() => {
+        document.querySelector('button').onclick = async event => {
+            const main = document.querySelector('main');
+            document.body.style.margin = '0';
+            main.style.width = 'calc(100vw + 31px)';
+            const until = performance.now() + 80;
+            while (performance.now() < until) {}
+            for (let i = 0; i < 2; i++) await (await fetch('/private?value=secret')).text();
+            window.responseCount = 2;
+            const animation = main.animate([{opacity: .6}, {opacity: 1}], 180);
+            animation.finished.then(() => window.finishedAt = performance.now() - event.timeStamp);
+        };
+        document.querySelector('button').click();
+    }""")
+    sample = observer.finish(tab)
+    assert sample["dom_ms"] >= 75
+    assert sample["visible_ms"] < tab.evaluate("window.finishedAt") <= sample["settled_ms"] + 2
+    assert sample["requests"] == 2
+    assert sample["duplicate_requests"] == 1
+    assert sample["transfer_bytes"] > 0
+    assert sample["overflow_px"] == 31
+    assert sample["stalls"] >= 1
+    assert sample["max_frame_gap_ms"] >= 75
+    if tab.evaluate("PerformanceObserver.supportedEntryTypes.includes('longtask')"):
+        assert sample["long_tasks"] >= 1
+    else:
+        assert sample["long_tasks"] is None
+    assert "secret" not in json.dumps(sample)
+
+
+def test_empty_form_live_region_does_not_block_success(tab: Page):
+    tab.evaluate("""() => document.querySelector('main').insertAdjacentHTML(
+        'beforeend', '<p role="alert" class="fnote bad"></p>')""")
+    observer.arm(tab, READY, "click")
+    tab.evaluate("document.querySelector('button').click()")
+    assert observer.finish(tab, timeout_ms=500)["requests"] == 0
+
+
+def test_library_contract_checks_the_populated_shelf_and_exact_count(tab: Page):
+    from tools.ci.benchmark_journeys import journey_table
+
+    movies = next(j for j in journey_table("run", scale=1) if j.name == "movies")
+    tab.evaluate("""() => {
+        location.hash = '#/movies';
+        document.querySelector('main').innerHTML = `
+          <input aria-label="Filter Movies">
+          ${'<a class="lib-open"><img alt="" src="/poster">Movies</a>'.repeat(48)}
+          <small class="lib-pos-text">Title 1 of 1</small>`;
+    }""")
+    tab.evaluate("() => Promise.all([...document.images].map(img => img.decode()))")
+    assert not tab.evaluate(movies.ready_js())
+    tab.evaluate("""document.querySelector('.lib-pos-text').innerText = 'Title 1 of 1101'""")
+    assert tab.evaluate(movies.ready_js())
+    tab.evaluate("document.querySelector('.lib-open').remove()")
+    assert not tab.evaluate(movies.ready_js())
+
+
+def test_run_log_waits_for_the_selected_runs_contents(tab: Page):
+    from tools.ci.benchmark_journeys import journey_table
+
+    log = next(j for j in journey_table("run-1") if j.name == "run-log")
+    tab.evaluate("""() => {
+        location.hash = '#/downloads/log/run-1';
+        document.querySelector('main').innerHTML = `
+          <button data-details="run-1">Harbor Lights</button>
+          <pre id="log-other" role="log">Download failed: session expired</pre>
+          <pre id="log-run-1" role="log"></pre>`;
+    }""")
+    assert not tab.evaluate(log.ready_js())
+    tab.evaluate("document.getElementById('log-run-1').innerText = 'Download failed: session expired'")
+    assert tab.evaluate(log.ready_js())

@@ -1,0 +1,113 @@
+"""Validate browser runs before startup and preserve failures through the command exit."""
+
+import json
+import sys
+from types import SimpleNamespace
+
+import pytest
+from playwright.sync_api import Error as BrowserError
+
+from tools.ci import benchmark_frontend as runner
+
+
+@pytest.fixture
+def browser_cli(monkeypatch, tmp_path):
+    output = tmp_path / "result.json"
+    args = ["benchmark", "--browser", "chromium", "--profile", "desktop", "--runs", "1", "--output", str(output)]
+    monkeypatch.setattr(sys, "argv", args)
+    return output
+
+
+@pytest.mark.parametrize("state", ["cold", "routes"])
+@pytest.mark.parametrize("choice", ["unknown", "movies"])
+def test_bad_selection_stops_before_browser_setup(browser_cli, state, choice, monkeypatch, capsys):
+    sys.argv.extend(["--state", state, "--only", "movies", choice])
+    monkeypatch.setattr(runner, "benchmark", lambda *args: pytest.fail("Started an invalid benchmark"))
+    with pytest.raises(SystemExit) as exc:
+        runner.main()
+    assert exc.value.code == 2
+    assert "Choose unique journeys" in capsys.readouterr().err
+    assert not browser_cli.exists()
+
+
+@pytest.mark.parametrize(
+    "first, expected",
+    [
+        ({"outcome": "ok", "visible_ms": 20, "overflow_px": 0}, 0),
+        ({"outcome": "TimeoutError"}, 1),
+        ({"outcome": "ok", "visible_ms": 20, "overflow_px": 1}, 1),
+        ({"outcome": "ok", "visible_ms": 20, "overflow_px": 0, "failed_requests": 1}, 1),
+    ],
+)
+def test_exit_code_keeps_an_earlier_failure_even_when_the_last_cell_passes(browser_cli, monkeypatch, first, expected):
+    sys.argv.extend(["--state", "cold", "--only", "tv", "movies"])
+    good = {"outcome": "ok", "visible_ms": 20, "overflow_px": 0}
+
+    def collect(args, folder, report):
+        report["cells"]["cold/tv"] = {"samples": [first]}
+        report["cells"]["cold/movies"] = {"samples": [good]}
+
+    monkeypatch.setenv("TZ", "Australia/Melbourne")
+    monkeypatch.setattr(runner, "provenance", lambda: {"instrumentation": "test"})
+    monkeypatch.setattr(runner, "benchmark", collect)
+    assert runner.main() == expected
+    cells = json.loads(browser_cli.read_text())["cells"]
+    assert cells["cold/tv"]["samples"] == [first]
+    assert cells["cold/movies"]["samples"] == [good]
+
+
+def test_checkout_change_fails_the_command_even_when_every_sample_passes(browser_cli, monkeypatch):
+    sys.argv.extend(["--state", "cold", "--only", "movies"])
+    checkout = {"build": "before", "instrumentation": "test"}
+    sample = {"outcome": "ok", "visible_ms": 20, "overflow_px": 0}
+
+    def collect(args, folder, report):
+        report["cells"]["cold/movies"] = {"samples": [sample]}
+        checkout["build"] = "after"
+
+    monkeypatch.setenv("TZ", "Australia/Melbourne")
+    monkeypatch.setattr(runner, "provenance", checkout.copy)
+    monkeypatch.setattr(runner, "benchmark", collect)
+    assert runner.main() == 1
+    report = json.loads(browser_cli.read_text())
+    assert report["aborted"] == "checkout-changed"
+    assert report["cells"]["cold/movies"]["samples"] == [sample]
+
+
+def hang(sender, args, server):
+    sender.send(("conditions", {"engine": "test"}, 16.7))
+    sender.send(("start", "cold/one", 300))
+    sender.send(("sample", "cold/one", {"outcome": "ok", "visible_ms": 1}))
+    sender.send(("start", "cold/two", 300))
+    sender.recv()
+
+
+def test_driver_stall_retains_completed_and_failed_attempts():
+    report = {"cells": {}}
+    with pytest.raises(TimeoutError):
+        runner.supervise(hang, SimpleNamespace(), None, report, deadline=2)
+    assert report["frame_ms"] == 16.7
+    assert report["aborted"] == "driver-timeout"
+    assert report["cells"]["cold/one"]["samples"][0]["visible_ms"] == 1
+    assert report["cells"]["cold/two"]["samples"] == [{"outcome": "driver-timeout"}]
+
+
+@pytest.mark.parametrize("failure", [TimeoutError, AssertionError, BrowserError])
+def test_record_keeps_the_failed_attempt_and_stops(failure):
+    sent = []
+
+    def fail():
+        raise failure("private diagnostic text")
+
+    assert not runner.record(SimpleNamespace(send=sent.append), "cold/movies", 50, fail)
+    assert sent == [
+        ("start", "cold/movies", 50),
+        ("sample", "cold/movies", {"outcome": failure.__name__}),
+    ]
+
+
+def test_record_forwards_a_completed_sample_and_continues():
+    sent = []
+    sample = {"outcome": "ok", "visible_ms": 31}
+    assert runner.record(SimpleNamespace(send=sent.append), "cold/movies", 50, lambda: sample)
+    assert sent == [("start", "cold/movies", 50), ("sample", "cold/movies", sample)]

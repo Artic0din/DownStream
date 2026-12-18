@@ -1,227 +1,457 @@
 #!/usr/bin/env python3
-"""Repeatable populated-data cold/warm navigation benchmark for DownStream frontend migration (#411).
-
-Covers the live route inventory derived from app.js ROUTES (20 route patterns / 37 views,
-including 19 Settings views across 14 destinations) using the shared beta_harness rich() fixture.
-"""
+"""Profile an isolated build. Keep every attempt, including failures, in the selected output file."""
 
 from __future__ import annotations
 
 import argparse
-import contextlib
-import gzip
-import importlib
+import hashlib
 import json
+import multiprocessing
 import os
 import platform
-import statistics
 import subprocess
 import sys
 import tempfile
-import time
+import uuid
+from contextlib import closing
 from pathlib import Path
-from urllib.parse import urlsplit
+
+from playwright.sync_api import Error as BrowserError
+from playwright.sync_api import sync_playwright
 
 ROOT = Path(__file__).resolve().parents[2]
-BETA_DIR = ROOT / "tests" / "web" / "beta"
-for entry in (str(ROOT), str(BETA_DIR)):
-    if entry not in sys.path:
-        sys.path.insert(0, entry)
+sys.path.insert(0, str(ROOT))
 
-import requests  # noqa: E402
-from playwright.sync_api import Page, sync_playwright  # noqa: E402
+from tools.ci.benchmark_journeys import journey_table  # noqa: E402
+from tools.ci.benchmark_scorecard import summarize  # noqa: E402
 
-import beta_harness  # noqa: E402
-import conftest as beta_conftest  # noqa: E402
-import downstream.web.sync as web_sync  # noqa: E402
-import downstream.web.web as web_mod  # noqa: E402
-from test_beta_late_answers import ROUTES, every  # noqa: E402
-
-
-def route_inventory() -> tuple[list[str], list[str], int]:
-    all_views: list[str] = []
-    for pattern, _module in ROUTES:
-        all_views.extend(every(pattern))
-    settings_views = [h for h in all_views if h == "#/settings" or h.startswith("#/settings/")]
-    settings_destinations = {"#/settings" if h == "#/settings" else "/".join(h.split("/")[:3]) for h in settings_views}
-    return all_views, settings_views, len(settings_destinations)
+PROFILES = {
+    "desktop": {"viewport": {"width": 1280, "height": 800}, "device_scale_factor": 1},
+    "mobile": {
+        "viewport": {"width": 390, "height": 844},
+        "device_scale_factor": 3,
+        "has_touch": True,
+        "is_mobile": True,
+    },
+}
 
 
-def wait_settled(page: Page, timeout_s: float = 10.0) -> None:
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        ready = page.evaluate(
-            "() => !!document.querySelector('main:not(:has(.sk)) h1, main:not(:has(.sk)) .empty, dialog[open] [name=password]')"
-        )
-        if ready:
-            return
-        page.wait_for_timeout(15)
-    raise TimeoutError(f"Route did not settle within {timeout_s}s at {page.url}")
+def record(cells, name, budget, action):
+    cells.send(("start", name, budget))
+    try:
+        result = action()
+    except (BrowserError, TimeoutError, AssertionError) as exc:
+        result = {"outcome": type(exc).__name__}
+    cells.send(("sample", name, result))
+    if result["outcome"] != "ok":
+        print(name, result["outcome"], file=sys.stderr, flush=True)
+    return result.get("outcome") == "ok"
 
 
-def start_offline_server(tmp_path: Path):
-    os.environ["DOWNSTREAM_DATA"] = str(tmp_path)
-    os.environ["SETUP_TOKEN"] = beta_harness.SETUP_CODE
-    for name in beta_conftest.SETTINGS_ENV:
-        os.environ.pop(name, None)
+def measure(page, trigger, ready, activate, timeout):
+    from tools.ci import benchmark_observer as observer
 
-    sonarr = beta_harness.FakeSonarr(tmp_path / "downloads")
-    downloader = beta_harness.FakeDownloader(tmp_path)
-    orig_request = requests.Session.request
-    requests.Session.request = sonarr.request  # type: ignore[method-assign]
-
-    importlib.reload(web_sync)
-    web_sync.set_engine(downloader.engine)
-    web = importlib.reload(web_mod)
-    for folder in ("downloads", "cookies", "downloader/WVDs", "downloader/PRDs"):
-        (tmp_path / folder).mkdir(parents=True, exist_ok=True)
-    (tmp_path / "downloader" / "downstream.yaml").write_text("serve:\n  api_secret: x\n", encoding="utf8")
-    beta_harness.seed_downloads(tmp_path)
-    cfg = beta_harness.rich(tmp_path)
-    auth = {
-        "password": web.hash_password(beta_harness.PASSWORD),
-        "secret": "beta" * 16,
-        "changed": beta_harness.NOW.isoformat(),
-    }
-    web.write_config({**cfg, "auth": auth})
-    url, stop = beta_conftest.serve(web.app)
-    server = beta_conftest.Server(url, tmp_path, web, sonarr, downloader)
-
-    def cleanup() -> None:
-        try:
-            stop()
-        finally:
-            requests.Session.request = orig_request  # type: ignore[method-assign]
-
-    return server, cleanup
+    observer.arm(page, ready, trigger)
+    activate()
+    observed = observer.finish(page, timeout_ms=timeout)
+    return {"outcome": "ok", **observed}
 
 
-def visit_route(page: Page, route: str) -> None:
-    same_path = page.evaluate(
-        """(target) => {
-            const cur = location.hash.split('?')[0];
-            const nxt = target.split('?')[0];
-            window.__benchPrev = document.querySelector('main');
-            location.hash = target;
-            return cur === nxt;
-        }""",
-        route,
-    )
-    if not same_path:
-        page.wait_for_function("() => document.querySelector('main') !== window.__benchPrev || location.hash === ''")
-    wait_settled(page)
-    pwd = page.locator("dialog[open] [name=password]")
-    if pwd.count():
-        pwd.fill(beta_harness.PASSWORD)
-        pwd.press("Enter")
-        page.wait_for_function("() => !document.querySelector('dialog[open] [name=password]')")
-        wait_settled(page)
+def open_page(browser, profile, server):
+    from tools.ci import benchmark_observer as observer
+
+    context = browser.new_context(timezone_id="Australia/Melbourne", **PROFILES[profile])
+    try:
+        page = context.new_page()
+        server.log_in(page)
+        observer.install(page)
+        return page
+    except BaseException:
+        context.close()
+        raise
 
 
-def run_benchmark(runs: int) -> dict:
-    os.environ["TZ"] = "Australia/Melbourne"
-    all_views, settings_views, settings_dest_count = route_inventory()
-    cold_series_ms: list[float] = []
-    warm_all_ms: list[float] = []
-    warm_settings_ms: list[float] = []
-    decoded_bytes = 0
-    gzip_bytes = 0
-    asset_count = 0
+def visit(page, server, journey, trigger, timeout):
+    def activate():
+        if trigger == "navigation":
+            page.goto(server.url + "/" + journey.url, wait_until="commit", timeout=timeout)
+        else:
+            page.evaluate("url => { location.hash = url; }", journey.url)
 
-    with tempfile.TemporaryDirectory(prefix="downstream-bench-") as tmp:
-        tmp_path = Path(tmp)
-        server, stop = start_offline_server(tmp_path)
-        try:
-            with sync_playwright() as p:
-                browser = p.chromium.launch()
+    return measure(page, trigger, journey.ready_js(), activate, timeout)
+
+
+def sweep(browser, server, journeys, cells, args):
+    if args.state == "cold":
+        for journey in journeys:
+            if args.runs == 1:
+                print("cold/" + journey.name, file=sys.stderr, flush=True)
+            page = open_page(browser, args.profile, server)
+            with closing(page.context):
+                record(
+                    cells,
+                    "cold/" + journey.name,
+                    journey.budget,
+                    lambda j=journey, p=page: visit(p, server, j, "navigation", args.timeout),
+                )
+        return
+
+    by_name = {j.name: j for j in journey_table(server.failed_run, scale=args.scale)}
+    for journey in journeys:
+        page = open_page(browser, args.profile, server)
+        with closing(page.context):
+            origin = by_name["movies" if journey.name == "tv" else "tv"]
+            page.set_default_timeout(args.timeout)
+            visit(page, server, origin, "navigation", args.timeout)
+            for state in ("first", "repeat"):
+                if not record(
+                    cells,
+                    f"{state}/hash/{journey.name}",
+                    16 if state == "repeat" else 50 if journey.name == "home" else journey.budget,
+                    lambda j=journey, p=page: visit(p, server, j, "hashchange", args.timeout),
+                ):
+                    break
+                if state == "first":
+                    if page.locator("dialog[open]").count():
+                        page.keyboard.press("Escape")
+                        page.locator("dialog[open]").first.wait_for(state="hidden", timeout=args.timeout)
+                    if page.evaluate("location.hash") != origin.url:
+                        visit(page, server, origin, "hashchange", args.timeout)
+                    else:
+                        page.wait_for_function(origin.ready_js(), timeout=args.timeout)
+
+
+def library(browser, server, journeys, cells, args):
+    page = open_page(browser, args.profile, server)
+    with closing(page.context):
+        page.set_default_timeout(args.timeout)
+        shelves = {j.name: j for j in journeys}
+        visit(page, server, shelves["tv"], "navigation", args.timeout)
+        method = "keydown" if args.state == "keyboard" else "tap" if args.profile == "mobile" else "click"
+        for name, label, state in (
+            ("movies", "Movies", "first"),
+            ("tv", "TV Shows", "repeat"),
+            ("movies", "Movies", "repeat"),
+        ):
+            journey = shelves[name]
+            target = page.get_by_role("button", name=label, exact=True)
+            action = (lambda button=target: button.press("Enter")) if method == "keydown" else getattr(target, method)
+            trigger = "keydown" if method == "keydown" else "click"
+            if not record(
+                cells,
+                f"{state}/{method}/{name}",
+                16 if state == "repeat" else 50,
+                lambda j=journey, a=action, trigger=trigger: measure(page, trigger, j.ready_js(), a, args.timeout),
+            ):
+                break
+
+
+def workflows(browser, server, journeys, cells, args):
+    shelves = {j.name: j for j in journeys}
+    for shelf, label, title, key in (
+        ("tv", "TV Shows", "Harbor Lights", "900001"),
+        ("movies", "Movies", "The Long Harbor", "700001"),
+    ):
+        shelf_workflow(browser, server, shelves[shelf], cells, args, label, title, key)
+
+
+def shelf_workflow(browser, server, journey, cells, args, label, title, key):
+    shelf = journey.name
+    page = open_page(browser, args.profile, server)
+    with closing(page.context):
+        page.set_default_timeout(args.timeout)
+        visit(page, server, journey, "navigation", args.timeout)
+        method = "tap" if args.profile == "mobile" else "click"
+
+        def step(name, selector, ready, *, input_text=None, budget=50):
+            target = page.locator(selector)
+            action = getattr(target, method) if input_text is None else lambda: target.fill(input_text)
+            trigger = "click" if input_text is None else "input"
+            return record(
+                cells,
+                f"{shelf}/{trigger}/{name}",
+                budget,
+                lambda: measure(page, trigger, ready, action, args.timeout),
+            )
+
+        for layout in ("list", "grid"):
+            toggle = f'button[aria-label="{layout.title()} view"]'
+            ready = f"""() => Boolean(document.querySelector('{toggle}[aria-pressed="true"]') &&
+                document.querySelectorAll('.lib-{layout} .lib-open').length >= 2)"""
+            if not step(layout, toggle, ready, budget=16):
+                break
+        else:
+            ready = f"""() => document.querySelectorAll('.lib-open').length === 1 &&
+                document.querySelector('[data-item-key="{key}"] .lib-open')?.innerText.includes('{title}') &&
+                document.querySelector('.lib-pos-text')?.innerText === 'Title 1 of 1'"""
+            if not step("filter", f'input[aria-label="Filter {label}"]', ready, input_text=title, budget=16):
+                return
+            if not step(
+                "clear-filter",
+                ".lib-search-clear",
+                """() => document.querySelectorAll('.lib-open').length >= 48 &&
+                    document.querySelector('.lib-search input')?.value === ''""",
+                budget=16,
+            ):
+                return
+            if not step(
+                "sort-filter",
+                ".lib-filter-btn",
+                """() => Boolean(document.querySelector('dialog[open] #lib-sf-title') &&
+                    document.activeElement?.matches('dialog[open] select'))""",
+            ):
+                return
+            page.keyboard.press("Escape")
+            page.locator("dialog[open]").wait_for(state="hidden")
+            if shelf == "tv":
+                if not step(
+                    "open-search",
+                    "[data-global-search-trigger]",
+                    """() =>
+                        document.activeElement?.matches('dialog[open] .gs-input') === true""",
+                ):
+                    return
+                step(
+                    "search",
+                    ".gs-input",
+                    """() => {
+                    const titles = [...document.querySelectorAll('dialog[open] .gs-row .t')].map(e => e.innerText);
+                    return titles.includes("Harbor Lights") && titles.includes("The Long Harbor");
+                }""",
+                    input_text="Harbor",
+                    budget=16,
+                )
+            elif method == "click":
+                ready = """() => Boolean(document.activeElement?.matches('dialog[open] .cmd-input') &&
+                        document.querySelector('dialog[open] #cmd-list [role="option"]'))"""
+                page.keyboard.down("Control")
                 try:
-                    for idx in range(runs):
-                        context = browser.new_context(viewport={"width": 1280, "height": 800})
-                        page = context.new_page()
-                        page.route(beta_conftest.ELSEWHERE, lambda route: route.abort())
-                        server.log_in(page)
-                        sizes: dict[str, tuple[int, int]] = {}
-                        if idx == 0:
-
-                            def _on_response(resp, captured: dict[str, tuple[int, int]] = sizes) -> None:
-                                path = urlsplit(resp.url).path
-                                if resp.url.startswith(server.url) and not path.startswith("/api/") and resp.ok:
-                                    if path not in captured:
-                                        body = resp.body()
-                                        captured[path] = (len(body), len(gzip.compress(body)))
-
-                            page.on("response", _on_response)
-
-                        t0 = time.perf_counter()
-                        page.goto(f"{server.url}/#/series", wait_until="load")
-                        wait_settled(page)
-                        cold_series_ms.append((time.perf_counter() - t0) * 1000.0)
-
-                        if idx == 0:
-                            asset_count = len(sizes)
-                            decoded_bytes = sum(d for d, _ in sizes.values())
-                            gzip_bytes = sum(g for _, g in sizes.values())
-
-                        # Navigate through all 37 views (start from #/inbox so the first #/series visit changes routes)
-                        visit_route(page, "#/inbox")
-                        t_all_start = time.perf_counter()
-                        for route in all_views:
-                            visit_route(page, route)
-                        warm_all_ms.append((time.perf_counter() - t_all_start) * 1000.0)
-
-                        visit_route(page, "#/series")
-                        t_set_start = time.perf_counter()
-                        for route in settings_views:
-                            visit_route(page, route)
-                        warm_settings_ms.append((time.perf_counter() - t_set_start) * 1000.0)
-
-                        context.close()
+                    record(
+                        cells,
+                        "shell/keydown/command-palette",
+                        50,
+                        lambda ready=ready: measure(
+                            page, "keydown", ready, lambda: page.keyboard.press("k"), args.timeout
+                        ),
+                    )
                 finally:
-                    browser.close()
-        finally:
-            stop()
+                    page.keyboard.up("Control")
 
-    commit = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], cwd=ROOT, text=True).strip()  # nosec B603,B607
+
+def run_browser(cells, args, server):
+    from tools.ci.benchmark_fixture import verify_fixture
+
+    with sync_playwright() as playwright, getattr(playwright, args.browser).launch() as browser:
+        page = open_page(browser, args.profile, server)
+        with closing(page.context):
+            dataset = verify_fixture(server, page, args.scale)
+            frame_ms = page.evaluate("""() => new Promise(resolve => {
+                const timestamps = [];
+                function frame(now) {
+                    timestamps.push(now);
+                    if (timestamps.length < 22) return requestAnimationFrame(frame);
+                    const gaps = timestamps.slice(1).map((t, i) => t - timestamps[i]).sort((a,b) => a-b);
+                    resolve(gaps[10]);
+                }
+                requestAnimationFrame(frame);
+            })""")
+        conditions = {
+            "schema": 1,
+            "dataset": dataset,
+            "scale": args.scale,
+            "engine": args.browser,
+            "version": browser.version,
+            "profile": PROFILES[args.profile],
+            "mode": args.state,
+            "timezone": "Australia/Melbourne",
+            "system": platform.platform(),
+            "cpu_count": os.cpu_count(),
+            "host": hashlib.sha256(platform.node().encode()).hexdigest(),
+            "motion": "default",
+            "throttling": "none",
+        }
+        journeys = journey_table(server.failed_run, scale=args.scale)
+        if args.only:
+            journeys = [j for j in journeys if j.name in args.only]
+        cells.send(("conditions", conditions, frame_ms))
+        run = {"library": library, "keyboard": library, "workflows": workflows}.get(args.state, sweep)
+        for _ in range(args.runs):
+            run(browser, server, journeys, cells, args)
+    cells.send(("done",))
+
+
+def supervise(worker, args, server, report, *, deadline):
+    """The WebKit driver can stop responding even to Playwright's own timeouts."""
+    context = multiprocessing.get_context("spawn")
+    receiver, sender = context.Pipe()
+    child = context.Process(target=worker, args=(sender, args, server))
+    child.start()
+    sender.close()
+    pending = None
+    try:
+        while True:
+            if not receiver.poll(deadline):
+                report["aborted"] = "driver-timeout"
+                if pending is not None:
+                    pending.append({"outcome": "driver-timeout"})
+                raise TimeoutError("Browser driver did not complete the current operation")
+            event, *values = receiver.recv()
+            if event == "done":
+                return
+            if event == "conditions":
+                report["conditions"], report["frame_ms"] = values
+            elif event == "start":
+                name, budget = values
+                pending = report["cells"].setdefault(name, {"budget_ms": budget, "samples": []})["samples"]
+            elif event == "sample":
+                name, sample = values
+                report["cells"][name]["samples"].append(sample)
+                pending = None
+    except EOFError:
+        report["aborted"] = "driver-exit"
+        if pending is not None:
+            pending.append({"outcome": "driver-exit"})
+        raise RuntimeError("Browser driver exited before completing the run") from None
+    finally:
+        if child.is_alive() and report.get("aborted"):
+            child.terminate()
+        child.join(3)
+        if child.is_alive():
+            child.kill()
+            child.join()
+        child.close()
+        receiver.close()
+
+
+def benchmark(args, folder, report):
+    from tools.ci.benchmark_fixture import start_offline_server, verify_fixture
+
+    server, stop = start_offline_server(folder, scale=args.scale, profile=args.state == "api")
+    try:
+        if args.state == "api":
+            from types import SimpleNamespace
+            from tools.ci.benchmark_backend import collect
+
+            with sync_playwright() as playwright:
+                client = SimpleNamespace(request=playwright.request.new_context())
+                server.log_in(client)
+                dataset = verify_fixture(server, client, args.scale)
+                report["conditions"] = {
+                    "schema": 1,
+                    "dataset": dataset,
+                    "mode": "isolated-profiled-http",
+                    "reads": args.only,
+                    "system": platform.platform(),
+                    "python": platform.python_version(),
+                    "host": hashlib.sha256(platform.node().encode()).hexdigest(),
+                    "timezone": "Australia/Melbourne",
+                }
+                report["server_process_peak_rss_bytes"] = collect(
+                    client.request, server, dataset, args.runs, report["cells"], args.only
+                )
+            return
+        supervise(run_browser, args, server, report, deadline=max(30, args.timeout / 1000 * 3))
+    finally:
+        stop()
+
+
+def fingerprint(paths):
+    digest = hashlib.sha256()
+    for path in sorted(paths):
+        digest.update(path.relative_to(ROOT).as_posix().encode())
+        digest.update(b"\0")
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def provenance():
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=ROOT, text=True).strip()
+
+    tools = ROOT / "tools/ci"
+    sources = [
+        *tools.glob("benchmark_*.py"),
+        tools / "benchmark_observer.js",
+        ROOT / "tests/web/beta/beta_harness.py",
+    ]
+    dist = ROOT / "downstream/web/dist"
     return {
-        "commit": commit,
-        "host": f"{platform.system()} {platform.machine()} ({os.cpu_count()} CPUs)",
-        "timezone": os.environ["TZ"],
-        "fixture": "beta_harness.rich + seed_downloads",
-        "runs": runs,
-        "inventory": {
-            "route_patterns": len(ROUTES),
-            "total_views": len(all_views),
-            "settings_views": len(settings_views),
-            "settings_destinations": settings_dest_count,
-        },
-        "first_load_assets": {
-            "count": asset_count,
-            "decoded_bytes": decoded_bytes,
-            "gzip_bytes": gzip_bytes,
-        },
-        "medians_ms": {
-            "cold_series": round(statistics.median(cold_series_ms), 1),
-            "warm_all_views": round(statistics.median(warm_all_ms), 1),
-            "warm_settings_views": round(statistics.median(warm_settings_ms), 1),
-        },
-        "samples_ms": {
-            "cold_series": [round(x, 1) for x in cold_series_ms],
-            "warm_all_views": [round(x, 1) for x in warm_all_ms],
-            "warm_settings_views": [round(x, 1) for x in warm_settings_ms],
-        },
+        "build": git("log", "-1", "--format=%H", "--", "downstream", "frontend"),
+        "harness": git("rev-parse", "HEAD"),
+        "dirty": bool(git("status", "--porcelain", "--untracked-files=normal")),
+        "instrumentation": fingerprint(sources),
+        "bundle": fingerprint(p for p in dist.rglob("*") if p.is_file()) if (dist / "index.html").is_file() else None,
     }
 
 
-def main() -> None:
+def host_load():
+    return os.getloadavg() if hasattr(os, "getloadavg") else None
+
+
+def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--runs", type=int, default=5, help="number of runs for median calculation (default: 5)")
+    parser.add_argument("--browser", choices=["chromium", "webkit"])
+    parser.add_argument("--profile", choices=PROFILES)
+    parser.add_argument("--scale", type=int, choices=[1, 3], default=1)
+    parser.add_argument("--runs", type=int, default=30)
+    parser.add_argument("--state", choices=["cold", "routes", "library", "keyboard", "workflows", "api"], required=True)
+    parser.add_argument("--only", nargs="+")
+    parser.add_argument("--timeout", type=int, default=10000)
+    parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    if args.runs < 1:
-        parser.error("--runs must be at least 1")
-    with contextlib.redirect_stdout(sys.stderr):
-        result = run_benchmark(args.runs)
-    print(json.dumps(result, indent=2))
+    if args.state == "api":
+        from tools.ci.benchmark_backend import READS
+
+        if args.browser or args.profile:
+            parser.error("API reads do not take a browser or profile.")
+        args.only = args.only or list(READS)
+        if len(args.only) != len(set(args.only)) or set(args.only).difference(READS):
+            parser.error("Choose unique API reads from " + ", ".join(READS))
+    elif not args.browser or not args.profile:
+        parser.error("Browser and profile are required for UI runs.")
+    elif args.only and args.state in {"cold", "routes"}:
+        names = [j.name for j in journey_table("$run", scale=args.scale)]
+        if len(args.only) != len(set(args.only)) or set(args.only).difference(names):
+            parser.error("Choose unique journeys from " + ", ".join(names))
+    if args.runs < 1 or args.timeout < 1 or (args.only and args.state in {"library", "keyboard", "workflows"}):
+        parser.error("Use positive runs and timeout. Library always measures both shelves.")
+    if args.output.resolve().is_relative_to(ROOT):
+        parser.error("Save performance samples outside the checkout")
+    identity = provenance()
+    report = {
+        "run_id": uuid.uuid4().hex,
+        **identity,
+        "runs": args.runs,
+        "cells": {},
+        "load": host_load(),
+    }
+    os.environ["TZ"] = "Australia/Melbourne"
+    with args.output.open("x") as output, tempfile.TemporaryDirectory(prefix="downstream-bench-") as folder:
+        try:
+            benchmark(args, Path(folder), report)
+        except BaseException:
+            report.setdefault("aborted", "incomplete")
+            raise
+        finally:
+            if "conditions" in report:
+                report["conditions"]["instrumentation"] = identity["instrumentation"]
+            if identity != provenance():
+                report["aborted"] = "checkout-changed"
+            report["load_end"] = host_load()
+            json.dump(report, output, indent=2, allow_nan=False)
+    failed = bool(report.get("aborted"))
+    for name, cell in report["cells"].items():
+        summary = summarize(cell["samples"], "http_ms" if args.state == "api" else "visible_ms")
+        request_errors = sum(r.get("failed_requests", 0) for r in cell["samples"])
+        print(name, json.dumps({**summary, "failed_requests": request_errors}))
+        failed |= bool(
+            request_errors
+            or summary["failed"]
+            or (args.state != "api" and summary["overflow_px"] != 0)
+            or summary["attempts"] != args.runs
+        )
+    return int(failed or not report["cells"])
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

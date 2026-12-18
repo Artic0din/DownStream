@@ -1,0 +1,117 @@
+"""Populated browser destinations. Each locator is specific to the intended content."""
+
+import json
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class Journey:
+    name: str
+    path: str
+    url: str
+    selector: str
+    text: str
+    budget: int
+    count: int = 0
+
+    def ready_js(self):
+        # A URL change alone can leave the previous view mounted while a chunk loads.
+        expected = json.dumps("#/" if self.name == "fallback" else self.url.split("?")[0])
+        selector = json.dumps(self.selector)
+        text = json.dumps(self.text)
+        return f"""() => {{
+            if ((location.hash || '#/') !== {expected}) return false;
+            const target = document.querySelector({selector});
+            if (!target?.getClientRects().length) return false;
+            const root = target.closest('dialog,main') || target;
+            const content = target.matches('[role="log"]') ? target : root;
+            if (!content.innerText.includes({text}) || /Checking…|Checking upcoming releases…|Loading notifications…/.test(root.innerText)) return false;
+            if (root.querySelector('[data-lazy-fallback], .sk, [aria-busy="true"], .spin')) return false;
+            if (target.matches('.lib-open')) {{
+                const filter = location.hash === '#/movies' ? 'Filter Movies' : 'Filter TV Shows';
+                if (!root.querySelector('input[aria-label="' + filter + '"]')) return false;
+                if (root.querySelector('.lib-pos-text')?.innerText !== 'Title 1 of {self.count}') return false;
+                if (root.querySelectorAll('.lib-open').length < 48 || !target.querySelector('img')) return false;
+            }}
+            return true;
+        }}"""
+
+
+def journey_table(run_id, profile_index=1, *, scale=1):
+    # The two ladder types have separate editors but share the settings array.
+    params = {
+        "$tvdb": "900001",
+        "$episodeId": "1003",
+        "$tmdb": "700001",
+        "$run": run_id,
+        "$ladder": "0",
+        "$preset": "1080p%20Quality%20HDR",
+    }
+    journeys = []
+
+    def add(name, path, selector, text, budget=50, *, query=""):
+        url = "#" + path + query
+        if name == "profile-edit":
+            url = url.replace("$ladder", str(profile_index))
+        for token, value in params.items():
+            url = url.replace(token, value)
+        count = {"tv": 359, "movies": 1101}.get(name, 0) * scale
+        journeys.append(Journey(name, path, url, selector, text, budget, count))
+
+    add("home", "/", '.home-metrics [href="#/services/devices"] .num', "active", 300)
+    add("tv", "/series", "main .lib-open", "TV Shows")
+    add("series", "/series/$tvdb", ".series-head .detail-meta", "Harbor Lights", 100)
+    add("episodes", "/series/$tvdb/episodes", ".ep-list .ep-main", "Episode 3", 100)
+    add("episode", "/series/$tvdb/episodes/$episodeId", "[data-found] .opt24", "S01E03", 100)
+    add("series-setup", "/series/$tvdb/setup", "[data-listing]", "Harbor Lights")
+    add("movies", "/movies", "main .lib-open", "Movies")
+    add("movie", "/movies/$tmdb", ".detail-page [data-search]", "The Long Harbor", 100)
+    add("schedule", "/schedule", "[data-schedule-key]", "Schedule")
+    add("downloads", "/downloads", ".hfilters", "Downloads")
+    add("waiting", "/downloads/waiting", ".leftrow", "Ready to Import")
+    add(
+        "run-log", "/downloads/log/$run", f'pre[role="log"][id="log-{run_id}"]', "Download failed: session expired", 100
+    )
+    add("catch-up", "/downloads/catchup", ".sc-name", "Harbor Lights")
+    add("upgrades", "/downloads/upgrades", ".pickrow", "Upgrades")
+    add(
+        "statistics",
+        "/downloads/stats",
+        'table[aria-labelledby="st-w"] tbody tr:nth-child(8) th[scope="row"]',
+        "Downloaded",
+    )
+    add("languages", "/downloads/languages", '[data-aq="add"][data-ep="1001"]', "Add the French audio track?")
+    add("services", "/services", '[data-service="ATVP"]', "Apple TV+")
+    add(
+        "service-signin",
+        "/services",
+        'dialog[open] input[name="response"]',
+        "Disney+",
+        query="?signin=DSNP&return=%23%2Fseries",
+    )
+    add("devices", "/services/devices", ".devcols .dev .svc-h", "On This Server")
+    add("settings", "/settings", '.settings a[href="#/settings/account"]', "Account")
+    for part, label in (
+        ("connections", "Sonarr"),
+        ("downloads", "Minimum Free Disk"),
+        ("automation", "Sync Every"),
+        ("availability", "Recheck Every"),
+        ("maintenance", "History Days"),
+        ("account", "Account & Security"),
+        ("display", "Appearance"),
+    ):
+        add("settings-" + part, "/settings/" + part, ".settings .group", label)
+    add("quality", "/settings/quality", "[data-ser]", "Quality Priorities")
+    add("quality-new", "/settings/quality/new", ".lsteps .step", "New Quality Priority")
+    add("quality-edit", "/settings/quality/$ladder", ".lsteps .step", "1080p")
+    add("profiles", "/settings/profiles", 'a[href*="/profiles/new/"]', "Presets")
+    add("profile-edit", "/settings/profiles/$ladder", '[data-act="duplicate"]', "Duplicate")
+    add("profile-new", "/settings/profiles/new/$preset", "[data-formats]", "New Download Profile")
+    add("audio", "/settings/audio", "main .group", "Accepted")
+    add("options", "/settings/options", "main textarea", "Global Defaults")
+    add("downloader", "/settings/downloader", "main .group", "Running Since")
+    add("backups", "/settings/backups", "main .field", "Automatic")
+    add("notifications", "/settings/notifications", "main .group", "Destinations")
+    add("inbox", "/inbox", "dialog.bell-panel[open] .bell-copy", "Notifications")
+    add("fallback", "/benchmark-unknown", '.home-metrics [href="#/services/devices"] .num', "active")
+    return journeys
