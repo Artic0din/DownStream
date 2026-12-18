@@ -169,27 +169,48 @@
       };
     }
     frame = requestAnimationFrame(tick);
-    return stop;
+    return () => {
+      stop();
+      return { dom_ready: dom !== null, visible_ready: visible !== null, settled_ready: settled !== null };
+    };
+  }
+
+  // Forward only changes so the outgoing document's events survive a navigation.
+  function onLink(event) {
+    window.__benchmarkLink(event.type);
+  }
+
+  function watchLink() {
+    window.addEventListener("offline", onLink);
+    window.addEventListener("online", onLink);
   }
 
   let pending;
-  let stop;
+  let finish;
   const observer = window.__benchmarkObserver = {
     result: null,
     cancel() {
-      pending = null;
-      stop?.();
-      stop = null;
+      window.removeEventListener("offline", onLink);
+      window.removeEventListener("online", onLink);
+      const progress = finish?.() ?? { dom_ready: false, visible_ready: false, settled_ready: false };
+      const triggered = Boolean(finish);
+      pending = finish = null;
       observer.result = null;
+      return { online_end: navigator.onLine, triggered, ...progress };
     },
     arm(trigger, ready) {
       observer.cancel();
-      // document.open() can discard listeners without replacing the window.
-      window.addEventListener(trigger, onTrigger, true);
-      pending = { trigger, ready };
+      watchLink();
+      if (trigger !== "navigation") {
+        // document.open() can discard listeners without replacing the window.
+        window.addEventListener(trigger, onTrigger, true);
+        pending = { trigger, ready };
+      }
+      return navigator.onLine;
     },
     navigate() {
-      stop = measuring(0, window.__benchmarkNavigation, true);
+      watchLink();
+      finish = measuring(0, window.__benchmarkNavigation, true);
       delete window.__benchmarkNavigation;
     },
   };
@@ -198,7 +219,7 @@
     if (pending?.trigger !== event.type) return;
     const { ready } = pending;
     pending = null;
-    stop = measuring(event.timeStamp, ready, false);
+    finish = measuring(event.timeStamp, ready, false);
   }
 
   for (const type of ["click", "keydown", "input", "hashchange"]) {

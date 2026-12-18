@@ -18,11 +18,12 @@ separately. No URLs, DOM data, absolute times or response bodies leave this API.
 
 from __future__ import annotations
 
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from weakref import WeakKeyDictionary
 
+from playwright.sync_api import Error as BrowserError
 from playwright.sync_api import Page, Request, Response
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
@@ -30,11 +31,27 @@ _SCRIPT = Path(__file__).with_suffix(".js").read_text(encoding="utf-8")
 _TRIGGERS = {"navigation", "click", "keydown", "input", "hashchange"}
 
 
+class ObservationTimeout(TimeoutError):
+    def __init__(self, evidence: dict):
+        super().__init__("No confirmed usable and settled benchmark frame")
+        self.evidence = evidence
+
+
 @dataclass
 class _Sample:
     cleanup: ExitStack = field(init=False)
     requests: list[Request] = field(default_factory=list)
     errors: set[Request] = field(default_factory=set)
+    online_start: bool = field(init=False)
+    online_events: int = 0
+    offline_events: int = 0
+
+    def connectivity(self) -> dict:
+        return {
+            "online_start": self.online_start,
+            "online_events": self.online_events,
+            "offline_events": self.offline_events,
+        }
 
     def request(self, request: Request) -> None:
         self.requests.append(request)
@@ -88,7 +105,17 @@ def install(page: Page) -> None:
     def forget(closed: Page) -> None:
         _samples.pop(closed, None)
 
+    def link_changed(source, event: str) -> None:
+        sample = _samples.get(source["page"])
+        if sample is None or source["frame"] != source["page"].main_frame:
+            return
+        if event == "online":
+            sample.online_events += 1
+        elif event == "offline":
+            sample.offline_events += 1
+
     page.once("close", forget)
+    page.expose_binding("__benchmarkLink", link_changed)
     page.add_init_script(script=_SCRIPT)
     page.evaluate(_SCRIPT)
 
@@ -107,6 +134,9 @@ def arm(page: Page, ready_js: str, trigger: str) -> None:
         page.on("response", sample.response)
         stack.callback(page.remove_listener, "response", sample.response)
 
+        _samples[page] = sample
+        stack.callback(_samples.pop, page, None)
+
         # Compile as Playwright script source. Page-side eval/Function would violate strict CSP.
         if trigger == "navigation":
             # Init scripts can execute in either order.
@@ -115,25 +145,39 @@ def arm(page: Page, ready_js: str, trigger: str) -> None:
                 window.__benchmarkObserver?.navigate();
             }}"""
             stack.enter_context(page.add_init_script(script=script))
-        else:
-            page.evaluate(f"() => window.__benchmarkObserver.arm('{trigger}', ({ready_js}))")
+        predicate = "null" if trigger == "navigation" else ready_js
+        sample.online_start = page.evaluate(f"() => window.__benchmarkObserver.arm('{trigger}', ({predicate}))")
         sample.cleanup = stack.pop_all()
-        _samples[page] = sample
+
+
+def _cancel(page: Page, sample: _Sample) -> dict:
+    progress = {}
+    with suppress(BrowserError):
+        progress = page.evaluate("() => window.__benchmarkObserver?.cancel()") or {}
+    return sample.connectivity() | progress
+
+
+def cancel(page: Page) -> dict:
+    """Release an armed observation if the action failed before finish."""
+    sample = _samples.get(page)
+    if sample is None:
+        return {}
+    with sample.cleanup:
+        return _cancel(page, sample)
 
 
 def finish(page: Page, timeout_ms: int = 10000) -> dict:
     """Return numeric diagnostics or raise TimeoutError, leaving the page ready to rearm."""
-    sample = _samples.pop(page)
+    sample = _samples[page]
     with sample.cleanup:
         try:
             handle = page.wait_for_function("() => window.__benchmarkObserver?.result", timeout=timeout_ms)
             sample.cleanup.callback(handle.dispose)
-            result = handle.evaluate("sample => { window.__benchmarkObserver.cancel(); return sample }")
+            result = handle.evaluate("sample => ({...sample, ...window.__benchmarkObserver.cancel()})")
         except PlaywrightTimeoutError:
-            page.evaluate("() => window.__benchmarkObserver?.cancel()")
-            raise TimeoutError("No confirmed usable and settled benchmark frame") from None
+            raise ObservationTimeout(_cancel(page, sample)) from None
 
         network = sample.network(result.pop("start"), result.pop("end"), result["resource_entries"])
         if network["requests"] and not result["resource_entries"]:
             result["transfer_bytes"] = None
-        return result | network
+        return result | network | sample.connectivity()
