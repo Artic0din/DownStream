@@ -87,9 +87,12 @@ def test_poster_quality_uses_the_instance_that_supplied_the_row(db):
     from downstream.web import web
 
     cache = episode_cache.Episodes(db, Mock())
-    targets = {"": sonarr.SonarrTarget("https://one", "a"), "other": sonarr.SonarrTarget("https://two", "b")}
-    cache.quality[cache.key(targets[""], 1)] = ("main-rev", [720])
-    cache.quality[cache.key(targets["other"], 1)] = ("other-rev", [1080])
+    coord = Mock()
+    coord.sonarr_target.return_value = sonarr.SonarrTarget("https://one", "a")
+    coord.sonarrs.return_value = {"other": {"name": "other", "url": "https://two", "api_key": "b"}}
+    targets = web._episode_targets(coord)
+    cache.quality[cache.key(coord.sonarr_target.return_value, 1)] = ("main-rev", [720])
+    cache.quality[cache.key(sonarr.SonarrTarget("https://two", "b"), 1)] = ("other-rev", [1080])
     snapshot = {
         "series": [{"tvdbId": 10, "id": 1}, {"tvdbId": 20, "id": None}],
         "others": {"20": [{"name": "other", "id": 1}]},

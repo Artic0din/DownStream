@@ -6,6 +6,7 @@ offline has none to subscribe to."""
 import re
 from datetime import datetime, timedelta, timezone
 
+import pytest
 from playwright.sync_api import Page, expect
 
 from beta_harness import FAILED_RUN, PASSWORD, assert_accessible, configured, on_screen, wait_until
@@ -368,7 +369,8 @@ def test_bell_shows_both_sync_times_before_visiting_schedule(downstream, tmp_pat
     expect(screen.get_by_role("heading", name="Sync and app updates")).to_be_visible()
 
 
-def test_late_inbox_cannot_replace_newer_sync_times(downstream, tmp_path, page):
+@pytest.mark.parametrize("newer", ["refresh", "mark_read"])
+def test_late_inbox_cannot_replace_newer_sync_times(downstream, tmp_path, page, newer):
     server = downstream(configured(tmp_path))
     server.log_in(page)
     now = datetime(2026, 12, 18, 5, tzinfo=timezone.utc)
@@ -378,24 +380,35 @@ def test_late_inbox_cannot_replace_newer_sync_times(downstream, tmp_path, page):
 
     def hold(route):
         requests.append(route)
-        page.evaluate("n => window.heldInbox = n", len(requests))
+        page.evaluate("n => document.body.dataset.heldInbox = n", len(requests))
 
     page.route("**/api/inbox", hold)
     with page.expect_request("**/api/inbox"):
         bell_button(page).click()
-    page.locator(".bell-close").click()
-    with page.expect_request("**/api/inbox"):
-        bell_button(page).click()
+    expect(page.locator("body")).to_have_attribute("data-held-inbox", "1")
+    footer = page.locator(".bell-sync-footer")
 
     def payload(minutes):
         return {"items": [], "lastSync": (now - timedelta(minutes=minutes)).isoformat()}
 
-    footer = page.locator(".bell-sync-footer")
-    page.wait_for_function("window.heldInbox === 2")
-    requests[1].fulfill(json=payload(3))
+    if newer == "mark_read":
+        requests[0].fulfill(json={**payload(12), "unread": 1})
+        expect(footer).to_contain_text("Last sync 12 min ago")
+    page.locator(".bell-close").click()
+    bell_button(page).click()
+    expect(page.locator("body")).to_have_attribute("data-held-inbox", "2")
+    if newer == "mark_read":
+        now += timedelta(minutes=10)
+        page.clock.set_fixed_time(now)
+        page.route("**/api/inbox/read", lambda route: route.fulfill(json=payload(3)))
+        page.get_by_role("button", name="Mark all read").click()
+        stale = requests[1]
+    else:
+        requests[1].fulfill(json=payload(3))
+        stale = requests[0]
     expect(footer).to_contain_text("Last sync 3 min ago")
     with page.expect_response("**/api/inbox") as response:
-        requests[0].fulfill(json=payload(12))
+        stale.fulfill(json=payload(12))
     response.value.finished()
     page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
     expect(footer).to_contain_text("Last sync 3 min ago")
