@@ -194,6 +194,7 @@ def browser_run(build, value, **fields):
         "duplicate_requests",
         "failed_requests",
         "stalls",
+        "max_frame_gap_ms",
     ],
 )
 def test_missing_or_invalid_browser_fields_cannot_pass(field):

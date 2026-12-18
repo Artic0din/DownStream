@@ -56,6 +56,24 @@ def test_exit_code_keeps_an_earlier_failure_even_when_the_last_cell_passes(brows
     assert cells["cold/movies"]["samples"] == [good]
 
 
+def test_checkout_change_fails_the_command_even_when_every_sample_passes(browser_cli, monkeypatch):
+    sys.argv.extend(["--state", "cold", "--only", "movies"])
+    checkout = {"build": "before", "instrumentation": "test"}
+    sample = {"outcome": "ok", "visible_ms": 20, "overflow_px": 0}
+
+    def collect(args, folder, report):
+        report["cells"]["cold/movies"] = {"samples": [sample]}
+        checkout["build"] = "after"
+
+    monkeypatch.setenv("TZ", "Australia/Melbourne")
+    monkeypatch.setattr(runner, "provenance", checkout.copy)
+    monkeypatch.setattr(runner, "benchmark", collect)
+    assert runner.main() == 1
+    report = json.loads(browser_cli.read_text())
+    assert report["aborted"] == "checkout-changed"
+    assert report["cells"]["cold/movies"]["samples"] == [sample]
+
+
 def hang(sender, args, server):
     sender.send(("conditions", {"engine": "test"}, 16.7))
     sender.send(("start", "cold/one", 300))
