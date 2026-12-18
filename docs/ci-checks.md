@@ -1,6 +1,6 @@
 # CI checks
 
-[CircleCI](https://app.circleci.com/pipelines/github/threadalus/DownStream) runs every test and publishes every image, from [`.circleci/config.yml`](../.circleci/config.yml).
+[CircleCI](https://app.circleci.com/pipelines/circleci/9LLaSr9J5M7kVFoeQ1Ma6a/8MwhN1XPkaGpa1ChmNvXjx) runs every test and publishes every image, from [`.circleci/config.yml`](../.circleci/config.yml).
 GitHub Actions runs only the [Release](releasing.md) workflow.
 
 ## What runs when
