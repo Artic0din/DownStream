@@ -55,16 +55,14 @@ def site():
 @pytest.fixture
 def tab(browser: Browser, site: str):
     # The beta suite adds a route to its page fixture. Keep the observer's cache behaviour intact.
-    page = browser.new_page()
-    try:
+    with browser.new_context() as context:
+        page = context.new_page()
         page.add_init_script("""window.violations = 0;
             addEventListener("securitypolicyviolation", () => window.violations++);""")
         observer.install(page)
         page.goto(site)
         yield page
         assert page.evaluate("window.violations") == 0
-    finally:
-        page.close()
 
 
 def test_csp_navigation_starts_in_the_next_document(tab: Page, site: str):
@@ -174,6 +172,26 @@ def test_delayed_link_delivery_cannot_move_a_reconnect_to_the_next_visit(tab):
     assert not accepted and interrupted["outcome"] == "connectivity-changed"
     assert interrupted["offline_events"] == interrupted["online_events"] == 1
     assert clean and following["offline_events"] == following["online_events"] == 0
+
+
+def test_navigation_rejects_a_reconnect_even_if_the_old_document_loses_its_messages(tab, site):
+    def replace():
+        tab.evaluate("""() => {
+            window.lost = 0;
+            window.__benchmarkLink = () => lost++;
+        }""")
+        tab.context.set_offline(True)
+        tab.context.set_offline(False)
+        tab.wait_for_function("lost === 2")
+        tab.goto(site + "?replacement")
+
+    accepted, sample = attempt(tab, replace, trigger="navigation")
+    assert not accepted and sample["outcome"] == "connectivity-changed"
+    assert sample["offline_events"] == sample["online_events"] == 1
+    assert tab.context.pages == [tab]
+    assert tab.evaluate("document.hasFocus() && !document.hidden")
+    assert sample["requests"] == 1
+    assert attempt(tab, lambda: click(tab))[0]
 
 
 def test_navigation_counts_changes_on_both_sides_of_document_replacement(tab, site):
