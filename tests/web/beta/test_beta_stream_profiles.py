@@ -124,7 +124,11 @@ def test_editing_profile_points_preserves_the_exact_audio_codec(downstream, tmp_
     server = downstream(cfg)
     server.log_in(page)
     page.goto(f"{server.url}/#/settings/profiles")
-    page.get_by_role("region", name="Saved Profiles").get_by_role("link", name="1080p Balanced").click()
+    profile = page.get_by_role("region", name="Saved Profiles").get_by_role("link", name="1080p Balanced")
+    profile.click()
+    video = page.get_by_role("listitem").filter(has=page.get_by_label("H.265 points"))
+    video.get_by_text("Shared rule settings").click()
+    expect(video.get_by_label("Rule name")).to_have_value("H.265")
     row = page.get_by_role("listitem").filter(has=page.get_by_label("Custom DD mix points"))
     row.get_by_text("Shared rule settings").click()
     expect(row.get_by_label("Value", exact=True)).to_have_value("Dolby Digital+")
@@ -132,6 +136,15 @@ def test_editing_profile_points_preserves_the_exact_audio_codec(downstream, tmp_
     page.get_by_role("button", name="Save", exact=True).click()
     wait_until(lambda: any(r["id"] == "plus" and r["points"] == 250 for r in server.config()["scoring_rules"]))
     assert next(r for r in server.config()["scoring_rules"] if r["id"] == "plus") == {**rule, "points": 250}
+    assert next(r["name"] for r in server.config()["scoring_rules"] if r["id"] == "hevc") == "HEVC"
+
+    profile.click()
+    row.get_by_text("Shared rule settings").click()
+    row.get_by_label("Value", exact=True).fill("Dolby Digital")
+    row.get_by_label("Rule name").fill("Dolby Digital")
+    page.get_by_role("button", name="Save", exact=True).click()
+    wait_until(lambda: any(r["id"] == "plus" and r["value"] == "AC3" for r in server.config()["scoring_rules"]))
+    assert next(r["name"] for r in server.config()["scoring_rules"] if r["id"] == "plus") == "Dolby Digital"
 
 
 def test_preview_and_queue_agree(downstream, tmp_path, page):

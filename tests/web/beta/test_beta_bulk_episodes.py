@@ -30,6 +30,7 @@ RICH_TRACKS_S1 = {
             "height": 2160,
             "width": 3840,
             "codec": "HEVC",
+            "codec_display": "HEVC",
             "range": "DV",
             "hdr10_base": True,
             "bitrate": 24500,
@@ -486,6 +487,9 @@ def test_choose_tracks_modal_filters_toggles_reset_cancel_and_a11y(downstream, t
 
     # Filter inside Video tab narrows visible rows without dropping selection.
     trk_q = dlg.get_by_role("searchbox", name="Filter tracks")
+    trk_q.fill("H.265")
+    expect(dlg.locator('.trk-row input[value="v-4k-dv"]')).to_be_checked()
+    expect(dlg.locator('.trk-row input[value="v-1080-avc-lo"]')).to_have_count(0)
     trk_q.fill("HDR10+")
     expect(dlg.locator(".trk-row")).to_have_count(1)
     dlg.locator('.trk-row input[value="v-1080-hdr10p"]').check()
