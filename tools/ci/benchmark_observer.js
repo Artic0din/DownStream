@@ -67,8 +67,11 @@
     let frame;
     const entries = [];
     const timing = new PerformanceObserver(list => entries.push(...list.getEntries()));
-    const longTasks = PerformanceObserver.supportedEntryTypes.includes("longtask");
-    timing.observe({ entryTypes: longTasks ? ["resource", "longtask"] : ["resource"] });
+    const entryTypes = PerformanceObserver.supportedEntryTypes.filter(type =>
+      type === "resource" || type === "longtask");
+    const longTasks = entryTypes.includes("longtask");
+    const resourceTiming = entryTypes.includes("resource");
+    if (entryTypes.length) timing.observe({ entryTypes });
 
     // Start decoding at the DOM change or load, without waiting a polling frame.
     function changed() {
@@ -140,6 +143,18 @@
       const resources = entries.filter(e => e.entryType === "resource" &&
         /^https?:/.test(e.name) && e.startTime >= start && e.startTime <= settled);
       if (navigation) resources.push(...performance.getEntriesByType("navigation"));
+      let cached = 0;
+      let unknown = 0;
+      let bytes = 0;
+      for (const { deliveryType, transferSize } of resources) {
+        const hit = deliveryType === "cache";
+        if (hit) cached++;
+        if (Number.isSafeInteger(transferSize) && (transferSize > 0 || (transferSize === 0 && hit))) {
+          bytes += transferSize;
+        } else {
+          unknown++;
+        }
+      }
       const tasks = entries.filter(e => e.entryType === "longtask" &&
         e.startTime + e.duration > start && e.startTime <= settled);
       let overflow = 0;
@@ -157,9 +172,11 @@
         settled_upper_ms: now - start,
         visible_images: images,
         overflow_px: overflow,
-        resource_entries: resources.length,
-        transfer_bytes: resources.every(e => Number.isFinite(e.transferSize))
-          ? resources.reduce((sum, e) => sum + e.transferSize, 0) : null,
+        resource_names: resourceTiming ? resources.map(e => e.name) : null,
+        resource_entries: resourceTiming ? resources.length : null,
+        cached_entries: resourceTiming && "deliveryType" in PerformanceResourceTiming.prototype ? cached : null,
+        unknown_transfer_entries: resourceTiming ? unknown : null,
+        known_transfer_bytes: resourceTiming && (!unknown || unknown < resources.length) ? bytes : null,
         frame_gaps_ms: gaps,
         max_frame_gap_ms: Math.max(...gaps),
         stalls: gaps.filter(gap => gap > 50).length,

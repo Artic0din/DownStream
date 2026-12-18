@@ -663,9 +663,15 @@ def test_network_evidence_does_not_wait_for_held_bodies(tab, site, hits, held):
     assert not {"start", "end", "resource_names"} & sample.keys()
 
 
-def test_transport_failure_is_neither_pending_nor_a_completed_http_error(tab, hits):
-    observer.arm(tab, "() => window.failed === true", "click")
+def start_network_probe(tab, ready="() => window.done === true"):
+    observer.arm(tab, ready, "click")
     click(tab)
+    # Keep these requests away from the rounded input boundary tested separately.
+    tab.evaluate("() => new Promise(requestAnimationFrame)")
+
+
+def test_transport_failure_is_neither_pending_nor_a_completed_http_error(tab, hits):
+    start_network_probe(tab, "() => window.failed === true")
     tab.evaluate("fetch('/broken').then(r => r.text()).catch(() => window.failed = true)")
     sample = observer.finish(tab)
     assert hits == ["/broken"]
@@ -676,8 +682,7 @@ def test_transport_failure_is_neither_pending_nor_a_completed_http_error(tab, hi
 
 def test_reusing_decoded_artwork_does_not_invent_another_transfer(tab, hits):
     for visit in range(2):
-        observer.arm(tab, "() => document.images.length === 1", "click")
-        click(tab)
+        start_network_probe(tab, "() => document.images.length === 1")
         tab.evaluate("""async () => {
             const img = new Image();
             img.src = '/cached';
@@ -702,8 +707,7 @@ def test_unavailable_or_unexplained_zero_transfer_keeps_only_the_known_bytes(tab
             return this.name.endsWith('/other') ? {size} : read.call(this);
         }} }});
     }}""")
-    observer.arm(tab, "() => window.done === true", "click")
-    click(tab)
+    start_network_probe(tab)
     tab.evaluate("""async () => {
         await (await fetch('/asset')).text();
         await (await fetch('/other')).text();
@@ -720,8 +724,7 @@ def test_unavailable_or_unexplained_zero_transfer_keeps_only_the_known_bytes(tab
 def test_warm_fetch_only_claims_reported_cache_hits(tab, hits, browser_name):
     tab.evaluate("fetch('/cached').then(r => r.text())")
     hits.clear()
-    observer.arm(tab, "() => window.done === true", "click")
-    click(tab)
+    start_network_probe(tab)
     tab.evaluate("fetch('/cached').then(r => r.text()).then(() => window.done = true)")
     sample = observer.finish(tab)
     assert sample["completed_requests"] == sample["resource_entries"] == 1
@@ -733,3 +736,24 @@ def test_warm_fetch_only_claims_reported_cache_hits(tab, hits, browser_name):
         assert hits == ["/cached"]
         assert sample["cached_entries"] in (0, None)
         assert sample["transfer_bytes"] > 0
+
+
+@pytest.mark.parametrize("unsupported", [False, True])
+def test_missing_or_unrelated_resource_evidence_cannot_establish_a_total(tab, unsupported):
+    if unsupported:
+        tab.evaluate("void Object.defineProperty(PerformanceObserver, 'supportedEntryTypes', {value: []})")
+    else:
+        tab.evaluate("""Object.defineProperty(PerformanceResourceTiming.prototype, 'name',
+            {get: () => location.origin + '/unrelated'})""")
+    start_network_probe(tab)
+    tab.evaluate("fetch('/asset').then(r => r.text()).then(() => window.done = true)")
+    sample = observer.finish(tab)
+    assert sample["requests"] == sample["completed_requests"] == 1
+    assert sample["transfer_bytes"] is None
+    if unsupported:
+        assert sample["resource_entries"] is sample["matched_entries"] is None
+        assert sample["unknown_transfer_entries"] is sample["known_transfer_bytes"] is sample["cached_entries"] is None
+    else:
+        assert sample["resource_entries"] == 1 and sample["matched_entries"] == 0
+        assert sample["known_transfer_bytes"] > 0
+        assert "unrelated" not in json.dumps(sample)

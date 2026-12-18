@@ -6,7 +6,45 @@ import math
 from statistics import median
 
 MINIMUM_SAMPLES = 30
-OPTIONAL = {"long_tasks", "dropped_frames", "transfer_bytes", "input_blocks", "output_blocks"}
+GAPS = ("pending_requests", "transport_failures", "untimed_requests", "boundary_requests", "unknown_transfer_entries")
+COVERAGE = ("resource_entries", "matched_entries", "completed_requests", "open_streams", "known_transfer_bytes", *GAPS)
+NETWORK = (*COVERAGE, "cached_entries", "transfer_bytes")
+OPTIONAL = {"long_tasks", "dropped_frames", "input_blocks", "output_blocks", *NETWORK}
+
+
+def _count(value):
+    return type(value) is int and value >= 0
+
+
+def transfer_total(row):
+    """Return bytes for completed transfers only when the two observations reconcile."""
+    if not all(_count(row.get(key)) for key in (*COVERAGE, "requests", "failed_requests", "duplicate_requests")):
+        return None
+    if any(row[key] for key in GAPS):
+        return None
+    entries = row["resource_entries"]
+    if not (entries == row["matched_entries"] == row["completed_requests"]):
+        return None
+    if row["requests"] != entries + row["open_streams"]:
+        return None
+    cached = row.get("cached_entries")
+    if cached is not None and (not _count(cached) or cached > entries):
+        return None
+    total = row["known_transfer_bytes"]
+    if entries == 0:
+        return 0 if total == 0 else None
+    if total == 0 and cached != entries:
+        return None
+    return total
+
+
+def _value(row, metric):
+    if metric == "transfer_bytes":
+        total = row.get(metric)
+        return total if _count(total) and total == transfer_total(row) else None
+    if metric == "known_transfer_bytes":
+        return row.get(metric, row.get("transfer_bytes"))
+    return row.get(metric)
 
 
 def _duration(value):
@@ -33,8 +71,9 @@ def summarize(samples, metric="visible_ms", *, api=False):
             valid.append(row)
         else:
             excluded.append(row)
-    times = sorted(row[metric] for row in valid if _duration(row.get(metric)))
-    unavailable = sum(metric in OPTIONAL and row.get(metric) is None for row in valid)
+    values = [_value(row, metric) for row in valid]
+    times = sorted(value for value in values if _duration(value))
+    unavailable = values.count(None) if metric in OPTIONAL else 0
     overflows = [row["overflow_px"] for row in valid if _duration(row.get("overflow_px"))]
     summary = {
         "attempts": len(samples),
@@ -48,6 +87,11 @@ def summarize(samples, metric="visible_ms", *, api=False):
     if metric in ("visible_ms", "http_ms"):
         summary["failed_requests"] = sum(r["failed_requests"] for r in valid if _duration(r.get("failed_requests")))
         if not api:
+            for key in ("requests", "duplicate_requests", *NETWORK):
+                values = [_value(row, key) for row in valid]
+                summary[key] = sum(values) if values and all(map(_count, values)) else None
+                if key == "transfer_bytes":
+                    summary["incomplete_network_attempts"] = values.count(None)
             counts = [r["failed_requests"] for r in excluded if _duration(r.get("failed_requests"))]
             summary["excluded_failed_requests"] = sum(counts)
             summary["excluded_request_counts_missing"] = len(excluded) - len(counts)
@@ -85,6 +129,10 @@ def compare(baselines, after, budget, *, frame_ms=0, check_layout=True):
         return {"verdict": "invalid"}
     results = {key: _judge([row[key] for row in baselines], after[key], budget, frame_ms) for key in ("median", "p95")}
     verdicts = {v["verdict"] for v in results.values()}
+    if check_layout and any(
+        row.get("incomplete_network_attempts") != 0 or row["failed_requests"] for row in [*baselines, after]
+    ):
+        verdicts.add("inconclusive")
     if check_layout and any(row["overflow_px"] is None for row in [*baselines, after]):
         verdicts.add("inconclusive")
     elif check_layout and after["overflow_px"] > 0:
@@ -148,7 +196,7 @@ def scorecard(before, after):
             "requests",
             "duplicate_requests",
             "failed_requests",
-            "transfer_bytes",
+            *NETWORK,
             "stalls",
             "max_frame_gap_ms",
             "long_tasks",
@@ -170,7 +218,7 @@ def scorecard(before, after):
         details = {
             key: [summarize(cell["samples"], key, api=api) for cell in cells]
             for key in metrics
-            if any(key in sample for cell in cells for sample in cell["samples"])
+            if (not api and key in NETWORK) or any(key in sample for cell in cells for sample in cell["samples"])
         }
         if api:
             required = ("server_ms", "external_calls", "statements", "slowest_execute_ms")

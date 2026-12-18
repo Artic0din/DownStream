@@ -18,6 +18,7 @@ separately. No URLs, DOM data, absolute times or response bodies leave this API.
 
 from __future__ import annotations
 
+from collections import Counter
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass, field
 from itertools import count
@@ -28,7 +29,7 @@ from playwright.sync_api import Error as BrowserError
 from playwright.sync_api import Page, Request, Response
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
-from tools.ci.benchmark_scorecard import connection_failure
+from tools.ci.benchmark_scorecard import connection_failure, transfer_total
 
 _SCRIPT = Path(__file__).with_suffix(".js").read_text(encoding="utf-8")
 _TRIGGERS = {"navigation", "click", "keydown", "input", "hashchange"}
@@ -52,6 +53,8 @@ class _Sample:
     cleanup: ExitStack = field(init=False)
     requests: list[Request] = field(default_factory=list)
     errors: set[Request] = field(default_factory=set)
+    finished: set[Request] = field(default_factory=set)
+    streams: set[Request] = field(default_factory=set)
     online_start: bool | None = None
     attempt: int = field(default_factory=_attempts.__next__)
     links: dict[bool, tuple[int, int]] = field(default_factory=dict)
@@ -99,11 +102,20 @@ class _Sample:
     def request(self, request: Request) -> None:
         self.requests.append(request)
 
+    def request_finished(self, request: Request) -> None:
+        self.finished.add(request)
+
     def response(self, response: Response) -> None:
         if response.status >= 400:
             self.errors.add(response.request)
+        elif (
+            response.status == 200
+            and response.request.resource_type == "eventsource"
+            and response.headers.get("content-type", "").partition(";")[0].strip().lower() == "text/event-stream"
+        ):
+            self.streams.add(response.request)
 
-    def network(self, start: float, end: float, resource_entries: int) -> dict:
+    def network(self, start: float, end: float, resource_names: list[str] | None) -> dict:
         included = []
         boundary = []
         untimed = 0
@@ -120,17 +132,32 @@ class _Sample:
 
         # Network and document timestamps round independently. Count a request just
         # outside the window only when Resource Timing confirms a missing entry.
-        confirmed = boundary[: max(0, resource_entries - len(included))]
+        confirmed = boundary[: max(0, len(resource_names or ()) - len(included))]
         included.extend(confirmed)
         seen = set()
-        duplicates = 0
+        duplicates = pending = streams = failed = 0
+        completed = Counter()
         for request in included:
+            if request.failure is not None:
+                failed += 1
+            elif request in self.finished:
+                completed[request.url.partition("#")[0]] += 1
+            elif request in self.streams:
+                streams += 1
+            else:
+                pending += 1
             if request.method in {"GET", "HEAD"}:
                 key = (request.method, request.url)
                 duplicates += int(key in seen)
                 seen.add(key)
+        resources = Counter(name.partition("#")[0] for name in resource_names or ())
         return {
             "requests": len(included),
+            "completed_requests": completed.total(),
+            "matched_entries": (resources & completed).total() if resource_names is not None else None,
+            "pending_requests": pending,
+            "open_streams": streams,
+            "transport_failures": failed,
             "duplicate_requests": duplicates,
             "failed_requests": self.failures(included),
             "untimed_requests": untimed,
@@ -164,10 +191,13 @@ def arm(page: Page, ready_js: str, trigger: str) -> None:
 
     sample = _Sample()
     with ExitStack() as stack:
-        page.on("request", sample.request)
-        stack.callback(page.remove_listener, "request", sample.request)
-        page.on("response", sample.response)
-        stack.callback(page.remove_listener, "response", sample.response)
+        for event, listener in (
+            ("request", sample.request),
+            ("response", sample.response),
+            ("requestfinished", sample.request_finished),
+        ):
+            page.on(event, listener)
+            stack.callback(page.remove_listener, event, listener)
 
         _samples[page] = ref(sample)
         stack.callback(_samples.pop, page, None)
@@ -218,10 +248,9 @@ def finish(page: Page, timeout_ms: int = 10000) -> dict:
             sample.cleanup.callback(handle.dispose)
             result = handle.evaluate("sample => ({...sample, ...window.__benchmarkObserver.cancel()})")
             sample.observe_link(result.pop("link"))
-            network = sample.network(result.pop("start"), result.pop("end"), result["resource_entries"])
-            if network["requests"] and not result["resource_entries"]:
-                result["transfer_bytes"] = None
+            network = sample.network(result.pop("start"), result.pop("end"), result.pop("resource_names"))
         observed = result | network | sample.connectivity()
+        observed["transfer_bytes"] = transfer_total(observed)
         if connection_failure(observed):
             observed["failed_requests"] = sample.failures(sample.requests)
         return observed
