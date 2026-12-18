@@ -6,6 +6,7 @@ import math
 import re
 import secrets
 from collections.abc import Generator, MutableMapping
+from copy import copy
 from http.cookiejar import CookieJar
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
@@ -15,6 +16,7 @@ import requests
 import yaml
 from langcodes import Language
 from pyplayready.system.pssh import PSSH as PlayReadyPssh
+from pywidevine.exceptions import PyWidevineException
 from pywidevine.pssh import PSSH
 
 from downstream.downloader.core.authentication import (
@@ -282,6 +284,43 @@ def _subtitle_url(download: JsonObject) -> str:
     raise ValueError("Netflix returned invalid subtitle URLs")
 
 
+_ANDROID_FALLBACK_ERRORS = (
+    MslError,
+    PyWidevineException,
+    ValueError,
+    OSError,
+    RuntimeError,
+    click.ClickException,
+    requests.RequestException,
+)
+
+
+def _snapshot_cookies(jar: object) -> list[Any] | None:
+    if not isinstance(jar, CookieJar):
+        return None
+    return [copy(cookie) for cookie in jar]
+
+
+def _restore_cookies(jar: object, snapshot: list[Any] | None) -> None:
+    if snapshot is None or not isinstance(jar, CookieJar):
+        return
+    jar.clear()
+    for cookie in snapshot:
+        jar.set_cookie(copy(cookie))
+
+
+def _snapshot_headers(session: object) -> dict[str, Any] | None:
+    headers = getattr(session, "headers", None)
+    return dict(headers) if isinstance(headers, MutableMapping) else None
+
+
+def _restore_headers(session: object, snapshot: dict[str, Any] | None) -> None:
+    headers = getattr(session, "headers", None)
+    if snapshot is not None and isinstance(headers, MutableMapping):
+        headers.clear()
+        headers.update(snapshot)
+
+
 class NF(Service):
     """Netflix (https://www.netflix.com).
 
@@ -407,34 +446,50 @@ class NF(Service):
             return
         if not (is_widevine_cdm(self.cdm) or is_playready_cdm(self.cdm)):
             raise ValueError("Netflix currently requires a Widevine or PlayReady CDM")
-        if (
+        auto_android = (
             not android
             and credential is not None
             and not self.cdm_clients
             and is_widevine_cdm(self.cdm)
             and has_android_cdm(self.cdm)
-        ):
+        )
+        if auto_android:
             # Netflix caps web Widevine manifests at 540p, whereas Android Widevine unlocks 1080p+.
             android = True
             self.cdm_client = "android"
         self._fallback_credential = None
         if android and credential:
-            restored = self._authenticate_android(credential)
-            if restored:
-                self._fallback_credential = credential
-                self.observe_authentication(
-                    AuthenticationObservation(AuthenticationState.SESSION_PRESENT, method="credentials")
+            prior_headers = _snapshot_headers(self.session) if auto_android else None
+            prior_cookies = _snapshot_cookies(self.session.cookies) if auto_android else None
+            try:
+                restored = self._authenticate_android(credential)
+            except _ANDROID_FALLBACK_ERRORS as error:
+                if not auto_android or not has_cookies:
+                    raise
+                self.log.warning(
+                    "Netflix Android login failed (%s); falling back to browser-cookie authentication",
+                    error,
                 )
-            self.observe_authentication(
-                AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="credentials")
-            )
-            return
+                self._playback = None
+                self.cdm_client = "web"
+                _restore_headers(self.session, prior_headers)
+                _restore_cookies(self.session.cookies, prior_cookies)
+            else:
+                if restored:
+                    self._fallback_credential = credential
+                    self.observe_authentication(
+                        AuthenticationObservation(AuthenticationState.SESSION_PRESENT, method="credentials")
+                    )
+                self.observe_authentication(
+                    AuthenticationObservation(AuthenticationState.AUTHENTICATED, method="credentials")
+                )
+                return
         if not netflix_id or not secure_netflix_id:
             raise EnvironmentError(
                 "Netflix requires account credentials or NetflixId and SecureNetflixId browser cookies"
             )
 
-        self._fallback_credential = credential
+        self._fallback_credential = None if auto_android else credential
         self._playback = WebPlayback.create(
             session=self.session,
             cdm=self.cdm,
@@ -834,11 +889,11 @@ class NF(Service):
             self.cdm_client = "android"
             self.follow_cdm_client()
             candidate = self.cdm
+        elif self.cdm_clients:
+            # Explicit client-key config without "android" (e.g. web-only): do not override it.
+            return None
         elif callable(cdm_for := getattr(getattr(self.ctx, "obj", None), "cdm_for", None)):
-            try:
-                candidate = cdm_for("widevine")
-            except (ValueError, RuntimeError):
-                candidate = None
+            candidate = cdm_for("widevine")
         else:
             candidate = self.cdm
         if (
@@ -865,53 +920,68 @@ class NF(Service):
         prior_playback = self._playback
         prior_cdm = self.cdm
         prior_client = self.cdm_client
-        headers = getattr(self.session, "headers", None)
-        prior_headers = dict(headers) if isinstance(headers, MutableMapping) else None
+        prior_headers = _snapshot_headers(self.session)
+        prior_cookies = _snapshot_cookies(self.session.cookies)
 
         def restore() -> None:
             self._playback = prior_playback
             self.cdm_client = prior_client
             if "android" in self.cdm_clients and prior_client is not None:
-                self.follow_cdm_client()
+                try:
+                    self.follow_cdm_client()
+                except (click.ClickException, ValueError, RuntimeError, OSError):
+                    pass
             self.ctx.obj.cdm = prior_cdm
-            if prior_headers is not None and isinstance(headers, MutableMapping):
-                headers.clear()
-                headers.update(prior_headers)
+            _restore_headers(self.session, prior_headers)
+            _restore_cookies(self.session.cookies, prior_cookies)
 
-        candidate = self._resolve_android_fallback_cdm()
-        if candidate is None:
-            restore()
-            return manifest
-
-        self.ctx.obj.cdm = candidate
-        self.cdm_client = "android"
-        self.log.warning(
-            "Netflix web manifest was capped at %dp; retrying with Android credentials playback",
-            web_max_height,
-        )
+        committed = False
         try:
-            restored = self._authenticate_android(credential)
             try:
-                android_manifest = self._playback_client().request_manifest(title)
-            except MslError as error:
-                if not restored or error.response_code not in USER_REAUTH_RESPONSE_CODES:
-                    raise
-                stale_playback = self._playback_client()
-                rejected = stale_playback.android.cache_data() if hasattr(stale_playback, "android") else None
-                self._authenticate_android(credential, rejected)
-                android_manifest = self._playback_client().request_manifest(title)
-        except (MslError, ValueError, PermissionError, requests.RequestException) as error:
-            self.log.warning("Netflix Android fallback failed (%s); keeping %dp web manifest", error, web_max_height)
-            restore()
-            return manifest
+                candidate = self._resolve_android_fallback_cdm()
+            except _ANDROID_FALLBACK_ERRORS as error:
+                self.log.warning(
+                    "Netflix Android CDM resolution failed (%s); keeping %dp web manifest",
+                    error,
+                    web_max_height,
+                )
+                return manifest
+            if candidate is None:
+                return manifest
 
-        _, android_max_height, _, _ = _summarize_manifest(android_manifest)
-        if android_max_height is None or android_max_height <= web_max_height:
-            restore()
-            return manifest
+            self.ctx.obj.cdm = candidate
+            self.cdm_client = "android"
+            self.log.warning(
+                "Netflix web manifest was capped at %dp; retrying with Android credentials playback",
+                web_max_height,
+            )
+            try:
+                restored = self._authenticate_android(credential)
+                try:
+                    android_manifest = self._playback_client().request_manifest(title)
+                except MslError as error:
+                    if not restored or error.response_code not in USER_REAUTH_RESPONSE_CODES:
+                        raise
+                    stale_playback = self._playback_client()
+                    rejected = stale_playback.android.cache_data() if hasattr(stale_playback, "android") else None
+                    self._authenticate_android(credential, rejected)
+                    android_manifest = self._playback_client().request_manifest(title)
+            except _ANDROID_FALLBACK_ERRORS as error:
+                self.log.warning(
+                    "Netflix Android fallback failed (%s); keeping %dp web manifest", error, web_max_height
+                )
+                return manifest
 
-        self._fallback_credential = credential
-        return android_manifest
+            _, android_max_height, _, _ = _summarize_manifest(android_manifest)
+            if android_max_height is None or android_max_height <= web_max_height:
+                return manifest
+
+            self._fallback_credential = credential
+            committed = True
+            return android_manifest
+        finally:
+            if not committed:
+                restore()
 
     def _playback_client(self) -> PlaybackClient:
         if self._playback is None:

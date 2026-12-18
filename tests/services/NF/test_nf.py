@@ -2573,3 +2573,139 @@ def test_manifest_reauthenticates_expired_cached_android_session_during_540p_fal
     assert rejected_calls == [None, {"esn": "stale"}]
     assert service.cdm is widevine
     assert service.cdm_client == "android"
+
+
+def test_authenticate_falls_back_to_cookies_when_auto_android_credentials_fail() -> None:
+    service = make_service()
+    service._playback = None
+    service.session.headers = {"User-Agent": "web-ua"}  # type: ignore[attr-defined]
+    service.ctx.obj.cdm = android_cdm()
+    credential = Credential("username", "wrong-password")
+
+    def failing_android(cred: Credential, rejected: object = None) -> bool:
+        service.session.headers["User-Agent"] = "android-ua"  # type: ignore[attr-defined]
+        service.session.cookies.set("NetflixId", "mutated", domain=".netflix.com")
+        service.session.cookies.set("flwssn", "temp", domain=".netflix.com")
+        raise PermissionError("Netflix rejected the account password")
+
+    with (
+        patch.object(service, "_authenticate_android", side_effect=failing_android) as authenticate_android,
+        patch("downstream.services.NF.playback.MslClient.handshake", return_value=FakeMsl()) as handshake,
+    ):
+        service.authenticate(_cookie_jar(), credential)
+
+    authenticate_android.assert_called_once_with(credential)
+    handshake.assert_called_once()
+    assert service.cdm_client == "web"
+    assert isinstance(service._playback, WebPlayback)
+    assert service._fallback_credential is None
+    assert service.session.headers == {"User-Agent": "web-ua"}  # type: ignore[attr-defined]
+    assert service.session.cookies.get("NetflixId") == "cookie-one"
+    assert service.session.cookies.get("flwssn") is None
+
+
+def test_manifest_restores_session_cookies_when_android_fallback_rolls_back() -> None:
+    web_manifest = _manifest_with_height(540)
+    android_manifest = _manifest_with_height(540)
+    service = make_service(msl=FakeMsl(web_manifest))
+    service.session.cookies.update(_cookie_jar())
+    playready = _playready_cdm()
+    widevine = android_cdm()
+    service.ctx.obj.cdm = playready
+    service.ctx.obj.cdm_for = lambda system, quality=None: widevine if system == "widevine" else playready
+    service._fallback_credential = Credential("username", "password")
+    title = Movie(id_=80057281, service=NF, name="The Movie", data={"id": 80057281})
+
+    class FakeAndroidPlayback:
+        def request_manifest(self, item: object) -> dict[str, object]:
+            return android_manifest
+
+    def fake_auth(credential: Credential, rejected: object = None) -> bool:
+        service.session.cookies.set("NetflixId", "android-overwritten", domain=".netflix.com")
+        service.session.cookies.set("nfvdid", "temp-android", domain=".netflix.com")
+        service._playback = FakeAndroidPlayback()  # type: ignore[assignment]
+        return False
+
+    with patch.object(service, "_authenticate_android", side_effect=fake_auth):
+        result = service._request_manifest(title)
+
+    assert result is web_manifest
+    assert service.session.cookies.get("NetflixId") == "cookie-one"
+    assert service.session.cookies.get("SecureNetflixId") == "cookie-two"
+    assert service.session.cookies.get("nfvdid") is None
+
+
+def test_manifest_keeps_web_manifest_when_android_cdm_resolution_or_cache_raises() -> None:
+    import click
+
+    # 1. follow_client raising ClickException during Android CDM resolution
+    web_manifest = _manifest_with_height(540)
+    service = make_service(msl=FakeMsl(web_manifest))
+    playready = _playready_cdm()
+    service.ctx.obj.cdm = playready
+    service.cdm_clients = ("android", "web")
+    service.cdm_client = "web"
+    service._fallback_credential = Credential("username", "password")
+    prior_playback = service._playback
+    title = Movie(id_=80057281, service=NF, name="The Movie", data={"id": 80057281})
+
+    def broken_follow(served: NF) -> None:
+        if served.cdm_client == "android":
+            raise click.ClickException("Failed to load CDM")
+
+    service.ctx.obj.follow_client = broken_follow
+    assert service._request_manifest(title) is web_manifest
+    assert service._playback is prior_playback
+    assert service.cdm is playready
+    assert service.cdm_client == "web"
+
+    # 2. Filesystem OSError from Android session cache during fallback
+    service2 = make_service(msl=FakeMsl(web_manifest))
+    service2.ctx.obj.cdm = playready
+    service2.ctx.obj.cdm_for = lambda system, quality=None: android_cdm() if system == "widevine" else playready
+    service2.cdm_client = "web"
+    service2._fallback_credential = Credential("username", "password")
+    prior_playback2 = service2._playback
+
+    with patch.object(service2, "_authenticate_android", side_effect=OSError("disk full")) as auth_android:
+        assert service2._request_manifest(title) is web_manifest
+
+    auth_android.assert_called_once()
+    assert service2._playback is prior_playback2
+    assert service2.cdm is playready
+    assert service2.cdm_client == "web"
+
+
+def test_manifest_keeps_540p_web_manifest_without_fallback_credential() -> None:
+    web_manifest = _manifest_with_height(540)
+    service = make_service(msl=FakeMsl(web_manifest))
+    service.ctx.obj.cdm_for = lambda system, quality=None: android_cdm()
+    service._fallback_credential = None
+    title = Movie(id_=80057281, service=NF, name="The Movie", data={"id": 80057281})
+
+    with patch.object(service, "_authenticate_android") as authenticate_android:
+        result = service._request_manifest(title)
+
+    assert result is web_manifest
+    authenticate_android.assert_not_called()
+
+
+def test_manifest_keeps_540p_web_manifest_when_no_widevine_cdm_is_configured() -> None:
+    web_manifest = _manifest_with_height(540)
+    service = make_service(msl=FakeMsl(web_manifest))
+    playready = _playready_cdm()
+    service.ctx.obj.cdm = playready
+
+    def missing_widevine(system: str, quality: int | None = None) -> None:
+        raise ValueError(f"no {system} device configured")
+
+    service.ctx.obj.cdm_for = missing_widevine
+    service._fallback_credential = Credential("username", "password")
+    title = Movie(id_=80057281, service=NF, name="The Movie", data={"id": 80057281})
+
+    with patch.object(service, "_authenticate_android") as authenticate_android:
+        result = service._request_manifest(title)
+
+    assert result is web_manifest
+    authenticate_android.assert_not_called()
+    assert service.cdm is playready
