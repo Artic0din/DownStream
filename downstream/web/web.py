@@ -38,7 +38,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 from typing import NamedTuple
-from urllib.parse import urlencode, parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 import apprise
 import requests
@@ -538,9 +538,8 @@ def real_options(opts: dict, saved: dict, *, dl: bool = True) -> dict:
     return out
 
 
-def real_series(show: dict, before: dict | None, was: dict) -> None:
-    """A series from the browser, its proxies' masked credentials put back from the saved series `before`. `was`: each
-    Sonarr's saved name by the name the browser gives it (renamed), for the options the series adds for its copies."""
+def real_series(show: dict, before: dict | None) -> None:
+    """Restore masked proxy credentials from the saved series and its matching sources."""
     prev_primary = before
     if isinstance((before or {}).get("sources"), list):
         primary_key = sources.listing_key(show)
@@ -557,14 +556,6 @@ def real_series(show: dict, before: dict | None, was: dict) -> None:
             ((before or {}).get("fallback") or {}).get("service_options"),
             dl=False,
         )
-    for name, per in (show.get("sonarrs") or {}).items() if isinstance(show.get("sonarrs"), dict) else ():
-        for level in OPTION_LEVELS:  # the options this series adds for another Sonarr's copies
-            if isinstance(per, dict) and level in per:
-                per[level] = real_options(
-                    per.get(level),
-                    (((before or {}).get("sonarrs") or {}).get(was.get(name, name)) or {}).get(level),
-                    dl=level == "options",
-                )
     if isinstance(show.get("sources"), list):
         prev_sources = [s for s in ((before or {}).get("sources") or []) if isinstance(s, dict)]
         if not prev_sources and isinstance(before, dict):
@@ -597,29 +588,6 @@ def real_series(show: dict, before: dict | None, was: dict) -> None:
                     )
 
 
-def sonarr_was(given, saved: list | None) -> dict:
-    """Each Sonarr's saved name by the name the browser gives it, for real_series. Renamed, it is found by its address;
-    given a new address, by its name. Its name and its address naming two saved Sonarrs (one removed, the other moved
-    onto its name or address in the same edit): None, no guess, its masked proxy passwords are asked for again rather
-    than another Sonarr's put back."""
-    before_sonarrs = {o.get("name"): o for o in saved or []}
-    was = {}
-    for i in given if isinstance(given, list) else []:  # unchecked: only each entry's name and address are read
-        if not isinstance(i, dict):
-            continue
-        name, url = (
-            str(i.get("name") or "").strip(),
-            str(i.get("url") or "").strip().rstrip("/"),
-        )
-        by_url = next((o for o in before_sonarrs.values() if url and o.get("url") == url), None)
-        by_name = before_sonarrs.get(name)
-        if by_url and by_name and by_url is not by_name:
-            was[name] = None
-        elif old := by_url or by_name:
-            was[name] = old.get("name")
-    return was
-
-
 def real_config(body: dict, saved: dict) -> None:
     """What the browser sends back, its masked secrets replaced by the saved ones."""
     body["defaults"] = real_options(body.get("defaults"), saved["defaults"])
@@ -630,10 +598,8 @@ def real_config(body: dict, saved: dict) -> None:
                 (saved["service_defaults"].get(service) or {}).get(level),
                 dl=level == "options",
             )
-    given = (body.get("settings") or {}).get("sonarrs") if isinstance(body.get("settings"), dict) else None
-    was = sonarr_was(given, saved["settings"].get("sonarrs"))  # the list's shape is checked later, by check_sonarrs
     for key, show in (body.get("series") or {}).items():
-        real_series(show, saved["series"].get(int(key)) if str(key).isdigit() else None, was)
+        real_series(show, saved["series"].get(int(key)) if str(key).isdigit() else None)
     notifications = body.get("notifications") or {}
     urls = [t["url"] for t in sonarr_sync.notification_targets(saved["notifications"])]
     for target in notifications.get("targets") or []:
@@ -657,6 +623,18 @@ def _public_config_cached(coord: JobCoordinator, config: Mapping | None = None) 
         return public
 
 
+def _drop_obsolete_sonarr_fields(config: dict) -> None:
+    """Discard old connection secrets and overrides on copies for the browser and portable backups."""
+    settings = config.get("settings")
+    if isinstance(settings, dict):
+        settings.pop("sonarrs", None)
+        settings.pop("sonarr_name", None)
+    for show in (config.get("series") or {}).values():
+        if isinstance(show, dict):
+            show.pop("sonarrs", None)
+            show.pop("main_off", None)
+
+
 def public_config(config: Mapping) -> dict:
     """What the browser gets: no password hash, and API keys only as "set" or not."""
     settings = _plain_json(sonarr_sync.load_settings(config))
@@ -671,13 +649,6 @@ def public_config(config: Mapping) -> dict:
     shown["workers"] = [
         {**{k: v for k, v in w.items() if k != "api_key"}, "api_key_set": bool(w.get("api_key"))}
         for w in settings.get("workers") or []
-    ]
-    shown["sonarrs"] = [
-        {
-            **{k: v for k, v in i.items() if k != "api_key"},
-            "api_key_set": bool(i.get("api_key")),
-        }
-        for i in settings.get("sonarrs") or []
     ]
     notifications = {
         **config["notifications"],
@@ -722,21 +693,6 @@ def public_config(config: Mapping) -> dict:
                 else {}
             ),
             **(
-                {
-                    "sonarrs": {
-                        name: {
-                            **per,
-                            **{level: masked_options(per.get(level)) for level in OPTION_LEVELS if level in per},
-                        }
-                        if isinstance(per, dict)
-                        else per
-                        for name, per in show["sonarrs"].items()
-                    }
-                }
-                if isinstance(show.get("sonarrs"), dict)
-                else {}
-            ),
-            **(
                 {"release_zone": ""}  # typed by hand, a zone the server does not read: the page shows local time too
                 if show.get("release_zone") and str(show["release_zone"]) not in sonarr_sync.release_zones()
                 else {}
@@ -759,6 +715,7 @@ def public_config(config: Mapping) -> dict:
         "series": series,
         "movies": movies,
     }
+    _drop_obsolete_sonarr_fields(public)
     return {**public, "versions": unit_versions(public)}
 
 
@@ -1561,45 +1518,6 @@ async def service_options(request):
         raise web.HTTPBadGateway(text=no_credentials(e))
 
 
-def check_series_sonarrs(
-    value,
-    body: dict,
-    dl_specs: list[dict],
-    where: str,
-    service_specs: list[dict] | None = None,
-) -> dict:
-    """A series' own settings for each other Sonarr: {name: {"off", "options"}}; its ladder and After the download
-    are that Sonarr's, for every series. Only the Sonarrs in Settings; empty ones are left out."""
-    if not value:
-        return {}
-    if not isinstance(value, dict):
-        raise web.HTTPBadRequest(text=f"The Sonarr settings of {where} must be an object")
-    names = {str(i.get("name") or "") for i in (body.get("settings") or {}).get("sonarrs") or []} | set(
-        sonarr_sync.SONARRS
-    )
-    out = {}
-    for name, per in value.items():
-        if name not in names:  # a Sonarr taken out of Settings: what the series had for it goes with it
-            continue
-        if not isinstance(per, dict):
-            raise web.HTTPBadRequest(text=f"{where}: the settings for Sonarr {name} must be an object")
-        own = {}
-        if per.get("off") is True:  # its new episodes are not downloaded for that Sonarr
-            own["off"] = True
-        if opts := check_options(per.get("options") or {}, dl_specs, f"{where} in {name}"):
-            own["options"] = opts
-        if opts := check_options(
-            per.get("service_options") or {},
-            service_specs,
-            f"{where} in {name}",
-            free=True,
-        ):
-            own["service_options"] = opts  # the service's own options for that Sonarr's copies (another profile)
-        if own:
-            out[name] = own
-    return out
-
-
 def check_options(opts: dict, specs: list[dict] | None, where: str, free: bool = False) -> dict:
     """Only options Downloader defines, with values of their type. None: the service's
     options are not known (Downloader unreachable), so only their shape is checked. free: a service's own options, any
@@ -1887,10 +1805,8 @@ async def save_config(request):
                 for key, value in config["series"].items()
             )
             write_config(config)
-            hooks = follow_sonarr_hooks(previous["settings"].get("sonarrs") or [], config["settings"]["sonarrs"], coord)
             with sonarr_sync.held_lock:  # a release held for its episode order: a save may have fixed its numbering
                 sonarr_sync.held_bursts.clear()
-        rehook_sonarrs(hooks, coord)  # Sonarr calls back while saving the hook: never under the config lock
         if config["settings"].get(
             "upgrade_check_new"
         ):  # by mj23au: a series just set up, its files already on disk, checked once
@@ -1911,7 +1827,7 @@ def checked_config(body: dict, previous: dict, known: dict | None) -> dict:
         rules = stream_profiles.checked_rules(body.get("scoring_rules", previous.get("scoring_rules", [])))
     except ValueError as e:
         raise web.HTTPBadRequest(text=str(e)) from None
-    ladders = check_ladders(body.get("quality_ladders"), previous.get("quality_ladders") or (), rules)
+    ladders = check_ladders(body.get("quality_ladders"), rules)
     films = copy.deepcopy(previous.get("movies") or {})
     if rename := body.get("rename_ladder"):
         if not isinstance(rename, list) or len(rename) != 2 or not all(isinstance(n, str) for n in rename):
@@ -1923,9 +1839,7 @@ def checked_config(body: dict, previous: dict, known: dict | None) -> dict:
         for film in films.values():
             if isinstance(film, dict) and film.get("ladder") == old:
                 film["ladder"] = new
-    settings = check_settings(
-        body.get("settings") or {}, previous["settings"]
-    )  # first: the orders below are its Sonarrs'
+    settings = check_settings(body.get("settings") or {}, previous["settings"])
     series = {}
     for key, show in (body.get("series") or {}).items():
         series_prio: list[str] = []
@@ -2046,10 +1960,6 @@ def checked_config(body: dict, previous: dict, known: dict | None) -> dict:
             }
         if show.get("skip_upgrades") is True:  # left out of Activity, Upgrades
             series[int(key)]["skip_upgrades"] = True
-        if per := check_series_sonarrs(show.get("sonarrs"), body, dl_specs, str(key), service_specs):
-            series[int(key)]["sonarrs"] = per
-        if show.get("main_off") is True:  # not downloaded for the main Sonarr, only for the others
-            series[int(key)]["main_off"] = True
         if (
             show.get("programmes") is True
         ):  # each episode its own programme on the service: see sonarr_sync.programme_for
@@ -2111,11 +2021,6 @@ def checked_config(body: dict, previous: dict, known: dict | None) -> dict:
         "Movie default",
     )
     settings["quality_ladder"] = check_ladder_name(settings.get("quality_ladder"), ladders, "the settings")
-    for other in settings[
-        "sonarrs"
-    ]:  # "" stays as saved (not chosen yet: paused, and said so); "series": each series' own
-        if other["quality_ladder"] not in ("", sonarr_sync.SAME_AS_SERIES):
-            other["quality_ladder"] = check_ladder_name(other["quality_ladder"], ladders, f"Sonarr {other['name']}")
     config = {
         "settings": settings,
         "auth": previous["auth"],  # never from the browser
@@ -2308,7 +2213,7 @@ def check_sources(
     return out
 
 
-def check_ladders(given, saved=(), rules=()) -> list[dict]:
+def check_ladders(given, rules=()) -> list[dict]:
     """Quality ladders: each a name and its steps, in order: a codec and a range (empty: any), a height from min to max (0: no limit),
     a highest bitrate in kbps (0: none)."""
     out = []
@@ -2327,9 +2232,6 @@ def check_ladders(given, saved=(), rules=()) -> list[dict]:
         name = str(ladder.get("name") or "").strip()
         if not name or len(name) > 40 or name == "off":
             raise web.HTTPBadRequest(text="Give each quality ladder a name")
-        if name == sonarr_sync.SAME_AS_SERIES and name not in {lad.get("name") for lad in saved}:  # another Sonarr's
-            # "Same as each series", not a ladder; one saved before it was refused (or restored) stays until renamed
-            raise web.HTTPBadRequest(text=f"A quality ladder can’t be named {name}: give it another name")
         if name in {o["name"] for o in out}:
             raise web.HTTPBadRequest(text=f"Two quality ladders are named {name}")
         steps = []
@@ -2406,59 +2308,6 @@ def check_full_path(folder: str) -> None:
         files.check_full_path(folder)
     except ValueError as error:
         raise web.HTTPBadRequest(text=str(error)) from error
-
-
-def check_sonarrs(given, saved, main_url: str) -> list[dict]:
-    """Other Sonarr instances: a name (it starts the folders of their downloads), the address, its API key (empty keeps
-    the one saved for that name and address), the downloads folder as it sees it, and its own ladder and import."""
-    saved = {i.get("name"): i for i in saved or []}
-    out = []
-    for i in given or []:
-        name, url = (
-            str(i.get("name") or "").strip(),
-            str(i.get("url") or "").strip().rstrip("/"),
-        )
-        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9-]{0,23}", name):
-            raise web.HTTPBadRequest(
-                text="Name each other Sonarr with a letter, then letters, digits or dashes, like sonarr-2"
-            )
-        if name in {o["name"] for o in out}:
-            raise web.HTTPBadRequest(text=f"Two Sonarr instances are named {name}")
-        if not URL.fullmatch(url) or "@" in urlparse(url).netloc:
-            raise web.HTTPBadRequest(
-                text=f"The address of {name} must start with http:// or https://, without a user name"
-            )
-        main = sonarr_sync.load_settings({"settings": {"sonarr_url": main_url}})[
-            "sonarr_url"
-        ]  # this one, else the environment's
-        if url in (main_url.rstrip("/"), str(main or "").rstrip("/")) or url in {o["url"] for o in out}:
-            raise web.HTTPBadRequest(text=f"{name} has the address of another Sonarr here: each instance has its own")
-        old = saved.get(name) or next((o for o in saved.values() if o.get("url") == url), {})
-        key = str(i.get("api_key") or "").strip()
-        if not key:
-            if old.get("api_key") and old.get("url") != url:
-                raise web.HTTPBadRequest(text=f"The new address of {name} needs its API key too")
-            key = old.get("api_key") or ""
-        if not key:
-            raise web.HTTPBadRequest(text=f"Enter the API key of {name}")
-        folder = str(i.get("downloads") or "").strip().rstrip("/\\")
-        check_full_path(folder)
-        if not str(i.get("quality_ladder") or "") and name not in saved:  # a new one: chosen, never a silent default
-            raise web.HTTPBadRequest(text=f"Choose a quality ladder for {name}: a ladder, Off, or Same as each series")
-        only = i.get("download_only")
-        library = check_library(i, name)
-        out.append(
-            {
-                "name": name,
-                "url": url,
-                "api_key": key,
-                "downloads": folder,
-                "quality_ladder": str(i.get("quality_ladder") or ""),
-                "download_only": only if isinstance(only, bool) else None,
-                **library,
-            }
-        )
-    return out
 
 
 RESERVED_WORKER_NAMES = frozenset({"local", "embedded", "default", "builtin", "serve"})
@@ -3010,14 +2859,6 @@ def check_settings(body: dict, previous: dict) -> dict:
         if "workers" in body
         else copy.deepcopy(previous.get("workers") or [])
     )
-    settings["sonarrs"] = check_sonarrs(body.get("sonarrs"), previous.get("sonarrs"), settings["sonarr_url"])
-    name = settings["sonarr_name"] = str(body.get("sonarr_name") or "").strip()
-    if name and not re.fullmatch(r"[A-Za-z][A-Za-z0-9-]{0,23}", name):
-        raise web.HTTPBadRequest(
-            text="Name the Sonarr with a letter, then letters, digits or dashes, like sonarr-1080p"
-        )
-    if name and name in {i["name"] for i in settings["sonarrs"]}:
-        raise web.HTTPBadRequest(text=f"Two Sonarr instances are named {name}")
     return settings
 
 
@@ -3231,7 +3072,7 @@ async def profile_preview(request: web.Request) -> web.Response:
             rules = stream_profiles.checked_rules(body.get("scoring_rules"))
         except ValueError as e:
             raise web.HTTPBadRequest(text=str(e)) from None
-        ladder = check_ladders([body["ladder"]], (), rules)[0]
+        ladder = check_ladders([body["ladder"]], rules)[0]
         if "profile" not in ladder:
             raise web.HTTPBadRequest(text="Choose a streaming profile")
         draft = stream_profiles.resolve(ladder, {"scoring_rules": rules})
@@ -6783,18 +6624,14 @@ def redact_backup_config(config: dict) -> dict:
     """Return a portable, secret-free copy of config containing only BACKUP_KEYS."""
     from downstream.migration import strip_legacy_web_keys
 
-    portable = strip_legacy_web_keys({k: copy.deepcopy(config[k]) for k in BACKUP_KEYS if k in config})
+    portable = strip_legacy_web_keys({k: config[k] for k in BACKUP_KEYS if k in config})
+    _drop_obsolete_sonarr_fields(portable)
     settings = portable.get("settings")
     if isinstance(settings, dict):
         for key in BACKUP_SECRET_SETTINGS:
             settings.pop(key, None)
         if isinstance(settings.get("backup_remote_url"), str):
             settings["backup_remote_url"] = _strip_backup_secret_str(settings["backup_remote_url"])
-        if isinstance(settings.get("sonarrs"), list):
-            settings["sonarrs"] = [
-                {k: v for k, v in entry.items() if k != "api_key"} if isinstance(entry, dict) else entry
-                for entry in settings["sonarrs"]
-            ]
         if isinstance(settings.get("workers"), list):
             settings["workers"] = [
                 {k: v for k, v in entry.items() if k != "api_key"} if isinstance(entry, dict) else entry
@@ -6839,8 +6676,7 @@ def _same_url(new_url: object, old_url: object) -> bool:
 def _merge_preserved_secrets(restored: dict, existing: dict) -> dict:
     """Merge local non-exported credentials from existing config when omitted by a redacted backup.
 
-    URL-bound secrets (sonarr_api_key, backup_remote_*, extra sonarrs[*].api_key) are ONLY
-    preserved when the restored URL still matches the existing URL — never carried to a new host.
+    Preserve URL-bound credentials only when the address is unchanged or omitted.
     """
     merged = copy.deepcopy(restored)
     old_settings = existing.get("settings") if isinstance(existing.get("settings"), dict) else {}
@@ -6871,17 +6707,6 @@ def _merge_preserved_secrets(restored: dict, existing: dict) -> dict:
                 and compare_old == new_settings[url_key]
             ):
                 new_settings[url_key] = old_u
-
-    old_sonarrs = old_settings.get("sonarrs") or []
-    by_url = {
-        str(s.get("url") or "").strip().rstrip("/"): s for s in old_sonarrs if isinstance(s, dict) and s.get("url")
-    }
-    for entry in new_settings.get("sonarrs") or []:
-        if isinstance(entry, dict) and not entry.get("api_key"):
-            entry_url = str(entry.get("url") or "").strip().rstrip("/")
-            prev = by_url.get(entry_url)
-            if prev and prev.get("api_key"):
-                entry["api_key"] = prev["api_key"]
 
     old_workers = {
         str(w.get("name") or "").strip(): w
@@ -6925,10 +6750,6 @@ def _merge_preserved_secrets(restored: dict, existing: dict) -> dict:
                     pair = (str(src.get("service") or "").strip(), str(src.get("title") or "").strip())
                     if prev_src := prev_by_pair.get(pair):
                         _restore_nested_option_secrets(src, prev_src)
-            if isinstance(show.get("sonarrs"), dict) and isinstance(prev_show.get("sonarrs"), dict):
-                for sname, s_entry in show["sonarrs"].items():
-                    if isinstance(s_entry, dict) and isinstance(prev_show["sonarrs"].get(sname), dict):
-                        _restore_nested_option_secrets(s_entry, prev_show["sonarrs"][sname])
     old_movies = existing.get("movies") or {}
     for tmdb, film in (merged.get("movies") or {}).items():
         prev_film = old_movies.get(tmdb) or old_movies.get(str(tmdb))
@@ -6991,12 +6812,12 @@ def backup_data(text: str, passphrase: str = "") -> dict:
     except ValueError:
         raise web.HTTPBadRequest(text="Not a DownStream backup: cyclic YAML references are not allowed") from None
     data = strip_legacy_web_keys({k: data[k] for k in BACKUP_KEYS if k in data})
+    _drop_obsolete_sonarr_fields(data)
     # series by number, as the sync looks them up: a hand-edited '71663' is the same series (backup_problem checked them)
     for section in ("series", "movies"):
         if data.get(section) is not None:
             data[section] = {int(k): v for k, v in data[section].items()}
-    # Validate a temporary copy; redacted backups omit secrets (extra Sonarr api_key, offsite passphrase),
-    # so seed validation-only placeholders where redacted without mutating the returned dict.
+    # Validate a copy so an omitted offsite passphrase does not change the restored settings.
     validation = {
         "settings": {},
         "auth": {},
@@ -7012,10 +6833,6 @@ def backup_data(text: str, passphrase: str = "") -> dict:
     st = {k: v for k, v in st.items() if not (k in NUMBER_SETTINGS and v in ("", None))}
     if st.get("backup_remote") and not st.get("backup_passphrase"):
         st["backup_remote"] = ""
-    if isinstance(st.get("sonarrs"), list):
-        st["sonarrs"] = [
-            {**s, "api_key": s.get("api_key") or "__redacted__"} if isinstance(s, dict) else s for s in st["sonarrs"]
-        ]
     validation["settings"] = st
     checked_config(copy.deepcopy(validation), validation, None)
     return data
@@ -9078,13 +8895,7 @@ def event_queue(coord: JobCoordinator) -> sonarr_events.EventQueue:
     return sonarr_events.EventQueue(coord.data_dir())
 
 
-def sonarr_event_target(name: str, coord: JobCoordinator) -> tuple[str, dict]:
-    inst = sonarr_named(name, coordinator=coord)
-    target = sonarr_sync.sonarr_target(inst, coordinator=coord)
-    return target.url, target.headers
-
-
-def check_hook_base(base: str) -> str:
+def check_hook_base(base: str) -> None:
     """The DownStream address Sonarr calls back: http(s) and a host, nothing after it."""
     try:
         parsed = urlparse(base)
@@ -9101,64 +8912,29 @@ def check_hook_base(base: str) -> str:
         _ = parsed.port
     except ValueError:
         raise web.HTTPBadRequest(text="Enter the DownStream address Sonarr can reach") from None
-    return base
 
 
-def downstream_hook(client: sonarr.SonarrClient, target: sonarr.SonarrTarget, key: str = "") -> dict | None:
-    """Our webhook in that Sonarr: the one sending the secret its event entry keeps (key), whatever name it calls back
-    and whoever else hooked that Sonarr; no key, the one named DownStream."""
-    return next(
-        (
-            x
-            for x in client.connections(target)
-            if (
-                sonarr_events.EventQueue.sent_by(key, hook_token(x))
-                if key
-                else x.get("name") == "DownStream" and x.get("implementation") == "Webhook"
-            )
-        ),
-        None,
-    )
-
-
-def hook_token(hook) -> str:
-    """The secret a webhook sends in DownStream's header."""
-    fields = hook.get("fields") if isinstance(hook, dict) else None
-    headers = next((f.get("value") for f in fields or [] if isinstance(f, dict) and f.get("name") == "headers"), None)
-    if not isinstance(headers, list):
-        return ""
-    sent = (h.get("value") for h in headers if isinstance(h, dict) and h.get("key") == sonarr_events.HEADER)
-    return next((v for v in sent if isinstance(v, str)), "")
-
-
-def hook_target(hook: dict | None) -> tuple[str, str] | None:
-    """The DownStream address a webhook of ours calls back, and the Sonarr name it gives (main: "")."""
-    url = next((f.get("value") for f in (hook or {}).get("fields") or [] if f.get("name") == "url"), None)
-    parsed = urlparse(url) if isinstance(url, str) else None
-    if not parsed or not parsed.hostname or parsed.path != sonarr_events.PATH:
-        return None
-    return f"{parsed.scheme}://{parsed.netloc}", parse_qs(parsed.query).get("sonarr", [""])[0]
-
-
-def connect_sonarr(name: str, base: str | None, coord: JobCoordinator, key: str = "") -> str:
-    """Install a v5 connection. Sonarr tests the callback during the save. base None: the address its hook calls now;
-    key: the one its hook sends now, so only that hook is replaced. Returns the key the hook sends from now on."""
-    if base is not None:
-        check_hook_base(base)
-    address, headers = sonarr_event_target(name, coord)
-    if not address or not headers.get("X-Api-Key"):
+def connect_sonarr(base: str, coord: JobCoordinator) -> None:
+    """Install a v5 webhook. Sonarr tests the callback while saving the connection."""
+    check_hook_base(base)
+    target = sonarr_sync.sonarr_target(coordinator=coord)
+    if not target.url or not target.api_key:
         raise web.HTTPBadRequest(text="Save the Sonarr connection first")
-    target = sonarr.SonarrTarget(url=address, api_key=headers["X-Api-Key"], name=name)
     client = coord.sonarr
     try:
         schema = next((x for x in client.connection_schema(target) if x["implementation"] == "Webhook"), None)
         if not schema or not {"url", "headers", "method"} <= {f["name"] for f in schema["fields"]}:
             raise web.HTTPBadGateway(text="This Sonarr has no compatible webhook")
-        prior = downstream_hook(client, target, key)
-        if base is None:
-            base = check_hook_base((hook_target(prior) or ("",))[0])
+        prior = next(
+            (
+                hook
+                for hook in client.connections(target)
+                if hook.get("name") == "DownStream" and hook.get("implementation") == "Webhook"
+            ),
+            None,
+        )
         token = secrets.token_hex(32)
-        url = base.rstrip("/") + sonarr_events.PATH + ("?" + urlencode({"sonarr": name}) if name else "")
+        url = base.rstrip("/") + sonarr_events.PATH
         schema.update(
             name="DownStream",
             onDownload=True,
@@ -9172,156 +8948,63 @@ def connect_sonarr(name: str, base: str | None, coord: JobCoordinator, key: str 
             if field["name"] in values:
                 field["value"] = values[field["name"]]
         queue = event_queue(coord)
-        with queue.install(name, address, token):
+        with queue.install(target.url, token):
             if prior:
                 schema["id"] = int(prior["id"])
                 client.update_connection(target, schema["id"], schema)
             else:
                 client.create_connection(target, schema)
-        return sonarr_events.digest(token)
     except (requests.HTTPError, sonarr.SonarrProtocolError):
         raise web.HTTPBadGateway(text="Sonarr could not save the connection. Check the DownStream address.") from None
     except (requests.RequestException, ValueError, KeyError, TypeError):
         raise web.HTTPBadGateway(text="Could not configure instant updates in Sonarr") from None
 
 
-def sonarr_changes(before: list, after: list) -> list[tuple[dict, dict | None]]:
-    """The other Sonarrs a Save renamed, moved or removed, each with what it became (None: removed). An address still
-    here is the same Sonarr, renamed; else one of the same name at an address new here is it, moved; else, the list as
-    long as it was (Settings edits one in place), the next one neither found, renamed and moved."""
-    by_url = {i["url"]: i for i in after}
-    old_urls = {o.get("url") for o in before if isinstance(o, dict)}
-    by_name = {i["name"]: i for i in after if i["url"] not in old_urls}
-    found = {
-        k: by_url.get(old["url"]) or by_name.get(old["name"])
-        for k, old in enumerate(before)
-        if isinstance(old, dict) and old.get("name") and old.get("url")  # one without either was never connected
-    }
-    if len(before) == len(after):
-        taken = {id(new) for new in found.values() if new}
-        spare = iter([new for new in after if id(new) not in taken])
-        found = {k: new or next(spare, None) for k, new in found.items()}
-    return [
-        (before[k], new)
-        for k, new in found.items()
-        if new is None or (new["name"], new["url"]) != (before[k]["name"], before[k]["url"])
-    ]
-
-
-def follow_sonarr_hooks(before: list, after: list, coord: JobCoordinator) -> list[tuple[dict, dict | None, str]]:
-    """The event entries of the connected Sonarrs a Save changed follow them now, under the config lock with the write;
-    the changes rehook_sonarrs makes, each with the key its old hook sends."""
-    changes = sonarr_changes(before, after)
-    keys = event_queue(coord).rebind({old["name"]: new and (new["name"], new["url"]) for old, new in changes})
-    return [(old, new, keys[old["name"]]) for old, new in changes if old["name"] in keys]
-
-
-def unhook_sonarr(old: dict, key: str, coord: JobCoordinator | None = None) -> str | None:
-    """Remove the webhook this DownStream left in a Sonarr (the one sending its entry's key, whichever name it calls: a
-    later Save's change may run first), and give the DownStream address it called."""
-    client = sonarr_sync.current_coordinator(coord).sonarr
-    target = sonarr.SonarrTarget.from_instance(old)
-    try:
-        hook = downstream_hook(client, target, key) if key else None
-    except (web.HTTPException, requests.RequestException, OSError, ValueError, AttributeError, TypeError):
-        return None  # unreachable at its old address: nothing it can still send
-    if hook is None:
-        return None  # none of ours: another DownStream's sends another key, never removed
-    try:
-        client.delete_connection(target, int(hook["id"]))
-    except (web.HTTPException, requests.RequestException, OSError, ValueError, KeyError, TypeError) as e:
-        msg = sonarr_sync.no_credentials(getattr(e, "text", None) or f"{type(e).__name__}: {e}")
-        print(f"Could not remove DownStream's webhook from Sonarr {old['name']} ({msg}).", flush=True)
-    return (hook_target(hook) or (None,))[0]
-
-
-_REHOOK = threading.Lock()  # two Saves' Sonarr calls never interleave (each resolves the Sonarr as saved last)
-# A key a rehook replaced: the one its hook sends now, for a later Save that read the old one. Kept, never popped: a
-# rehook that fails (its name already superseded) must leave the chain for the Save after it.
-# shortcut: never pruned, one small entry per rehooked Sonarr; prune if renames ever become frequent.
-_ROTATED: dict[str, str] = {}
-
-
-def rehook_sonarrs(changes: list[tuple[dict, dict | None, str]], coord: JobCoordinator) -> None:
-    """Remove the hook a changed Sonarr leaves behind (removed, or at another address now), then hook it again under its
-    new name and address. Best effort: the save is done; a failure is logged, and Set Up Instant Updates redoes it."""
-    with _REHOOK:
-        for old, new, key in changes:
-            while key in _ROTATED:  # renamed again while the first rename was rehooking: its hook sends a new key
-                key = _ROTATED[key]
-            base = unhook_sonarr(old, key, coord) if new is None or new["url"] != old["url"] else None
-            if new is None:
-                continue
-            try:
-                rotated = connect_sonarr(new["name"], base, coord, key)
-                if key:
-                    _ROTATED[key] = rotated
-            except (web.HTTPException, OSError, ValueError, KeyError, TypeError) as e:
-                msg = sonarr_sync.no_credentials(getattr(e, "text", None) or f"{type(e).__name__}: {e}")
-                print(f"Could not move instant updates to Sonarr {new['name']} ({msg}). Set them up again.", flush=True)
-
-
 async def enable_sonarr_events(request):
     body = await json_object(request)
-    name, base = body.get("sonarr", ""), body.get("url")
-    if not isinstance(name, str) or not isinstance(base, str):
-        raise web.HTTPBadRequest(text="Expected a Sonarr name and DownStream address")
-    await asyncio.to_thread(connect_sonarr, name, base, _coordinator(request))
+    _reject_sonarr_selector(request.query)
+    _reject_sonarr_selector(body)
+    base = body.get("url")
+    if not isinstance(base, str):
+        raise web.HTTPBadRequest(text="Expected a DownStream address")
+    await asyncio.to_thread(connect_sonarr, base, _coordinator(request))
     return web.json_response({"ok": True})
-
-
-def event_address(name: str, coord: JobCoordinator) -> str | None:
-    """The digest of the address that Sonarr has now; None: no Sonarr of that name."""
-    try:
-        return sonarr_events.digest(sonarr_event_target(name, coord)[0])
-    except web.HTTPBadRequest:
-        return None
 
 
 def process_sonarr_events(coord: JobCoordinator) -> bool:
     queue = event_queue(coord)
-    had_failure = False
-    for name, generation in queue.pending().items():
-        if event_address(name, coord) != generation[0]:
-            with (
-                coord.config_store.lock
-            ):  # a Save writes a Sonarr's change and moves its entry at once: never judged in between
-                if event_address(name, coord) != generation[0]:
-                    queue.complete(name, generation)
-            continue
-        if not coord.sweep_lock.acquire(blocking=False):
-            return had_failure
-        try:
-            instance_error = False
-            ran = False
-            with sonarr_sync.on_coordinator(coord):
-                inst = sonarr_named(name, coordinator=coord)
-                if sonarr_sync.in_download_window():
-                    ran = True
-                    coord.sonarr.invalidate_series_cache(name)
-                    config = sonarr_sync.read_file(coord)
-                    settings = config.get("notifications") or {}
-                    if inst:
-                        sonarr_sync.sync_instance(inst, config, settings, coordinator=coord)
-                        instance_error = not sonarr_sync.unset_ladder(inst) and bool(
-                            coord.instance_failed.get(inst["name"])
-                        )
-                    else:
-                        sonarr_sync.sync(
-                            config, settings, sonarr_sync.automatic_episodes(config), kind="auto", coordinator=coord
-                        )
-            if instance_error:
-                had_failure = True
-            elif ran:
-                queue.complete(name, generation)
-        except Exception as e:
-            had_failure = True
-            # The signal stays pending. Never log a callback payload or connection headers.
-            msg = sonarr_sync.no_credentials(f"{type(e).__name__}: {e}")
-            print(f"Sonarr event reconciliation failed ({msg}). Will retry.", flush=True)
-        finally:
-            coord.sweep_lock.release()
-    return had_failure
+    generation = queue.pending()
+    if generation is None:
+        return False
+    with coord.config_store.lock:
+        target = sonarr_sync.sonarr_target(coordinator=coord)
+        if sonarr_events.digest(target.url) != generation[0]:
+            queue.complete(generation)
+            return False
+    if not coord.sweep_lock.acquire(blocking=False):
+        return False
+    try:
+        with sonarr_sync.on_coordinator(coord):
+            if not sonarr_sync.in_download_window():
+                return False
+            coord.sonarr.invalidate_series_cache()
+            config = sonarr_sync.read_file(coord)
+            sonarr_sync.sync(
+                config,
+                config.get("notifications") or {},
+                sonarr_sync.automatic_episodes(config),
+                kind="auto",
+                coordinator=coord,
+            )
+        queue.complete(generation)
+        return False
+    except Exception as e:
+        # The signal stays pending. Never log a callback payload or connection headers.
+        msg = sonarr_sync.no_credentials(f"{type(e).__name__}: {e}")
+        print(f"Sonarr event reconciliation failed ({msg}). Will retry.", flush=True)
+        return True
+    finally:
+        coord.sweep_lock.release()
 
 
 async def _run_in_daemon_thread(fn, *args):
@@ -9380,18 +9063,14 @@ async def watch_sonarr_events(coordinator: JobCoordinator):
 
 async def sonarr_webhook(request):
     coord = _coordinator(request)
-    name = request.query.get("sonarr", "")
     token = request.headers.get(sonarr_events.HEADER, "")
-    if not token or not token.isascii():
+    if "sonarr" in request.query or not token or not token.isascii():
         raise web.HTTPUnauthorized()
-    try:
-        address, _ = sonarr_event_target(name, coord)
-    except web.HTTPBadRequest:
-        raise web.HTTPUnauthorized() from None
+    address = sonarr_sync.sonarr_target(coordinator=coord).url
     body = await json_object(request)
     if not isinstance(body.get("eventType"), str) or not body["eventType"]:
         raise web.HTTPBadRequest(text="Expected a Sonarr event")
-    if not await asyncio.to_thread(event_queue(coord).accept, name, address, token, body):
+    if not await asyncio.to_thread(event_queue(coord).accept, address, token, body):
         raise web.HTTPUnauthorized()
     return web.json_response({"ok": True})
 
@@ -11840,9 +11519,7 @@ async def probe(request):
     if not show.get("service") or not show.get("title"):
         raise web.HTTPBadRequest(text="Pick a service and its URL first")
 
-    # the page holds a proxy's credentials masked: the saved series' are put back, as on save, a Sonarr renamed in the
-    # page found by the Sonarr list it sends. Set Up's Check names it by savedTvdbId alone: a tvdbId also keeps the
-    # listing and searches the other services
+    # Set Up uses savedTvdbId to restore proxy credentials. A tvdbId also saves the listing and searches other services.
     def _opt_tvdb(raw: object, label: str) -> int | None:
         if isinstance(raw, (bool, float)):
             raise web.HTTPBadRequest(text=f"Invalid {label}")
@@ -11860,11 +11537,7 @@ async def probe(request):
     saved_tvdb_id = tvdb_id if tvdb_id is not None else _opt_tvdb(body.get("savedTvdbId"), "savedTvdbId")
     with sonarr_sync.on_coordinator(coord):
         config = read_config()
-    real_series(
-        show,
-        config["series"].get(saved_tvdb_id) if saved_tvdb_id is not None else None,
-        sonarr_was(body.get("sonarrs"), config["settings"].get("sonarrs")),
-    )
+    real_series(show, config["series"].get(saved_tvdb_id) if saved_tvdb_id is not None else None)
 
     def _int_season_map(raw_map: object) -> dict[int, int]:
         if not isinstance(raw_map, Mapping):
@@ -11962,11 +11635,7 @@ async def probe_qualities(request):
         if not isinstance(body["show"], dict):
             raise web.HTTPBadRequest(text="show must be a JSON object")
         show = dict(body["show"])
-        real_series(
-            show,
-            config["series"].get(saved) if saved is not None else None,
-            sonarr_was(body.get("sonarrs"), config["settings"].get("sonarrs")),
-        )
+        real_series(show, config["series"].get(saved) if saved is not None else None)
     elif tvdb is not None:
         show = dict(config["series"].get(tvdb) or {})
     else:
@@ -15437,7 +15106,7 @@ def proxy_hosts(value) -> set[str]:
 
 def no_proxy_host(value):
     """A proxy given as an address (http://host:3128) shows as "…" at any depth (the series' options, per service,
-    per Sonarr, its fallback); a provider and region (nordvpn:fr) stays: it names no machine of the user's."""
+    or in its fallback). Keep a provider and region such as nordvpn:fr."""
     if isinstance(value, dict):
         return {
             k: "…" if k in PROXY_OPTIONS and isinstance(v, str) and "://" in v else no_proxy_host(v)
@@ -15466,22 +15135,21 @@ def diagnostic(run_id: str) -> str:
     tail = log.read_text(encoding="utf8", errors="replace").splitlines()[-300:] if log.exists() else []
     config = public_config(read_config())
     show = config["series"].get(card.get("tvdbId")) or config["series"].get(str(card.get("tvdbId"))) or {}
-    # pasted in a public issue: no address, folder, bucket or account of the user's, the other Sonarrs' and servers' names only
+    # Diagnostics can go into public issues. Omit private addresses, folders, buckets and accounts.
     private = re.compile(
         r".*_url$|.*downloads.*|backup_remote_.*|library_.*_root|proxy_auth_from|cookies_dir|cache_dir|downloader_config_dir"
     )
     settings = {k: v for k, v in config["settings"].items() if not private.fullmatch(k)}
-    for key in ("sonarrs", "backends"):
-        if isinstance(settings.get(key), list):
-            settings[key] = [
-                {
-                    k: v
-                    for k, v in i.items()
-                    if k not in ("url", "public_url", "downloads", "api_key") and not private.fullmatch(k)
-                }
-                for i in settings[key]
-                if isinstance(i, dict)
-            ]
+    if isinstance(settings.get("backends"), list):
+        settings["backends"] = [
+            {
+                k: v
+                for k, v in backend.items()
+                if k not in ("url", "public_url", "downloads", "api_key") and not private.fullmatch(k)
+            }
+            for backend in settings["backends"]
+            if isinstance(backend, dict)
+        ]
     show = no_proxy_host(show)
     # no host of the user's anywhere: the settings' addresses and the proxies the attempt went through
     setup = card.get("setup") or {}
@@ -17460,15 +17128,8 @@ def stored_key_for(url: str, what: str = "sonarr") -> str:
     if what not in ("sonarr", "radarr"):
         return ""
     settings = sonarr_sync.load_settings()
-    if what == "radarr":
-        saved_radarr = str(settings["radarr_url"]).strip().rstrip("/")
-        return settings["radarr_api_key"] if saved_radarr and url.strip().rstrip("/") == saved_radarr else ""
-    saved = str(settings["sonarr_url"]).strip().rstrip("/")
-    if saved and url.strip().rstrip("/") == saved:
-        return settings["sonarr_api_key"]
-    others = settings.get("sonarrs") or []
-    other = next((b for b in others if b["url"] == url.strip().rstrip("/")), {})
-    return other.get("api_key") or ""
+    saved = str(settings[f"{what}_url"]).strip().rstrip("/")
+    return settings[f"{what}_api_key"] if saved and url.strip().rstrip("/") == saved else ""
 
 
 def trusted(request, body: dict) -> bool:

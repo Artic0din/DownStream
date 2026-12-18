@@ -1,12 +1,12 @@
 """Canary Backup/Restore & Secret Redaction tests for Phase 4 (#57).
 
 Plants unique synthetic sentinel values across every credential surface (CDM files, cookies,
-UI auth/API keys, Sonarr & extra Sonarr keys, Radarr key, TMDB key, offsite S3/WebDAV creds & passphrase,
+UI auth/API keys, current and obsolete Sonarr keys, Radarr key, TMDB key, offsite S3/WebDAV creds & passphrase,
 after_download_url, Apprise notification targets/webhooks, and proxy credentials) and verifies:
 1. Manual (/api/backup), scheduled (make_backup), and offsite (send_offsite) exports contain
    ZERO sentinels.
 2. /api/restore cannot overwrite downstream.yaml, WVDs, PRDs, or Cookies, and preserves all
-   excluded local secrets when restoring a redacted backup.
+   current local secrets when restoring a redacted backup.
 """
 
 from __future__ import annotations
@@ -136,7 +136,7 @@ async def test_canary_backups_export_zero_secrets_and_restore_preserves_local_st
         },
         "notifications": {
             "enabled": True,
-            "targets": [f"discord://{CANARY_SENTINELS['apprise_target']}"],
+            "targets": [{"url": f"discord://{CANARY_SENTINELS['apprise_target']}", "levels": ["error"]}],
             "discord_webhook": f"https://discord.example.invalid/api/webhooks/{CANARY_SENTINELS['discord_webhook']}",
         },
         "defaults": {
@@ -186,11 +186,17 @@ async def test_canary_backups_export_zero_secrets_and_restore_preserves_local_st
     async with TestClient(TestServer(web_mod.app)) as client:
         h = {"X-DownStream": "1"}
         assert (await client.post("/api/login", json={"password": password}, headers=h)).status == 200
+        page = (await (await client.get("/api/ui/config", headers=h)).json())["config"]
+        assert page["settings"]["sonarr_api_key_set"]
+        assert "sonarrs" not in page["settings"]
+        assert CANARY_SENTINELS["extra_sonarr_key"] not in str(page)
         r_manual = await client.post("/api/backup", json={"password": password}, headers=h)
         assert r_manual.status == 200
         manual_text = (await r_manual.json())["text"]
         _assert_zero_canaries(manual_text, "manual /api/backup")
-        backed_up = yaml.safe_load(manual_text)["movies"][603]  # the movie's setup travels, its credentials never
+        parsed = yaml.safe_load(manual_text)
+        assert "sonarrs" not in parsed["settings"]
+        backed_up = parsed["movies"][603]  # the movie's setup travels, its credentials never
         assert backed_up["options"]["--proxy"] == "http://film-proxy.example.invalid:3128"
 
         # 2. Scheduled backup (make_backup, or the startup watch_backups file if just written).
@@ -212,9 +218,8 @@ async def test_canary_backups_export_zero_secrets_and_restore_preserves_local_st
         assert len(offsite_captured) == 1
         _assert_zero_canaries(offsite_captured[0], "offsite send_offsite()")
 
-        # 4. Restore modified redacted backup: non-secret changes apply, ALL local secrets preserved,
+        # 4. Restore modified redacted backup: non-secret changes apply, current local secrets preserved,
         # and engine files (downstream.yaml, WVDs, Cookies) are completely untouched.
-        parsed = yaml.safe_load(manual_text)
         parsed["series"][67890] = {"service": "STAN", "title": "https://www.stan.com.au/watch/show"}
         parsed["movies"][604] = {"service": "NF", "title": "https://www.netflix.com/title/604"}
         r_restore = await client.post(
@@ -229,7 +234,7 @@ async def test_canary_backups_export_zero_secrets_and_restore_preserves_local_st
     assert CANARY_SENTINELS["movie_proxy_cred"] in after["movies"][603]["options"]["--proxy"]
     assert after["auth"] == auth_block
     assert after["settings"]["sonarr_api_key"] == CANARY_SENTINELS["sonarr_api_key"]
-    assert after["settings"]["sonarrs"][0]["api_key"] == CANARY_SENTINELS["extra_sonarr_key"]
+    assert "sonarrs" not in after["settings"]
     assert after["settings"]["radarr_api_key"] == CANARY_SENTINELS["radarr_api_key"]
     assert after["settings"]["workers"][0]["api_key"] == CANARY_SENTINELS["worker_api_key"]
     assert after["settings"]["tmdb_api_key"] == CANARY_SENTINELS["tmdb_api_key"]
@@ -237,25 +242,23 @@ async def test_canary_backups_export_zero_secrets_and_restore_preserves_local_st
     assert after["settings"]["backup_remote_secret"] == CANARY_SENTINELS["offsite_secret"]
     assert after["settings"]["backup_passphrase"] == CANARY_SENTINELS["offsite_passphrase"]
     assert CANARY_SENTINELS["after_download_url"] in after["settings"]["after_download_url"]
-    assert after["notifications"]["targets"] == [f"discord://{CANARY_SENTINELS['apprise_target']}"]
+    assert after["notifications"]["targets"] == seeded_config["notifications"]["targets"]
     assert CANARY_SENTINELS["discord_webhook"] in after["notifications"]["discord_webhook"]
     assert CANARY_SENTINELS["default_proxy_cred"] in after["defaults"]["--proxy"]
     assert CANARY_SENTINELS["controld_token"] in after["service_defaults"]["NF"]["options"]["--proxy"]
     assert CANARY_SENTINELS["series_proxy_cred"] in after["series"][12345]["options"]["--proxy"]
     assert CANARY_SENTINELS["fallback_proxy_cred"] in after["series"][12345]["fallback"]["service_options"]["--proxy"]
 
-    # 5. URL-redirect guard: restoring a backup that changes sonarr_url or extra sonarrs[0].url
+    # 5. URL-redirect guard: restoring a backup that changes an integration address
     # must NEVER carry local API keys onto the attacker/new URL, while BEFORE_RESTORE keeps the
     # original private credentials intact for local rollback.
     evil_parsed = yaml.safe_load(manual_text)
     evil_parsed["settings"]["sonarr_url"] = "http://evil-sonarr.invalid:8989"
     evil_parsed["settings"]["radarr_url"] = "http://evil-radarr.invalid:7878"
-    evil_parsed["settings"]["sonarrs"][0]["url"] = "http://evil-sonarr-4k.invalid:8989"
     evil_parsed["settings"]["workers"][0]["url"] = "http://evil-worker.invalid:8786"
     merged_evil = web_mod._merge_preserved_secrets(evil_parsed, after)
     assert not merged_evil["settings"].get("sonarr_api_key")
     assert not merged_evil["settings"].get("radarr_api_key")
-    assert not merged_evil["settings"]["sonarrs"][0].get("api_key")
     assert not merged_evil["settings"]["workers"][0].get("api_key")
 
     async with TestClient(TestServer(web_mod.app)) as client:

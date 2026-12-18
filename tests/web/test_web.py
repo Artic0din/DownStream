@@ -4428,9 +4428,7 @@ def test_notification_tokens_and_proxy_passwords_never_reach_the_browser(tmp_pat
     )
     shown = web.public_config(web.read_config())
     text = json.dumps(shown)
-    assert not any(
-        secret in text for secret in ("SECRETTOKEN", "BOTTOKEN", "pw123", "pw456", "pw789")
-    )  # per Sonarr too
+    assert not any(secret in text for secret in ("SECRETTOKEN", "BOTTOKEN", "pw123", "pw456", "pw789"))
     assert shown["notifications"]["targets"][0]["url"].startswith(
         "https://discord.com/api/webhooks/"
     )  # the page still knows the app
@@ -4444,7 +4442,7 @@ def test_notification_tokens_and_proxy_passwords_never_reach_the_browser(tmp_pat
         back["defaults"]["--proxy"] == "http://user:pw123@proxy:8080"
         and back["series"][1]["options"]["--proxy"] == "http://u:pw456@p:1"
     )
-    assert back["series"][1]["sonarrs"]["4k"]["options"]["--proxy"] == "http://u:pw789@p:2"
+    assert "sonarrs" not in back["series"][1]
     try:
         web.real_url("tgram://•••#0000000000", [hook])
         raise AssertionError("an unknown masked address was accepted")
@@ -5029,7 +5027,6 @@ def test_saving_the_config_as_the_page_got_it_changes_nothing_and_leaks_no_secre
         "tmdb": "tmdb-key-2",
         "backup": "backup-secret-4",
         "passphrase": "pass-5",
-        "other": "other-key-7",
         "hook": "hook-token-8",
     }
     proxy = lambda name: f"http://user{name}:pw-{name}@proxy.lan:3128"
@@ -5040,14 +5037,6 @@ def test_saving_the_config_as_the_page_got_it_changes_nothing_and_leaks_no_secre
             "tmdb_api_key": secrets["tmdb"],
             "backup_remote_secret": secrets["backup"],
             "backup_passphrase": secrets["passphrase"],
-            "sonarrs": [
-                {
-                    "name": "other",
-                    "url": "http://sonarr2:8989",
-                    "api_key": secrets["other"],
-                    "quality_ladder": "",
-                }
-            ],
         },
         "auth": {"password": web.hash_password("password1"), "secret": "s1"},
         "defaults": {"--proxy": proxy("defaults")},
@@ -5069,7 +5058,6 @@ def test_saving_the_config_as_the_page_got_it_changes_nothing_and_leaks_no_secre
                     "title": "https://max/show",
                     "service_options": {"--proxy": proxy("fallback")},
                 },
-                "sonarrs": {"other": {"options": {"--proxy": proxy("sonarr")}}},
             }
         },
         "notifications": {
@@ -5141,15 +5129,13 @@ def test_saving_the_config_as_the_page_got_it_changes_nothing_and_leaks_no_secre
             "backup_passphrase",
         )
     ] == [secrets[k] for k in ("sonarr", "tmdb", "backup", "passphrase")]
-    assert first["settings"]["sonarrs"][0]["api_key"] == secrets["other"]
     assert first["defaults"] == config["defaults"] and first["service_defaults"] == config["service_defaults"]
     assert first["series"][1]["options"] == config["series"][1]["options"]
     assert first["series"][1]["fallback"] == config["series"][1]["fallback"]
-    assert first["series"][1]["sonarrs"] == config["series"][1]["sonarrs"]
     assert first["notifications"]["targets"] == config["notifications"]["targets"]
     hidden = [
         *secrets.values(),
-        *(f"pw-{n}" for n in ("defaults", "service", "own", "series", "fallback", "sonarr")),
+        *(f"pw-{n}" for n in ("defaults", "service", "own", "series", "fallback")),
     ]
     assert not [s for s in hidden if s in first_answer or s in answer]
     assert not [
@@ -6500,7 +6486,7 @@ def test_a_restore_refuses_what_a_save_would_refuse(tmp_path, monkeypatch):
     before = (tmp_path / "config.yaml").read_text()
     bad = [
         {"settings": {"history_days": 0}},
-        {"settings": {"sonarrs": [{"url": "http://sonarr2:8989"}]}},
+        {"settings": {"sonarr_url": "invalid"}},
         {"series": {1: {"service": "NF", "title": "https://nf/show", "release_day": 5}}},
     ]
 
@@ -6518,9 +6504,7 @@ def test_a_restore_refuses_what_a_save_would_refuse(tmp_path, monkeypatch):
 
     answers = asyncio.run(go())
     assert [status for status, _ in answers] == [400] * 3, answers
-    assert (
-        "history_days" in answers[0][1].lower() and "name" in answers[1][1].lower() and "release day" in answers[2][1]
-    )
+    assert "history_days" in answers[0][1].lower() and "Sonarr URL" in answers[1][1] and "release day" in answers[2][1]
     assert (tmp_path / "config.yaml").read_text() == before  # nothing written: the app still starts
 
 
@@ -6574,41 +6558,33 @@ def test_a_restore_reads_series_numbers_written_as_text(tmp_path, monkeypatch):
         assert refused.value.text == said
 
 
-def test_a_restore_checks_other_sonarrs_against_the_backups_own_main_one(tmp_path, monkeypatch):
-    # the backup's main Sonarr replaces this install's: an other Sonarr at this install's main address is fine
-    monkeypatch.setenv("DOWNSTREAM_DATA", str(tmp_path))
-    import downstream.web.sync
-    import downstream.web.web
+def test_obsolete_sonarr_settings_are_never_exported_or_restored(tmp_path, monkeypatch):
+    import yaml
 
-    importlib.reload(downstream.web.sync)
-    web = importlib.reload(downstream.web.web)
-    web.write_config(
-        {
-            **web.read_config(),
-            "settings": {
-                "sonarr_url": "http://a:8989",
-                "sonarr_api_key": "ka",
-                "sonarrs": [
-                    {
-                        "name": "kids",
-                        "url": "http://b:8989",
-                        "api_key": "kb",
-                        "quality_ladder": "",
-                    }
-                ],
-            },
-        }
-    )
-    text = web.backup_text(web.read_config())
-    web.write_config(
-        {
-            **web.read_config(),
-            "settings": {"sonarr_url": "http://b:8989", "sonarr_api_key": "kb"},
-        }
-    )
-    assert web.backup_data(text)["settings"]["sonarrs"][0]["url"] == "http://b:8989"
-    with pytest.raises(web.web.HTTPBadRequest):  # its own main and other at one address: refused
-        web.backup_data(text.replace("http://a:8989", "http://b:8989"))
+    web = reloaded_web(tmp_path, monkeypatch)
+    old = {
+        "settings": {
+            "sonarr_url": "http://primary:8989",
+            "sonarr_name": "TV",
+            "sonarrs": [{"url": "http://retired:8989", "api_key": "retired-key"}],
+        },
+        "series": {
+            1: {
+                "service": "NF",
+                "title": "https://nf/show",
+                "main_off": True,
+                "sonarrs": {"old": {"service_options": {"--proxy": "http://user:pw@retired:8080"}}},
+            }
+        },
+    }
+    expected = {
+        "settings": {"sonarr_url": "http://primary:8989"},
+        "series": {1: {"service": "NF", "title": "https://nf/show"}},
+    }
+    raw = yaml.safe_dump(old)
+    assert yaml.safe_load(web.backup_text(old)) == expected
+    assert web.backup_data(raw) == expected
+    assert yaml.safe_dump(old) == raw
 
 
 def test_a_restore_refuses_a_number_setting_a_save_would_refuse(tmp_path, monkeypatch):
@@ -7167,34 +7143,9 @@ def test_searches_and_listings_sign_in_as_downloader_yaml_says(tmp_path, monkeyp
     ]
 
 
-def test_other_servers_keep_their_key_hidden_and_ladders_are_checked(tmp_path, monkeypatch):
-    monkeypatch.setenv("DOWNSTREAM_DATA", str(tmp_path))
-    import downstream.web.sync
-    import downstream.web.web
+def test_quality_ladder_names_and_steps_are_checked():
     from aiohttp import web as aioweb
-
-    importlib.reload(downstream.web.sync)
-    web = importlib.reload(downstream.web.web)
-    saved = [
-        {
-            "name": "other",
-            "url": "http://sonarr2:8989",
-            "api_key": "secret-key",
-            "downloads": "/dl",
-            "quality_ladder": "",
-            "download_only": None,
-            "library_sonarr_root": "",
-            "library_local_root": "",
-        }
-    ]
-    kept = web.check_sonarrs(
-        [{"name": "other", "url": "http://sonarr2:8989/", "downloads": "/dl/"}],
-        saved,
-        "http://sonarr:8989",
-    )
-    assert kept == saved  # an empty key keeps the saved one, for the same address
-    shown = web.public_config({**web.read_config(), "settings": {"sonarrs": saved}})["settings"]["sonarrs"]
-    assert "secret-key" not in json.dumps(shown) and shown[0]["api_key_set"] is True
+    from downstream.web import web
 
     assert [lad["name"] for lad in web.check_ladders(None)] == [
         "1080p",
@@ -7221,15 +7172,13 @@ def test_other_servers_keep_their_key_hidden_and_ladders_are_checked(tmp_path, m
         [{"name": "A", "steps": [{"codec": "MPEG2"}]}],
         [{"name": "A", "steps": [{"min": 1080, "max": 720}]}],
         [{"name": "off", "steps": [{}]}],
-        [{"name": "series", "steps": [{}]}],
-    ):  # "series": another Sonarr's Same as Each Series
+    ):
         try:
             web.check_ladders(bad)
             raise AssertionError(bad)
         except aioweb.HTTPBadRequest:
             pass
-    kept = [{"name": "series", "steps": [{}]}]  # saved before the name was refused: a save or a restore keeps working
-    assert [lad["name"] for lad in web.check_ladders(kept, kept)] == ["series"]
+    assert web.check_ladders([{"name": "series", "steps": [{}]}])[0]["name"] == "series"
     try:
         web.check_ladder_name("Gone", ladders, "S")
         raise AssertionError("a deleted ladder")
@@ -8096,22 +8045,18 @@ def test_a_diagnostic_shows_no_secret_header_or_query_from_its_settings_card_or_
     assert text.rstrip("\n").endswith("```")
 
 
-def test_the_main_sonarr_can_be_named():
-    from downstream.web import web
-
-    saved = {**web.sonarr_sync.SETTINGS_DEFAULTS}
-    assert web.check_settings({"sonarr_name": " sonarr-1080p "}, saved)["sonarr_name"] == "sonarr-1080p"
-    assert web.check_settings({}, saved)["sonarr_name"] == ""  # empty: shown as Sonarr
-    assert _raises(lambda: web.check_settings({"sonarr_name": "1080p sonarr"}, saved))
-    other = {
-        "name": "sonarr-4k",
-        "url": "http://sonarr-4k:8989",
-        "api_key": "k",
-        "quality_ladder": "4K",
+def test_only_the_configured_sonarr_can_reuse_its_key(tmp_path, monkeypatch):
+    web = reloaded_web(tmp_path, monkeypatch)
+    settings = {
+        "sonarr_url": "http://primary:8989",
+        "sonarr_api_key": "primary-key",
+        "sonarrs": [{"name": "old", "url": "http://retired:8989", "api_key": "old-key"}],
     }
-    assert _raises(
-        lambda: web.check_settings({"sonarr_name": "sonarr-4k", "sonarrs": [other]}, saved)
-    )  # each name once
+    web.write_config({**web.read_config(), "settings": settings})
+    assert web.stored_key_for("http://primary:8989/") == "primary-key"
+    assert web.stored_key_for("http://retired:8989") == ""
+    with pytest.raises(web.web.HTTPBadRequest):
+        web.check_settings({"sonarr_url": "http://retired:8989"}, settings)
 
 
 def test_a_job_serve_never_confirmed_stopped_is_asked_about_first(monkeypatch):
@@ -8590,7 +8535,7 @@ def test_upgrades_ask_the_service_for_the_episode_its_title_found():
 
 
 def test_a_diagnostic_shows_no_address_folder_or_account(tmp_path, monkeypatch):
-    # Pasted in a public issue: the other Sonarrs' and servers' addresses, the S3 account and folders stay out
+    # Pasted in a public issue: server addresses, the S3 account and folders stay out
     import json
     from downstream.web import web
 
@@ -8610,18 +8555,12 @@ def test_a_diagnostic_shows_no_address_folder_or_account(tmp_path, monkeypatch):
             1: {
                 "service": "X",
                 "options": {"--proxy": "http://***@10.0.0.9:3128"},
-                "sonarrs": {"sonarr-4k": {"options": {"--proxy": "http://10.0.0.9:3129"}}},
             }
         },
         "settings": {
-            "sonarrs": [
-                {
-                    "name": "sonarr-4k",
-                    "url": "https://sonarr4k.example.org",
-                    "library_sonarr_root": "/PrivateNAS/TV",
-                    "library_local_root": "/library",
-                }
-            ],
+            "sonarr_url": "https://sonarr.example.org",
+            "library_sonarr_root": "/PrivateNAS/TV",
+            "library_local_root": "/library",
             "backends": [{"name": "nas", "url": "http://10.0.0.5:8786"}],
             "backup_remote_user": "AKIAIOSFODNN7EXAMPLE",
             "backup_remote_bucket": "my-bucket",
@@ -8634,7 +8573,7 @@ def test_a_diagnostic_shows_no_address_folder_or_account(tmp_path, monkeypatch):
     monkeypatch.setattr(web, "public_config", lambda c: c)
     text = web.diagnostic("r1")
     for private in (
-        "sonarr4k.example.org",
+        "sonarr.example.org",
         "10.0.0.5",
         "AKIA",
         "my-bucket",
@@ -8643,9 +8582,9 @@ def test_a_diagnostic_shows_no_address_folder_or_account(tmp_path, monkeypatch):
         "/PrivateNAS",
         "/library",
         "10.0.0.9",
-    ):  # another Sonarr's library folders, a proxy's host
+    ):
         assert private not in text, private
-    assert "sonarr-4k" in text and '"nas"' in text and "GB" in text
+    assert '"nas"' in text and "GB" in text
 
 
 def test_a_diagnostic_holds_no_host_in_the_card_the_command_the_cause_or_the_log(tmp_path, monkeypatch):
@@ -8681,10 +8620,8 @@ def test_a_diagnostic_holds_no_host_in_the_card_the_command_the_cause_or_the_log
         },
         "settings": {
             "sonarr_url": "http://sonarr.lan:8989",
-            "sonarrs": [
-                {"name": "serve", "url": "http://serve.lan:8786"},
-                {"name": "nas", "url": "http://nas:8786"},
-            ],
+            "radarr_url": "http://serve.lan:8786",
+            "sonarr_public_url": "http://nas:8786",
             "backup_remote_url": "https://s3.backup.example.org",
         },
     }
@@ -8743,14 +8680,9 @@ def test_a_diagnostic_masks_hosts_whatever_their_case_ipv6_and_download_proxies(
         "settings": {
             "sonarr_url": "http://sonarr.lan:8989",
             "backup_passphrase": "https://[broken",
-            "sonarrs": [
-                {"name": "ipv6", "url": "http://[fd00::1234]:8786"},
-                {"name": "nas", "url": "http://nas:8786"},
-                {
-                    "name": "far",
-                    "url": "https://a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6.example.org:9443",
-                },
-            ],
+            "radarr_url": "http://[fd00::1234]:8786",
+            "sonarr_public_url": "http://nas:8786",
+            "backup_remote_url": "https://a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6.example.org:9443",
         },
     }
     monkeypatch.setattr(web, "read_config", lambda: config)
@@ -12922,90 +12854,40 @@ def test_two_logouts_at_once_both_stay_logged_out(tmp_path, monkeypatch):
     assert {first.rpartition(".")[2], second.rpartition(".")[2]} <= set(closed)
 
 
-def test_a_sonarr_removed_from_settings_drops_its_series_settings_instead_of_refusing_the_save(
-    monkeypatch,
-):
-    # Renamed or removed in Settings › Connections › Sonarr: the series' own settings for it went with it, never a Save refused
-    # until config.yaml was edited by hand
-    import pytest
-    from aiohttp import web as aioweb
-    from downstream.web import web
+def test_an_old_config_or_client_cannot_reintroduce_sonarr_overrides(tmp_path, monkeypatch):
+    import yaml
 
-    monkeypatch.setattr(web.sonarr_sync, "SONARRS", {"sonarr-4k": {}})
-    body = {"settings": {"sonarrs": [{"name": "sonarr-4k"}]}}
-    kept = web.check_series_sonarrs({"sonarr-4k": {"off": True}, "sonarr-2": {"off": True}}, body, [], "Show")
-    assert kept == {"sonarr-4k": {"off": True}}
-    with pytest.raises(aioweb.HTTPBadRequest) as refused:
-        web.check_series_sonarrs({"sonarr-4k": "off"}, body, [], "Show")
-    assert refused.value.text == "Show: the settings for Sonarr sonarr-4k must be an object"
-
-
-def test_a_renamed_sonarr_keeps_the_proxy_passwords_its_series_set_for_it(tmp_path, monkeypatch):
-    # The page moves a series' settings to the new name; its masked proxy password is found by the Sonarr's address,
-    # the way check_sonarrs keeps its API key, not asked for again on every series
-    import copy
-
-    monkeypatch.setenv("DOWNSTREAM_DATA", str(tmp_path))
-    import downstream.web.sync
-    import downstream.web.web
-
-    importlib.reload(downstream.web.sync)
-    web = importlib.reload(downstream.web.web)
-    config = web.read_config()
-    web.write_config(
-        {
-            **config,
-            "settings": {
-                **config["settings"],
-                "sonarrs": [{"name": "sonarr-2", "url": "http://s2:8989"}],
-            },
-            "series": {
-                1: {
-                    "service": "X",
-                    "title": "t",
-                    "sonarrs": {"sonarr-2": {"options": {"--proxy": "http://u:pw789@p:2"}}},
-                }
-            },
-        }
-    )
-    back = copy.deepcopy(web.public_config(web.read_config()))
-    back["settings"]["sonarrs"][0]["name"] = "sonarr-uhd"
-    back["series"][1]["sonarrs"] = {"sonarr-uhd": back["series"][1]["sonarrs"].pop("sonarr-2")}
-    web.real_config(back, web.read_config())
-    assert back["series"][1]["sonarrs"]["sonarr-uhd"]["options"]["--proxy"] == "http://u:pw789@p:2"
-
-    # sonarr-a removed in the same edit as sonarr-b took its name, or its address: never sonarr-a's password put back
-    import pytest
-
-    two = {
-        **config,
-        "settings": {
-            **config["settings"],
-            "sonarrs": [
-                {"name": "sonarr-a", "url": "http://a:8989"},
-                {"name": "sonarr-b", "url": "http://b:8989"},
-            ],
-        },
-        "series": {
-            1: {
-                "service": "X",
-                "title": "t",
-                "sonarrs": {
-                    "sonarr-a": {"options": {"--proxy": "http://u:pwA@p:2"}},
-                    "sonarr-b": {"options": {"--proxy": "http://u:pwB@p:2"}},
-                },
-            }
-        },
+    web = reloaded_web(tmp_path, monkeypatch)
+    monkeypatch.setattr(web, "known_services", lambda: None)
+    settings = {
+        "sonarr_url": "http://primary:8989",
+        "sonarr_api_key": "primary-key",
+        "sonarr_name": "TV",
+        "sonarrs": [{"name": "old", "url": "http://retired:8989", "api_key": "old-key"}],
     }
-    for change in ({"name": "sonarr-a"}, {"url": "http://a:8989"}):
-        web.write_config(two)
-        back = copy.deepcopy(web.public_config(web.read_config()))
-        moved = {**back["settings"]["sonarrs"][1], **change}
-        back["settings"]["sonarrs"] = [moved]
-        back["series"][1]["sonarrs"] = {moved["name"]: back["series"][1]["sonarrs"]["sonarr-b"]}
-        with pytest.raises(web.web.HTTPBadRequest) as asked:  # ambiguous: asked again
-            web.real_config(back, web.read_config())
-        assert asked.value.text.startswith("Type the proxy's credentials"), change
+    show = {
+        "service": "NF",
+        "title": "https://nf/show",
+        "main_off": True,
+        "sonarrs": {"old": {"service_options": {"--proxy": "http://user:hidden@retired:8080"}}},
+    }
+    web.write_config({**web.read_config(), "settings": settings, "series": {1: show}})
+    public = web.public_config(web.read_config())
+    assert public["settings"]["sonarr_api_key_set"]
+    assert public["settings"]["sonarr_url"] == "http://primary:8989"
+    assert not any(s in json.dumps(public) for s in ("primary-key", "old-key", "retired", "hidden@"))
+    assert "sonarrs" not in public["settings"] and "sonarr_name" not in public["settings"]
+    assert "sonarrs" not in public["series"][1] and "main_off" not in public["series"][1]
+
+    async def body():
+        return as_page_sends(web, {"settings": {**settings, "sonarr_api_key": ""}, "series": {"1": show}})
+
+    asyncio.run(web.save_config(SimpleNamespace(json=body)))
+    saved = yaml.safe_load((tmp_path / "config.yaml").read_text())
+    assert saved["settings"]["sonarr_api_key"] == "primary-key"
+    assert saved["series"][1]["title"] == "https://nf/show"
+    assert "sonarrs" not in saved["settings"] and "sonarr_name" not in saved["settings"]
+    assert "sonarrs" not in saved["series"][1] and "main_off" not in saved["series"][1]
 
 
 def test_clear_cache_empties_one_service_only(tmp_path, monkeypatch):
@@ -14018,36 +13900,6 @@ def test_a_series_other_titles_reach_the_page_for_the_search():
     }
     assert web.series_entry(s)["altTitles"] == ["La casa de papel"]
     assert "altTitles" not in web.series_entry({**s, "alternateTitles": []})
-
-
-def test_a_series_service_options_for_another_sonarr_are_checked_and_a_removed_sonarr_is_dropped(tmp_path, monkeypatch):
-    monkeypatch.setenv("DOWNSTREAM_DATA", str(tmp_path))
-    import downstream.web.sync
-    import downstream.web.web
-
-    importlib.reload(downstream.web.sync)
-    web = importlib.reload(downstream.web.web)
-    body = {"settings": {"sonarrs": [{"name": "4K"}]}}
-    got = web.check_series_sonarrs(
-        {"4K": {"service_options": {"--profile-name": "uhd"}}, "Gone": {"off": True}},
-        body,
-        [],
-        "x",
-        None,
-    )
-    assert got == {"4K": {"service_options": {"--profile-name": "uhd"}}}
-    shown = web.public_config(
-        {
-            **web.read_config(),
-            "series": {
-                1: {
-                    "service": "A",
-                    "sonarrs": {"4K": {"service_options": {"--proxy": "http://u:secret@h"}}},
-                }
-            },
-        }
-    )
-    assert "secret" not in json.dumps(shown["series"])
 
 
 def test_files_downloader_cannot_write_are_listed(tmp_path, monkeypatch):
