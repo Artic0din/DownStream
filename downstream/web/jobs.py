@@ -326,11 +326,16 @@ class JobItemRequest:
     @classmethod
     def from_dict(cls, value: object) -> "JobItemRequest":
         item = _object(value)
+        item_id = _expect(item["id"], str)
+        episode_id = _optional(item["sonarr_episode_id"], int)
+        # Keep old jobs readable without replaying another library's episode IDs.
+        if item_id.startswith("sonarr:") and item_id != f"sonarr:{episode_id}":
+            episode_id = None
         return cls(
-            _expect(item["id"], str),
+            item_id,
             _expect(item["label"], str),
             _optional(item["selector"], str),
-            _optional(item["sonarr_episode_id"], int),
+            episode_id,
             tuple(_expect(v, str) for v in _sequence(item.get("covered_items", []))),
             _optional(item.get("destination_path"), str),
         )
@@ -342,11 +347,10 @@ class NormalizedJobRequest:
     title_id: str | None
     items: tuple[JobItemRequest, ...]
     effective_options: Mapping[str, object] = field(compare=False)
-    sonarr: str | None = None
     _options_json: str = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
-        _strip_fields(self, service=self.service, title_id=self.title_id, sonarr=self.sonarr)
+        _strip_fields(self, service=self.service, title_id=self.title_id)
         _require(
             0 < len({item.id for item in self.items}) == len(self.items),
             "Expected non-empty unique items",
@@ -361,7 +365,6 @@ class NormalizedJobRequest:
             "title_id": self.title_id,
             "items": [item.to_dict() for item in self.items],
             "effective_options": _thaw_json(self.effective_options),
-            "sonarr": self.sonarr,
         }
 
     @property
@@ -384,7 +387,6 @@ class NormalizedJobRequest:
             _optional(request["title_id"], str),
             tuple(map(JobItemRequest.from_dict, _expect(request["items"], list))),
             _object(request["effective_options"]),
-            _optional(request["sonarr"], str),
         )
 
 
@@ -2395,8 +2397,7 @@ class JobStore:
         """Reserve all IDs for one combined file before starting its first attempt."""
 
         def claim(child: JobChild, document: StoreDocument) -> JobChild:
-            job = next(j for j in document.jobs if j.id == job_id)
-            keys = tuple(sorted({episode_item(job.request.sonarr, i).id for i in episode_ids}))
+            keys = tuple(sorted({episode_item(i).id for i in episode_ids}))
             _require(child.request.id in keys and len(keys) > 1, "Invalid combined episode claim")
             if child.covered_items and child.covered_items != keys:
                 raise AttemptConflict("The combined episode mapping changed")
@@ -3207,9 +3208,8 @@ def _episode_map(raw: object) -> dict[str, str]:
     return episode_map
 
 
-def _sync_options(entry: Mapping[str, object]) -> tuple[str | None, dict[str, object]]:
-    sonarr = _expect(entry.get("sonarr", ""), str)
-    _require(not sonarr or bool(sonarr.strip()), "Expected non-empty Sonarr instance")
+def _sync_options(entry: Mapping[str, object]) -> dict[str, object]:
+    _require(entry.get("sonarr", "") == "", "Episode IDs belong to another library")
     texts = {key: _expect(entry[key], str) for key in ("proxy", "audio", "kind") if key in entry}
     _require(
         all(value.strip() for value in texts.values()),
@@ -3225,41 +3225,32 @@ def _sync_options(entry: Mapping[str, object]) -> tuple[str | None, dict[str, ob
     )
     if "numbering" in entry:
         options["numbering"] = _numbering(entry["numbering"])
-    return sonarr.strip() or None, {key: _freeze_json(item, (key,)) for key, item in options.items()}
+    return {key: _freeze_json(item, (key,)) for key, item in options.items()}
 
 
-def episode_item(sonarr: str | None, episode: int) -> JobItemRequest:
-    if sonarr is None:
-        return JobItemRequest(f"sonarr:{episode}", f"Episode {episode}", sonarr_episode_id=episode)
-    return JobItemRequest(
-        f"sonarr:{quote(sonarr, safe='')}:{episode}",
-        f"{sonarr} Episode {episode}",
-        sonarr_episode_id=episode,
-    )
+def episode_item(episode: int) -> JobItemRequest:
+    return JobItemRequest(f"sonarr:{episode}", f"Episode {episode}", sonarr_episode_id=episode)
 
 
 def _batch_request(entries: Sequence[Mapping[str, object]]) -> NormalizedJobRequest:
-    base = _sync_options(entries[0])
-    base_sonarr, base_options = base
+    base_options = _sync_options(entries[0])
     base_json = _canonical_json(base_options)
-    items: dict[tuple[str | None, int], JobItemRequest] = {}
+    items: dict[int, JobItemRequest] = {}
     per_item: dict[str, dict[str, object]] = {}
     for index, entry in enumerate(entries):
-        sonarr, options = _sync_options(entry) if index else base
-        differs = (sonarr, _canonical_json(options)) != (base_sonarr, base_json)
-        override = {**options, "sonarr": sonarr} if sonarr != base_sonarr else options
+        options = _sync_options(entry) if index else base_options
+        differs = _canonical_json(options) != base_json
         episodes = _sequence(entry["episodes"])
         _require(bool(episodes), "Expected one or more episodes")
         for raw_episode in episodes:
             episode = _expect(raw_episode, int)
-            key = (sonarr, episode)
-            if key in items:
+            if episode in items:
                 continue
-            item = items[key] = episode_item(sonarr, episode)
+            item = items[episode] = episode_item(episode)
             if differs:
-                per_item[item.id] = override
+                per_item[item.id] = options
     effective = {**base_options, "item_options": per_item} if per_item else base_options
-    return NormalizedJobRequest(None, None, tuple(items.values()), effective, base_sonarr)
+    return NormalizedJobRequest(None, None, tuple(items.values()), effective)
 
 
 def _convert_batch(batch: str, value: object, updated: datetime | None) -> DownstreamJob:

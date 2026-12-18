@@ -934,14 +934,14 @@ def test_runs_crud_incremental_rev_and_indexed_queries(tmp_path: Path):
         assert db.get_run(card1["id"]) == card1
         assert db.has_unconfirmed_runs() is True
         assert db.find_run_backend_by_job_id("job-1") == "worker-1"
-        assert [c["id"] for c in db.list_runs_by_episode(101, "S01E01", "", ascending=True)] == [
+        assert [c["id"] for c in db.list_runs_by_episode(101, "S01E01", ascending=True)] == [
             card1["id"],
             card2["id"],
         ]
         assert [c["id"] for c in db.list_runs_by_batches(["b-1"])] == [card1["id"]]
         assert [c["id"] for c in db.list_recent_runs(1)] == [card2["id"]]
-        assert db.latest_run_for_episode(501, "")["id"] == card2["id"]
-        assert list(db.latest_runs_for_episodes([501], "").keys()) == [501]
+        assert db.latest_run_for_episode(501)["id"] == card2["id"]
+        assert list(db.latest_runs_for_episodes([501]).keys()) == [501]
         assert {c["id"] for c in db.list_claimed_run_jobs()} == {card1["id"], card2["id"]}
 
         # Incremental rev read parses only updated cards, 0 on unchanged or delete.

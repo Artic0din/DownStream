@@ -270,8 +270,6 @@ async def test_failed_schedule_keeps_custom_airing_but_refreshes_titles(db, tmp_
     coord = server._coordinator()
     monkeypatch.setattr(server, "sonarr_series", lambda: [{"tvdbId": 1, "nextAiring": "default"}])
     monkeypatch.setattr(server, "_read_config_readonly", lambda coord: {})
-    monkeypatch.setattr(server, "sonarrs_of_series", lambda ids, **kwargs: ({}, []))
-    monkeypatch.setattr(server, "instances_of_series", lambda: {})
     monkeypatch.setattr(server, "broadcast_next", lambda *args: {1: "custom"})
     shelf = catalogue.Shelf(db, "tv", lambda: "one", lambda: server._tv_catalogue(coord), artwork.Artwork(tmp_path))
     assert (await shelf.read())["series"][0]["nextAiring"] == "custom"

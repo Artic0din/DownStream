@@ -112,7 +112,6 @@ function renameLadder(was, to) {
   if (SET.quality_ladder === was) SET.quality_ladder = to;
   Object.values(C.service_defaults).forEach(d => { if (d.ladder === was) d.ladder = to; });
   Object.values(S.config.series).forEach(u => { if (u.ladder === was) u.ladder = to; });
-  SET.sonarrs.forEach(o => { if (o.quality_ladder === was) o.quality_ladder = to; });
 }
 
 /* downstream.yaml: the editor patches its own status line; open, a version and save each ask for the password */

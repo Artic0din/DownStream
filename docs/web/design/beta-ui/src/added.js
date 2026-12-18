@@ -348,7 +348,6 @@ function usedBy(name) {
   Object.entries(C.service_defaults).forEach(([t, d]) => { if (d.ladder === name) out.push(svcName(t)); });
   const ser = Object.values(S.config.series).filter(u => u.ladder === name).length;
   if (ser) out.push(plural(ser, 'Series', 'Series'));
-  SET.sonarrs.forEach(o => { if (o.quality_ladder === name) out.push(`Sonarr ${o.name}`); });  // settings.sonarrs[].quality_ladder
   return out;
 }
 const ladderOpts = (inherit) => [['', inherit], ['off', 'Off'], ...LAD().map(l => [l.name, l.name])];
@@ -416,15 +415,11 @@ function ladderEdit(i = 0, { refused = '', steps = null, name = null, dirty = fa
       : '<div class="cell"><span class="quiet">Not Used</span></div>'}</div></section>
     <div class="group" style="margin-top:var(--s6)"><button type="button" class="cell destructive" data-delladder="${i}">Delete Quality Priority</button></div></div></div>`}</form>`);
 }
-// What Delete says: units that name it are emptied in the same save; an extra Sonarr left without one downloads nothing until
-// another is chosen (sync.py:5458)
 function ladderDeleteText(name) {
-  const u = usedBy(name).filter(x => x !== 'Default' && !x.startsWith('Sonarr ')), dflt = SET.quality_ladder === name, other = SET.sonarrs.filter(o => o.quality_ladder === name).map(o => o.name);
-  const who = [dflt ? 'Default' : '', ...u].filter(Boolean), parts = [];
-  const many = who.length > 1 || /^([2-9]|\d{2,}) Series$/.test(who[0] || '');
-  if (who.length) parts.push(`${listOf(who)} ${many ? 'stop' : 'stops'} using it.`);
-  if (other.length) parts.push(`Sonarr ${listOf(other)} stops downloading until you choose another ladder for it.`);
-  return parts.join(' ');
+  const who = usedBy(name);
+  if (!who.length) return '';
+  const many = who.length > 1 || /^([2-9]|\d{2,}) Series$/.test(who[0]);
+  return `${listOf(who)} ${many ? 'stop' : 'stops'} using it.`;
 }
 
 /* ---------- Audio (settings; GET /api/library/browse and /api/library/check) ---------- */

@@ -6,7 +6,7 @@ import pytest
 from downstream.web import jobs
 
 BATCH = "20261021-121217-33d6d0"
-ITEM = jobs.episode_item(None, 21)
+ITEM = jobs.episode_item(21)
 REQUEST = jobs.NormalizedJobRequest(None, None, (ITEM,), {})
 FAILURE = jobs.FailureClassification("child", "download")
 

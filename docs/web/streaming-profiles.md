@@ -14,7 +14,7 @@ To convert an existing priority, open **Settings → Downloads → Quality**, ch
    checks the services with your draft. It saves nothing and starts no download.
 5. Create or save the profile. Open **Quality Assignments** and assign it under **Used By**. Default applies to TV.
    Movies can follow it, use another priority or be Off. You can override it for an individual movie, series or
-   season. A separate Sonarr instance can set its own priority.
+   season.
 
 ## How DownStream chooses
 

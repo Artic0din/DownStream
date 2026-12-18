@@ -814,7 +814,7 @@ def test_stale_worker_results_rejected_before_direct_publish_import_and_durable_
         # 2. Sonarr finish/import_episode refuses stale attempt under IMPORT_LOCKS before ManualImport.
         worker.on_get = None
         ep = _episode(111, 2, 6, ep_id=102)
-        req_s = jobs.NormalizedJobRequest("RTLP", "show", (jobs.episode_item(None, 102),), {"mode": "manual"})
+        req_s = jobs.NormalizedJobRequest("RTLP", "show", (jobs.episode_item(102),), {"mode": "manual"})
         batch_s = store.admit(req_s).job_id
         store.start_child_attempt(batch_s, "sonarr:102", "44444444-4444-4444-8444-444444444444", backend="eu-worker")
         stale_run = sync.EpisodeRun(ep, {"service": "RTLP"}, "manual", batch=batch_s)
@@ -1098,7 +1098,7 @@ def test_fallback_service_preflight_failure_after_worker_attempt_does_not_strand
         monkeypatch.setattr(sync, "library_space_problem", lambda *a, **kw: "")
 
         store = sync.job_store()
-        batch = store.admit(jobs.NormalizedJobRequest(None, None, (jobs.episode_item(None, 101),), {}, None)).job_id
+        batch = store.admit(jobs.NormalizedJobRequest(None, None, (jobs.episode_item(101),), {})).job_id
         assert sync.sync(sync.read_file(), {}, [ep], batch=batch, manual=True, kind="manual") == 1
         saved_jobs = sync.job_store().load()
         assert len(saved_jobs) == 1

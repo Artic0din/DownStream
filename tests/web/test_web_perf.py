@@ -730,27 +730,6 @@ def test_sync_sonarr_series_inflight_fetch_cannot_restore_old_library(tmp_path, 
     assert sync.sonarr_series({100})[100]["id"] == 2
 
 
-def test_an_edited_named_sonarr_does_not_reuse_its_old_library(tmp_path, monkeypatch):
-    from downstream.web.sonarr import FakeSonarr
-
-    web = _reload_web(tmp_path, monkeypatch)
-    sync = web.sonarr_sync
-    asked: list[str] = []
-    fake = FakeSonarr()
-
-    def fetch_series(target):
-        asked.append(target.url)
-        series_id = 1 if "old-4k" in target.url else 2
-        return [{"id": series_id, "tvdbId": 100}]
-
-    fake.on_call("series_list", fetch_series)
-    sync.set_sonarr(fake)
-    assert sync.sonarr_series({100}, inst={"name": "4K", "url": "http://old-4k.test", "api_key": "k1"})[100]["id"] == 1
-    # its address edited in Settings
-    assert sync.sonarr_series({100}, inst={"name": "4K", "url": "http://new-4k.test", "api_key": "k2"})[100]["id"] == 2
-    assert len(asked) == 2
-
-
 def test_missing_of_managed_skips_zero_missing_only_when_stats_are_fresh_and_complete(tmp_path, monkeypatch):
     from downstream.web.sonarr import FakeSonarr
 
@@ -1313,8 +1292,6 @@ def test_web_handlers_offload_blocking_disk_io_and_open_paths_fast_path(tmp_path
     monkeypatch.setattr(web, "backups_info", spy_backups_info)
     monkeypatch.setattr(web, "update_info", spy_update_info)
     monkeypatch.setattr(web, "sonarr_series", lambda: [])
-    monkeypatch.setattr(web, "sonarrs_of_series", lambda _ids, **kwargs: ({}, []))
-    monkeypatch.setattr(web, "instances_of_series", lambda: {})
     monkeypatch.setattr(web, "broadcast_next", lambda *a, **kw: {})
     monkeypatch.setattr(web, "authentication_services", lambda *a, **kw: [])
     monkeypatch.setattr(web.sonarr_sync, "authentication_setups", lambda: [])

@@ -63,7 +63,7 @@ const breakCatchup100 = () => stressed(s => catchup({ items: nOf(100, i => ({ ep
   sxxeyy: `S${pad2(Math.ceil(i / 10))}E${pad2((i - 1) % 10 + 1)}`, title: `Episode ${i}` })), sel: nOf(100, i => 994000 + i) }));
 const breakUpgrades100 = () => stressed(s => withU({ items: nOf(100, i => ({ episodeId: 995000 + i, tvdbId: s.tvdbId, series: s.title, ladder: 'Archival',
   sxxeyy: `S${pad2(Math.ceil(i / 10))}E${pad2((i - 1) % 10 + 1)}`, title: `Episode ${i}`, file: '1080p AVC SDR', group: '', fileStep: 2, better: '2160p HEVC SDR', betterStep: 1, running: false })) }, () => upgrades()));
-const breakNoLadders = () => ADDED_KEEP(() => { C.quality_ladders.length = 0; SET.quality_ladder = ''; SET.sonarrs.forEach(o => { o.quality_ladder = ''; });
+const breakNoLadders = () => ADDED_KEEP(() => { C.quality_ladders.length = 0; SET.quality_ladder = '';
   Object.values(C.service_defaults).forEach(d => { delete d.ladder; }); Object.values(S.config.series).forEach(u => { delete u.ladder; }); return quality(); });
 const breakDevices12 = () => withCdm({ devices: nOf(12, i => ({ ...DEV('pixel6_l3'), name: `device_${pad2(i)}_l3`, used_by: i === 1 ? ['NF', 'default'] : [],
   test: i % 4 === 0 ? { ok: false, revoked: true, error: 'The device is revoked: the licence server refused it', keys: 0, at: '2026-12-03T01:00:00Z' } : DEV('pixel6_l3').test })) }, () => devices());
@@ -121,7 +121,7 @@ const ADDED_SCREENS = {
   'ladder-step-err': ['Step refused (400)', () => ladderEdit(1, { steps: [{ ...C.quality_ladders[1].steps[0], min: 2160, max: 1080 }, ...C.quality_ladders[1].steps.slice(1)],
     refused: 'The quality ladder Apple TV Best: a step\'s lowest height is above its highest', dirty: true })],
   'ladder-stale': ['Save refused: changed elsewhere (409)', () => ladderEdit(1, { dirty: true, refused: STALE })],
-  'ladder-delete': ['Delete, used by another Sonarr', () => ladderEdit(0) + confirmStatic('Delete 4K, then 1080p?', ladderDeleteText('4K, then 1080p'), 'Delete')],
+  'ladder-delete': ['Delete a quality priority', () => ladderEdit(0) + confirmStatic('Delete 4K, then 1080p?', ladderDeleteText('4K, then 1080p'), 'Delete')],
   // Settings › Audio
   'audio': ['Audio: download again', () => audio()],
   'audio-track': ['Add the track, library checked', () => audio({ mode: 'add_track', check: DATA.libraryOk })],
