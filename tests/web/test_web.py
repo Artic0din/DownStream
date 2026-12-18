@@ -1345,12 +1345,36 @@ def test_downloader_form_rejects_invalid_edits_and_unchanged_history(fields):
             web._apply_downloader_fields(source, fields)
 
 
-@pytest.mark.parametrize("text", ["- item\n", "custom: 9007199254740992\n", "custom: .nan\n"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "- item\n",
+        "custom: 9007199254740992\n",
+        "custom: .nan\n",
+        "custom: {1: first, '1': second}\n",
+        "custom: {true: first, 'True': second}\n",
+    ],
+)
 def test_downloader_form_rejects_unsafe_documents(text):
     from downstream.web import web
 
     with pytest.raises(web.web.HTTPBadRequest):
         web._downloader_fields(text)
+
+
+def test_downloader_form_preserves_a_nested_list_edit_when_its_parent_moves():
+    import yaml
+    from downstream.web import web
+
+    source = "groups:\n  - items: []\n  - items: [{name: remove}, {name: keep, created: 2026-12-10}]\n"
+    fields = web._downloader_fields(source)
+    items = fields["groups"][1]["items"]
+    del items[0]
+    items[0]["name"] = "edited"
+    del fields["groups"][0]
+    saved = web._apply_downloader_fields(source, fields, removed=[["groups", "1", "items", "0"], ["groups", "0"]])
+    survivor = yaml.safe_load(source)["groups"][1]["items"][1]
+    assert yaml.safe_load(saved) == {"groups": [{"items": [{**survivor, "name": "edited"}]}]}
 
 
 def test_downloader_form_preserves_dates_and_keys_when_editing_one_alias():
