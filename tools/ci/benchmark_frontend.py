@@ -366,7 +366,7 @@ def fingerprint(paths):
 
 def provenance():
     def git(*args):
-        return subprocess.check_output(["git", *args], cwd=ROOT, text=True).strip()
+        return subprocess.check_output(["git", *args], cwd=ROOT, text=True, stderr=subprocess.DEVNULL).strip()
 
     tools = ROOT / "tools/ci"
     sources = [
@@ -435,8 +435,11 @@ def main():
         finally:
             if "conditions" in report:
                 report["conditions"]["instrumentation"] = identity["instrumentation"]
-            if identity != provenance():
-                report["aborted"] = "checkout-changed"
+            try:
+                if identity != provenance():
+                    report["aborted"] = "checkout-changed"
+            except (OSError, subprocess.SubprocessError, UnicodeError):
+                report.setdefault("aborted", "checkout-unverified")
             report["load_end"] = host_load()
             json.dump(report, output, indent=2, allow_nan=False)
     failed = bool(report.get("aborted"))
