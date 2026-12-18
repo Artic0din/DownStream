@@ -1606,16 +1606,18 @@ def test_idle_sonarr_watcher_only_starts_workers_for_pending_events(tmp_path, mo
         nonlocal tick
         tick += 1
         if tick == 2:
-            queue.configure("", "url", "key")
+            queue.configure("url", "key")
         if tick == 4:
-            assert queue.accept("", "url", "key", {"eventType": "Download"})
+            assert queue.accept("url", "key", {"eventType": "Download"})
         if tick == 7:
             raise asyncio.CancelledError
 
     async def dispatch(fn, coordinator):
         workers.append(tick)
         if tick == 5:  # A busy sweep left the first attempt pending without changing the file.
-            queue.complete("", queue.pending()[""])
+            generation = queue.pending()
+            assert generation is not None
+            queue.complete(generation)
         return False
 
     monkeypatch.setattr(web.asyncio, "sleep", advance)
