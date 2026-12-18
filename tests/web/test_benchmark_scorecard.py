@@ -316,6 +316,17 @@ def test_failed_network_is_never_masked_by_an_uncertain_interval():
     assert scorecard([before], after)["cold/home"]["verdict"] == "fail"
 
 
+def test_one_failed_baseline_request_blocks_a_win_even_with_complete_transfer_counts():
+    from tools.ci.benchmark_scorecard import scorecard
+
+    before = browser_run("old", 500)
+    before["cells"]["cold/home"]["samples"][0]["failed_requests"] = 1
+    row = scorecard([before], browser_run("new", 100))["cold/home"]
+    assert row["baseline"][0]["incomplete_network_attempts"] == 0
+    assert row["baseline"][0]["failed_requests"] == 1
+    assert row["verdict"] == "inconclusive"
+
+
 @pytest.mark.parametrize("dirty", [True, None, 0])
 def test_an_unverified_checkout_cannot_support_a_comparison(dirty):
     from tools.ci.benchmark_scorecard import scorecard
@@ -419,6 +430,7 @@ def test_scorecard_cli_rejects_legacy_network_totals_without_losing_latency(tmp_
         {"matched_entries": 0},
         {"completed_requests": None},
         {"completed_requests": True},
+        {"requests": 2},
         {"requests": 2, "pending_requests": 1},
         {"requests": 2, "transport_failures": 1, "failed_requests": 1},
         {"cached_entries": None, "known_transfer_bytes": 0, "transfer_bytes": 0},
