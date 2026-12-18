@@ -2982,3 +2982,17 @@ def test_library_reads_disk_quality_from_the_episode_cache(downstream, tmp_path,
     assert response.json()[0]["file"]["height"] == 1080
     page.goto(f"{server.url}/#/series")
     expect(page.locator('.lib-tile[data-item-key="900001"]')).to_contain_text("1080p")
+
+
+def test_premiere_keeps_failure_cause(downstream, tmp_path, page):
+    server = signed_in(downstream, tmp_path, page)
+
+    def failing(state):
+        state["health"] = {"900001": {"cause": "Service unavailable"}}
+        return airing(None, firstAired="2020-02-12T23:00:00Z")(state)
+
+    changed(page, "state", failing)
+    page.goto(f"{server.url}/#/series")
+    tile = page.locator('.lib-tile[data-item-key="900001"]')
+    expect(tile).to_contain_text("12 Feb 2020")
+    expect(tile).to_contain_text("Service unavailable")

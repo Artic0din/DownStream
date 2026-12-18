@@ -366,3 +366,36 @@ def test_bell_shows_both_sync_times_before_visiting_schedule(downstream, tmp_pat
     assert footer.evaluate("el => el.scrollWidth <= el.clientWidth")
     footer.click()
     expect(screen.get_by_role("heading", name="Sync and app updates")).to_be_visible()
+
+
+def test_late_inbox_cannot_replace_newer_sync_times(downstream, tmp_path, page):
+    server = downstream(configured(tmp_path))
+    server.log_in(page)
+    now = datetime(2026, 12, 18, 5, tzinfo=timezone.utc)
+    page.clock.set_fixed_time(now)
+    page.goto(server.url)
+    requests = []
+
+    def hold(route):
+        requests.append(route)
+        page.evaluate("n => window.heldInbox = n", len(requests))
+
+    page.route("**/api/inbox", hold)
+    with page.expect_request("**/api/inbox"):
+        bell_button(page).click()
+    page.locator(".bell-close").click()
+    with page.expect_request("**/api/inbox"):
+        bell_button(page).click()
+
+    def payload(minutes):
+        return {"items": [], "lastSync": (now - timedelta(minutes=minutes)).isoformat()}
+
+    footer = page.locator(".bell-sync-footer")
+    page.wait_for_function("window.heldInbox === 2")
+    requests[1].fulfill(json=payload(3))
+    expect(footer).to_contain_text("Last sync 3 min ago")
+    with page.expect_response("**/api/inbox") as response:
+        requests[0].fulfill(json=payload(12))
+    response.value.finished()
+    page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+    expect(footer).to_contain_text("Last sync 3 min ago")

@@ -1956,8 +1956,7 @@ def _catalogue_context(coord):
         app[episode_cache.CACHE] = cache
 
         def update_episodes(data):
-            targets = {"": coord.sonarr_target()}
-            targets.update({name: sonarr.SonarrTarget.from_instance(inst) for name, inst in coord.sonarrs().items()})
+            targets = _episode_targets(coord)
             library = {}
             for name, revisions in data.get("versions", {}).items():
                 if target := targets.get(name):
@@ -1979,6 +1978,33 @@ def _catalogue_context(coord):
             await asyncio.gather(*tasks, return_exceptions=True)
 
     return run
+
+
+def _episode_targets(coord):
+    targets = {"": coord.sonarr_target()}
+    targets.update({name: sonarr.SonarrTarget.from_instance(inst) for name, inst in coord.sonarrs().items()})
+    return targets
+
+
+def _poster_qualities(snapshot, targets, cache):
+    versions = snapshot.get("versions", {})
+    others = snapshot["others"]
+
+    def enrich(row):
+        name, sid = "", row.get("id")
+        if sid is None:
+            # sonarrs_of_series takes the first matching instance for secondary-only titles.
+            tvdb = row["tvdbId"]
+            matches = others.get(tvdb) or others.get(str(tvdb))
+            if not matches:
+                return row
+            name, sid = matches[0]["name"], matches[0]["id"]
+        revisions = versions.get(name, {})
+        if name not in targets or str(sid) not in revisions:
+            return row
+        return {**row, "diskHeights": cache.heights(targets[name], sid, revisions[str(sid)])}
+
+    return [enrich(row) for row in snapshot["series"]]
 
 
 async def state(request):
@@ -2027,14 +2053,7 @@ async def state(request):
     public = await asyncio.to_thread(_public_config_cached, coord, config)
     series = snapshot["series"]
     if cache := getattr(request, "app", {}).get(episode_cache.CACHE):
-        target = coord.sonarr_target()
-        versions = snapshot.get("versions", {}).get("", {})
-        series = [
-            {**row, "diskHeights": cache.heights(target, row["id"], versions[str(row["id"])])}
-            if str(row.get("id")) in versions
-            else row
-            for row in series
-        ]
+        series = _poster_qualities(snapshot, _episode_targets(coord), cache)
     others = snapshot["others"]
     installed = set(services)
     update, news, backups = await asyncio.to_thread(_load_state_files)

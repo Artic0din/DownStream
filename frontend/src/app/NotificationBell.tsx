@@ -159,6 +159,7 @@ export function NotificationBell() {
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
   const userPickedTabRef = useRef(false);
   const mountedRef = useRef(true);
+  const inboxRequest = useRef(0);
 
   const cachedInbox = asTypedInbox(
     runtime.queryClient.getQueryData<InboxPayload>(queryKeys.inbox),
@@ -180,9 +181,10 @@ export function NotificationBell() {
   }, []);
 
   const loadInbox = useCallback(() => {
+    const request = ++inboxRequest.current;
     return runtime.http.request<InboxPayload>('/api/inbox').then(
       (raw) => {
-        if (!mountedRef.current) {
+        if (!mountedRef.current || request !== inboxRequest.current) {
           return;
         }
         runtime.queryClient.setQueryData(queryKeys.inbox, raw);
@@ -194,7 +196,7 @@ export function NotificationBell() {
         }
       },
       (caught: unknown) => {
-        if (!mountedRef.current) {
+        if (!mountedRef.current || request !== inboxRequest.current) {
           return;
         }
         setLoadError(caught instanceof Error ? caught.message : String(caught));
@@ -340,9 +342,12 @@ export function NotificationBell() {
             return;
           }
           setBusyAct(null);
+          inboxRequest.current++;
           runtime.queryClient.setQueryData(queryKeys.inbox, raw);
           const typed = asTypedInbox(raw);
           if (typed) {
+            setReceivedAt(Date.now());
+            setLoadError('');
             setBox(typed);
           }
           void askCounts();

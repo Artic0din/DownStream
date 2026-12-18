@@ -587,7 +587,7 @@ export function SeriesScreen() {
               const to = `/series/${rec.key}`;
               const subLine = [
                 rec.dateLabel !== '—' ? rec.dateLabel : '',
-                !rec.series.firstAired ? rec.badge.sub : '',
+                !rec.series.firstAired && rec.badge.sub !== rec.badge.label ? rec.badge.sub : '',
                 !rec.badge.showQuality ? rec.quality : '',
               ]
                 .filter(Boolean)
@@ -642,6 +642,9 @@ export function SeriesScreen() {
                     </span>
                     <b className="lib-tile-title">{rec.title}</b>
                     {subLine ? <small className="lib-tile-sub">{subLine}</small> : null}
+                    {rec.series.firstAired && rec.badge.sub && rec.badge.sub !== rec.badge.label ? (
+                      <small className="lib-tile-sub">{rec.badge.sub}</small>
+                    ) : null}
                   </a>
 
                   <div className="lib-meta">
