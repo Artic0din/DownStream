@@ -627,17 +627,17 @@ class StanSession:
                         self._state = previous_state
                         self._generation += 1
                 return False
+            self.mark_stored_session_rejected(
+                token=previous_state.session_value,
+                profile_id=previous_state.paired_profile_id,
+                client_id=previous_state.device_id,
+                device_id=previous_state.paired_device_id,
+            )
+            self._lifecycle.fallback("pairing", "cookies")
+            self._lifecycle.authenticated("cookies")
         finally:
             with self.lock:
                 self._transitioning = False
-        self.mark_stored_session_rejected(
-            token=previous_state.session_value,
-            profile_id=previous_state.paired_profile_id,
-            client_id=previous_state.device_id,
-            device_id=previous_state.paired_device_id,
-        )
-        self._lifecycle.fallback("pairing", "cookies")
-        self._lifecycle.authenticated("cookies")
         return True
 
     def read_session_state(self) -> JsonObject | None:
