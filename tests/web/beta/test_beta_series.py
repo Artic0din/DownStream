@@ -2963,3 +2963,22 @@ def test_matching_does_not_repeat_order(downstream, tmp_path, page):
     dialog = open_match(page)
     expect(dialog).to_contain_text("Aired order")
     expect(dialog).not_to_contain_text(re.compile("order order", re.I))
+
+
+def test_library_reads_disk_quality_from_the_episode_cache(downstream, tmp_path, page, monkeypatch):
+    server = signed_in(downstream, tmp_path, page)
+    episodes = server.sonarr.episodes
+
+    def with_resolution(sid):
+        rows = episodes(sid)
+        for row in rows:
+            if row["hasFile"]:
+                row["episodeFile"] = {"mediaInfo": {"resolution": "1920x1080"}}
+        return rows
+
+    monkeypatch.setattr(server.sonarr, "episodes", with_resolution)
+    assert page.request.get(f"{server.url}/api/state").ok
+    response = page.request.get(f"{server.url}/api/series/1/episodes")
+    assert response.json()[0]["file"]["height"] == 1080
+    page.goto(f"{server.url}/#/series")
+    expect(page.locator('.lib-tile[data-item-key="900001"]')).to_contain_text("1080p")

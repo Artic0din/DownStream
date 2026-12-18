@@ -1590,6 +1590,7 @@ def series_entry(s: dict) -> dict:
     art = {i.get("coverType"): i.get("remoteUrl") for i in s.get("images") or []}
     return {
         "episodeVersion": episode_cache.version(s),
+        "firstAired": s.get("firstAired"),
         "id": s["id"],
         "tvdbId": s["tvdbId"],
         "tmdbId": s.get("tmdbId"),
@@ -2025,6 +2026,15 @@ async def state(request):
     config = await asyncio.to_thread(_read_config_readonly, coord)
     public = await asyncio.to_thread(_public_config_cached, coord, config)
     series = snapshot["series"]
+    if cache := getattr(request, "app", {}).get(episode_cache.CACHE):
+        target = coord.sonarr_target()
+        versions = snapshot.get("versions", {}).get("", {})
+        series = [
+            {**row, "diskHeights": cache.heights(target, row["id"], versions[str(row["id"])])}
+            if str(row.get("id")) in versions
+            else row
+            for row in series
+        ]
     others = snapshot["others"]
     installed = set(services)
     update, news, backups = await asyncio.to_thread(_load_state_files)

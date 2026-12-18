@@ -72,7 +72,14 @@ function signInForSeries(state: AppStateData, s: SeriesItem): string {
   );
 }
 
+const premiereDate = new Intl.DateTimeFormat('en-AU', {
+  day: 'numeric',
+  month: 'short',
+  year: 'numeric',
+});
+
 interface SeriesStatusBadge {
+  readonly showQuality?: boolean;
   readonly label: string;
   readonly tone: 'default' | 'ok' | 'warn' | 'bad';
   readonly rank: number;
@@ -143,6 +150,7 @@ function seriesStatusSummary(
   }
   return {
     label: 'Managed',
+    showQuality: true,
     tone: 'ok',
     rank: 6,
     sub: nextLabel || (config?.service ? svc(config.service) : s.network || ''),
@@ -154,6 +162,7 @@ interface SeriesLibraryRecord extends LibrarySortableItem {
   readonly config: SeriesConfigEntry | undefined;
   readonly badge: SeriesStatusBadge;
   readonly dateLabel: string;
+  readonly quality: string;
 }
 
 export function SeriesScreen() {
@@ -211,8 +220,15 @@ export function SeriesScreen() {
       const serviceTags = sortServiceTagsAlphabetically(uses(cfg), svc);
       const badge = seriesStatusSummary(state, s, cfg, mine, svc);
       const releaseYear = parseReleaseYear(s.year);
-      const releaseTimestamp = parseReleaseTimestamp([s.year, s.nextAiring]);
-      const dateLabel = s.year ? String(s.year) : '—';
+      const releaseTimestamp = parseReleaseTimestamp([s.firstAired, s.year, s.nextAiring]);
+      const premiere = s.firstAired ? Date.parse(s.firstAired.slice(0, 10) + 'T12:00:00') : NaN;
+      const dateLabel = Number.isFinite(premiere)
+        ? premiereDate.format(premiere)
+        : s.year ? String(s.year) : '—';
+      const heights = s.diskHeights ?? [];
+      const quality = heights.length > 1
+        ? `${String(heights[0])}p–${String(heights.at(-1))}p`
+        : heights.length ? `${String(heights[0])}p` : '';
       const searchText = [s.title, ...(s.altTitles ?? []), s.network ?? '']
         .join(' ')
         .toLocaleLowerCase();
@@ -252,6 +268,7 @@ export function SeriesScreen() {
         config: cfg,
         badge,
         dateLabel,
+        quality,
       };
     });
   }, [state, cardsByTvdb, promptedSet, svc]);
@@ -568,7 +585,11 @@ export function SeriesScreen() {
               const selected = controller.selectedIds.has(rec.key);
               const href = `#/series/${rec.key}`;
               const to = `/series/${rec.key}`;
-              const subLine = [rec.dateLabel !== '—' ? rec.dateLabel : '', rec.badge.sub]
+              const subLine = [
+                rec.dateLabel !== '—' ? rec.dateLabel : '',
+                !rec.series.firstAired ? rec.badge.sub : '',
+                !rec.badge.showQuality ? rec.quality : '',
+              ]
                 .filter(Boolean)
                 .join(' · ');
 
@@ -626,7 +647,7 @@ export function SeriesScreen() {
                   <div className="lib-meta">
                     <span className={`lib-status-pill ${rec.badge.tone}`}>
                       {rec.badge.tone === 'ok' ? <Icon name="check" /> : null}
-                      <span>{rec.badge.label}</span>
+                      <span>{rec.quality && rec.badge.showQuality ? rec.quality : rec.badge.label}</span>
                     </span>
                     {rec.services.length > 0 ? (
                       <ServiceLogos tags={rec.services} resolveServiceName={svc} />
