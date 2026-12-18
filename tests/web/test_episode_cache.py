@@ -61,3 +61,21 @@ async def test_only_new_changed_or_due_series_refresh_and_outages_keep_existing_
     monkeypatch.setattr(episode_cache, "MAX_AGE", 0)
     await cache.refresh()
     assert client.episodes.call_count == 9
+
+
+async def test_poster_quality_uses_local_files_and_survives_restart(db):
+    target = sonarr.SonarrTarget("https://one", "a")
+    fetch = Mock(return_value=[
+        {"seasonNumber": n, "hasFile": True, "file": {"height": h}}
+        for n, h in [(0, 480), (1, 1080), (1, 720), (2, 1080)]
+    ])
+    cache = episode_cache.Episodes(db, fetch)
+    key = cache.key(target, 1)
+    cache.publish({key: (target, 1, "v1")})
+    await cache.read(target, 1)
+    restarted = episode_cache.Episodes(db, fetch)
+    restarted.publish(cache.library)
+    await restarted.refresh()
+    assert restarted.heights(target, 1, "v1") == [720, 1080]
+    assert restarted.heights(target, 1, "v2") == []
+    assert fetch.call_count == 1

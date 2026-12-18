@@ -316,7 +316,7 @@ def test_a_series_shows_what_is_missing_and_downloads_one(downstream, tmp_path, 
 def test_a_series_checks_its_service_and_says_why_a_check_failed(downstream, tmp_path, screen):
     opened(downstream, tmp_path, screen, "/900001")
     screen.locator("[data-check]").click()
-    expect(screen.locator("[data-listing]")).to_have_text("Season 1 · 4 episodes")
+    expect(screen.locator("[data-listing]")).to_have_text("Service listing · Season 1 · 4 episodes")
     replace(screen, "probe", 502, "Apple TV+ didn't answer")
     screen.locator("[data-check]").click()
     expect(on_screen(screen, "Check Failed")).to_be_visible()
@@ -482,7 +482,7 @@ def test_a_series_only_in_another_sonarr_opens_checks_and_downloads_there(downst
     expect(page.locator("[data-batch-missing]")).to_have_text("Missing (2)")
     expect(page.locator("[data-listing]")).to_have_count(0)
     page.locator("[data-check]").click()
-    expect(page.locator("[data-listing]")).to_have_text("Season 1 · 4 episodes")
+    expect(page.locator("[data-listing]")).to_have_text("Service listing · Season 1 · 4 episodes")
     assert "900001" not in server.web._read_service_lists()
     download_episode(page, 1004)
     wait_until(
@@ -2332,7 +2332,7 @@ def test_a_check_counts_each_season_of_a_page_of_its_own(downstream, tmp_path, p
     )
     page.goto(f"{server.url}/#/series/900001")
     page.locator("[data-check]").click()
-    expect(page.locator("[data-listing]")).to_have_text("Seasons 1–2 · 2 episodes")
+    expect(page.locator("[data-listing]")).to_have_text("Service listing · Seasons 1–2 · 2 episodes")
 
 
 def test_the_service_sheet_is_a_list_of_buttons_the_chosen_one_pressed(downstream, tmp_path, page):
@@ -2934,3 +2934,32 @@ def test_cached_series_setup_keeps_edits_when_state_refresh_fails(downstream, tm
     expect(series_input).to_be_visible()
     expect(series_input).to_have_value("custom-locator-123")
     expect(page.locator("#live")).to_contain_text(DOWN)
+
+
+def test_feature_links_to_the_named_episode(downstream, tmp_path, page):
+    server = signed_in(downstream, tmp_path, page)
+    changed(page, "state", airing(iso(NOW + timedelta(days=7))))
+    page.goto(server.url)
+    hero = page.locator("[data-home-hero]")
+    expect(hero).to_contain_text("S01E05")
+    expect(hero).to_have_attribute("href", "#/series/900001/episodes/1005")
+    hero.click()
+    expect(page).to_have_url(re.compile(r"/series/900001/episodes/1005$"))
+
+
+def test_tv_grid_shows_premiere_and_disk_quality(downstream, tmp_path, page):
+    server = signed_in(downstream, tmp_path, page)
+    changed(page, "state", airing(None, firstAired="2020-02-12T23:00:00Z", diskHeights=[720, 1080]))
+    page.goto(f"{server.url}/#/series")
+    tile = page.locator(".lib-tile").filter(has_text="Harbor Lights")
+    expect(tile).to_contain_text("12 Feb 2020")
+    expect(tile).to_contain_text("720p–1080p")
+
+
+def test_matching_does_not_repeat_order(downstream, tmp_path, page):
+    server = signed_in(downstream, tmp_path, page)
+    changed(page, "state", airing(None, orders={"official": "Aired Order"}))
+    page.goto(f"{server.url}/#/series/900001")
+    dialog = open_match(page)
+    expect(dialog).to_contain_text("Aired order")
+    expect(dialog).not_to_contain_text(re.compile("order order", re.I))
