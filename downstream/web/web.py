@@ -5132,7 +5132,7 @@ def start_audio_pass(
 
     def wait_for_pending_episode(episode_id: int) -> bool:
         def pending() -> bool:
-            return active.durable_work_pending(batch, episode_id, None)
+            return active.durable_work_pending(batch, episode_id)
 
         def paused() -> bool:
             return batch in active.paused_jobs or active.pause_all_active

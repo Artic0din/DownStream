@@ -183,7 +183,7 @@ def test_a_running_check_of_the_series_shows_and_stops(downstream, tmp_path, scr
 
 def test_checked_with_none_found_shows_nothing(downstream, tmp_path, screen):
     def none_found(server):
-        server.web.upgrades_file().write_text(
+        server.web.UPGRADES_FILE.write_text(
             json.dumps(
                 {
                     "checked": NOW.isoformat(),
@@ -249,7 +249,7 @@ def test_a_full_check_with_nothing_to_better_counts_as_checked(downstream, tmp_p
     def full(
         server,
     ):  # a full check that listed no file of it: every file on its ladder's best step
-        server.web.upgrades_file().write_text(json.dumps({"checked": NOW.isoformat(), "items": [], "scanned": []}))
+        server.web.UPGRADES_FILE.write_text(json.dumps({"checked": NOW.isoformat(), "items": [], "scanned": []}))
 
     opened(downstream, tmp_path, page, before=full)
     expect(page.get_by_role("button", name="Check for Upgrades")).to_have_count(0)

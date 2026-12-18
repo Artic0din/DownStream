@@ -272,7 +272,7 @@ def test_a_season_on_a_service_with_a_ladder_is_checked(downstream, tmp_path, pa
 
 def test_upgrades_checked_with_none_found_says_so(downstream, tmp_path, page):
     server = opened(downstream, tmp_path, page, "downloads/upgrades")
-    server.web.upgrades_file().write_text(json.dumps({"checked": NOW.isoformat(), "items": []}))
+    server.web.UPGRADES_FILE.write_text(json.dumps({"checked": NOW.isoformat(), "items": []}))
     page.reload()
     expect(heading(page, "No Upgrades")).to_be_visible()
     expect(page.get_by_role("button", name="Check", exact=True)).to_be_visible()
@@ -281,13 +281,11 @@ def test_upgrades_checked_with_none_found_says_so(downstream, tmp_path, page):
 
 def test_upgrades_stopped_or_failed_part_way_does_not_say_none(downstream, tmp_path, page):
     server = opened(downstream, tmp_path, page, "downloads/upgrades")
-    server.web.upgrades_file().write_text(json.dumps({"checked": None, "items": [], "stopped": True}))  # a first check
+    server.web.UPGRADES_FILE.write_text(json.dumps({"checked": None, "items": [], "stopped": True}))  # a first check
     page.reload()
     expect(heading(page, "Check Stopped")).to_be_visible()
     expect(page.get_by_role("button", name="Check", exact=True)).to_be_visible()
-    server.web.upgrades_file().write_text(
-        json.dumps({"checked": None, "items": []})
-    )  # a first check, Sonarr not reached
+    server.web.UPGRADES_FILE.write_text(json.dumps({"checked": None, "items": []}))  # a first check, Sonarr not reached
     server.web.upgrade_errors = 1
     page.reload()
     expect(heading(page, "Check Incomplete")).to_be_visible()
@@ -295,7 +293,7 @@ def test_upgrades_stopped_or_failed_part_way_does_not_say_none(downstream, tmp_p
     expect(on_screen(page, "Some episodes couldn’t be checked.")).to_be_visible()
     expect(heading(page, "No Upgrades")).to_have_count(0)
     assert_accessible(page)
-    server.web.upgrades_file().write_text(json.dumps({"checked": NOW.isoformat(), "items": []}))
+    server.web.UPGRADES_FILE.write_text(json.dumps({"checked": NOW.isoformat(), "items": []}))
     server.web.upgrade_errors = 0
     page.reload()
     expect(heading(page, "No Upgrades")).to_be_visible()
