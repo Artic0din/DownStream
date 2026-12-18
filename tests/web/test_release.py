@@ -1,4 +1,5 @@
 import subprocess
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -79,7 +80,7 @@ def test_the_new_section_joins_hand_written_entries_and_notes():
     assert "Old" not in release.version_notes(result, "1.7.0")
 
 
-def test_prepare_releases_what_was_merged_after_the_last_tag(tmp_path, monkeypatch):
+def test_prepare_releases_what_was_merged_after_the_last_tag(tmp_path, monkeypatch, capsys):
     def git(*args):
         identity = ("-c", "user.name=Test", "-c", "user.email=test@example.org", "-c", "commit.gpgsign=false")
         return subprocess.check_output(["git", *identity, *args], cwd=tmp_path, text=True).strip()
@@ -119,10 +120,23 @@ def test_prepare_releases_what_was_merged_after_the_last_tag(tmp_path, monkeypat
     pulls[git("rev-parse", "HEAD")] = (
         '[{"number": 9, "title": "feat(web): add a page", "body": null, "merged_at": "2026-12-19T00:00:00Z"}]'
     )
-    assert release.prepare() == "1.7.0"
+    monkeypatch.setattr("sys.argv", ["release.py", "prepare"])
+    release.main()
+    assert capsys.readouterr().out == "version=1.7.0\n"  # the workflow reads this line as its output
     assert "### Added\n\n- Add a page (#9)" in (tmp_path / "CHANGELOG.md").read_text()
     for name, form in release.STAMPS.items():
         assert (tmp_path / name).read_text().endswith(form.format("1.7.0") + "\n")
+
+
+def test_the_release_finds_the_version_in_every_file():
+    version = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
+    assert {name: (ROOT / name).read_text().count(form.format(version)) for name, form in release.STAMPS.items()} == {
+        "pyproject.toml": 1,
+        "uv.lock": 1,
+        "downstream/__init__.py": 1,
+        "downstream/web/__init__.py": 1,
+        "README.md": 1,
+    }
 
 
 def test_the_release_waits_for_the_circleci_job_that_publishes():
