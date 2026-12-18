@@ -41,6 +41,7 @@ class Shelf:
         self.loop = asyncio.get_running_loop()
         self.wake = asyncio.Event()
         self.lock = asyncio.Lock()
+        self._pending_save = False
         self.current = None
         self.on_refresh: Callable[[dict], None] | None = None
 
@@ -89,8 +90,9 @@ class Shelf:
                     if str(row["tvdbId"]) in overrides:
                         row["nextAiring"] = overrides[str(row["tvdbId"])]
             record = {"source": source, "data": data}
-            if record != self.current:
+            if record != self.current or self._pending_save:
                 await asyncio.to_thread(self.db.set_cache_entry, "catalogue.v1", self.name, record)
+                self._pending_save = False
             if self.source() != source:
                 raise web.HTTPServiceUnavailable(text="Library connection changed. Reload the page.")
             initial = self.current is None
@@ -112,7 +114,13 @@ class Shelf:
             data = self.current["data"]
             rows = [{**row, "monitored": monitored} if row["id"] == identity else row for row in data[key]]
             record = {"source": source, "data": {**data, key: rows}}
-            await asyncio.to_thread(self.db.set_cache_entry, "catalogue.v1", self.name, record)
+            try:
+                await asyncio.to_thread(self.db.set_cache_entry, "catalogue.v1", self.name, record)
+                self._pending_save = False
+            except OSError as exc:
+                LOG.warning("Could not persist %s monitoring change (%s)", self.name, type(exc).__name__)
+                self._pending_save = True
+                self.wake.set()
             await self._publish(record)
 
     def import_marker(self):

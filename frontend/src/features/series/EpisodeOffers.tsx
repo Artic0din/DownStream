@@ -23,6 +23,7 @@ export interface EpisodeChoice extends TrackChoices {
 }
 
 interface Props {
+  refreshOnMount?: boolean;
   tvdb: number;
   episode: SeriesEpisode;
   upgrade: UpgradeCandidate | null;
@@ -33,6 +34,7 @@ interface Props {
 }
 
 export function EpisodeOffers({
+  refreshOnMount = false,
   tvdb,
   episode,
   upgrade,
@@ -44,7 +46,7 @@ export function EpisodeOffers({
   const runtime = useAppRuntime();
   const { svc } = useAppState();
   const [report, setReport] = useState<EpisodeCheck | null>(null);
-  const [retry, setRetry] = useState(0);
+  const [retry, setRetry] = useState(refreshOnMount ? 1 : 0);
   useEffect(() => {
     let active = true;
     const query = new URLSearchParams({ episode: String(episode.id) });

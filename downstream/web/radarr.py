@@ -94,7 +94,8 @@ def radarr_movie(url: str, key: str, movie_id: int) -> dict:
 
 
 def monitor_movie(url: str, key: str, movie: dict, monitored: bool) -> dict:
-    return _call("PUT", url, key, f"movie/{movie['id']}", json={**movie, "monitored": monitored})
+    rows = _call("PUT", url, key, "movie/editor", json={"movieIds": [movie["id"]], "monitored": monitored})
+    return rows[0] if isinstance(rows, list) and len(rows) == 1 else {}
 
 
 def radarr_command(url: str, key: str, command_id: int) -> dict:

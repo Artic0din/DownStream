@@ -102,6 +102,7 @@ function EpisodeDetailLoaded({
   const [episodesError, setEpisodesError] = useState('');
   const [sentIds, setSentIds] = useState<Set<number>>(() => new Set());
   const [busyTag, setBusyTag] = useState<string | null>(null);
+  const [offerRevision, setOfferRevision] = useState(0);
   const [downloadError, setDownloadError] = useState('');
   const [pendingOffer, setPendingOffer] = useState<EpisodeChoice | null>(null);
 
@@ -138,6 +139,7 @@ function EpisodeDetailLoaded({
         }
         setEpisodesError('');
         setEpisodes(answer);
+        if (refresh) setOfferRevision((revision) => revision + 1);
       },
       (caught: unknown) => {
         if (!mountedRef.current || mine !== episodesSeqRef.current) {
@@ -380,7 +382,8 @@ function EpisodeDetailLoaded({
           ) : null}
         </div>
 
-        <EpisodeOffers key={String(episode.id) + '-' + String(episode.episodeFileId)} tvdb={series.tvdbId}
+        <EpisodeOffers key={String(episode.id) + '-' + String(episode.episodeFileId) + '-' + String(offerRevision)}
+          refreshOnMount={offerRevision > 0} tvdb={series.tvdbId}
           episode={episode} upgrade={epAvail?.upgrade ?? null} onSelect={setPendingOffer}
           variant="cards" disabled={isBusy || !managed || !isAired} busyTag={busyTag} />
 
@@ -390,6 +393,7 @@ function EpisodeDetailLoaded({
             {downloadError}
             <button type="button" className="btn sm" onClick={() => {
               setDownloadError('');
+              setEpisodes(null);
               fetchEpisodes(true);
               qt.refresh('?cached=1');
             }}>Review again</button>

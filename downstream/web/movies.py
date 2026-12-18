@@ -1731,16 +1731,12 @@ def download_now(
         has_waiting = bool(waiting(tmdb, downloads))
         had_file = bool(movie.get("hasFile"))
         old_file = (movie.get("movieFile") or {}).get("id") if had_file else None
-        if (
-            (profile_stamp or reviewed_file is not None)
-            and replace
-            and (type(reviewed_file) is not int or reviewed_file != old_file)
-        ):
-            raise NotNow("Radarr changed the file on disk. Search again before replacing it.")
         if had_file and not replace:
             raise NotNow(f"Radarr already has {describe(movie)}")
         if had_file and old_file is None:
             raise NotNow(f"Radarr did not report a file id for {describe(movie)}")
+        if replace and (type(reviewed_file) is not int or reviewed_file <= 0 or reviewed_file != old_file):
+            raise NotNow("Radarr changed the file on disk. Search again before replacing it.")
         if tmdb in active_movies(coord):
             raise NotNow(f"{describe(movie)} is downloading already")
         replace_rec = _active_replace(own, movie, norm_url)

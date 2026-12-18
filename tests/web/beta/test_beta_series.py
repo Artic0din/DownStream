@@ -3032,6 +3032,9 @@ def test_episode_retries_availability_before_tracks_and_rejects_a_changed_file(d
     assert response.value.request.post_data_json["episodeFileIds"] == {"1001": 1501}
     assert response.value.status == 409
     assert not jobs_for(server, "S01E01")
-    with screen.expect_response("**/episodes?refresh=1") as latest:
+    with (
+        screen.expect_response("**/episodes?refresh=1") as latest,
+        screen.expect_request("**/availability?episode=1001&refresh=1"),
+    ):
         section.get_by_role("button", name="Review again").click()
     assert next(row["episodeFileId"] for row in latest.value.json() if row["id"] == 1001) == 9101

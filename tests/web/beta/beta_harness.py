@@ -274,6 +274,12 @@ class FakeSonarr:
             if url == f"{RADARR_URL}/api/v3/movie":
                 tmdb = (params or {}).get("tmdbId")
                 return response(url, [m for m in self.radarr if not tmdb or m["tmdbId"] == int(tmdb)])
+            if url == f"{RADARR_URL}/api/v3/movie/editor" and method.upper() == "PUT":
+                assert set(json) == {"movieIds", "monitored"}
+                rows = [m for m in self.radarr if m["id"] in json["movieIds"]]
+                for movie in rows:
+                    movie["monitored"] = json["monitored"]
+                return response(url, rows)
             if m := re.fullmatch(rf"{re.escape(RADARR_URL)}/api/v3/movie/(\d+)", url):
                 found = next((x for x in self.radarr if x.get("id") == int(m[1])), None)
                 if found and method.upper() == "PUT":
@@ -352,6 +358,11 @@ class FakeSonarr:
         if path == "series":
             found = [self.series(sid) for sid, *_ in SERIES]
             return [s for s in found if s["tvdbId"] == int(params["tvdbId"])] if "tvdbId" in params else found
+        if path == "series/editor" and method == "PUT":
+            assert set(body) == {"seriesIds", "monitored"}
+            for sid in body["seriesIds"]:
+                self.changed.setdefault(sid, {})["monitored"] = body["monitored"]
+            return [self.series(sid) for sid in body["seriesIds"]]
         if path.startswith("series/"):
             sid = int(path.split("/")[1])
             if method == "PUT":

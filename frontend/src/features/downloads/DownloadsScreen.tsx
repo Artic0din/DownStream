@@ -278,6 +278,7 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
   const [openRun, setOpenRun] = useState<string | null>(run ?? null);
   const [lastRunProp, setLastRunProp] = useState<string | undefined>(run);
   const [localSyncRequested, setLocalSyncRequested] = useState(false);
+  const [offlineBrowser, setOfflineBrowser] = useState(() => !navigator.onLine);
   const [errMap, setErrMap] = useState<Record<string, string>>({});
   const [busyMap, setBusyMap] = useState<Record<string, string>>({});
   const [jobOpts, setJobOpts] = useState<JobOptionsState | null>(null);
@@ -555,8 +556,8 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
   }, [liveCards, liveRuns, refresh]);
 
   useEffect(() => {
-    const offline = () => { setErrMap((prev) => ({ ...prev, load: 'No connection.' })); };
-    const online = () => { void refresh(); };
+    const offline = () => { setOfflineBrowser(true); };
+    const online = () => { setOfflineBrowser(false); void refresh(); };
     window.addEventListener('offline', offline);
     window.addEventListener('online', online);
     return () => {
@@ -1581,7 +1582,7 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
           {syncErr}
         </p>
       ) : null}
-      {hasData && errMap['load'] && (
+      {hasData && (offlineBrowser || errMap['load']) && (
         <div className="board-note" role="alert">
           Offline · Showing the last queue update. {errMap['load']}
           <Button variant="secondary" onClick={() => { void refresh(); }}>Reconnect</Button>
@@ -1931,7 +1932,7 @@ function DownloadsScreenContent({ view, run }: DownloadsScreenProps) {
     return (
       <>
         {renderHead()}
-        <fieldset className="dl" data-key="dl" disabled={Boolean(errMap['load'])}>
+        <fieldset className="dl" data-key="dl" disabled={offlineBrowser || Boolean(errMap['load'])}>
           <div data-key="leftcol">
             <section data-key="now" aria-labelledby="running-heading">
               <h2 className="board-heading" id="running-heading">In progress</h2>

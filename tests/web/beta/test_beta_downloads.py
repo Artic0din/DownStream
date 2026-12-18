@@ -1138,5 +1138,8 @@ def test_offline_keeps_the_last_queue_and_disables_job_actions_until_reconnected
     screen.evaluate("window.dispatchEvent(new Event('offline'))")
     expect(remove).to_be_visible()
     expect(remove).to_be_disabled()
-    screen.get_by_role("button", name="Reconnect", exact=True).click()
+    with screen.expect_response(re.compile(r"/api/runs(\?.*)?$")):
+        screen.get_by_role("button", name="Reconnect", exact=True).click()
+    expect(remove).to_be_disabled()
+    screen.evaluate("window.dispatchEvent(new Event('online'))")
     expect(remove).to_be_enabled()

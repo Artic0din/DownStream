@@ -2959,7 +2959,7 @@ async def monitor_title(request):
             raise web.HTTPConflict(text=stale)
         if episode:
             return client.monitor_episode(target, episode, desired)
-        result = client.update_series(target, identity, {**series, "monitored": desired})
+        result = client.monitor_series(target, identity, desired)
         client.invalidate_series_cache()
         return result
 

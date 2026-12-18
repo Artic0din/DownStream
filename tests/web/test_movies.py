@@ -2268,7 +2268,7 @@ def test_on_disk_movie_can_be_searched_and_redownloaded_via_manual_import(env):
 
     # Failed replacement download with no output retires replace permission and records failure for file 5.
     fake.on_call("jobs.get", lambda *a, **kw: {"status": "failed", "error_message": "stopped"})
-    movies.download_now(603, coord, service="AA", title="AA-603", replace=True)
+    movies.download_now(603, coord, service="AA", title="AA-603", replace=True, reviewed_file=5)
     join_downloads(sync)
     state = movies.read_state(coord)["603"]
     assert "replace" not in state
@@ -2382,12 +2382,12 @@ def test_on_disk_replacement_guards_against_file_change_server_change_and_wrong_
     # 4. Missing movieFile id is refused for replace=True
     radarr_list([{**MATRIX, "hasFile": True}])
     with pytest.raises(movies.NotNow, match="did not report a file id"):
-        movies.download_now(603, coord, service="AA", title="AA-603", replace=True)
+        movies.download_now(603, coord, service="AA", title="AA-603", replace=True, reviewed_file=5)
 
     # 5. Unrelated waiting file on disk blocks fresh replace download until cleared
     responses.replace(responses.GET, f"{URL}/api/v3/movie", json=[{**MATRIX, "hasFile": True, "movieFile": {"id": 5}}])
     with pytest.raises(movies.NotNow, match="clear it before redownloading"):
-        movies.download_now(603, coord, service="AA", title="AA-603", replace=True)
+        movies.download_now(603, coord, service="AA", title="AA-603", replace=True, reviewed_file=5)
 
     # 6. Swapping the waiting file after an initial failed import is detected and retires replace permission
     stamped = movies._file_stamp(movies.movie_root(603, downloads), folder / "film.mkv")
@@ -2406,14 +2406,14 @@ def test_on_disk_replacement_guards_against_file_change_server_change_and_wrong_
 
     # 8. Stale retry=True with no waiting file refuses instead of starting a fresh download
     with pytest.raises(movies.NotNow, match="No download is waiting to import"):
-        movies.download_now(603, coord, replace=True, retry=True)
+        movies.download_now(603, coord, replace=True, retry=True, reviewed_file=5)
 
     # 9. Stale pending scan from a previously Missing movie does not block a fresh On Disk Redownload at admission
     movies.change_state(coord, 603, pending={"old": None, "at": 1.0, "url": URL}, replace=None)
     on_services(env[3], {"AA": [video(1080)]})
     env[3].on_call("jobs.get", lambda *a, **kw: {"status": "failed", "error_message": "done"})
     before_starts = len(env[3].recorded("jobs.start"))
-    movies.download_now(603, coord, service="AA", title="AA-603", replace=True)
+    movies.download_now(603, coord, service="AA", title="AA-603", replace=True, reviewed_file=5)
     join_downloads(sync)
     assert len(env[3].recorded("jobs.start")) == before_starts + 1
     assert "pending" not in movies.read_state(coord)["603"]
@@ -2517,7 +2517,7 @@ def test_download_movie_api_validates_replace_and_allows_on_disk_redownload(env,
         ok = await browser.post(
             "/api/movies/603/download",
             headers=PAGE,
-            json={"service": "AA", "title": "AA-603", "replace": True},
+            json={"service": "AA", "title": "AA-603", "replace": True, "movieFileId": 5},
         )
         state_while_running = movies.read_state(sync.COORDINATOR)["603"].get("replace")
         return bad.status, refused.status, ok.status, state_while_running
@@ -2889,7 +2889,7 @@ def test_monitor_updates_only_the_current_radarr_title(page):
     current = {**MATRIX, "qualityProfileId": 8, "tags": [7]}
     radarr_list([current])
     responses.get(path, json=current)
-    responses.put(path, json={**current, "monitored": False}, status=202)
+    responses.put(f"{URL}/api/v3/movie/editor", json=[{**current, "monitored": False}])
 
     async def steps(_web, browser, _script):
         await browser.post("/api/login", headers=PAGE, json={"password": "pw-for-tests"})
@@ -2907,7 +2907,7 @@ def test_monitor_updates_only_the_current_radarr_title(page):
 
     run(steps)
     writes = [json.loads(c.request.body) for c in responses.calls if c.request.method == "PUT"]
-    assert writes == [{**current, "monitored": False}]
+    assert writes == [{"movieIds": [1], "monitored": False}]
 
 
 @responses.activate
@@ -2917,7 +2917,10 @@ def test_manual_movie_review_checks_the_file_without_a_profile(env, page):
 
     async def steps(_web, browser, _script):
         await browser.post("/api/login", headers=PAGE, json={"password": "pw-for-tests"})
-        body = {"service": "RTLP", "title": "m1", "replace": True, "movieFileId": 8}
+        body = {"service": "RTLP", "title": "m1", "replace": True}
+        missing = await browser.post("/api/movies/603/download", headers=PAGE, json=body)
+        assert missing.status == 409 and "file" in await missing.text()
+        body["movieFileId"] = 8
         for changes, expected in (({"movieFileId": True}, 400), ({"tracks": {"audio": "--proxy"}}, 400), ({}, 409)):
             result = await browser.post("/api/movies/603/download", headers=PAGE, json={**body, **changes})
             assert result.status == expected, await result.text()

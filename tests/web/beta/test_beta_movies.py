@@ -837,7 +837,7 @@ def test_an_on_disk_movie_can_be_searched_redownloaded_and_retried(downstream, t
     server.sonarr.radarr_import_error = ""
     with page.expect_request("**/download") as retried:
         page.get_by_role("button", name="Retry Import").click()
-    assert retried.value.post_data_json == {"retry": True, "replace": True}
+    assert retried.value.post_data_json == {"retry": True, "replace": True, "movieFileId": 5}
     expect(page.locator("#live")).to_have_text("The Long Harbor handed to Radarr")
     expect(page.locator(".detail-pills")).to_contain_text("On disk")
     expect(found.get_by_role("button", name="Replace from Apple TV+")).to_be_enabled()

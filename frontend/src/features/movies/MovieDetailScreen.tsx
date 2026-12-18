@@ -398,7 +398,7 @@ export function MovieDetailScreen({ tmdb }: MovieDetailScreenProps) {
             ...(isUpgradeHit(hit) ? { profile_upgrade: true } : {}),
           }
         : imported
-          ? { retry: true }
+          ? { retry: true, movieFileId: movie.movieFileId }
           : {}),
       ...(imported ? { replace: true } : {}),
     };
