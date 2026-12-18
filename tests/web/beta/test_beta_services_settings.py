@@ -1752,6 +1752,10 @@ def test_job_options_blocks_editing_when_option_metadata_fails(downstream, tmp_p
 def test_sonarr_instant_updates_sends_only_the_downstream_address(downstream, tmp_path, screen):
     screen.route(re.compile(r"/api/sonarr/connect$"), lambda route: route.fulfill(json={"ok": True}))
     visit(downstream, tmp_path, screen, "settings/connections")
+    sonarr = screen.get_by_role("region", name="Sonarr")
+    expect(sonarr.get_by_label("Sonarr URL", exact=True)).to_be_visible()
+    expect(sonarr.get_by_label("Instance Name")).to_have_count(0)
+    expect(screen.get_by_role("button", name="Add Sonarr Instance")).to_have_count(0)
     screen.get_by_role("button", name="Set Up Instant Updates").click()
     dialog = screen.get_by_role("dialog")
     expect(dialog.get_by_role("combobox")).to_have_count(0)
