@@ -7121,6 +7121,23 @@ def test_subtitles_asked_for_that_the_episode_lacks_do_not_stop_its_download(tmp
 
 
 @responses.activate
+def test_import_stops_if_the_connection_changes_before_submission(tmp_path, monkeypatch):
+    sync = load(tmp_path, monkeypatch)
+    out = tmp_path / "downloader-111-S02E05"
+    out.mkdir()
+    (out / "Show.S02E05.mkv").touch()
+    sonarr_sees_folder()
+    sonarr_imports()
+
+    def change_connection():
+        sync.apply_settings({**sync.SETTINGS, "sonarr_url": "http://changed.invalid"})
+
+    with pytest.raises(RuntimeError, match="Sonarr connection changed"):
+        sync.import_episode(episode(111, 2, 5), out, verify_ownership=change_connection)
+    assert commands() == []
+
+
+@responses.activate
 def test_import_follows_its_original_connection_when_settings_change(tmp_path, monkeypatch):
     sync = load(tmp_path, monkeypatch)
     out = tmp_path / "downloader-111-S02E05"

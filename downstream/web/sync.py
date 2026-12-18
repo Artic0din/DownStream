@@ -8258,12 +8258,18 @@ def import_episode(
         }
         for c in candidates
     ]
-    # Concurrent moves of large files can time out. Serialize imports while downloads continue.
-    with IMPORT_LOCK:
+
+    def verify_import() -> None:
         if verify_ownership is not None:
             verify_ownership()
         elif isinstance(active_run := getattr(current, "run", None), EpisodeRun):
             active_run.verify_ownership()
+        if coord.sonarr_target() != target:
+            raise RuntimeError("Sonarr connection changed. Check the episode before importing it again.")
+
+    # Concurrent moves of large files can time out. Serialize imports while downloads continue.
+    with IMPORT_LOCK:
+        verify_import()
         # The library may have changed while another import held the lock.
         before = {}
         for member in group:
@@ -8291,10 +8297,7 @@ def import_episode(
         ):  # once more when Sonarr said it imported but moved nothing (by mj23au, #10)
             command_body: dict | None = None
             for attempt in range(1, IMPORT_ASKS + 1):
-                if verify_ownership is not None:
-                    verify_ownership()
-                elif isinstance(active_run := getattr(current, "run", None), EpisodeRun):
-                    active_run.verify_ownership()
+                verify_import()
                 try:
                     command_body = client.manual_import(
                         target,
