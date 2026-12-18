@@ -117,23 +117,18 @@ class _Sample:
 
     def network(self, start: float, end: float, resource_names: list[str] | None) -> dict:
         included = []
-        boundary = []
-        untimed = 0
+        boundary = untimed = 0
         for request in self.requests:
             stamp = request.timing["startTime"]
             if stamp <= 0:
                 # Pending/failed requests can lack timing. Keep them visible, flagged as uncertain.
                 untimed += 1
-                included.append(request)
-            elif start <= stamp <= end:
-                included.append(request)
-            elif start - 1 <= stamp <= end + 1:
-                boundary.append(request)
+            elif stamp < start - 1 or stamp > end + 1:
+                continue
+            elif not start <= stamp <= end:
+                boundary += 1
+            included.append(request)
 
-        # Network and document timestamps round independently. Count a request just
-        # outside the window only when Resource Timing confirms a missing entry.
-        confirmed = boundary[: max(0, len(resource_names or ()) - len(included))]
-        included.extend(confirmed)
         seen = set()
         duplicates = pending = streams = failed = 0
         completed = Counter()
@@ -161,7 +156,7 @@ class _Sample:
             "duplicate_requests": duplicates,
             "failed_requests": self.failures(included),
             "untimed_requests": untimed,
-            "boundary_requests": len(confirmed),
+            "boundary_requests": boundary,
         }
 
 
