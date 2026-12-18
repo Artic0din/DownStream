@@ -28,6 +28,7 @@ TITLE = re.compile(r"(?P<type>[a-z]+)(?:\((?P<scope>[^)]*)\))?(?P<breaking>!)?: 
 NOTES = re.compile(r"^## +Release notes? *\n(.*?)(?=^## |\Z)", re.IGNORECASE | re.MULTILINE | re.DOTALL)
 NOTE_LINE = re.compile(r"^\**Release notes?:\** *(\S.*)$", re.IGNORECASE | re.MULTILINE)
 NO_NOTES = re.compile(r"(?:- +)?(?:none|n/a)\b *(?:[.,:;(–—-].*)?", re.IGNORECASE | re.DOTALL)
+UNRELEASED = re.compile(r"^## \[Unreleased\]\n(.*?)(?=^## \[|\Z)", re.MULTILINE | re.DOTALL)
 # Where the version is written, besides CHANGELOG.md.
 STAMPS = {
     "pyproject.toml": 'version = "{}"',
@@ -115,7 +116,7 @@ def next_version(current: str, changes: Iterable[Change]) -> str | None:
 
 def add_version(changelog: str, version: str, date: str, changes: Iterable[Change]) -> str:
     """The changelog with [Unreleased] and the changes' notes moved to a section of their own."""
-    match = re.search(r"^## \[Unreleased\]\n(.*?)(?=^## \[|\Z)", changelog, re.MULTILINE | re.DOTALL)
+    match = UNRELEASED.search(changelog)
     if not match:
         raise SystemExit("CHANGELOG.md has no [Unreleased] section.")
     written = sections(match[1])
@@ -157,7 +158,7 @@ def merged_since(tag: str) -> list[Change]:
     changes: dict[object, Change] = {}
     for sha in output("git", "rev-list", "--first-parent", "--reverse", f"{tag}..HEAD").split():
         message = output("git", "show", "--no-patch", "--format=%B", sha).strip()
-        files = output("git", "diff", "--name-only", f"{sha}^1", sha).splitlines()
+        before, after = (UNRELEASED.findall(output("git", "show", f"{rev}:CHANGELOG.md")) for rev in (f"{sha}^1", sha))
         pulls = json.loads(output("gh", "api", f"repos/{{owner}}/{{repo}}/commits/{sha}/pulls"))
         pull = next((p for p in pulls if p["merged_at"]), None)
         title, _, body = message.partition("\n")
@@ -165,7 +166,7 @@ def merged_since(tag: str) -> list[Change]:
             title, body = pull["title"], pull["body"] or ""
         number = pull["number"] if pull else None
         earlier = changes.get(number or sha)  # a rebase merge puts one pull request on several commits
-        in_changelog = "CHANGELOG.md" in files or bool(earlier and earlier.in_changelog)
+        in_changelog = before != after or bool(earlier and earlier.in_changelog)
         changes[number or sha] = Change(title, body, number, in_changelog)
     return list(changes.values())
 
@@ -174,12 +175,13 @@ def prepare() -> str | None:
     """The version to release from HEAD, written to the files, or None."""
     current = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
     tag = f"v{current}"
+    changelog = ROOT / "CHANGELOG.md"
     if not output("git", "tag", "--list", tag).strip():
-        return current  # a pull request set this version itself, with its changelog section
+        version_notes(changelog.read_text(encoding="utf-8"), current)  # stops here if its section is missing
+        return current  # a pull request set this version itself
     changes = merged_since(tag)
     version = next_version(current, changes)
     if version:
-        changelog = ROOT / "CHANGELOG.md"
         today = datetime.now(tz=ZoneInfo("Australia/Melbourne")).date().isoformat()
         changelog.write_text(
             add_version(changelog.read_text(encoding="utf-8"), version, today, changes), encoding="utf-8"

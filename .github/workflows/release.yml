@@ -9,7 +9,7 @@ on:
 
 # One release at a time. GitHub keeps only the newest waiting run, which releases every merge before it.
 concurrency:
-  group: release
+  group: release-${{ github.ref }}
   cancel-in-progress: false
 
 permissions:

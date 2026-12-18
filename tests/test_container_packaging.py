@@ -274,7 +274,7 @@ def test_ci_only_the_publish_job_touches_the_registry_token() -> None:
     publish = entries["docker-publish"]
     assert publish["context"] == "downstream-ghcr"
     assert all("context" not in opts for name, opts in entries.items() if name != "docker-publish")
-    assert publish["serial-group"].endswith("/ghcr-publish")
+    assert publish["serial-group"].endswith("/<< pipeline.git.tag >>/ghcr-publish")  # main can't make it drop a release
     assert publish["requires"] == ["lint-and-security", "test-unit", "test-playwright"]
     assert publish["filters"]["branches"] == {"only": "main"}
     assert publish["filters"]["tags"] == {"only": "/^v.*/"}

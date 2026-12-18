@@ -104,6 +104,12 @@ def test_prepare_releases_what_was_merged_after_the_last_tag(tmp_path, monkeypat
 
     assert release.prepare() == "1.6.0"  # no tag yet: this version is the one to release
     assert git("status", "--porcelain") == ""
+    changelog = (tmp_path / "CHANGELOG.md").read_text()
+    (tmp_path / "CHANGELOG.md").write_text(changelog.replace("[1.6.0]", "[1.60]"))
+    with pytest.raises(SystemExit, match="no section for 1.6.0"):
+        release.prepare()
+    # Correcting an old entry doesn't count as writing a new one, so the notes below must still appear.
+    (tmp_path / "CHANGELOG.md").write_text(changelog.replace("- Old.", "- Older."))
     git("tag", "v1.6.0")
     assert release.prepare() is None
 
