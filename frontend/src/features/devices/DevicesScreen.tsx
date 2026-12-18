@@ -906,10 +906,10 @@ export function DevicesScreen() {
           tone="warn"
           icon="bang"
           title="Read Only"
-          text="DownStream can’t change the devices in downstream.yaml safely: change them there by hand."
+          text="Review these devices in Advanced Settings."
           action={
-            <a className="btn sm" href="#/settings/downloader/yaml">
-              Open
+            <a className="btn sm" href="#/settings/downloader">
+              Open Downloader
             </a>
           }
         />
@@ -1176,7 +1176,7 @@ export function DevicesScreen() {
                   return (
                     <a
                       className="cell go"
-                      href="#/settings/downloader/yaml"
+                      href="#/settings/downloader"
                       key={tag}
                     >
                       <div>
@@ -1184,7 +1184,7 @@ export function DevicesScreen() {
                         <div className="s">{(r.devices ?? []).join(' or ')}</div>
                       </div>
                       <span className="trail">
-                        In downstream.yaml
+                        Advanced Settings
                         <Icon name="chev" className="chev" />
                       </span>
                     </a>

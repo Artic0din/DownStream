@@ -30,7 +30,7 @@ PLACES = [
     ("#/downloads/languages", "Settings", "Languages"),
     ("#/services/devices", "Settings", "Devices"),
     ("#/settings/quality/new", "Settings", "Quality"),
-    ("#/settings/downloader/yaml", "Settings", "Downloader"),
+    ("#/settings/downloader", "Settings", "Downloader"),
     ("#/downloads", "Downloads", "Downloads"),
     ("#/downloads/upgrades", "Downloads", "Upgrades"),
     ("#/downloads/stats", "Settings", "Stats"),
