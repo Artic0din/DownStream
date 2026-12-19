@@ -18,7 +18,7 @@ from typing import Any
 from aiohttp import web
 
 from downstream.downloader.core import config as config_module
-from downstream.downloader.core import login
+from downstream.downloader.core import login, services
 from downstream.downloader.core.api import api_proxy, http
 from downstream.downloader.core.api.compression import safe_inflate
 from downstream.downloader.core.api.errors import APIError
@@ -289,7 +289,10 @@ def validate_server_accounts(
         registry = candidate_metadata or Services
         canonical_tag = registry.get_tag(str(tag))
         if spec is True:
-            if canonical_tag not in registry.get_tags():
+            # A service that failed to load has no live aliases, but its source still declares them.
+            broken = set() if candidate_metadata else services.failed_tags(services.LOAD_ERRORS)
+            declared = CandidateServiceMetadata(path for path in services.SERVICES if path.parent.stem in broken)
+            if declared.get_tag(canonical_tag) not in registry.get_tags():
                 raise ValueError(
                     f"serve.server_accounts.{tag}: DownStream has no service with this tag or alias. Use the service's tag, "
                     "which is the name of its folder. If you just added the service, restart DownStream."

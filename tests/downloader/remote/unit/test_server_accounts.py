@@ -279,6 +279,24 @@ def test_boolean_account_names_an_installed_service(tmp_path, monkeypatch, reloa
     vars(services_pkg).pop("BOOLSVC", None)
 
 
+@pytest.mark.parametrize("name", ["BROKENSVC", "Broken-Plus"])
+def test_boolean_account_for_a_service_that_fails_to_load_is_accepted_at_startup(tmp_path, monkeypatch, name):
+    from downstream.downloader.core import services as services_mod
+
+    init = tmp_path / "services" / "BROKENSVC" / "__init__.py"
+    init.parent.mkdir(parents=True)
+    init.write_text("import no_such_module\nclass BROKENSVC:\n    ALIASES = ('broken-plus',)\n")
+    monkeypatch.setattr(services_mod, "SERVICES", [init])
+    monkeypatch.setattr(services_mod, "MODULES", {})
+    monkeypatch.setattr(services_mod, "ALIASES", {})
+    monkeypatch.setattr(services_mod, "LOAD_ERRORS", [])
+    cfg = SimpleNamespace(serve={"server_accounts": {name: True}}, credentials={})
+    assert auth_policy.validate_server_accounts(cfg, resolve_candidate_services=False) == {name: True}
+    cfg.serve["server_accounts"]["no-such-alias"] = True
+    with pytest.raises(ValueError, match="no-such-alias: DownStream has no service"):
+        auth_policy.validate_server_accounts(cfg, resolve_candidate_services=False)
+
+
 def test_validate_server_accounts_resolves_candidate_service_alias_without_mutating_registry(tmp_path):
     from downstream.downloader.core.api.auth_policy import validate_server_accounts
     from downstream.downloader.core.services import Services
