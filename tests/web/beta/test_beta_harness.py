@@ -3,8 +3,26 @@
 import re
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
-from beta_harness import HEADERS, configured, jobs_for, wait_until
+import pytest
+
+from beta_harness import HEADERS, _until_route, configured, jobs_for, wait_until
+
+
+def test_a_route_delivered_during_the_last_playwright_wait_counts():
+    waits = []
+    page = SimpleNamespace(wait_for_timeout=waits.append)
+    _until_route(page, lambda: sum(waits) == 100, timeout_ms=100)
+    assert sum(waits) == 100
+
+
+def test_a_missing_route_fails_after_the_playwright_timeout():
+    waits = []
+    page = SimpleNamespace(wait_for_timeout=waits.append)
+    with pytest.raises(AssertionError, match="route condition"):
+        _until_route(page, lambda: False, timeout_ms=100)
+    assert sum(waits) == 100
 
 
 def test_the_app_runs_offline_against_the_fakes(downstream, tmp_path, page):
