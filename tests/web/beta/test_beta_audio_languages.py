@@ -1196,6 +1196,44 @@ def test_a_poll_answered_while_stop_reads_the_queue_does_not_offer_a_queued_epis
     expect(tick(page, 1)).to_have_count(0)
 
 
+def test_languages_open_when_the_queue_cannot_be_read(downstream, tmp_path, page):
+    hold(page, "runs/live", "GET")
+    answer(page, "runs", "DownStream runs unavailable", status=503)
+    answer(page, "languages", scan(items=LACKING))
+    open_at(downstream, tmp_path, page, "downloads/languages", **AUDIO)
+    expect(page.get_by_role("heading", name="Without an Accepted Language 3")).to_be_visible()
+    expect(tick(page, 1)).to_be_visible()
+    expect(page.get_by_role("main").get_by_role("alert")).to_have_count(0)
+
+
+def test_a_queue_read_answered_after_a_newer_one_does_not_offer_a_queued_episode(downstream, tmp_path, page):
+    hold(page, "runs/live", "GET")
+    runs: list[Route] = []
+    page.route(re.compile(r"/api/runs\?live=1$"), lambda route: runs.append(route))
+    polls = hold(page, "languages", "GET")
+    answer(page, "languages/stop", {"stopped": True}, method="POST")
+    open_at(downstream, tmp_path, page, "downloads/languages", **AUDIO)
+    _until_route(page, lambda: len(polls) == 1 and len(runs) == 1)
+    runs[0].fulfill(json=[])
+    polls[0].fulfill(json=scan(items=LACKING[:2], scan=CHECKING))
+    _until_route(page, lambda: len(polls) == 2)
+    polls[1].fulfill(json=scan(items=LACKING[:2]))
+    _until_route(page, lambda: len(runs) == 2)
+
+    page.locator("[data-stop]").click()  # while the first queue read waits
+    _until_route(page, lambda: len(polls) == 3)
+    polls[2].fulfill(json=scan(items=LACKING[:2], stopped=True))
+    _until_route(page, lambda: len(runs) == 3)
+    runs[2].fulfill(json=[going(1, "queued")])  # queued on another screen
+    expect(page.locator("#live")).to_have_text("Check stopped")
+    expect(tick(page, 1)).to_have_count(0)
+
+    runs[1].fulfill(json=[])
+    page.wait_for_timeout(300)
+    expect(tick(page, 2)).to_be_visible()
+    expect(tick(page, 1)).to_have_count(0)
+
+
 @pytest.mark.parametrize("queued", ["before-it-is-answered", "with-it"])
 def test_an_episode_queued_while_a_check_reads_the_queue_stays_hidden(downstream, tmp_path, page, queued):
     hold(page, "runs/live", "GET")
