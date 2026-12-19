@@ -2421,6 +2421,7 @@ def test_the_library_is_as_it_was_left_when_back_from_a_series(downstream, tmp_p
     screen.wait_for_function(SETTLED)
     assert_accessible(screen)
     screen.set_viewport_size({"width": screen.viewport_size["width"], "height": 300})  # short enough to scroll
+    screen.evaluate("() => new Promise(requestAnimationFrame)")
     top = screen.locator(".scroll").evaluate("el => (el.scrollTop = 40, el.scrollTop)")
     assert top > 0
     screen.evaluate("location.hash = '#/series/900002'")  # as a tap does, with no scroll on the way
