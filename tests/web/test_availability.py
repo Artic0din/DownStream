@@ -1539,6 +1539,9 @@ def test_probe_service_per_season_track_delta_and_unattached_url_reuse():
         ladder=FOUR_K_LADDER,
         generate_dv=False,
     )
+    # As the probe saves them, so that a missing sample is never why a season is probed again here.
+    for saved in (q_4k, q_1080):
+        saved["sample_parts"] = [{"video": saved["tracks"], "audio": [], "subtitles": []}]
 
     cached_row = {
         "service": "STAN",
