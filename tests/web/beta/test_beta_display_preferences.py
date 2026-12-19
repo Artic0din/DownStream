@@ -110,14 +110,15 @@ def test_desktop_selection_bar_matches_page(downstream, tmp_path, page: Page, sc
     expect(page.get_by_role("heading", name="Harbor Lights")).to_be_visible()
     bar = page.get_by_role("toolbar", name="Selection")
     display(page, scheme, more=more)
-    assert paint(bar)["bg"][3] == 0
+    style = paint(bar)
+    assert style["bg"][3] == 0
     if reduce:
         display(page, scheme, reduce=True, more=more)
         style = paint(bar)
         assert_material(style, opaque=True)
         assert style["bg"] == paint(page.locator(".app"))["bg"]
-        if more:
-            assert style["edges"] == [0, 0, 0, 0]
+    if more:
+        assert style["edges"] == [0, 0, 0, 0]
 
 
 @pytest.mark.parametrize("scheme", ["light", "dark"])
@@ -235,11 +236,11 @@ def test_increased_contrast_on_selected_device_count(downstream, tmp_path, page:
 
 
 @pytest.mark.parametrize("scheme", ["light", "dark"])
-@pytest.mark.parametrize("both", [False, reduced(True)])
-def test_forced_colours_keep_navigation_and_selection_visible(downstream, tmp_path, page: Page, scheme, both):
+@pytest.mark.parametrize(("reduce", "more"), [(False, False), (False, True), reduced(True, True)])
+def test_forced_colours_keep_navigation_and_selection_visible(downstream, tmp_path, page: Page, scheme, reduce, more):
     server = downstream(configured(tmp_path))
     page.goto(server.url)
-    display(page, scheme, forced=True, reduce=both, more=both)
+    display(page, scheme, forced=True, reduce=reduce, more=more)
     logo = paint(page.locator(".wordmark"))
     sign_in_bg = paint(page.locator(".setup-shell"))["bg"]
     assert contrast(logo["bg"], sign_in_bg) >= 3
