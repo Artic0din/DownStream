@@ -245,6 +245,9 @@ index = runner.ROOT / "downstream/web/dist/index.html"
 fault = os.environ["FAULT"]
 if fault == "single-git":
     os.killpg = os.kill
+    if (case / "collected").exists():
+        # Make the verifier lose the race if the runner kills it at the same deadline.
+        sys.addaudithook(lambda event, args: time.sleep(0.2) if event == "os.kill" else None)
 
 def collect(args, folder, report):
     report["cells"]["cold/movies"] = {"samples": [json.loads(os.environ["SAMPLE"])]}
