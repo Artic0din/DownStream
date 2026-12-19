@@ -30,6 +30,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import threading
 import time
@@ -70,7 +71,9 @@ importing: set[int] = set()  # movies handed to Radarr right now: the sync and a
 importing_lock = threading.Lock()
 starting_lock = threading.Lock()  # one download of a movie admitted at a time: two services picked at once are two jobs
 search_slots = threading.Semaphore(SEARCHES_AT_ONCE)  # bounds total in-flight searches across overlapping requests
-imports_ended = 0  # each import's end, told or not: the live stream carries it, the Movies screens load again (#257)
+# Each import's end, told or not: the live stream carries it, the Movies screens load again (#257). It starts at random,
+# so a page back after a restart never finds the count it left (#268); below 2**52, a browser's Number() stays exact.
+imports_ended = secrets.randbelow(2**52)
 
 
 def radarr_setup(coord=None) -> tuple[str, str]:
@@ -996,6 +999,7 @@ def movie_request(
                 params.pop("s_lang", None)
             else:
                 params["s_lang"] = [sub]
+    listed_step: dict = {}
     if ladder := movie_ladder(entry, config):
         asked = {
             **params,
@@ -1007,7 +1011,10 @@ def movie_request(
         listed = sonarr_sync.list_tracks(show, config, asked, ladder, engine)
         if not listed:
             raise ValueError(f"No tracks listed on {service} to check against quality ladder {ladder['name']}")
-        sonarr_sync.apply_ladder_tracks(show, asked, ladder, listed)
+        found = quality.climb(ladder, listed, bool(asked.get("generate_dv")))
+        sonarr_sync.apply_ladder_tracks(show, asked, ladder, listed, listed_step)
+        if found and not _improves_file(movie, ladder, *found):
+            listed_step = {}
         params = asked
     elif not any(params.get(k) for k in ("quality", "vcodec", "range")):
         asked = {
@@ -1027,7 +1034,9 @@ def movie_request(
                     params["vcodec"] = [codec]
                 if video_range := chosen.get("range"):
                     params["range"] = [video_range]
-    flags = {options.flag_of(k): v for k, v in params.items() if k not in NOT_FLAGS}
+    flags, listed_flags = (
+        {options.flag_of(k): v for k, v in step.items() if k not in NOT_FLAGS} for step in (params, listed_step)
+    )
     label = describe(movie)
     direct = jobs.DirectDownloadRequest(
         service,
@@ -1041,7 +1050,25 @@ def movie_request(
         direct.service,
         direct.title_id,
         direct.items,
-        {**direct.runtime_options(), "radarr_tmdb": tmdb},
+        {
+            **direct.runtime_options(),
+            "radarr_tmdb": tmdb,
+            **({"listed_fallback": listed_flags} if listed_flags else {}),
+        },
+    )
+
+
+def _improves_file(movie: Mapping, ladder: Mapping, step: int, track: Mapping) -> bool:
+    """Whether a ladder's listed step is better than the file it would replace, if there is one."""
+    if not movie.get("hasFile"):
+        return True
+    file = movie_file_track(movie.get("movieFile") or {})
+    had, offered = quality.video_track_rank_key(file)[:2], quality.video_track_rank_key(track)[:2]
+    return (
+        bool(file["codec"])
+        and 0 < had[0]
+        and had <= offered
+        and quality.should_upgrade_candidate(current_step=quality.step_of(ladder, file), candidate_step=step)[0]
     )
 
 
