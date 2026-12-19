@@ -29,6 +29,7 @@ from downstream.downloader.core.service_repo import (
     refresh_repo,
     repos_base,
     resolve_service_repo,
+    surviving_untracked_services,
 )
 from downstream.downloader.core.utilities import import_module_by_path
 from downstream.downloader.core.utils.collections import ci_get
@@ -40,13 +41,16 @@ DIRTY_REPOS: list[str] = []
 SHADOWED: list[str] = []
 
 
-def _scan_service_dirs(service_dirs: Iterable[Path]) -> tuple[list[Path], list[str]]:
+def _scan_service_dirs(
+    service_dirs: Iterable[Path], extra: Mapping[Path, list[Path]] | None = None
+) -> tuple[list[Path], list[str]]:
+    """Pick one path for each tag. ``extra`` maps a service dir to paths that rank just after its own."""
     seen: dict[str, Path] = {}
     shadowed: list[str] = []
     for service_dir in service_dirs:
         if not service_dir.is_dir():
             continue
-        for path in service_dir.glob("*/__init__.py"):
+        for path in (*service_dir.glob("*/__init__.py"), *(extra or {}).get(service_dir, ())):
             if not path.is_file():
                 continue
             tag = path.parent.stem
@@ -67,10 +71,11 @@ def discover_candidate_service_paths(
     """Discover candidate ``TAG/__init__.py`` paths without cloning repos or mutating live globals.
 
     ``staged`` maps a clone dir name to a staged clone (``StagedServiceRepos.overrides``), which
-    stands in for the live clone of that repo.
+    stands in for the live clone of that repo, plus the live clone's untracked services that promotion keeps.
     """
     raw = list(service_entries) if isinstance(service_entries, (list, tuple)) else [service_entries]
     service_dirs: list[Path] = []
+    untracked: dict[Path, list[Path]] = {}
     base: Path | None = None
     live_base: Path | None = None
     for entry in raw:
@@ -82,6 +87,7 @@ def discover_candidate_service_paths(
             _, _, dest_name = parse_spec(entry)
             if staged and dest_name in staged:
                 service_dirs.append(staged[dest_name])
+                untracked[staged[dest_name]] = surviving_untracked_services(base / dest_name, staged[dest_name])
                 continue
             dest = base / dest_name
             if dest.is_dir():
@@ -94,7 +100,7 @@ def discover_candidate_service_paths(
                     service_dirs.append(fallback_dest)
         else:
             service_dirs.append(Path(entry).expanduser())
-    paths, _ = _scan_service_dirs(service_dirs)
+    paths, _ = _scan_service_dirs(service_dirs, untracked)
     return paths
 
 
@@ -481,8 +487,8 @@ def _extract_aliases_from_source(
     return None
 
 
-def _live_aliases_if_unchanged_reload(tag: str, path: Path) -> tuple[str, ...] | None:
-    """Return live ``ALIASES[tag]`` when ``tag`` is loaded from ``path`` and its repo HEAD is unchanged."""
+def _live_aliases(tag: str, path: Path) -> tuple[tuple[str, ...], str | None] | None:
+    """Return live ``ALIASES[tag]`` and the commit it was loaded at, when ``tag`` is loaded from ``path``."""
     with RELOAD_LOCK:
         if tag not in MODULES or tag not in ALIASES:
             return None
@@ -491,34 +497,50 @@ def _live_aliases_if_unchanged_reload(tag: str, path: Path) -> tuple[str, ...] |
         live_match = next((live_path for live_path in SERVICES if live_path.parent.stem == tag), None)
         if live_match != path:
             return None
-        loaded_commit = LOADED_COMMITS.get(tag)
-        live_aliases: tuple[str, ...] = tuple(ALIASES[tag])
+        return tuple(ALIASES[tag]), LOADED_COMMITS.get(tag)
+
+
+def _live_aliases_if_unchanged_reload(tag: str, path: Path, promoted: Path) -> tuple[str, ...] | None:
+    """Return live ``ALIASES[tag]`` when ``tag`` is loaded from ``path`` at the HEAD of ``promoted``.
+
+    ``promoted`` is the clone whose commit the repo of ``path`` will be at after the reload: usually that repo itself.
+    """
+    live = _live_aliases(tag, path)
+    if live is None:
+        return None
+    live_aliases, loaded_commit = live
     if loaded_commit:
-        source = path.parent.parent
-        if (source / ".git").exists():
-            cur_head = head(source)
+        if (path.parent.parent / ".git").exists():
+            cur_head = head(promoted)
             if cur_head and cur_head != loaded_commit:
                 return None
     return live_aliases
 
 
-def _candidate_service_aliases(path: Path) -> tuple[str, ...]:
-    tag = path.parent.stem
-    live = _live_aliases_if_unchanged_reload(tag, path)
+def _candidate_service_aliases(path: Path, staged: Mapping[Path, Path]) -> tuple[str, ...]:
+    tag, source = path.parent.stem, path.parent.parent
+    promoted = staged.get(source, source)
+    live = _live_aliases_if_unchanged_reload(tag, path, promoted)
     if live is not None and not _edited_in_place({tag: path}):
         return live
     extracted = _extract_aliases_from_source(path, tag)
     if isinstance(extracted, tuple):
         return extracted
     # Source that proves no aliases (dynamic, compiled or broken) may fail to re-import and keep the old module live.
+    if promoted != source and (running := _live_aliases(tag, path)):
+        return running[0]
     return live or ()
 
 
 class CandidateServiceMetadata:
-    """Read-only Service tag/alias view discovered from candidate ``directories.services`` paths."""
+    """Read-only Service tag/alias view discovered from candidate ``directories.services`` paths.
 
-    def __init__(self, paths: Iterable[Path]) -> None:
+    ``staged`` maps a live clone dir to the staged clone whose commit that clone moves to.
+    """
+
+    def __init__(self, paths: Iterable[Path], *, staged: Mapping[Path, Path] | None = None) -> None:
         self._paths: tuple[Path, ...] = tuple(paths)
+        self._staged = staged or {}
         self._aliases_cache: dict[str, tuple[str, ...]] = {}
 
     @classmethod
@@ -529,7 +551,11 @@ class CandidateServiceMetadata:
         if service_entries is None:
             return cls(())
         data_dir = getattr(directories, "data", None)
-        return cls(discover_candidate_service_paths(service_entries, data_dir=data_dir, staged=staged))
+        paths = discover_candidate_service_paths(service_entries, data_dir=data_dir, staged=staged)
+        if not staged:
+            return cls(paths)
+        base = repos_base(service_entries, data_dir=data_dir)
+        return cls(paths, staged={base / name: clone for name, clone in staged.items()})
 
     @classmethod
     def for_server_accounts(
@@ -569,7 +595,7 @@ class CandidateServiceMetadata:
             tag = path.parent.stem
             aliases = self._aliases_cache.get(tag)
             if aliases is None:
-                aliases = _candidate_service_aliases(path)
+                aliases = _candidate_service_aliases(path, self._staged)
                 self._aliases_cache[tag] = aliases
             if any(value_lower == alias.lower() for alias in aliases):
                 return tag

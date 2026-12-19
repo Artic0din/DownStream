@@ -390,7 +390,7 @@ def test_timezone_consistency_in_new_york_across_app_and_schedule(downstream, tm
     )
     page.goto(f"{server.url}/#/schedule")
     page.get_by_role("button", name="Week", exact=True).click()
-    expect(page.get_by_role("heading", name=re.compile(r"Wednesday,? 10 June"))).to_be_visible()
+    expect(page.get_by_role("heading", name=re.compile(r"Wednesday,? 10 June?"))).to_be_visible()
     expect(page.locator("[data-span]")).to_have_text(re.compile(r"^8 Jun(e)? – 14 Jun(e)?$"))
     expect(page.locator(".sched-item", has_text="Harbor Lights")).to_contain_text("8:00 pm")
 

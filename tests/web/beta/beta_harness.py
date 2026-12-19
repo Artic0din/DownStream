@@ -1412,6 +1412,24 @@ def save_config(page: Page, url: str, units: dict):
 SETTLED = "() => document.getAnimations().every(a => a.effect.getTiming().iterations === Infinity)"
 
 
+def is_webkit(page: Page) -> bool:
+    return page.context.browser.browser_type.name == "webkit"
+
+
+def activate(control: Locator) -> None:
+    """Click a control whose focus the test checks next. Safari on a Mac doesn't focus a clicked button, so WebKit
+    focuses it and presses Enter."""
+    if is_webkit(control.page):
+        control.press("Enter")
+    else:
+        control.click()
+
+
+def tab_key(page: Page) -> str:
+    """The key that reaches links and buttons: Safari on a Mac skips them with Tab alone."""
+    return "Alt+Tab" if is_webkit(page) else "Tab"
+
+
 def assert_accessible(page: Page) -> None:
     results = Axe().run(page)
     assert results.violations_count == 0, results.generate_report()

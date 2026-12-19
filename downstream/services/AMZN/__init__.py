@@ -65,7 +65,7 @@ from downstream.downloader.core.authentication import AuthenticationFailure
 from downstream.downloader.core.credential import Credential
 from downstream.downloader.core.manifests import DASH
 from downstream.downloader.core.search_result import SearchResult
-from downstream.downloader.core.service import Service
+from downstream.downloader.core.service import FiltersRejected, Service
 from downstream.downloader.core.session import TimeoutHTTPAdapter
 from downstream.downloader.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from downstream.downloader.core.tracks import Chapter, Chapters, Subtitle, Tracks, Video
@@ -1221,10 +1221,10 @@ class AMZN(Service):
         codec = "H264"
         requested_codecs = getattr(getattr(self, "track_request", None), "codecs", [])
         if requested_codecs and requested_codecs != [Video.Codec.AVC]:
-            raise ValueError("Amazon playback currently supports AVC video only")
+            raise FiltersRejected("Amazon playback currently supports AVC video only")
         requested_ranges = getattr(getattr(self, "track_request", None), "ranges", [Video.Range.SDR])
         if requested_ranges != [Video.Range.SDR]:
-            raise ValueError("Amazon playback currently supports SDR video only")
+            raise FiltersRejected("Amazon playback currently supports SDR video only")
         return {
             "bitrateAdaptations": ["CVBR", "CBR"],
             "codecs": [codec],

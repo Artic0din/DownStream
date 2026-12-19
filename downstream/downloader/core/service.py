@@ -156,6 +156,15 @@ def needs_sdr_fallback(request: TrackRequest, title: Title_T, videos: Sequence[V
 T = TypeVar("T")
 
 
+class FiltersRejected(ValueError):
+    """The service never offers the requested codec or range, so a caller can ask again without it.
+
+    An adapter raises it for the filters alone, not for a title that has no such track or no manifest.
+    """
+
+    error_code = APIErrorCode.FILTERS_REJECTED
+
+
 class Service(TitleSource):
     """The Service Base Class.
 
@@ -396,7 +405,8 @@ class Service(TitleSource):
         ``generate_dv`` requested, it merges the HDR10P tracks instead.
 
         With ``range_fallback``, a range the title lacks is skipped, and SDR is fetched when no listed
-        range returned a video track, or none at a resolution ``-q`` asked for.
+        range returned a video track, or none at a resolution ``-q`` asked for. When the service refused
+        every combo, the first ``FiltersRejected`` is raised.
 
         Args:
             title: The title to process.
@@ -416,6 +426,7 @@ class Service(TitleSource):
 
         codecs: Sequence[Video.Codec | None] = self.track_request.codecs or [None]
         ranges = self.track_request.ranges or [Video.Range.SDR]
+        skipped: list[ValueError | SystemExit] = []
 
         def fetch_range(range_val: Video.Range) -> None:
             for codec_val in codecs:
@@ -425,6 +436,7 @@ class Service(TitleSource):
                     if self.track_request.best_available or self.track_request.range_fallback:
                         codec_name = codec_val.name if codec_val else "default"
                         self.log.warning(f" - {range_val.name}/{codec_name} not available, skipping ({e})")
+                        skipped.append(e)
                         continue
                     raise
                 merge(tracks)
@@ -453,6 +465,7 @@ class Service(TitleSource):
                     if hdr_error:
                         if self.track_request.best_available:
                             self.log.warning(f" - HDR10 not available for HYBRID, skipping ({hdr_error})")
+                            skipped.append(hdr_error)
                             continue
                         raise hdr_error
                     merge(hdr_tracks)
@@ -483,6 +496,8 @@ class Service(TitleSource):
             self.log.info(" - No listed range has every requested resolution/language, falling back to SDR")
             fetch_range(Video.Range.SDR)
 
+        if first and skipped and all(isinstance(e, FiltersRejected) for e in skipped):
+            raise skipped[0]
         return all_tracks
 
     @staticmethod

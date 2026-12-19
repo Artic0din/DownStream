@@ -67,7 +67,7 @@ from downstream.downloader.core.api.key_policy import (
     users_table,
 )
 from downstream.downloader.core.api.session_channel import close_channels
-from downstream.downloader.core.api.session_store import get_session_store
+from downstream.downloader.core.api.session_store import get_session_store, record_cache_move
 from downstream.downloader.core.api.stats import cdm_log_middleware, key_id, ring, stats, stats_middleware
 from downstream.downloader.core.cdm.choice import quality_key
 from downstream.downloader.core.downloaders import parse_speed_limit
@@ -1456,6 +1456,8 @@ class ServerRuntime:
             elif services_dirs_changed:
                 self._services_reload_pending = True
             new_cache_root = Path(core_config_module.config.directories.cache)
+            if new_cache_root != old_cache_root:
+                record_cache_move(new_cache_root)
 
             old_runtime_users, new_runtime_users, _raw_old_devices, new_devices = self._swap_runtime_state(prepared)
             sync_download_manager_retention(prepared.serve, core_config_module.config)

@@ -17,7 +17,7 @@ from requests.cookies import RequestsCookieJar
 from downstream.services.AMZN import AMZN, TVAuthenticationRejected, TV_REQUEST_TIMEOUT_SECONDS
 from downstream.downloader.core.api.errors import APIErrorCode, categorize_exception
 from downstream.downloader.core.manifests import DASH
-from downstream.downloader.core.service import Service
+from downstream.downloader.core.service import FiltersRejected, Service
 from downstream.downloader.core.services import load_service
 from downstream.downloader.core.titles import Movies, Series
 from downstream.downloader.core.tracks import Audio, Chapters, Subtitle, Tracks, Video
@@ -321,7 +321,7 @@ def test_playback_body_refuses_non_avc_video() -> None:
     service = make_service()
     service.track_request = SimpleNamespace(codecs=[Video.Codec.HEVC], ranges=[Video.Range.SDR])
 
-    with pytest.raises(ValueError, match="AVC video only"):
+    with pytest.raises(FiltersRejected, match="AVC video only"):
         service._playback_body(SimpleNamespace(id="amzn1.dv.gti.movie-1234"), "envelope")
 
 
@@ -329,7 +329,7 @@ def test_playback_body_refuses_non_sdr_video() -> None:
     service = make_service()
     service.track_request = SimpleNamespace(codecs=[], ranges=[Video.Range.HDR10])
 
-    with pytest.raises(ValueError, match="SDR video only"):
+    with pytest.raises(FiltersRejected, match="SDR video only"):
         service._playback_body(SimpleNamespace(id="amzn1.dv.gti.movie-1234"), "envelope")
 
 

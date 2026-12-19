@@ -19,7 +19,7 @@ from downstream.downloader.core.api import download_manager, relay_pool, service
 from downstream.downloader.core.config import config
 from downstream.downloader.core.dl_options import cast_dl_params
 from downstream.downloader.core.run_plan import served_plan
-from downstream.downloader.core.service import Service, TrackRequest
+from downstream.downloader.core.service import FiltersRejected, Service, TrackRequest
 from downstream.downloader.core.services import Services
 from downstream.downloader.core.titles import Episode
 from downstream.downloader.core.tracks import Audio, Tracks, Video
@@ -320,6 +320,37 @@ def test_the_fetch_helper_falls_back_to_sdr_when_no_listed_range_exists() -> Non
     tracks = Service.get_tracks_for_variants(service, None, fetch)  # type: ignore[arg-type]
     assert [v.id for v in tracks.videos] == ["sdr"]
     assert asked == [Video.Range.DV, Video.Range.HDR10, Video.Range.SDR]
+
+
+@pytest.mark.parametrize("flag", ["range_fallback", "best_available"])
+@pytest.mark.parametrize("ranges", [[Video.Range.DV, Video.Range.HDR10], [Video.Range.HYBRID], [Video.Range.SDR]])
+def test_the_fetch_helper_reports_a_service_that_refused_every_combo(ranges: list[Video.Range], flag: str) -> None:
+    def fetch(title: Any, codec: Any, range_: Video.Range) -> Tracks:
+        raise FiltersRejected(f"no {codec.name} on this service")
+
+    service = SimpleNamespace(
+        track_request=TrackRequest(codecs=[Video.Codec.AV1, Video.Codec.VP9], ranges=ranges, **{flag: True}),
+        log=logging.getLogger("priority-test"),
+    )
+    with pytest.raises(FiltersRejected, match="no AV1 on this service"):
+        Service.get_tracks_for_variants(service, None, fetch)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("sdr", ["tracks", "no-manifest", "signed-out"])
+def test_the_fetch_helper_reports_no_refusal_once_a_combo_was_accepted(sdr: str) -> None:
+    def fetch(title: Any, codec: Any, range_: Video.Range) -> Tracks:
+        if range_ != Video.Range.SDR:
+            raise FiltersRejected("SDR only")
+        if sdr != "tracks":
+            raise ValueError(sdr)
+        return Tracks(video("sdr", range_))
+
+    service = SimpleNamespace(
+        track_request=TrackRequest(ranges=[Video.Range.DV, Video.Range.HDR10], range_fallback=True),
+        log=logging.getLogger("priority-test"),
+    )
+    tracks = Service.get_tracks_for_variants(service, None, fetch)  # type: ignore[arg-type]
+    assert [v.id for v in tracks.videos] == (["sdr"] if sdr == "tracks" else [])
 
 
 def test_the_fetch_helper_falls_back_to_sdr_for_a_requested_resolution_no_listed_range_has() -> None:

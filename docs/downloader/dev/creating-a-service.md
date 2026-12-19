@@ -522,6 +522,10 @@ def get_tracks(self, title: Title_T) -> Tracks:
     return self.get_tracks_for_variants(title, fetch_variant)
 ```
 
+When the service never offers the requested codec or range, raise `FiltersRejected` from
+`downstream.downloader.core.service`. A caller then lists the title again without the filters. For a title
+that has no such track or no manifest, raise a plain `ValueError`.
+
 !!! note "What the helper merges"
     The helper adds the video, audio and subtitle tracks of every manifest.
     From a later manifest, it skips a track that has the ID of a held track. It

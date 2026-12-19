@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -307,7 +309,9 @@ def upstream(tmp_path):
     spec = f"file://{repo}"
     data = tmp_path / "data"
     base = data / "services_repos"
-    return SimpleNamespace(spec=spec, data=data, base=base, dest=base / service_repo.parse_spec(spec)[2], commit=commit)
+    return SimpleNamespace(
+        spec=spec, repo=repo, data=data, base=base, dest=base / service_repo.parse_spec(spec)[2], commit=commit
+    )
 
 
 def live_clone(up) -> Path:
@@ -318,6 +322,430 @@ def live_clone(up) -> Path:
 
 def staging_dirs(up) -> list[Path]:
     return list(up.base.glob(f"{service_repo.STAGING_PREFIX}*"))
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_staged_reload_validates_and_loads_untracked_services(upstream, monkeypatch, force):
+    import downstream.services as services_pkg
+    from downstream.downloader.core import services
+    from downstream.downloader.core.api.auth_policy import validate_server_accounts
+    from downstream.downloader.core.config import config
+
+    upstream.commit("IGNORED/\n", ".gitignore")
+    dest = live_clone(upstream)
+    for tag, alias in (("HANDMADE", "by-hand"), ("IGNORED", "private")):
+        (dest / tag).mkdir()
+        (dest / tag / "__init__.py").write_text(
+            "from pathlib import Path\nPath(__file__).with_name('loaded').touch()\n"
+            f"class {tag}:\n    ALIASES = ('{alias}',)\n"
+        )
+    upstream.commit("X = 2\n")
+
+    directories = SimpleNamespace(services=[upstream.spec], data=upstream.data, cookies=upstream.data / "cookies")
+    accounts = {key: {"main": "us"} for key in ("by-hand", "HANDMADE", "handmade", "private")}
+    creds = {tag: {"main": "u:p"} for tag in ("HANDMADE", "IGNORED")}
+    cfg = SimpleNamespace(directories=directories, serve={"server_accounts": accounts}, credentials=creds)
+    staging = service_repo.StagedServiceRepos()
+    staging.stage(directories.services, data_dir=directories.data, force=force)
+    metadata = services.CandidateServiceMetadata.for_server_accounts(directories, cfg.serve, staged=staging.overrides)
+    assert validate_server_accounts(cfg, candidate_services=metadata) == accounts
+    assert not list(dest.glob("*/loaded"))
+    staging.promote()
+    staging.commit()
+    staging.cleanup()
+
+    monkeypatch.setattr(config.directories, "services", directories.services)
+    monkeypatch.setattr(config.directories, "data", directories.data)
+    for name in ("SERVICES", "SHADOWED", "LOAD_ERRORS", "MODULES", "ALIASES", "LOADED_COMMITS"):
+        monkeypatch.setattr(services, name, getattr(services, name).copy())
+    try:
+        assert services.reload_services(creds) == []
+        assert services.MODULES["HANDMADE"].ALIASES == ("by-hand",)
+        assert services.MODULES["IGNORED"].ALIASES == ("private",)
+    finally:
+        for tag in creds:
+            sys.modules.pop(f"downstream.services.{tag}", None)
+            if hasattr(services_pkg, tag):
+                delattr(services_pkg, tag)
+
+
+@pytest.fixture
+def handmade(upstream, tmp_path, monkeypatch):
+    """HANDMADE, added by hand to a live clone and running from it, and a helper that runs the engine's reload."""
+    import asyncio
+
+    import yaml
+
+    import downstream.services as services_pkg
+    from downstream.downloader.core import config as config_module
+    from downstream.downloader.core import services
+    from downstream.downloader.core.api.download_manager import get_download_manager
+    from downstream.downloader.core.api.session_store import get_session_store
+    from downstream.downloader.core.engine import EmbeddedEngine
+
+    local = tmp_path / "local"  # the first local dir holds the clones
+    dest = upstream.dest = local / "_repos" / upstream.dest.name
+    (upstream.repo / "EXAMPLE" / "__init__.py").unlink()  # a reload would re-import the built-in service's module
+    upstream.commit("1\n", "README")
+    live_clone(upstream)
+    init = dest / "HANDMADE" / "__init__.py"
+    init.parent.mkdir()
+    init.write_text("class HANDMADE:\n    ALIASES = ('v1',)\n")
+
+    for name in ("SERVICES", "SHADOWED", "LOAD_ERRORS", "MODULES", "ALIASES", "LOADED_COMMITS"):
+        monkeypatch.setattr(services, name, type(getattr(services, name))())
+    cfg_file = tmp_path / "downstream.yaml"
+    monkeypatch.setattr(config_module, "get_config_path", lambda: cfg_file)
+    monkeypatch.setattr(get_download_manager(), "list_jobs", lambda: [])
+    monkeypatch.setattr(get_session_store(), "list", lambda: [])
+    directories = {"services": [str(local), upstream.spec], **{n: str(tmp_path / n) for n in ("cache", "cookies")}}
+
+    def reload(alias: str, *, force: bool = False) -> tuple[str, ...]:
+        """Reload with a server account under ``alias``, the clone being stale; returns the re-imported tags."""
+        service_repo.stamp_for(dest).unlink(missing_ok=True)
+        cfg = {
+            "directories": directories,
+            "services_repo_force": force,
+            "credentials": {"HANDMADE": {"main": "u:p"}},
+            "serve": {"server_accounts": {alias: {"main": "us"}}},
+        }
+        cfg_file.write_text(yaml.safe_dump(cfg))
+        return asyncio.run(EmbeddedEngine().system.reload()).changed_services
+
+    live_config = dict(config_module.config.__dict__)
+    builtin = config_module.config.directories.builtin_services  # every config adds it, so a reload finds it unchanged
+    monkeypatch.setattr(config_module.config.directories, "services", [*directories["services"], builtin])
+    try:
+        assert services.reload_services(["HANDMADE"]) == []
+        assert services.LOADED_COMMITS["HANDMADE"] == service_repo.head(dest)
+        yield SimpleNamespace(init=init, reload=reload)
+    finally:
+        config_module.config.__dict__.clear()
+        config_module.config.__dict__.update(live_config)
+        sys.modules.pop("downstream.services.HANDMADE", None)
+        if hasattr(services_pkg, "HANDMADE"):
+            delattr(services_pkg, "HANDMADE")
+
+
+@pytest.mark.parametrize("force", [False, True])
+@pytest.mark.parametrize(
+    ("edit", "loads", "refused"),
+    [
+        ("class HANDMADE:\n    ALIASES = ('v2',)\n", "v2", "v1"),
+        ("class HANDMADE(:\n", "v1", "v2"),  # the import fails, so the running module stays
+    ],
+    ids=["renamed_alias", "broken"],
+)
+def test_staged_reload_checks_an_edited_untracked_service_as_it_will_load(
+    upstream, handmade, force, edit, loads, refused
+):
+    from downstream.downloader.core import services
+    from downstream.downloader.core.engine import EngineError
+
+    handmade.init.write_text(edit)
+    for revision in ("2\n", "3\n"):  # after the first, a failed import still runs from an older commit
+        upstream.commit(revision, "README")
+        running = services.MODULES["HANDMADE"]
+        with pytest.raises(EngineError, match=f"server_accounts.{refused}"):
+            handmade.reload(refused, force=force)
+        assert services.MODULES["HANDMADE"] is running
+        assert handmade.reload(loads, force=force) == ("HANDMADE",)
+        assert services.ALIASES["HANDMADE"] == (loads,)
+
+
+def test_staged_reload_back_to_the_loaded_commit_checks_the_running_aliases(upstream, handmade):
+    from downstream.downloader.core import services
+    from downstream.downloader.core.engine import EngineError
+
+    upstream.commit("2\n", "README")
+    service_repo.force_sync(upstream.dest, service_repo.stamp_for(upstream.dest))  # re-imports no untracked service
+    subprocess.run(
+        [str(service_repo.binaries.Git), "-C", str(upstream.repo), "reset", "-q", "--hard", "@~"], check=True
+    )
+    handmade.init.write_text("class HANDMADE:\n    ALIASES = ('v2',)\n")
+
+    with pytest.raises(EngineError, match="server_accounts.v2"):
+        handmade.reload("v2")
+    assert handmade.reload("v1") == ()
+    assert services.ALIASES["HANDMADE"] == ("v1",)
+
+
+@pytest.fixture
+def running(upstream, monkeypatch):
+    """Pretend one service runs from a path, then ask which tag a staged reload gives an alias."""
+    from downstream.downloader.core import services
+
+    def resolve(alias: str, entries: list[str], loaded_from: Path, *, commit: str | None = None) -> str:
+        tag = loaded_from.parent.name
+        monkeypatch.setattr(services, "SERVICES", [loaded_from])
+        monkeypatch.setattr(services, "MODULES", {tag: object()})
+        monkeypatch.setattr(services, "ALIASES", {tag: ("running",)})
+        monkeypatch.setattr(services, "LOADED_COMMITS", {tag: commit} if commit else {})
+        directories = SimpleNamespace(services=entries, data=upstream.data)
+        staging = service_repo.StagedServiceRepos()
+        staging.stage(entries, data_dir=upstream.data)
+        try:
+            assert staging.overrides
+            metadata = services.CandidateServiceMetadata.from_directories(directories, staged=staging.overrides)
+            return metadata.get_tag(alias)
+        finally:
+            staging.cleanup()
+
+    return resolve
+
+
+def test_staged_reload_does_not_mix_up_another_repo_with_the_same_folder_name(upstream, running, tmp_path):
+    live_clone(upstream)
+    mine = tmp_path / "mine" / upstream.dest.name  # a clone made by hand, listed by its path
+    subprocess.run([str(service_repo.binaries.Git), "clone", "-q", str(upstream.repo), str(mine)], check=True)
+    init = mine / "EXAMPLE" / "__init__.py"
+    init.write_text("class EXAMPLE:\n    ALIASES = ('edited',)\n")  # its commit stays, so a reload keeps what runs
+    upstream.commit("X = 2\n")
+    entries, commit = [str(mine), upstream.spec], service_repo.head(mine)
+
+    assert running("running", entries, init, commit=commit) == "EXAMPLE"
+    assert running("edited", entries, init, commit=commit) == "edited"
+
+
+def test_staged_reload_does_not_give_an_added_service_the_aliases_of_the_one_it_replaces(upstream, running, tmp_path):
+    added = live_clone(upstream) / "HANDMADE" / "__init__.py"
+    replaced = tmp_path / "local" / "HANDMADE" / "__init__.py"
+    for init in (added, replaced):
+        init.parent.mkdir(parents=True)
+        init.write_text("class HANDMADE:\n    ALIASES = tuple(name for name in ['computed'])\n")
+    upstream.commit("X = 2\n")
+
+    assert running("running", [upstream.spec], replaced) == "running"
+    assert running("running", [upstream.spec], added) == "HANDMADE"  # it may fail to import, and so keep running
+
+
+def test_staged_discovery_leaves_out_a_service_removed_while_git_lists_the_files(upstream, monkeypatch):
+    from downstream.downloader.core import services
+
+    removed = live_clone(upstream) / "HANDMADE" / "__init__.py"
+    removed.parent.mkdir()
+    removed.touch()
+    upstream.commit("X = 2\n")
+    staging = service_repo.StagedServiceRepos()
+    staging.stage([upstream.spec], data_dir=upstream.data)
+    real_git = service_repo._run_git
+
+    def remove_then_list(args, **kwargs):
+        removed.unlink(missing_ok=True)
+        return real_git(args, **kwargs)
+
+    monkeypatch.setattr(service_repo, "_run_git", remove_then_list)
+    found = services.discover_candidate_service_paths([upstream.spec], data_dir=upstream.data, staged=staging.overrides)
+    staging.cleanup()
+
+    assert [path.parent.name for path in found] == ["EXAMPLE"]
+
+
+def test_staged_discovery_works_beside_a_tracked_service_it_cannot_read(upstream):
+    from downstream.downloader.core import services
+
+    dest = live_clone(upstream)
+    (dest / "HANDMADE").mkdir()
+    (dest / "HANDMADE" / "__init__.py").touch()
+    shutil.rmtree(dest / "EXAMPLE")
+    (dest / "EXAMPLE").symlink_to("EXAMPLE")  # leads only to itself
+    upstream.commit("X = 2\n")
+    staging = service_repo.StagedServiceRepos()
+    staging.stage([upstream.spec], data_dir=upstream.data)
+    found = services.discover_candidate_service_paths([upstream.spec], data_dir=upstream.data, staged=staging.overrides)
+    staging.cleanup()
+
+    assert sorted(path.parent.name for path in found) == ["EXAMPLE", "HANDMADE"]
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_staged_discovery_offers_the_services_promotion_keeps(upstream, tmp_path, force):
+    from downstream.downloader.core import services
+
+    local = tmp_path / "local"  # the first local dir holds the clones
+    upstream.dest = local / "_repos" / upstream.dest.name
+    upstream.commit("IGNORED/\n", ".gitignore")
+    dest = live_clone(upstream)
+    for root in (dest / "LOCAL", dest / "IGNORED", dest / "NESTED", local / "LOCAL"):
+        root.mkdir()
+        (root / "__init__.py").touch()
+    git = str(service_repo.binaries.Git)
+    subprocess.run([git, "init", "-q", str(dest / "NESTED")], check=True)  # a service cloned in by hand
+    (dest / "HARDLINK").mkdir()
+    (dest / "HARDLINK" / "__init__.py").hardlink_to(dest / "EXAMPLE" / "__init__.py")
+    for name in ("EMPTY", "__pycache__", "_private"):
+        (dest / name).mkdir()
+    (dest / "__pycache__" / "__init__.py").touch()
+    (dest / "_private" / "__init__.py").touch()
+    (dest / "stray.py").touch()
+    (upstream.repo / "EXAMPLE" / "__init__.py").unlink()
+    for name in ("LOCAL", "NEW"):
+        (upstream.repo / name).mkdir()
+    (upstream.repo / "LOCAL" / "README").touch()  # beside the untracked __init__.py, so both stay
+    upstream.commit("X = 1\n", "NEW/__init__.py")
+
+    def discover(staged=None) -> list[Path]:
+        return services.discover_candidate_service_paths([upstream.spec, str(local)], staged=staged)
+
+    staging = service_repo.StagedServiceRepos()
+    staging.stage([upstream.spec, str(local)], force=force)
+    [staged] = staging.repos
+    kept = [dest / tag / "__init__.py" for tag in ("HARDLINK", "IGNORED", "LOCAL", "NESTED")]
+    assert discover(staging.overrides) == [*kept, staged.path / "NEW" / "__init__.py"]
+    staging.promote()
+    staging.commit()
+    staging.cleanup()
+    assert discover() == [*kept, dest / "NEW" / "__init__.py"]
+
+
+def test_staged_discovery_skips_hidden_and_linked_services(upstream, tmp_path):
+    from downstream.downloader.core import services
+
+    dest = live_clone(upstream)
+    outside = tmp_path / "outside"
+    for root in (outside, dest / ".hidden"):
+        root.mkdir()
+        (root / "__init__.py").touch()
+    (dest / "LINK").symlink_to(outside, target_is_directory=True)
+    (dest / "LINKED_INIT").mkdir()
+    (dest / "LINKED_INIT" / "__init__.py").symlink_to(outside / "__init__.py")
+    upstream.commit("X = 2\n")
+
+    staging = service_repo.StagedServiceRepos()
+    staging.stage([upstream.spec], data_dir=upstream.data)
+    [staged] = staging.repos
+    assert services.discover_candidate_service_paths(
+        [upstream.spec], data_dir=upstream.data, staged=staging.overrides
+    ) == [staged.path / "EXAMPLE" / "__init__.py"]
+    staging.cleanup()
+
+
+@pytest.mark.parametrize("force", [False, True])
+@pytest.mark.parametrize(
+    ("tracked", "on_disk"),
+    [
+        ("FOO/__init__.py", "foo/__init__.py"),
+        ("SVC/__INIT__.PY", "SVC/__init__.py"),
+        ("CAF\u00c9/__init__.py", "CAFE\u0301/__init__.py"),
+    ],
+    ids=["folder_case", "file_case", "accent"],
+)
+def test_staged_discovery_skips_a_tracked_service_the_disk_names_differently(upstream, force, tracked, on_disk):
+    from downstream.downloader.core import services
+
+    (upstream.repo / tracked).parent.mkdir()
+    upstream.commit("X = 1\n", tracked)
+    dest = live_clone(upstream)
+    (dest / tracked).parent.rename((dest / on_disk).parent)
+    if not ((dest / tracked).exists() and (dest / on_disk).exists()):
+        pytest.skip("on this disk the two names are different files")
+    (upstream.repo / tracked).unlink()
+    upstream.commit("X = 2\n")
+
+    staging = service_repo.StagedServiceRepos()
+    staging.stage([upstream.spec], data_dir=upstream.data, force=force)
+    [staged] = staging.repos
+    assert services.discover_candidate_service_paths(
+        [upstream.spec], data_dir=upstream.data, staged=staging.overrides
+    ) == [staged.path / "EXAMPLE" / "__init__.py"]
+    staging.promote()
+    staging.commit()
+    staging.cleanup()
+    assert not (dest / on_disk).exists()
+
+
+def test_staged_discovery_skips_an_added_service_a_forced_promotion_removes(upstream):
+    from downstream.downloader.core import services
+
+    dest = live_clone(upstream)
+    (dest / "ADDED").mkdir()
+    (dest / "ADDED" / "__init__.py").touch()
+    subprocess.run([str(service_repo.binaries.Git), "-C", str(dest), "add", "ADDED"], check=True)
+    (dest / "EXAMPLE" / "__init__.py").unlink()  # still tracked, and put back by the promotion
+    upstream.commit("X = 2\n")
+
+    staging = service_repo.StagedServiceRepos()
+    staging.stage([upstream.spec], data_dir=upstream.data, force=True)
+    [staged] = staging.repos
+    assert services.discover_candidate_service_paths(
+        [upstream.spec], data_dir=upstream.data, staged=staging.overrides
+    ) == [staged.path / "EXAMPLE" / "__init__.py"]
+    staging.promote()
+    staging.commit()
+    staging.cleanup()
+    assert not (dest / "ADDED").exists()
+
+
+def test_staged_discovery_leaves_out_live_services_when_git_cannot_list_them(upstream, caplog):
+    from downstream.downloader.core import services
+
+    dest = live_clone(upstream)
+    (dest / "LOCAL").mkdir()
+    (dest / "LOCAL" / "__init__.py").touch()
+    upstream.commit("X = 2\n")
+    staging = service_repo.StagedServiceRepos()
+    staging.stage([upstream.spec], data_dir=upstream.data)
+    [staged] = staging.repos
+    (dest / ".git" / "index").write_text("not an index")
+
+    assert services.discover_candidate_service_paths(
+        [upstream.spec], data_dir=upstream.data, staged=staging.overrides
+    ) == [staged.path / "EXAMPLE" / "__init__.py"]
+    assert "could not list the untracked services" in caplog.text
+    staging.cleanup()
+
+
+@pytest.mark.parametrize(
+    ("force", "ignored", "refused"),
+    [
+        (False, False, True),
+        (True, False, False),
+        (False, True, False),
+        (True, True, False),
+    ],  # git replaces ignored files
+)
+@pytest.mark.parametrize("replacement", ["package", "file", "link", "init_directory"])
+def test_staged_commit_that_tracks_an_untracked_service_wins(upstream, force, ignored, refused, replacement):
+    from downstream.downloader.core import services
+
+    if ignored:
+        upstream.commit("BOTH\n", ".gitignore")
+    dest = live_clone(upstream)
+    init = dest / "BOTH" / "__init__.py"
+    init.parent.mkdir()
+    init.write_text("class BOTH:\n    ALIASES = ('local',)\n")
+    (upstream.repo / ".gitignore").unlink(missing_ok=True)
+    if replacement == "package":
+        (upstream.repo / "BOTH").mkdir()
+        upstream.commit("class BOTH:\n    ALIASES = ('upstream',)\n", "BOTH/__init__.py")
+    elif replacement == "file":
+        upstream.commit("now a file\n", "BOTH")
+    elif replacement == "link":
+        (upstream.repo / "BOTH").symlink_to("nowhere")
+        upstream.commit("now a link\n", "README")
+    else:
+        (upstream.repo / "BOTH" / "__init__.py").mkdir(parents=True)
+        upstream.commit("now a directory\n", "BOTH/__init__.py/README")
+    directories = SimpleNamespace(services=[upstream.spec], data=upstream.data)
+
+    def resolved(staged=None) -> list[str]:
+        metadata = services.CandidateServiceMetadata.from_directories(directories, staged=staged)
+        return [metadata.get_tag(name) for name in ("both", "upstream", "local")]
+
+    staging = service_repo.StagedServiceRepos()
+    staging.stage([upstream.spec], data_dir=upstream.data, force=force)
+    theirs = ["BOTH", "BOTH", "local"] if replacement == "package" else ["both", "upstream", "local"]
+    assert resolved(staging.overrides) == theirs
+    if refused:
+        with pytest.raises(service_repo.PromotionError):
+            staging.promote()
+        staging.cleanup()
+        assert resolved() == ["BOTH", "upstream", "BOTH"]  # the live clone is as it was
+    else:
+        staging.promote()
+        staging.commit()
+        staging.cleanup()
+        assert resolved() == theirs
 
 
 def test_stage_new_spec_then_promote_pins_the_staged_commit(upstream, monkeypatch):

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import os
 import threading
 import time
 import zlib
@@ -18,7 +19,7 @@ from tests.downloader.remote.sessions import stub_service_build
 from downstream.downloader.core.api import auth_policy
 from downstream.downloader.core.api import session_store as session_store_module
 from downstream.downloader.core.api.input_bridge import AUTH_INPUT_TIMEOUT, InputBridge
-from downstream.downloader.core.api.request_cache import write_client_cache
+from downstream.downloader.core.api.request_cache import collect_cache_files, write_client_cache
 from downstream.downloader.core.api.session_store import PendingCreate, SessionEntry, SessionStore
 from downstream.downloader.core.cacher import Cacher
 from downstream.downloader.core.config import config
@@ -120,7 +121,7 @@ async def test_close_ends_every_session_and_removes_its_cache_dir(
     removed: list = []
     published: list = []
     monkeypatch.setattr(
-        SessionStore, "cleanup_cache_dir", staticmethod(lambda tag, cache_root=None: removed.append(tag))
+        SessionStore, "cleanup_cache_dir", staticmethod(lambda tag, cache_roots=None: removed.append(tag))
     )
     monkeypatch.setattr(session_store_module, "_publish", lambda *a, **k: published.append(a))
     monkeypatch.setattr(session_store_module, "_schedule_pending_reload", lambda tag: published.append(tag))
@@ -141,7 +142,7 @@ async def test_close_ends_every_session_and_removes_its_cache_dir(
 async def test_get_expiry_removes_cache_dir(store: SessionStore, monkeypatch: pytest.MonkeyPatch) -> None:
     removed: list = []
     monkeypatch.setattr(
-        SessionStore, "cleanup_cache_dir", staticmethod(lambda tag, cache_root=None: removed.append(tag))
+        SessionStore, "cleanup_cache_dir", staticmethod(lambda tag, cache_roots=None: removed.append(tag))
     )
     entry = await store.create("EXAMPLE", _FakeService())
     entry.cache_tag = "_sessions/k/s/EXAMPLE"
@@ -212,11 +213,11 @@ async def test_a_session_keeps_the_cache_root_it_was_created_under(
 ) -> None:
     old, new = moved_cache
     entry = await store.create("EXAMPLE", None, cache_tag=TAG)
-    pinned = await store.create("EXAMPLE", None, cache_tag=TAG, cache_root=new)
     monkeypatch.setattr(config.directories, "cache", new)
+    later = await store.create("EXAMPLE", None, cache_tag=TAG)
 
-    assert entry.cache_root == old
-    assert pinned.cache_root == new
+    assert list(entry.cache_roots) == [old, new]
+    assert list(later.cache_roots) == [new]
 
 
 @pytest.mark.parametrize("ending", ["delete", "get", "sweep", "close", "evict", "replace"])
@@ -275,6 +276,16 @@ async def test_remove_cache_dirs_still_takes_plain_tags(moved_cache: tuple[Path,
     _assert_no_session_cache(old)
 
 
+def test_an_empty_list_of_roots_leaves_the_live_root_alone(moved_cache: tuple[Path, Path]) -> None:
+    old, _ = moved_cache
+    _seed(old)
+
+    assert collect_cache_files(TAG, cache_roots=[]) == {}
+    SessionStore.cleanup_cache_dir(TAG, cache_roots=[])
+
+    assert (old / TAG / "tokens.json").exists()
+
+
 async def test_delete_returns_the_client_cache_from_both_roots_and_removes_them(
     store: SessionStore, moved_cache: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -284,6 +295,7 @@ async def test_delete_returns_the_client_cache_from_both_roots_and_removes_them(
     await store.create("EXAMPLE", None, session_id="s", cache_tag=TAG, client_auth=True)
     _seed(old, "tokens", '{"v": "old"}')
     _seed(old, "profile", '{"v": "kept"}')
+    os.utime(old / TAG / "tokens.json", (1, 1))
     monkeypatch.setattr(config.directories, "cache", new)
     _seed(new, "tokens", '{"v": "new"}')
 
@@ -345,7 +357,7 @@ async def test_an_upload_lands_where_authentication_reads_it_when_a_reload_moves
     )
     session_id = created.session_id
     await asyncio.gather(*store._logins)
-    assert store.peek(session_id).cache_root == new
+    assert list(store.peek(session_id).cache_roots) == [old, new]
     returned_cache = await engine.auth.close_session(session_id)
 
     assert read == [{"seen": "client"}]

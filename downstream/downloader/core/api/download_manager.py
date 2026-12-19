@@ -584,6 +584,8 @@ def perform_download(
         raise APIError(APIErrorCode.DOWNLOAD_ERROR, f"Download failed: {exc.reason}") from exc
 
     except SystemExit as exc:
+        if getattr(exc, "kind", None) == APIErrorCode.FILTERS_REJECTED:  # the RemoteError of a relayed job
+            raise APIError(APIErrorCode.FILTERS_REJECTED, str(exc)) from exc
         if exc.code != 0:
             log.error(f"Download exited with code {exc.code}")
             log.debug("Stdout: %s", stdout_capture.getvalue())
