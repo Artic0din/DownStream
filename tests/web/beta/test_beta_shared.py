@@ -388,9 +388,11 @@ def test_session_boundary_clears_held_refresh_downloads_and_setup_drafts(downstr
         page.route(re.compile(r"/api/(?:busy|state)\?late$"), lambda route: held_late.append(route))
         page.evaluate("() => { void fetch('/api/busy?late'); void fetch('/api/state?late') }")
         _until_route(page, lambda: len(held_late) == 2)
-    page.get_by_role("alertdialog", name="Sign out of this browser?").get_by_role(
-        "button", name="Sign out", exact=True
-    ).click()
+    with page.expect_response("**/api/logout") as logout:
+        page.get_by_role("alertdialog", name="Sign out of this browser?").get_by_role(
+            "button", name="Sign out", exact=True
+        ).click()
+    assert logout.value.ok  # a 401 can also show the sign-in screen while the session is still live
     expect(page.get_by_label("Password")).to_be_visible()
     for route in held_late:
         name, handle = ("busy", handle_busy) if "/api/busy" in route.request.url else ("state", handle_state)
