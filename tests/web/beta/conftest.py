@@ -122,7 +122,7 @@ async def _hold_automatic_sync() -> None:
 
     Harbor Lights' S01E04 aired three days ago and is still missing, so the real sweep would take it.
     The fake downloader asks a question as soon as that job starts, and a screen that already has one
-    audio question then counts two. A test that wants the sweep leaves it on and clicks Sync Now.
+    audio question then counts two. Sync Now still works.
     """
     while True:
         await asyncio.sleep(3600)
@@ -169,9 +169,9 @@ def serve(app: aioweb.Application, port: int = 0) -> tuple[str, Callable[[], Non
 @pytest.fixture
 def downstream(tmp_path, monkeypatch, request):
     """start(config) runs the server: config None is a new install, else it is written as config.yaml (the password
-    is set to harness.PASSWORD). backup puts that config in backups/, as an automatic backup. sweep False leaves the
-    hourly sync unstarted, so a missing episode already inside its window is not downloaded while the test watches.
-    replaces stops that server and starts this one at its address."""
+    is set to harness.PASSWORD). backup puts that config in backups/, as an automatic backup. replaces stops that
+    server and starts this one at its address. The hourly sync never starts, so a test that runs on the hour sees no
+    download it didn't ask for."""
     servers, stops = [], []
 
     def start(
@@ -179,7 +179,6 @@ def downstream(tmp_path, monkeypatch, request):
         *,
         backup: dict | None = None,
         env: dict[str, str] | None = None,
-        sweep: bool = True,
         replaces: Server | None = None,
     ) -> Server:
         port = 0
@@ -201,8 +200,8 @@ def downstream(tmp_path, monkeypatch, request):
         importlib.reload(web_sync)
         web_sync.set_engine(downloader.engine)
         web = importlib.reload(web_mod)
-        if not sweep:  # after the reload, which registered the real hourly sweep
-            web.COORDINATOR.loops.register("run_automatic_syncs", _hold_automatic_sync)
+        # after the reload, which registered the real hourly sweep
+        web.COORDINATOR.loops.register("run_automatic_syncs", _hold_automatic_sync)
         for folder in ("downloads", "cookies", "downloader/WVDs", "downloader/PRDs"):
             (tmp_path / folder).mkdir(parents=True, exist_ok=True)
         (tmp_path / "downloader" / "downstream.yaml").write_text("serve:\n  api_secret: x\n")

@@ -66,7 +66,7 @@ def test_contrast_is_checked_after_the_page_fades_in(page):
 def test_a_held_sweep_is_the_sync_the_server_runs(downstream, tmp_path):
     """The hourly sync waits for the next grid, so a badge test still passes when the hold was never
     registered, until a run starts on the hour. This checks the factory the server was given."""
-    server = downstream(configured(tmp_path), sweep=False)
+    server = downstream(configured(tmp_path))
     factory = server.web.COORDINATOR.loops._specs["run_automatic_syncs"]
     assert factory is sys.modules[downstream.__module__]._hold_automatic_sync
 

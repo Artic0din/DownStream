@@ -28,7 +28,7 @@ def assert_no_sideways_scroll(page):
 
 
 def test_library_preloads_the_other_tab_without_fetching_its_data(downstream, tmp_path, page):
-    server = downstream(with_radarr(tmp_path), sweep=False)
+    server = downstream(with_radarr(tmp_path))
     server.sonarr.radarr = [FILM]
     server.log_in(page)
     requests = []

@@ -67,7 +67,7 @@ def scan(**found) -> dict:
 
 
 def test_8_audio_and_languages(downstream, tmp_path, screen):
-    server = downstream(configured(tmp_path), sweep=False)  # The hourly sweep also takes S01E04.
+    server = downstream(configured(tmp_path))
     server.log_in(screen)
     screen.goto(f"{server.url}/#/settings/downloads")
     ask_audio(1004, watched=True)

@@ -6,7 +6,7 @@ from beta_harness import FILM, wait_until, with_radarr
 
 
 def test_library_survives_upstream_outage(downstream, tmp_path, page, monkeypatch):
-    server = downstream(with_radarr(tmp_path), sweep=False)
+    server = downstream(with_radarr(tmp_path))
     server.sonarr.radarr = [FILM]
     server.log_in(page)
 
@@ -31,7 +31,7 @@ def test_library_survives_upstream_outage(downstream, tmp_path, page, monkeypatc
 
 
 def test_catalogue_artwork_is_local_private_and_shared(downstream, tmp_path, page, monkeypatch, playwright):
-    server = downstream(with_radarr(tmp_path), sweep=False)
+    server = downstream(with_radarr(tmp_path))
     url = "https://image.tmdb.org/t/p/original/test.jpg"
     images = [{"coverType": "poster", "remoteUrl": url}]
     server.sonarr.radarr = [dict(FILM, images=images)]
@@ -64,7 +64,7 @@ def test_catalogue_artwork_is_local_private_and_shared(downstream, tmp_path, pag
 def test_series_sync_refreshes_only_changed_episode_lists(downstream, tmp_path, page, monkeypatch):
     import asyncio
 
-    server = downstream(with_radarr(tmp_path), sweep=False)
+    server = downstream(with_radarr(tmp_path))
     server.log_in(page)
     assert page.request.get(server.url + "/api/state").json()["series"]
     calls = []
