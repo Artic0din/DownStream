@@ -1503,6 +1503,23 @@ def test_a_worker_renamed_here_is_not_another_tabs_change(downstream, tmp_path, 
     assert server.config()["service_defaults"]["ATVP"]["worker"] == "us-worker"
 
 
+@pytest.mark.parametrize("picked", ["us-worker", ""], ids=["another-worker", "this-server"])
+def test_a_worker_removed_here_is_not_another_tabs_change(downstream, tmp_path, page: Page, picked):
+    server = visit(downstream, tmp_path, page, "settings/connections", with_workers(tmp_path))
+    route = page.get_by_role("region", name="Service Routing").get_by_label("Apple TV+")
+    route.select_option(picked)
+    page.get_by_role("region", name="Downloader").get_by_label("Cache Folder").fill("/srv/cache-1")
+    workers, sheet = page.get_by_role("region", name="Workers"), page.get_by_role("dialog")
+    workers.get_by_role("button", name=re.compile("eu-worker")).click()
+    sheet.get_by_role("button", name="Remove Worker").click()
+    page.get_by_role("alertdialog").get_by_role("button", name="Remove").click()
+    expect(workers.get_by_role("button", name=re.compile("eu-worker"))).to_have_count(0)
+    expect(route).to_have_value(picked)
+    assert save_on_leaving(page) == 200
+    assert (server.config().get("service_defaults", {}).get("ATVP", {}).get("worker") or "") == picked
+    assert saved(server, "cache_dir") == ("/srv/cache-1",)
+
+
 def test_a_draft_is_saved_beside_what_another_tab_changed_meanwhile(downstream, tmp_path, page: Page):
     server = visit(downstream, tmp_path, page, "settings/automation")
     main = page.get_by_role("main")

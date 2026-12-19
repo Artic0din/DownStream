@@ -291,7 +291,8 @@ export class SettingsStore {
           .filter(([, worker]) => now || worker !== was)
           .map(([tag, worker]) => [tag, worker === was ? now : worker]),
       );
-      for (const tag of Object.keys(saved.service_defaults ?? {})) {
+      // Both: a service left with no worker is gone from what was saved
+      for (const tag of Object.keys({ ...draft.baseConfig.service_defaults, ...saved.service_defaults })) {
         if (draft.typedOver[tag] === was) {
           draft.typedOver[tag] = now;
         }
