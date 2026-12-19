@@ -76,7 +76,7 @@ def test_startup_preserves_newer_download_state(tmp_path: Path, start, steps, re
             return jobs.AttemptObservation(reply)
         return jobs.AttemptObservation(reply, failure=FAILURE if reply == "failed" else None, attempt_id="A")
 
-    recovery.reconcile_startup(probe)
+    records = recovery.reconcile_startup(probe)
     assert before_merge is not None
     (saved,) = jobs.JobStore(path).load()
     if steps:
@@ -94,3 +94,4 @@ def test_startup_preserves_newer_download_state(tmp_path: Path, start, steps, re
         }
         (child,) = saved.children
         assert (child.state, child.attempt_job_id) == expected[reply]
+    assert records == (saved,)

@@ -230,6 +230,37 @@ def test_coordinator_reconcile_startup_restores_pause_state(tmp_path: Path):
     assert admitted.job_id in fresh.queue_snapshot().paused_batches
 
 
+@pytest.mark.parametrize("cancel", [True, False], ids=["cancelled", "unchanged"])
+def test_resume_queue_uses_current_records_after_unreachable_probe(tmp_path: Path, monkeypatch, cancel):
+    from downstream.web import sync, web
+
+    coord = JobCoordinator(data_dir=tmp_path, engine=FakeEngine())
+    store = coord.job_store()
+    item = jobs.episode_item(21)
+    request = jobs.NormalizedJobRequest(None, None, (item,), {"kind": "manual"})
+    batch = "20260601-120000-111111"
+    assert store.admit(request, job_id=batch) == jobs.Added(batch)
+    store.start_child_attempt(batch, item.id, "A")
+    starts = []
+    sweeps = []
+
+    def probe(child, _backend):
+        assert child.attempt_job_id == "A"
+        if cancel:
+            jobs.JobStore(store.path).cancel_child(batch, item.id, expected_attempt_id="A")
+        return jobs.AttemptObservation("unreachable")
+
+    monkeypatch.setattr(sync, "probe_attempt", probe)
+    monkeypatch.setattr(sync, "settle_publish_journals", lambda records, _coord: sweeps.append(records))
+    monkeypatch.setattr(web, "run_sync", lambda ids, **kwargs: starts.append(ids))
+
+    resumed = web.resume_queue(coord)
+
+    assert starts == ([] if cancel else [[21]])
+    assert resumed == (0 if cancel else 1)
+    assert sweeps == [jobs.JobStore(store.path).load()]
+
+
 # ---- LoopSupervisor tests ----
 
 
