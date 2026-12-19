@@ -36,9 +36,11 @@ from beta_harness import (
     SERIES,
     SETTLED,
     WIDEVINE,
+    activate,
     assert_accessible,
     configured,
     devised,
+    is_webkit,
     on_screen,
     wait_until,
     with_radarr,
@@ -378,10 +380,14 @@ def test_episode_disclosure_motion_and_focus(
             expect(chevron).to_have_css("rotate", rotation)
 
     check(initially_open)
-    toggle.dblclick()
+    if is_webkit(screen):
+        toggle.press("Enter")
+        toggle.press("Enter")
+    else:
+        toggle.dblclick()
     expect(toggle).to_be_focused()
     check(initially_open)
-    toggle.click()
+    activate(toggle)
     expect(toggle).to_be_focused()
     check(not initially_open)
     screen.keyboard.press("Enter")

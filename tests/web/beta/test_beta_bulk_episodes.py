@@ -11,10 +11,12 @@ from playwright.sync_api import Locator, Page, expect
 from beta_harness import (
     NOW,
     SERIES,
+    activate,
     assert_accessible,
     checked,
     configured,
     on_screen,
+    tab_key,
     upgradable,
     with_files,
 )
@@ -264,11 +266,11 @@ def test_episodes_heading_and_series_link_stay_clear_of_selection(downstream, tm
     check_header()
 
     for keyboard in (False, True):
-        select.click()
+        activate(select)
         expect(count).to_have_text("4 Selected")
         if keyboard:
-            page.keyboard.press("Shift+Tab")
-            page.keyboard.press("Shift+Tab")
+            page.keyboard.press(f"Shift+{tab_key(page)}")
+            page.keyboard.press(f"Shift+{tab_key(page)}")
             expect(back).to_be_focused()
             page.keyboard.press("Enter")
         else:
