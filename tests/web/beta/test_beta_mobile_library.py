@@ -97,6 +97,14 @@ def test_large_library_defers_distant_posters_and_restores_position(
             )
         )
     monkeypatch.setattr(server.web, "sonarr_series", lambda: shows)
+    # Real posters are 2:3, like their placeholders. A square image would shrink its row as it loads.
+    page.route(
+        "**/services/ATVP.png?poster=*",
+        lambda route: route.fulfill(
+            content_type="image/svg+xml",
+            body='<svg xmlns="http://www.w3.org/2000/svg" width="200" height="300"/>',
+        ),
+    )
     requested = set()
     page.on("request", lambda req: requested.add(req.url) if "?poster=" in req.url else None)
     server.log_in(page)
@@ -138,7 +146,6 @@ def test_large_library_defers_distant_posters_and_restores_position(
     home = page.get_by_role("navigation").get_by_role("link", name="Home")
     halfway = open_and_record_position(home)
     expect(page.get_by_role("heading", name="Home", exact=True)).to_be_visible()
-    requested.clear()  # Back creates new images, some of which may stay offscreen.
     page.go_back()
     expect(scroll).to_have_js_property("scrollTop", halfway)
     expect(links).to_have_count(96)
@@ -151,19 +158,6 @@ def test_large_library_defers_distant_posters_and_restores_position(
     }""")
     expect(last).to_be_in_viewport()
     assert server.url + "/services/ATVP.png?poster=359" in requested
-    # Earlier rows can still shrink after the last poster loads. Wait for this
-    # visit's poster requests before scrolling to the bottom. Chromium can reuse
-    # an unfinished request without reporting it, so wait for posters in view too.
-    page.locator(".lib-open img").evaluate_all(
-        """(images, urls) => Promise.all(images
-            .filter(img => {
-                const box = img.getBoundingClientRect();
-                return urls.includes(img.src) || (box.bottom > 0 && box.top < innerHeight);
-            })
-            .map(img => img.decode()))""",
-        list(requested),
-    )
-    scroll.evaluate("sc => sc.scrollTop = sc.scrollHeight")
     top = open_and_record_position(home)
     assert top > 0
     expect(page.get_by_role("heading", name="Home", exact=True)).to_be_visible()
