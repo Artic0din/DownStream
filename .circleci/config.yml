@@ -249,7 +249,8 @@ jobs:
       - ci-mode
       - halt-unless:
           condition: '[ "$CI_MODE" = main ] || [ "$CI_MODE" = tag ]'
-      - checkout
+      - checkout:
+          method: full
       - run:
           name: Validate release tag version (>= v1.0.0)
           command: |
@@ -277,30 +278,7 @@ jobs:
 
             expected_digest="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "${sha_tag}")"
             test -n "${expected_digest}"
-            digest_ref="${image}@${expected_digest}"
-
-            promoted=()
-            create_args=(--prefer-index=false)
-            if [ "$CI_MODE" = main ]; then
-              create_args+=(--tag "${image}:latest")
-              promoted+=("${image}:latest")
-            else
-              # Not latest: a tag takes longer to test, so main may have published a newer one by now.
-              version="${CIRCLE_TAG#v}"
-              create_args+=(--tag "${image}:${version}")
-              promoted+=("${image}:${version}")
-            fi
-
-            docker buildx imagetools create "${create_args[@]}" "${digest_ref}"
-            for tag in "${promoted[@]}"; do
-              actual_digest="$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "${tag}")"
-              if [ "${actual_digest}" != "${expected_digest}" ]; then
-                echo "Digest mismatch for ${tag}: expected ${expected_digest}, got ${actual_digest}" >&2
-                exit 1
-              fi
-            done
-
-            echo "Published ${digest_ref} (${sha_tag}; promoted: ${promoted[*]})"
+            python3 tools/ci/promote_image.py "$image" "$expected_digest"
 
 workflows:
   ci:

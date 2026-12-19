@@ -11,7 +11,7 @@ GitHub Actions runs only the [Release](releasing.md) workflow.
 | `test-unit` | Yes | No | Yes |
 | `test-playwright` (every browser test) | No | No | Yes |
 | `docker-build-and-smoke` | When the image changes | No | No |
-| `docker-publish` | No | Publishes `latest` and `sha-<commit>` | Publishes the version and `sha-<commit>` |
+| `docker-publish` | No | Publishes `sha-<commit>`, and `latest` unless it is already at a newer commit | Publishes the version and `sha-<commit>` |
 
 A job with nothing to do stops early and counts as passed, so a green check doesn't mean that its tests ran.
 
