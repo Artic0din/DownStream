@@ -85,13 +85,20 @@ def test_close_waits_for_a_push(monkeypatch) -> None:
     assert closed.is_set()
 
 
-def test_slow_vault_does_not_stall_fast_vault() -> None:
-    slow = FakeVault("slow", None, delay=0.5)
-    fast = FakeVault("fast", "bb" * 16, delay=0.005)
+def test_slow_vault_does_not_stall_fast_vault(monkeypatch) -> None:
+    slow, fast = FakeVault("slow", None), FakeVault("fast", "bb" * 16, delay=0.005)
+    release = threading.Event()
+    answered = []
+
+    def get_key(kid, service):
+        release.wait(10)  # held until every lookup is over: one that waits for it only returns at this limit
+        answered.append(kid)
+
+    monkeypatch.setattr(slow, "get_key", get_key)
     with make(slow, fast) as stores:
-        for i in range(20):
-            start = time.monotonic()
-            key, source = stores.get_key(f"kid-{i}")
-            elapsed = time.monotonic() - start
-            assert (key, source) == ("bb" * 16, fast)
-            assert elapsed < 0.25, f"lookup {i} stalled for {elapsed:.3f}s behind slow vault"
+        try:
+            for i in range(20):
+                assert stores.get_key(f"kid-{i}") == ("bb" * 16, fast)
+                assert not answered, f"lookup {i} waited for the slow vault"
+        finally:
+            release.set()
