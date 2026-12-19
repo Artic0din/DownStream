@@ -7,7 +7,7 @@ from playwright.sync_api import expect
 
 from tools.ci import benchmark_observer as observer
 from tools.ci.benchmark_fixture import BASE, start_offline_server
-from tools.ci.benchmark_frontend import PROFILES
+from tools.ci.benchmark_frontend import PROFILES, open_page
 from tools.ci.benchmark_journeys import journey_table
 
 TITLE = "#f-profile select[name=title]"
@@ -31,9 +31,9 @@ def editor(request, library):
 
 
 @pytest.fixture
-def intercepted(new_context, editor):
+def intercepted(browser, editor):
     server, _ = editor
-    with new_context(**PROFILES["desktop"]) as context:
+    with browser.new_context(**PROFILES["desktop"], service_workers="block") as context:
         page = context.new_page()
         server.log_in(page)
         page.set_default_timeout(10000)
@@ -104,12 +104,10 @@ def test_unconfigured_radarr_is_a_separate_expectation(editor, intercepted):
     assert server.url + "/api/movies" not in requests
 
 
-def test_recheck_the_editor_after_mutations(new_context, editor):
+def test_recheck_the_editor_after_mutations(browser, editor):
     server, journey = editor
-    with new_context(timezone_id="Australia/Melbourne", **PROFILES["mobile"]) as context:
-        page = context.new_page()
-        server.log_in(page)
-        observer.install(page)
+    page = open_page(browser, "mobile", server)
+    with page.context:
         page.goto(server.url + "/#/settings/profiles")
         page.locator('a[href*="/profiles/new/"]').first.wait_for()
         observer.arm(page, journey.ready_js(), "hashchange")
