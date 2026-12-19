@@ -24,10 +24,10 @@ def test_the_app_runs_offline_against_the_fakes(downstream, tmp_path, page, offl
     wait_until(lambda: jobs_for(server, "S01E03"), 15)
 
     assert page.goto(server.url).ok  # the page itself, in a real browser
-    with page.expect_event(
-        "requestfailed", lambda request: request.url == "http://example.test/"
-    ) as failed:  # not the page's own
-        page.evaluate("() => { new Image().src = 'http://example.test/'; }")
+    # the app serves this image on localhost too, so a request the harness lets through loads instead of failing
+    outside = server.url.replace("127.0.0.1", "localhost") + "/wordmark.svg"
+    with page.expect_event("requestfailed", lambda request: request.url == outside) as failed:  # not the page's own
+        page.evaluate("url => { new Image().src = url; }", outside)
     assert failed.value in offline_page
 
 
