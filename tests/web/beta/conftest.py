@@ -14,7 +14,7 @@ import pytest
 import requests
 import yaml
 from aiohttp import web as aioweb
-from playwright.sync_api import Browser, Page, expect
+from playwright.sync_api import Browser, Page, Request, expect
 from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
@@ -239,12 +239,20 @@ def downstream(tmp_path, monkeypatch, request):
 
 
 @pytest.fixture(autouse=True)
-def offline_page(request) -> None:
-    """The browser is offline too, and its actions wait 5 s, not Playwright's 30: the page answers at once or never."""
+def offline_page(request) -> list[Request]:
+    """Block external requests and return the ones this page aborted."""
+    aborted: list[Request] = []
+
+    def block(route):
+        # WebKit can emit requestfailed before abort() returns.
+        aborted.append(route.request)
+        route.abort()
+
     if "page" in request.fixturenames:
         page = request.getfixturevalue("page")
         page.set_default_timeout(5_000)
-        page.route(ELSEWHERE, lambda route: route.abort())
+        page.route(ELSEWHERE, block)
+    return aborted
 
 
 @pytest.fixture(params=[390, 1280], ids=["390px", "1280px"])
