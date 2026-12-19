@@ -2,9 +2,10 @@
 
 import json
 import os
+import signal
 import subprocess
 import sys
-from time import monotonic
+from time import monotonic, sleep
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -212,18 +213,8 @@ def test_final_git_failure_keeps_the_observation_and_rejects_the_run(browser_cli
         scorecard([report], report)
 
 
-@pytest.mark.skipif(os.name != "posix", reason="Uses a shell Git stub and POSIX process IDs")
-@pytest.mark.parametrize(
-    "fault, expected",
-    [
-        ("normal", None),
-        ("changed", "checkout-changed"),
-        ("git", "checkout-unverified"),
-        ("bundle", "checkout-unverified"),
-        ("crash", "checkout-unverified"),
-    ],
-)
-def test_final_checkout_saves_samples_and_stops_children(browser_cli, tmp_path, fault, expected):
+@pytest.fixture
+def checkout_env(tmp_path, fault):
     sample = {"outcome": "ok", "visible_ms": 31, "overflow_px": 0, **CONNECTED}
     root = tmp_path / "checkout"
     for name in ("tools/ci/benchmark_observer.js", "tests/web/beta/beta_harness.py", "downstream/web/dist/index.html"):
@@ -232,7 +223,7 @@ def test_final_checkout_saves_samples_and_stops_children(browser_cli, tmp_path, 
         path.touch()
     git = tmp_path / "git"
     git.write_text("""#!/bin/sh
-if [ "$FAULT" = git ] && [ -f "$CASE/collected" ] && [ "$1" = log ]; then
+if [ "${FAULT#single-}" = git ] && [ -f "$CASE/collected" ] && [ "$1" = log ]; then
     echo "$PPID $$" > "$CASE/pids"
     echo private-command-output >&2
     exec sleep 8
@@ -252,6 +243,8 @@ runner.ROOT = case / "checkout"
 
 index = runner.ROOT / "downstream/web/dist/index.html"
 fault = os.environ["FAULT"]
+if fault == "single-git":
+    os.killpg = os.kill
 
 def collect(args, folder, report):
     report["cells"]["cold/movies"] = {"samples": [json.loads(os.environ["SAMPLE"])]}
@@ -271,7 +264,7 @@ def on_open(event, args):
 runner.benchmark = collect
 sys.addaudithook(on_open)
 """)
-    env = {
+    return {
         **os.environ,
         "FAULT": fault,
         "SAMPLE": json.dumps(sample),
@@ -279,6 +272,22 @@ sys.addaudithook(on_open)
         "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"],
         "PYTHONPATH": str(tmp_path) + os.pathsep + str(runner.ROOT),
     }
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Uses a shell Git stub and POSIX process IDs")
+@pytest.mark.parametrize(
+    "fault, expected",
+    [
+        ("normal", None),
+        ("changed", "checkout-changed"),
+        ("git", "checkout-unverified"),
+        ("single-git", "checkout-unverified"),
+        ("bundle", "checkout-unverified"),
+        ("crash", "checkout-unverified"),
+    ],
+)
+def test_final_checkout_saves_samples_and_stops_children(browser_cli, tmp_path, checkout_env, expected):
+    sample = json.loads(checkout_env["SAMPLE"])
     result = subprocess.run(
         [
             sys.executable,
@@ -290,7 +299,7 @@ sys.addaudithook(on_open)
             "--timeout",
             "60000",
         ],
-        env=env,
+        env=checkout_env,
         capture_output=True,
         text=True,
         timeout=10,
@@ -309,6 +318,34 @@ sys.addaudithook(on_open)
         for before, after in [([report], {}), ([{}], report)]:
             with pytest.raises(ValueError, match="aborted"):
                 scorecard(before, after)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Uses POSIX process groups")
+@pytest.mark.parametrize("fault", ["git", "bundle"])
+def test_blocked_verifier_stops_after_runner_dies(tmp_path, checkout_env):
+    (tmp_path / "collected").touch()
+    marker = tmp_path / "pids"
+    command = "from tools.ci import benchmark_frontend as b; b.FINAL_CHECK_SECONDS = 1; b.final_provenance()"
+    with subprocess.Popen([sys.executable, "-c", command], env=checkout_env) as parent:
+        try:
+            limit = monotonic() + 5
+            while not marker.exists() or not marker.read_text().strip():
+                assert parent.poll() is None and monotonic() < limit
+                sleep(0.02)
+            verifier = int(marker.read_text().split()[0])
+            assert os.getpgid(verifier) == verifier != parent.pid
+        finally:
+            parent.kill()
+
+    limit = monotonic() + 2
+    try:
+        while monotonic() < limit:
+            os.killpg(verifier, 0)
+            sleep(0.02)
+    except ProcessLookupError:
+        return
+    os.killpg(verifier, signal.SIGKILL)
+    pytest.fail("The blocked checkout process group outlived its deadline")
 
 
 def test_interrupt_during_final_verification_saves_the_report_before_propagating(browser_cli, monkeypatch):
@@ -335,6 +372,7 @@ def test_interrupt_during_final_verification_saves_the_report_before_propagating
     [
         (FileNotFoundError("private-checkout"), "checkout-unverified"),
         (PermissionError("private-bundle"), "checkout-unverified"),
+        (json.JSONDecodeError("private-json", "{", 1), "checkout-unverified"),
         (UnicodeDecodeError("utf-8", b"\xff", 0, 1, "private-input"), "checkout-unverified"),
         ({"instrumentation": "before", "bundle": None}, "checkout-changed"),
     ],
