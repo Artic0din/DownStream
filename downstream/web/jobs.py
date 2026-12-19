@@ -2834,7 +2834,8 @@ class JobStore:
                         if updated != child:
                             changes[job.id, child.id] = child, updated
         if not changes:
-            return snapshot
+            # Another writer may have changed the jobs while the probes ran.
+            return self.load()
 
         def merge(document: StoreDocument) -> StoreDocument:
             owners = {
