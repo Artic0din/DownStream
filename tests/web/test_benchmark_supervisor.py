@@ -1,6 +1,8 @@
 """Validate browser runs before startup and preserve failures through the command exit."""
 
 import json
+import os
+import subprocess
 import sys
 from time import monotonic
 from types import SimpleNamespace
@@ -205,6 +207,86 @@ def test_final_git_failure_keeps_the_observation_and_rejects_the_run(browser_cli
     assert report["cells"]["cold/movies"]["samples"] == [sample]
     with pytest.raises(ValueError, match="aborted"):
         scorecard([report], report)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Uses a shell Git stub and POSIX process IDs")
+@pytest.mark.parametrize("fault", ["git", "bundle", "crash"])
+def test_failed_final_checkout_saves_samples_and_stops_children(browser_cli, tmp_path, fault):
+    root = tmp_path / "checkout"
+    for name in ("tools/ci/benchmark_observer.js", "tests/web/beta/beta_harness.py", "downstream/web/dist/index.html"):
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    git = tmp_path / "git"
+    git.write_text("""#!/bin/sh
+if [ "$FAULT" = git ] && [ -f "$CASE/collected" ] && [ "$1" = log ]; then
+    echo "$PPID $$" > "$CASE/blocked"
+    echo private-command-output >&2
+    exec sleep 8
+fi
+""")
+    git.chmod(0o700)
+    (tmp_path / "sitecustomize.py").write_text("""
+import os
+import sys
+import time
+from pathlib import Path
+from tools.ci import benchmark_frontend as runner
+
+case = Path(os.environ["CASE"])
+runner.ROOT = case / "checkout"
+
+def collect(args, folder, report):
+    report["cells"]["cold/movies"] = {"samples": [{"outcome": "ok", "visible_ms": 31, "overflow_px": 0}]}
+    (case / "collected").touch()
+
+def block_read(event, args):
+    if event == "open" and args[0] == str(runner.ROOT / "downstream/web/dist/index.html"):
+        if os.environ["FAULT"] != "git" and (case / "collected").exists():
+            (case / "blocked").write_text(str(os.getpid()))
+            if os.environ["FAULT"] == "crash":
+                os._exit(23)
+            time.sleep(8)
+
+runner.benchmark = collect
+sys.addaudithook(block_read)
+""")
+    env = {
+        **os.environ,
+        "FAULT": fault,
+        "CASE": str(tmp_path),
+        "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"],
+        "PYTHONPATH": str(tmp_path) + os.pathsep + str(runner.ROOT),
+    }
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from tools.ci.benchmark_frontend import main; raise SystemExit(main())",
+            *sys.argv[1:],
+            "--state",
+            "cold",
+            "--timeout",
+            "60000",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    for pid in (tmp_path / "blocked").read_text().split():
+        with pytest.raises(ProcessLookupError):
+            os.kill(int(pid), 0)
+    raw = browser_cli.read_text()
+    assert str(tmp_path) not in raw
+    assert "private-command-output" not in raw + result.stdout + result.stderr
+    report = json.loads(raw)
+    assert report.get("aborted") == "checkout-unverified"
+    assert result.returncode == 1
+    assert report["cells"]["cold/movies"]["samples"] == [{"outcome": "ok", "visible_ms": 31, "overflow_px": 0}]
+    for before, after in [([report], {}), ([{}], report)]:
+        with pytest.raises(ValueError, match="aborted"):
+            scorecard(before, after)
 
 
 def test_interrupt_during_final_verification_saves_the_report_before_propagating(browser_cli, monkeypatch):
