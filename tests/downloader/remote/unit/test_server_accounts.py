@@ -26,6 +26,7 @@ def accounts(monkeypatch):
         },
     )
     monkeypatch.setattr(Services, "get_tag", staticmethod(lambda s: s))
+    monkeypatch.setattr(Services, "get_tags", staticmethod(lambda: ["EX", "SINGLE"]))
     auth_policy._account_counters.clear()
 
 
@@ -233,6 +234,49 @@ def _snapshot_services_registry():
         "pkg_attrs": set(vars(services_pkg)),
         "service_sys_modules": {k for k in sys.modules if k.startswith("downstream.services.")},
     }
+
+
+@pytest.mark.parametrize("reloading", [False, True], ids=["startup", "reload"])
+def test_boolean_account_names_an_installed_service(tmp_path, monkeypatch, reloading):
+    """``TAG: true`` must match a service by tag or alias, in any letter case, like the accounts lookup that uses it."""
+    import sys
+
+    import downstream.services as services_pkg
+    from downstream.downloader.core import services as services_mod
+
+    init = tmp_path / "services" / "BOOLSVC" / "__init__.py"
+    init.parent.mkdir(parents=True)
+    init.write_text(
+        "from pathlib import Path\nPath(__file__).with_name('ran').touch()\nclass BOOLSVC:\n    ALIASES = ('Bool-Plus',)\n"
+    )
+    monkeypatch.setattr(services_mod, "SERVICES", [] if reloading else [init])
+    monkeypatch.setattr(services_mod, "MODULES", {})
+    monkeypatch.setattr(services_mod, "ALIASES", {})
+    monkeypatch.setattr(services_mod, "LOAD_ERRORS", [])
+    directories = SimpleNamespace(services=[init.parent.parent], cookies=tmp_path / "cookies", data=tmp_path / "data")
+
+    def check(accounts):
+        serve = {"server_accounts": accounts}
+        cfg = SimpleNamespace(serve=serve, credentials={}, directories=directories)
+        metadata = services_mod.CandidateServiceMetadata.for_server_accounts(directories, serve) if reloading else None
+        return auth_policy.validate_server_accounts(
+            cfg, resolve_candidate_services=reloading, candidate_services=metadata
+        )
+
+    for name in ("OLDALIAS", "BOOL", 9):
+        with pytest.raises(
+            ValueError, match=rf"serve\.server_accounts\.{name}: no installed service has this tag or alias"
+        ):
+            check({"BOOLSVC": True, name: True})
+    for name in ("BOOLSVC", "boolsvc", "Bool-Plus", "BOOL-PLUS"):
+        assert check({name: True}) == {name: True}
+        if not reloading:
+            assert auth_policy.server_account_spec("BOOLSVC", {"server_accounts": {name: True}}) is True
+    with pytest.raises(ValueError, match="BOOLSVC: expected true or a mapping"):
+        check({"BOOLSVC": False})
+    assert (init.parent / "ran").exists() is not reloading  # a reload's check never runs the service
+    sys.modules.pop("downstream.services.BOOLSVC", None)
+    vars(services_pkg).pop("BOOLSVC", None)
 
 
 def test_validate_server_accounts_resolves_candidate_service_alias_without_mutating_registry(tmp_path):
@@ -682,7 +726,8 @@ def test_validate_server_accounts_ast_order_empty_base_loaded_local_and_symlink_
     assert prepared.server_accounts == {"comp": {"p1": "us"}}
 
 
-def test_validate_server_accounts_resolves_alias_from_staged_uncloned_repo(tmp_path):
+@pytest.mark.parametrize("account", [{"p1": "us"}, True], ids=["profiles", "boolean"])
+def test_validate_server_accounts_resolves_alias_from_staged_uncloned_repo(tmp_path, account):
     from downstream.downloader.core import service_repo
     from downstream.downloader.core import services as services_mod
     from downstream.downloader.core.api.auth_policy import validate_server_accounts
@@ -693,7 +738,7 @@ def test_validate_server_accounts_resolves_alias_from_staged_uncloned_repo(tmp_p
     (staged / "NEWSVC").mkdir(parents=True)
     (staged / "NEWSVC" / "__init__.py").write_text("class NEWSVC:\n    ALIASES = ('fresh',)\n", encoding="utf-8")
     directories = SimpleNamespace(services=[spec], cookies=tmp_path / "cookies", data=tmp_path / "data")
-    serve = {"server_accounts": {"fresh": {"p1": "us"}}}
+    serve = {"server_accounts": {"fresh": account}}
     cfg = SimpleNamespace(serve=serve, credentials={"NEWSVC": {"p1": "u:p"}}, directories=directories)
     before = _snapshot_services_registry()
 

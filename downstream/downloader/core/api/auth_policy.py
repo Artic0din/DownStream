@@ -262,7 +262,7 @@ def validate_server_accounts(
     resolve_candidate_services: bool | None = None,
     candidate_services: CandidateServiceMetadata | None = None,
 ) -> dict[str, Any]:
-    """Check ``serve.server_accounts`` at startup or reload; raise ValueError on a bad shape or unknown profile."""
+    """Check ``serve.server_accounts`` at startup or reload; raise ValueError on a bad shape, service or profile."""
     cfg = config_module.config if app_config is None else app_config
     accounts = (cfg.serve or {}).get("server_accounts") or {}
     if not isinstance(accounts, dict):
@@ -282,16 +282,19 @@ def validate_server_accounts(
             and has_candidate_dirs
         )
     for tag, spec in accounts.items():
-        if spec is True:
-            continue
-        if not isinstance(spec, dict) or not spec:
+        if spec is not True and (not isinstance(spec, dict) or not spec):
             raise ValueError(f"serve.server_accounts.{tag}: expected true or a mapping of profile to regions")
-        if use_candidate:
-            if candidate_metadata is None:
-                candidate_metadata = CandidateServiceMetadata.from_directories(cfg.directories)
-            canonical_tag = candidate_metadata.get_tag(str(tag))
-        else:
-            canonical_tag = Services.get_tag(str(tag))
+        if use_candidate and candidate_metadata is None:
+            candidate_metadata = CandidateServiceMetadata.from_directories(cfg.directories)
+        registry = candidate_metadata or Services
+        canonical_tag = registry.get_tag(str(tag))
+        if spec is True:
+            if canonical_tag not in registry.get_tags():
+                raise ValueError(
+                    f"serve.server_accounts.{tag}: no installed service has this tag or alias. Use the service's tag, "
+                    "which is the name of its folder. If you just added the service, restart DownStream."
+                )
+            continue
         creds = (cfg.credentials or {}).get(canonical_tag)
         for profile, regions in spec.items():
             members = [regions] if isinstance(regions, str) else regions if isinstance(regions, list) else []
