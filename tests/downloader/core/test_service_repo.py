@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 import sys
 import time
@@ -538,6 +539,23 @@ def test_staged_discovery_leaves_out_a_service_removed_while_git_lists_the_files
     staging.cleanup()
 
     assert [path.parent.name for path in found] == ["EXAMPLE"]
+
+
+def test_staged_discovery_works_beside_a_tracked_service_it_cannot_read(upstream):
+    from downstream.downloader.core import services
+
+    dest = live_clone(upstream)
+    (dest / "HANDMADE").mkdir()
+    (dest / "HANDMADE" / "__init__.py").touch()
+    shutil.rmtree(dest / "EXAMPLE")
+    (dest / "EXAMPLE").symlink_to("EXAMPLE")  # leads only to itself
+    upstream.commit("X = 2\n")
+    staging = service_repo.StagedServiceRepos()
+    staging.stage([upstream.spec], data_dir=upstream.data)
+    found = services.discover_candidate_service_paths([upstream.spec], data_dir=upstream.data, staged=staging.overrides)
+    staging.cleanup()
+
+    assert sorted(path.parent.name for path in found) == ["EXAMPLE", "HANDMADE"]
 
 
 @pytest.mark.parametrize("force", [False, True])

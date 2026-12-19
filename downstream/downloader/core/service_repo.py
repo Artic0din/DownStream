@@ -393,13 +393,13 @@ def surviving_untracked_services(dest: Path, staged: Path) -> list[Path]:
 
 
 def _file_id(path: Path) -> tuple[int, ...] | None:
-    """Identify a file whatever its name, or None when it is gone.
+    """Identify a file whatever its name, or None when it is gone or can't be read.
 
     The folder counts too, as a hard link in another folder is another service.
     """
     try:
         folder, file = path.parent.lstat(), path.lstat()
-    except (FileNotFoundError, NotADirectoryError):
+    except OSError:
         return None
     return folder.st_dev, folder.st_ino, file.st_dev, file.st_ino
 
