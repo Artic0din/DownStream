@@ -332,20 +332,23 @@ def test_blocked_verifier_stops_after_runner_dies(tmp_path, checkout_env):
             while not marker.exists() or not marker.read_text().strip():
                 assert parent.poll() is None and monotonic() < limit
                 sleep(0.02)
-            verifier = int(marker.read_text().split()[0])
-            assert os.getpgid(verifier) == verifier != parent.pid
+            pids = [int(pid) for pid in marker.read_text().split()]
+            assert os.getpgid(pids[0]) == pids[0] != parent.pid
         finally:
             parent.kill()
+    assert parent.returncode == -signal.SIGKILL
 
     limit = monotonic() + 2
-    try:
+    for pid in pids:
         while monotonic() < limit:
-            os.killpg(verifier, 0)
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
             sleep(0.02)
-    except ProcessLookupError:
-        return
-    os.killpg(verifier, signal.SIGKILL)
-    pytest.fail("The blocked checkout process group outlived its deadline")
+        else:
+            os.killpg(pids[0], signal.SIGKILL)
+            pytest.fail(f"Checkout process {pid} outlived its deadline")
 
 
 def test_interrupt_during_final_verification_saves_the_report_before_propagating(browser_cli, monkeypatch):
