@@ -97,6 +97,11 @@ VIDEOS: dict[str, list[dict]] = {
         video("no-codec", "None", "SDR", kbps=None),
         video("no-range", "HEVC", "", kbps=None),
     ],
+    "unknown-range": [
+        video("hevc-hdr10", "HEVC", "HDR10", kbps=16000),
+        video("avc-sdr", "AVC", "SDR", kbps=12000),
+        video("hevc-hdr11", "HEVC", "HDR11", kbps=8000),
+    ],
     "hdr-only": [video("hevc-dv", "HEVC", "DV", kbps=18000), video("hevc-hdr10", "HEVC", "HDR10", kbps=16000)],
     "several-languages": [
         video("de-dv", "HEVC", "DV", kbps=18000, language="de"),
@@ -194,6 +199,7 @@ VIDEO_REQUESTS: dict[str, dict[str, Any]] = {
     "every-language": {"v_lang": ["all"], "range_priority": ["DV", "SDR"]},
     "best-and-a-language": {"v_lang": ["best", "de"], "best_available": True, "range_priority": ["SDR"]},
     "excluded-language": {"v_lang": ["all", "-de"], "range_priority": ["DV", "SDR"]},
+    "exact-excluded-language": {"v_lang": ["all", "-en"], "exact_lang": True, "range_priority": ["SDR"]},
 }
 
 # The requests under which the downloader ranks the audio by a list.
@@ -214,6 +220,7 @@ AUDIO_REQUESTS: dict[str, dict[str, Any]] = {
     "one-language": {"a_lang": ["en"], "acodec_priority": ["AAC"]},
     "a-language-and-its-region": {"a_lang": ["en", "en-GB"], "audio_quality_priority": ["2.0"]},
     "excluded-language": {"a_lang": ["all", "-es"], "acodec_priority": ["AAC"]},
+    "exact-excluded-language": {"a_lang": ["all", "-en"], "exact_lang": True, "acodec_priority": ["AAC"]},
     "with-description": {"audio_description": True, "acodec_priority": ["AAC"]},
     "description-only": {"audio_description_only": True, "audio_description": True, "acodec_priority": ["AAC"]},
 }
