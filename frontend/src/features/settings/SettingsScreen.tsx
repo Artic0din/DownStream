@@ -840,13 +840,22 @@ export function SettingsScreen({ part }: SettingsScreenProps) {
           });
         }
 
+        // Another tab may have changed what was typed while this save was on its way
+        const typed = store.getPending();
+        applyRefusals(
+          computeMovedErrors(
+            splitDraftForPart(typed, activePart, true),
+            typed ? store.changedElsewhere(typed, saved) : [],
+          ),
+        );
+
         say('Saved');
       })();
 
       inFlightSaveRef.current = { changes, sent, done: promise.catch(() => undefined) };
       return promise;
     },
-    [store],
+    [applyRefusals, store],
   );
 
   // Build current draft snapshot (matching settings.js read())
@@ -1166,7 +1175,6 @@ export function SettingsScreen({ part }: SettingsScreenProps) {
     setSavingBtn(true);
     try {
       await commitSave();
-      clearRefusals();
     } catch (caught: unknown) {
       if (!mountedRef.current) {
         return;
