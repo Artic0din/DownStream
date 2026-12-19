@@ -5102,6 +5102,7 @@ def start_audio_pass(
         failures: dict[int, str] = {}
         fallback_groups: dict[str, list[int]] = {}
         reserved_slot: StartReservation | None = None
+        chained = False
         with sonarr_sync.on_coordinator(active):
             try:
                 while True:
@@ -5113,6 +5114,10 @@ def start_audio_pass(
                             for episode_id, language in fallback.items():
                                 fallback_groups.setdefault(language, []).append(episode_id)
                             reserved_slot = release(handoff=bool(fallback_groups))
+                            # with no slot handed over, whoever has it may end before these downloads register
+                            chained = len(fallback_groups) > 1 or bool(fallback_groups and reserved_slot is None)
+                            if chained:
+                                active.open_chain(batch)
                             break
                         episode_id, language, force_add = audio.pending.popleft()
                     if not wait_for_pending_episode(episode_id):
@@ -5166,6 +5171,8 @@ def start_audio_pass(
             with ExitStack() as fallback_stack:
                 if reserved_slot is not None:
                     fallback_stack.enter_context(reserved_slot)
+                if chained:
+                    fallback_stack.callback(active.close_chain, batch)
                 previous = None
                 for language, ids in fallback_groups.items():
                     previous = launch_audio_fallback(
@@ -8993,6 +9000,9 @@ def run_sync(
         try:
             if after is not None:
                 after.join()
+                job = active.job_store().get_job(batch) if batch else None
+                if job is not None and job.state in jobs.TERMINAL_JOB_STATES:
+                    return  # stopped while the group before it ran
             with sonarr_sync.on_coordinator(active):
                 sonarr_sync.main(
                     episode_ids,
@@ -12727,6 +12737,8 @@ def start_admitted_retry_groups(
     active = sonarr_sync.current_coordinator(coordinator)
     previous: threading.Thread | None = None
     any_started = False
+    with active.jobs_lock:
+        active.open_chain(result.job_id)
     try:
         with sonarr_sync.on_coordinator(active):
             for g_ids, g_num, g_rep, g_aud, g_extra, g_svc in groups:
@@ -12754,6 +12766,7 @@ def start_admitted_retry_groups(
                 else:
                     previous = None
     finally:
+        active.close_chain(result.job_id)
         if not any_started:
             active.release_reserved_start(result.job_id)
 
@@ -17987,6 +18000,10 @@ def launch_durable_records(
             previous = None
             if _batch_has_worker_or_reservation(batch, allow_reserved=slot, coordinator=active):
                 continue
+            if len(groups) > 1:
+                with active.jobs_lock:
+                    active.open_chain(batch)
+                batch_stack.callback(active.close_chain, batch)
             audio_groups = [(group, ids) for group, ids in groups if group.get("kind") == "audio_add"]
             if audio_groups:
                 with active.jobs_lock:
