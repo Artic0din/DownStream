@@ -1788,6 +1788,21 @@ def test_an_original_value_typed_back_is_refused_over_a_later_change(downstream,
     assert saved(server, "late_warning_hours") == (60,)
 
 
+def test_an_original_value_typed_back_over_another_tabs_change_is_saved(downstream, tmp_path, page: Page):
+    config = configured(tmp_path)
+    config["settings"]["late_warning_hours"] = 24
+    server = visit(downstream, tmp_path, page, "settings/automation", config)
+    main = page.get_by_role("main")
+    late = main.get_by_label("Late Warning (hours)")
+    late.fill("37")
+    main.get_by_role("link", name="Settings", exact=True).click()
+    another_tab_saves(page, server, late_warning_hours=50)
+    open_place(page, "Automation")
+    late.fill("24")  # over the 50, in plain sight
+    assert save_on_leaving(page) == 200
+    assert saved(server, "late_warning_hours") == (24,)
+
+
 def test_an_edit_typed_while_a_save_runs_is_refused_if_its_setting_changed(downstream, tmp_path, page: Page):
     config = configured(tmp_path)
     config["settings"].update(late_warning_hours=24, burst_minutes=10)
