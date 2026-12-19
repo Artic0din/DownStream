@@ -13,6 +13,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from contextlib import closing, suppress
@@ -388,10 +389,7 @@ def fingerprint(paths):
     return digest.hexdigest()
 
 
-def provenance():
-    def git(*args):
-        return subprocess.check_output(["git", *args], cwd=ROOT, text=True, stderr=subprocess.DEVNULL).strip()
-
+def file_provenance():
     tools = ROOT / "tools/ci"
     sources = [
         *tools.glob("benchmark_*.py"),
@@ -400,12 +398,47 @@ def provenance():
     ]
     dist = ROOT / "downstream/web/dist"
     return {
-        "build": git("log", "-1", "--format=%H", "--", "downstream", "frontend"),
-        "harness": git("rev-parse", "HEAD"),
-        "dirty": bool(git("status", "--porcelain", "--untracked-files=normal")),
         "instrumentation": fingerprint(sources),
         "bundle": fingerprint(p for p in dist.rglob("*") if p.is_file()) if (dist / "index.html").is_file() else None,
     }
+
+
+def checkout_output(child, deadline):
+    timeout = None if deadline is None else deadline - time.monotonic()
+    data, _ = child.communicate(timeout=timeout)
+    if child.returncode:
+        raise subprocess.CalledProcessError(child.returncode, child.args)
+    return data
+
+
+def provenance(*, deadline=None):
+    def git(*args):
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError
+        with subprocess.Popen(
+            ["git", *args], cwd=ROOT, text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+        ) as child:
+            try:
+                return checkout_output(child, deadline).strip()
+            except BaseException:
+                child.kill()
+                raise
+
+    checkout = {
+        "build": git("log", "-1", "--format=%H", "--", "downstream", "frontend"),
+        "harness": git("rev-parse", "HEAD"),
+        "dirty": bool(git("status", "--porcelain", "--untracked-files=normal")),
+    }
+    if deadline is None:
+        return checkout | file_provenance()
+
+    # Only the detached verifier may exit mid-read, and only once Git has been reaped.
+    watchdog = threading.Timer(deadline - time.monotonic(), os._exit, (1,))
+    watchdog.start()
+    try:
+        return checkout | file_provenance()
+    finally:
+        watchdog.cancel()
 
 
 def final_provenance():
@@ -414,7 +447,9 @@ def final_provenance():
         [
             sys.executable,
             "-c",
-            "import json; from tools.ci.benchmark_frontend import provenance; print(json.dumps(provenance()))",
+            "import json, sys; from tools.ci.benchmark_frontend import provenance; "
+            "print(json.dumps(provenance(deadline=float(sys.argv[1]))))",
+            str(deadline),
         ],
         cwd=ROOT,
         start_new_session=True,
@@ -422,11 +457,12 @@ def final_provenance():
         stderr=subprocess.DEVNULL,
     )
     try:
-        data, _ = child.communicate(timeout=deadline - time.monotonic())
-        if child.returncode:
-            raise subprocess.CalledProcessError(child.returncode, child.args)
-        return json.loads(data)
-    except BaseException:
+        return json.loads(checkout_output(child, deadline))
+    except BaseException as error:
+        # A single-process kill would strand Git if it beat the verifier's timeout cleanup.
+        if os.name != "posix" or isinstance(error, subprocess.TimeoutExpired):
+            with suppress(subprocess.TimeoutExpired):
+                child.wait(timeout=deadline + 1 - time.monotonic())
         # Git can outlive a crashed verifier. Its process group still has the verifier's PID.
         with suppress(ProcessLookupError):
             if os.name == "posix":
