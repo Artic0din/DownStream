@@ -398,8 +398,9 @@ Every track carries the same fields as a local track: `is_original_lang`, `name`
 | `200` | - | Tracks returned. |
 | `400` | `INVALID_INPUT` | Missing `service` or `title_id`. |
 | `400` | `INVALID_PARAMETERS` | Invalid `wanted` range, or an invalid `dl` value. |
+| `400` | `FILTERS_REJECTED` | The service refused the codec or range. For several episodes: none was listed, and it refused the filters for at least one. `details.refused_episodes` names those, and `details.unavailable_episodes` the ones that failed for another reason. |
 | `400` | `INVALID_SERVICE` | Unknown or disallowed service. |
-| `404` | `NO_CONTENT` | No matching episodes, or all matches failed. |
+| `404` | `NO_CONTENT` | No matching episodes, or all matches failed and none for its filters. |
 
 ---
 

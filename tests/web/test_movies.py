@@ -1938,7 +1938,7 @@ def test_download_preflight_falls_back_when_adapter_rejects_range_filters(env):
     assert req.service == "AA" and req.runtime_options()["options"]["--quality"] == [2160]
 
 
-def test_amzn_style_invalid_input_falls_back_to_unfiltered_for_search_and_download(env):
+def test_amzn_style_refusal_falls_back_to_unfiltered_for_search_and_download(env):
     sync, movies, downloads, fake, _ = env
     on_services(fake, {"AMZN": [video(1080, "SDR", 8000, "AVC")]})
     seen_options: list[dict] = []
@@ -1947,13 +1947,9 @@ def test_amzn_style_invalid_input_falls_back_to_unfiltered_for_search_and_downlo
         opts = dict(options or {})
         seen_options.append(opts)
         if opts.get("vcodec") and opts["vcodec"] != ["AVC"]:
-            raise EngineError(
-                APIErrorCode.INVALID_INPUT, "Invalid input: Amazon playback currently supports AVC video only"
-            )
+            raise EngineError(APIErrorCode.FILTERS_REJECTED, "Amazon playback currently supports AVC video only")
         if opts.get("range_") and opts["range_"] != ["SDR"]:
-            raise EngineError(
-                APIErrorCode.INVALID_INPUT, "Invalid input: Amazon playback currently supports SDR video only"
-            )
+            raise EngineError(APIErrorCode.FILTERS_REJECTED, "Amazon playback currently supports SDR video only")
         return TrackList(raw=fake.catalogue.tracks[(service, title_id)])
 
     fake.on_call("catalogue.list_tracks", amzn_list_tracks)
@@ -1994,7 +1990,7 @@ def test_amzn_style_invalid_input_falls_back_to_unfiltered_for_search_and_downlo
         len(seen_options) == 2 and seen_options[0].get("vcodec") == ["AVC", "HEVC"] and "vcodec" not in seen_options[1]
     )
 
-    # 3. Ladder rejecting SDR marks outside-ladder rather than surfacing an INVALID_INPUT error
+    # 3. Ladder rejecting SDR marks outside-ladder rather than surfacing the refusal
     seen_options.clear()
     hdr_only = {"name": "4K DV only", "steps": [{"codec": "HEVC", "range": "DV", "min": 2160, "max": 0}]}
     set_config(sync, quality_ladders=[hdr_only], settings={"quality_ladder": "4K DV only"})
@@ -2023,7 +2019,7 @@ def test_amzn_style_invalid_input_falls_back_to_unfiltered_for_search_and_downlo
     assert len(seen_options) == 2 and "range_" in seen_options[0] and "range_" not in seen_options[1]
 
 
-def test_non_filter_invalid_input_propagates_after_single_unfiltered_retry(env):
+def test_invalid_input_is_no_filter_refusal_and_propagates_without_a_retry(env):
     sync, movies, downloads, fake, _ = env
     up_to_1080 = {"name": "Up to 1080p", "steps": [{"codec": "", "range": "", "min": 0, "max": 1080}]}
     set_config(sync, quality_ladders=[up_to_1080], settings={"quality_ladder": "Up to 1080p"})
@@ -2040,15 +2036,13 @@ def test_non_filter_invalid_input_propagates_after_single_unfiltered_retry(env):
     report = movies.search_movie(603, sync.COORDINATOR, movie=MATRIX)
     assert len(report.matches) == 1
     assert "Prime Video title ID or URL required" in report.matches[0].track_error
-    assert len(seen_options) == 2
-    assert "range_" in seen_options[0] and "range_" not in seen_options[1]
+    assert len(seen_options) == 1 and "range_" in seen_options[0]
 
     seen_options.clear()
     with pytest.raises(EngineError, match="Prime Video title ID or URL required") as caught:
         movies.movie_request({}, MATRIX, "AMZN", "bad-id", sync.read_file(), downloads, fake.sync())
     assert caught.value.code is APIErrorCode.INVALID_INPUT
-    assert len(seen_options) == 2
-    assert "range_" in seen_options[0] and "range_" not in seen_options[1]
+    assert len(seen_options) == 1 and "range_" in seen_options[0]
 
 
 def test_search_stops_before_list_tracks_when_deadline_already_expired(env, monkeypatch):
@@ -2072,7 +2066,7 @@ def test_search_stops_before_list_tracks_when_deadline_already_expired(env, monk
     assert fake.recorded("catalogue.search") == []
 
 
-def test_search_invalid_input_retry_rebounds_to_remaining_deadline(env, monkeypatch):
+def test_search_refused_filters_retry_rebounds_to_remaining_deadline(env, monkeypatch):
     import asyncio
     from downstream.downloader.core.engine.sync_adapter import SyncEngine
 
@@ -2093,9 +2087,7 @@ def test_search_invalid_input_retry_rebounds_to_remaining_deadline(env, monkeypa
     def slow_reject(service, title_id, *, wanted=None, options=None, remote=None, policy=None):
         if options and "range_" in options:
             now[0] += 6.0
-            raise EngineError(
-                APIErrorCode.INVALID_INPUT, "Invalid input: Amazon playback currently supports SDR video only"
-            )
+            raise EngineError(APIErrorCode.FILTERS_REJECTED, "Amazon playback currently supports SDR video only")
         return TrackList(raw=fake.catalogue.tracks[(service, title_id)])
 
     fake.on_call("catalogue.list_tracks", slow_reject)
@@ -2112,9 +2104,7 @@ def test_search_invalid_input_retry_rebounds_to_remaining_deadline(env, monkeypa
     def exhaust_budget(service, title_id, *, wanted=None, options=None, remote=None, policy=None):
         retry_calls.append(dict(options or {}))
         now[0] = 212.0
-        raise EngineError(
-            APIErrorCode.INVALID_INPUT, "Invalid input: Amazon playback currently supports SDR video only"
-        )
+        raise EngineError(APIErrorCode.FILTERS_REJECTED, "Amazon playback currently supports SDR video only")
 
     fake.on_call("catalogue.list_tracks", exhaust_budget)
     with pytest.raises(TimeoutError, match="No answer within"):

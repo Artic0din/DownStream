@@ -495,7 +495,7 @@ paths:
 
                       '
         '400':
-          description: Invalid request
+          description: Invalid request, or the service refused the codec or range (FILTERS_REJECTED)
         '409':
           description: The server stops, so it ends or does not start the remote login of the request (SERVER_DRAINING)
   /api/download:

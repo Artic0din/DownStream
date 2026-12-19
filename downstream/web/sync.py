@@ -6924,7 +6924,7 @@ NOT_LISTED = re.compile(
 )  # the episode is not on the service (yet)
 
 
-_FILTER_REJECTION_CODES = (APIErrorCode.INVALID_PARAMETERS, APIErrorCode.INVALID_INPUT)
+_FILTER_REJECTION_CODES = (APIErrorCode.INVALID_PARAMETERS, APIErrorCode.FILTERS_REJECTED)
 _FILTER_REJECTION_CODE_VALUES = frozenset(code.value for code in _FILTER_REJECTION_CODES)
 
 
@@ -6947,7 +6947,7 @@ def list_tracks(
 ) -> list[dict]:
     """The episode's tracks on the Service, nothing downloaded: one entry per part ([] when the Service has no such
     episode). For a quality ladder, the ranges and codecs of its steps are asked for: a Service lists only those; if an
-    adapter refuses those filters with INVALID_PARAMETERS or INVALID_INPUT, retry once unfiltered."""
+    adapter refuses those filters with INVALID_PARAMETERS or FILTERS_REJECTED, retry once unfiltered."""
     eng = engine or current_coordinator().engine
     keep = {
         "profile",
@@ -7739,9 +7739,12 @@ _DEFAULT_RANK_EPISODE_SOURCES = rank_episode_sources
 
 
 def missing_video_codec(error: JobFailed | EngineError) -> bool:
-    """A single title with a missing codec ends as a download error in the embedded worker."""
+    """The service lacks, or refuses, the codec or range asked for.
+
+    A single title with a missing codec ends as a download error in the embedded worker.
+    """
     code = getattr(error, "error_code", "")
-    return code == "TRACK_NOT_FOUND" or (
+    return code in ("TRACK_NOT_FOUND", "FILTERS_REJECTED") or (
         code == "DOWNLOAD_ERROR" and bool(re.search(r"There's no [A-Za-z0-9_., -]+ Video Track[.]{3}", str(error)))
     )
 
