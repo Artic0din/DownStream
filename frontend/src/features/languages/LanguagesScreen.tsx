@@ -175,10 +175,6 @@ export function LanguagesScreen() {
   }, [data]);
 
   useEffect(() => {
-    sentRef.current = sent;
-  }, [sent]);
-
-  useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
@@ -236,6 +232,7 @@ export function LanguagesScreen() {
         pollTimerRef.current = null;
       }
       const mine = ++loadsRef.current;
+      const before = sentRef.current;
       const wasRunning = forceWasRunning || Boolean(dataRef.current?.scan.running);
       const stopHadFocus =
         document.activeElement instanceof HTMLElement &&
@@ -244,23 +241,26 @@ export function LanguagesScreen() {
       try {
         const got = await runtime.http.request<LanguagesPayload>('/api/languages');
         const finished = wasRunning && !got.scan.running;
-        const before = sentRef.current;
         let runs: LiveRunCard[] | null = null;
         if (finished) {
           try {
             // A read already on its way can be older than a download just queued, so start another.
             await runtime.queryClient.cancelQueries({ queryKey: queryKeys.runs.live });
-            runs = await runtime.queryClient.query(runsLiveQueryOptions(runtime.http));
+            runs = await Promise.race([
+              runtime.queryClient.query(runsLiveQueryOptions(runtime.http)),
+              pause(5000).then(() => null),
+            ]);
           } catch {
-            // The check still counts. What was queued before it stays hidden until the next one.
+            // Refused or unanswered, the check still counts. What was queued before it stays hidden until the next one.
           }
         }
         if (!mountedRef.current || mine !== loadsRef.current) {
           return;
         }
         if (runs) {
-          // What a new check still lists is offered, unless it is going on now or was queued during that read.
-          setSent((prev) => new Set([...prev].filter((id) => !before.has(id))));
+          // What a new check still lists is offered, unless it is going on now or was queued while this loaded.
+          sentRef.current = new Set([...sentRef.current].filter((id) => !before.has(id)));
+          setSent(sentRef.current);
         }
         setPollError('');
         dataRef.current = got;
@@ -279,7 +279,7 @@ export function LanguagesScreen() {
         } else if (finished) {
           const busy = new Set([
             ...episodesOf(runs ?? runtime.queryClient.getQueryData(queryKeys.runs.live) ?? []),
-            ...[...sentRef.current].filter((id) => !runs || !before.has(id)),
+            ...sentRef.current,
           ]);
           const free = got.items.filter((item) => !busy.has(item.episodeId)).length;
           say(
@@ -549,7 +549,8 @@ export function LanguagesScreen() {
       } finally {
         if (mountedRef.current) {
           if (queued.size > 0) {
-            setSent((prev) => new Set([...prev, ...queued]));
+            sentRef.current = new Set([...sentRef.current, ...queued]);
+            setSent(sentRef.current);
             setSelected((prev) => new Set([...prev].filter((id) => !queued.has(id))));
           }
           end();

@@ -1113,8 +1113,9 @@ def test_a_check_does_not_offer_an_episode_still_going(downstream, tmp_path, pag
     expect(tick(page, 1)).to_be_visible()
 
 
+@pytest.mark.parametrize("answered", [True, False], ids=["refused", "unanswered"])
 @pytest.mark.parametrize("running", [False, True], ids=["at-once", "polled"])
-def test_a_check_shows_what_it_found_when_the_queue_cannot_be_read(downstream, tmp_path, page, running):
+def test_a_check_shows_what_it_found_when_the_queue_cannot_be_read(downstream, tmp_path, page, running, answered):
     hold(page, "runs/live", "GET")
     answer(page, "runs", [])
     answer(page, "languages", scan(items=LACKING[:2]))
@@ -1124,7 +1125,10 @@ def test_a_check_shows_what_it_found_when_the_queue_cannot_be_read(downstream, t
     download_again(page, 1)
     expect(tick(page, 1)).to_have_count(0)
 
-    answer(page, "runs", "DownStream runs unavailable", status=503)
+    if answered:
+        answer(page, "runs", "DownStream runs unavailable", status=503)
+    else:
+        page.route(re.compile(r"/api/runs\?live=1$"), lambda route: None)
     if running:
         answer(page, "languages", scan(items=LACKING[:2], scan=CHECKING))
         check_again(page)
@@ -1132,13 +1136,14 @@ def test_a_check_shows_what_it_found_when_the_queue_cannot_be_read(downstream, t
     answer(page, "languages", scan(items=LACKING))
     if not running:
         check_again(page)
-    expect(page.locator("#live")).to_have_text("2 episodes without their audio")
+    expect(page.locator("#live")).to_have_text("2 episodes without their audio", timeout=10_000)
+    expect(page.get_by_role("main").locator("[aria-busy=true]")).to_have_count(0)
     expect(tick(page, 3)).to_be_visible()
     expect(tick(page, 1)).to_have_count(0)  # it may still be going
     expect(page.get_by_role("main").get_by_role("alert")).to_have_count(0)
 
 
-@pytest.mark.parametrize("read", ["by-the-check", "already-on-its-way"])
+@pytest.mark.parametrize("read", ["by-the-check", "by-the-check-with-the-download", "already-on-its-way"])
 def test_an_episode_queued_while_a_check_reads_the_queue_stays_hidden(downstream, tmp_path, page, read):
     streams = hold(page, "runs/live", "GET")
     runs: list[Route] = []
@@ -1159,7 +1164,8 @@ def test_an_episode_queued_while_a_check_reads_the_queue_stays_hidden(downstream
     download_again(page, 1)
     _until_route(page, lambda: len(downloads) == 1)
     downloads[0].fulfill(json={})
-    expect(page.locator("#live")).to_have_text("1 episode queued")
+    if read != "by-the-check-with-the-download":
+        expect(page.locator("#live")).to_have_text("1 episode queued")
     if read == "already-on-its-way":
         polls[1].fulfill(json=scan(items=LACKING[:2]))
         _until_route(page, lambda: len(runs) == 3)
