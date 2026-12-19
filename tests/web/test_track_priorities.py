@@ -392,10 +392,21 @@ async def test_the_tracks_endpoint_reads_the_lists_each_layer_sets(
     cfg["defaults"] = defaults
     cfg["series"] = {7: {"service": "NF", "title": url, "options": series, "service_options": {}}}
     web_mod.write_config(cfg)
-    episode = {"id": 1, "seasonNumber": 1, "episodeNumber": 1, "title": "Pilot", "airDateUtc": "2026-01-01T00:00:00Z"}
+    episodes = [
+        {"id": n, "seasonNumber": n, "episodeNumber": 1, "title": "Pilot", "airDateUtc": "2026-01-01T00:00:00Z"}
+        for n in (1, 2)
+    ]
     show = {"id": 70, "tvdbId": 7, "title": "Show", "runtime": 45}
     monkeypatch.setattr(web_mod.sonarr_sync, "sonarr_series", lambda wanted, keep=3600: {7: show})
-    monkeypatch.setattr(web_mod.sonarr_sync, "sonarr_get", lambda path, **kw: [episode] if path == "episode" else [])
+    monkeypatch.setattr(web_mod.sonarr_sync, "sonarr_get", lambda path, **kw: episodes if path == "episode" else [])
+    list_tracks = web_mod.sonarr_sync.list_tracks
+
+    def list_then_clear_the_lists(*args: Any, **kwargs: Any) -> list[dict]:
+        listed = list_tracks(*args, **kwargs)
+        fake.system.config_data = replace(downloader, video={}, audio={})
+        return listed
+
+    monkeypatch.setattr(web_mod.sonarr_sync, "list_tracks", list_then_clear_the_lists)
 
     app = web_mod.build_app(
         engine=fake,
@@ -409,10 +420,12 @@ async def test_the_tracks_endpoint_reads_the_lists_each_layer_sets(
     headers = {"X-DownStream": "1"}
     async with TestClient(TestServer(app)) as client:
         assert (await client.post("/api/login", json={"password": password}, headers=headers)).status == 200
-        answer = await client.post("/api/series/7/tracks", json={"seasons": [1]}, headers=headers)
-        season = (await answer.json())["seasons"]["1"]
-    assert "error" not in season
-    assert (season["defaults"]["video"], season["defaults"]["audio"]) == expected
+        answer = await client.post("/api/series/7/tracks", json={"seasons": [1, 2]}, headers=headers)
+        seasons = (await answer.json())["seasons"]
+    assert sorted(seasons) == ["1", "2"]
+    for season in seasons.values():  # one read of the downloader's lists, before anything is listed, serves them all
+        assert "error" not in season
+        assert (season["defaults"]["video"], season["defaults"]["audio"]) == expected
 
 
 @pytest.mark.parametrize("section", ["no", 123, True, None, ["SDR"], {"range_priority": ["SDR"], "api_key": "hidden"}])
