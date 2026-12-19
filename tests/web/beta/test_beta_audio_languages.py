@@ -1,10 +1,12 @@
 """Audio and Languages (#459), each at 390px and 1280px: the core path against the fakes, then each state the design
 draws, some of the server's answers replaced to reach what the fakes do not give (a refusal, a check running)."""
 
+import contextlib
 import json
 import re
 
 import pytest
+from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import Page, Route, expect
 
 from beta_harness import (
@@ -1141,6 +1143,28 @@ def test_a_check_shows_what_it_found_when_the_queue_cannot_be_read(downstream, t
     expect(tick(page, 3)).to_be_visible()
     expect(tick(page, 1)).to_have_count(0)  # it may still be going
     expect(page.get_by_role("main").get_by_role("alert")).to_have_count(0)
+
+
+def test_a_queue_read_given_up_on_never_replaces_a_newer_queue(downstream, tmp_path, page):
+    streams = hold(page, "runs/live", "GET")
+    runs: list[Route] = []
+    page.route(re.compile(r"/api/runs\?live=1$"), lambda route: runs.append(route))
+    answer(page, "languages", scan(items=LACKING[:2]))
+    answer(page, "languages/check", {"running": True}, method="POST")
+    open_at(downstream, tmp_path, page, "downloads/languages", **AUDIO)
+    _until_route(page, lambda: len(runs) == 1 and streams)
+    runs[0].fulfill(json=[])
+    expect(tick(page, 2)).to_be_visible()
+    check_again(page)
+    _until_route(page, lambda: len(runs) == 2)
+    expect(page.locator("#live")).to_have_text("2 episodes without their audio", timeout=10_000)
+
+    streams[-1].fulfill(body=f"data: {json.dumps([going(2)])}\n\n", content_type="text/event-stream")
+    expect(tick(page, 2)).to_have_count(0)
+    with contextlib.suppress(PlaywrightError):  # ended by the page
+        runs[1].fulfill(json=[])
+    page.wait_for_timeout(300)
+    expect(tick(page, 2)).to_have_count(0)
 
 
 @pytest.mark.parametrize("read", ["by-the-check", "by-the-check-with-the-download", "already-on-its-way"])

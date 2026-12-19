@@ -243,15 +243,21 @@ export function LanguagesScreen() {
         const finished = wasRunning && !got.scan.running;
         let runs: LiveRunCard[] | null = null;
         if (finished) {
+          const late = new AbortController();
+          const giveUp = window.setTimeout(() => {
+            // Ended, not left behind: answered later, it would replace a newer queue.
+            late.abort();
+            void runtime.queryClient.cancelQueries({ queryKey: queryKeys.runs.live });
+          }, 5000);
           try {
             // A read already on its way can be older than a download just queued, so start another.
             await runtime.queryClient.cancelQueries({ queryKey: queryKeys.runs.live });
-            runs = await Promise.race([
-              runtime.queryClient.query(runsLiveQueryOptions(runtime.http)),
-              pause(5000).then(() => null),
-            ]);
+            const read = await runtime.queryClient.query(runsLiveQueryOptions(runtime.http));
+            runs = late.signal.aborted ? null : read; // ended, it gives back what was cached
           } catch {
             // Refused or unanswered, the check still counts. What was queued before it stays hidden until the next one.
+          } finally {
+            window.clearTimeout(giveUp);
           }
         }
         if (!mountedRef.current || mine !== loadsRef.current) {
