@@ -7,7 +7,7 @@ from pathlib import Path
 from beta_harness import HEADERS, configured, jobs_for, wait_until
 
 
-def test_the_app_runs_offline_against_the_fakes(downstream, tmp_path, page):
+def test_the_app_runs_offline_against_the_fakes(downstream, tmp_path, page, offline_page):
     server = downstream(configured(tmp_path))
     server.log_in(page)
     state = page.request.get(f"{server.url}/api/state").json()
@@ -28,7 +28,7 @@ def test_the_app_runs_offline_against_the_fakes(downstream, tmp_path, page):
         "requestfailed", lambda request: request.url == "http://example.test/"
     ) as failed:  # not the page's own
         page.evaluate("() => { new Image().src = 'http://example.test/'; }")
-    assert failed.value.failure == "net::ERR_FAILED"  # refused by the harness, not looked up on the network
+    assert failed.value in offline_page
 
 
 def test_a_held_sweep_is_the_sync_the_server_runs(downstream, tmp_path):
