@@ -116,7 +116,9 @@ def test_space_cancels_a_confirmation_without_a_press_or_dismissal_animation(dow
 
 
 @pytest.mark.parametrize("preference", ["no-preference", "reduce"])
-@pytest.mark.parametrize("click_during_load", [False, True])
+@pytest.mark.parametrize(
+    "click_during_load", [False, pytest.param(True, marks=pytest.mark.browser_context_args(service_workers="block"))]
+)
 def test_screen_changes_crossfade_only_for_pointer_navigation(
     downstream, tmp_path, screen, preference, click_during_load
 ):
@@ -133,6 +135,11 @@ def test_screen_changes_crossfade_only_for_pointer_navigation(
         page.route(f"**{schedule_chunk}", lambda route: held.append(route))
         with page.expect_request(f"**{schedule_chunk}"):
             schedule.press("Enter")
+        for _ in range(100):
+            if held:
+                break
+            page.wait_for_timeout(50)
+        assert len(held) == 1, f"Expected Playwright to hold the Schedule chunk {schedule_chunk}"
         page.get_by_role("heading", name="Harbor Lights", exact=True).click()
         held[0].continue_()
     else:
