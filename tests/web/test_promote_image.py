@@ -7,6 +7,8 @@ from pathlib import Path
 import pytest
 import yaml
 
+from tools.ci import promote_image
+
 ROOT = Path(__file__).resolve().parents[2]
 STEPS = yaml.safe_load((ROOT / ".circleci/config.yml").read_text())["jobs"]["docker-publish"]["steps"]
 IMAGE = "ghcr.io/example/downstream"
@@ -149,3 +151,18 @@ def test_persistent_failure_or_wrong_digest_fails_after_three_attempts(publish, 
     assert proc.returncode != 0
     assert (tmp_path / "attempts").read_text().splitlines() == [f"{IMAGE}:{target}"] * 3
     assert f"{IMAGE}:{target}" in proc.stderr
+
+
+@pytest.mark.parametrize(("tag", "stalls"), [("", 1), ("v2.0.0", 3)])
+def test_a_stalled_registry_call_is_stopped(tmp_path, monkeypatch, tag, stalls):
+    docker = tmp_path / "docker"
+    docker.write_text(f'#!/bin/bash\necho "$*" >> {tmp_path}/calls\nexec sleep 30\n')
+    docker.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
+    monkeypatch.setenv("CI_MODE", "tag" if tag else "main")
+    monkeypatch.setenv("CIRCLE_TAG", tag)
+    monkeypatch.setenv("CIRCLE_SHA1", "a" * 40)
+    monkeypatch.setattr(promote_image, "TIMEOUT", 0.3)
+    with pytest.raises(SystemExit, match=IMAGE):
+        promote_image.promote(IMAGE, DIGEST)
+    assert len((tmp_path / "calls").read_text().splitlines()) == stalls

@@ -10,10 +10,16 @@ import time
 IMAGETOOLS = ("docker", "buildx", "imagetools")
 REVISION = '{{index .Image.Config.Labels "org.opencontainers.image.revision"}}'
 ATTEMPTS = 3
+TIMEOUT = 60  # seconds for each registry call
 
 
 def can_advance(latest: str, candidate: str) -> bool:
-    lookup = subprocess.run([*IMAGETOOLS, "inspect", "--format", REVISION, latest], capture_output=True, text=True)
+    try:
+        lookup = subprocess.run(
+            [*IMAGETOOLS, "inspect", "--format", REVISION, latest], capture_output=True, text=True, timeout=TIMEOUT
+        )
+    except subprocess.TimeoutExpired:
+        sys.exit(f"Cannot inspect {latest}. The registry did not answer in {TIMEOUT} seconds. Rerun the job.")
     if lookup.returncode:
         # Only an absent tag permits the first publish. An unreadable tag might already be newer.
         if lookup.stderr.strip() == f"ERROR: {latest}: not found":
@@ -48,11 +54,13 @@ def promote(image: str, digest: str) -> None:
     source = f"{image}@{digest}"
     for attempt in range(1, ATTEMPTS + 1):
         try:
-            subprocess.run([*IMAGETOOLS, "create", "--prefer-index=false", "--tag", tag, source], check=True)
+            subprocess.run(
+                [*IMAGETOOLS, "create", "--prefer-index=false", "--tag", tag, source], check=True, timeout=TIMEOUT
+            )
             actual = subprocess.check_output(
-                [*IMAGETOOLS, "inspect", "--format", "{{.Manifest.Digest}}", tag], text=True
+                [*IMAGETOOLS, "inspect", "--format", "{{.Manifest.Digest}}", tag], text=True, timeout=TIMEOUT
             ).strip()
-        except subprocess.CalledProcessError as error:
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
             print(f"Attempt {attempt} for {tag} failed. {error}", file=sys.stderr)
         else:
             if actual == digest:
