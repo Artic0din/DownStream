@@ -1,13 +1,7 @@
-import { useQuery } from '@tanstack/react-query';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { HttpError, type LiveRunCard } from '../../api/index';
 import { useAppRuntime, useAppState, useCounts } from '../../app/index';
-import {
-  queryKeys,
-  runsLiveQueryOptions,
-  type InboxPayload,
-  type UiConfigPayload,
-} from '../../query/index';
+import { type InboxPayload, type UiConfigPayload } from '../../query/index';
 import {
   EmptyState,
   FailedScreen,
@@ -89,10 +83,6 @@ interface ProfileReviewPending {
   resolve: (groups: DownloadPreviewBody[]) => void;
 }
 
-function episodesOf(runs: readonly LiveRunCard[]): unknown[] {
-  return runs.map((run) => run['episodeId']);
-}
-
 const pause = (ms: number) => new Promise<void>((resolve) => window.setTimeout(resolve, ms));
 
 function formatLangNames(codes: readonly string[]): string {
@@ -146,10 +136,9 @@ export function LanguagesScreen() {
   const [prefer, setPrefer] = useState('');
   const [isSet, setIsSet] = useState(true);
   const [selected, setSelected] = useState<Set<number>>(() => new Set());
-  // Episodes queued since the last check: the server lists them until the next, so a redraw brings them back.
-  const [sent, setSent] = useState<Set<number>>(() => new Set());
-  // Queued or downloading now, from any screen. The live stream keeps it current.
-  const { data: going } = useQuery({ ...runsLiveQueryOptions(runtime.http), select: episodesOf });
+  // Listed episodes not offered: queued here, or going on when this last read the downloads.
+  // Only this screen's own reads change it, as the app's shared queue can keep a run that has ended.
+  const [taken, setTaken] = useState<ReadonlySet<unknown>>(() => new Set());
   const [askedMap, setAskedMap] = useState<Record<number, AskedState>>({});
   const [loadError, setLoadError] = useState<string | null>(null);
   const [pollError, setPollError] = useState('');
@@ -166,7 +155,7 @@ export function LanguagesScreen() {
   const loadsRef = useRef(0);
   const focusSeqRef = useRef(0);
   const dataRef = useRef<LanguagesPayload | null>(null);
-  const sentRef = useRef(sent);
+  const takenRef = useRef(taken);
   const headingRef = useRef<HTMLHeadingElement | null>(null);
   const calloutRef = useRef<HTMLDivElement | null>(null);
 
@@ -221,6 +210,24 @@ export function LanguagesScreen() {
     }
   }, [pendingFocus]);
 
+  const take = useCallback((episodes: ReadonlySet<unknown>) => {
+    takenRef.current = episodes;
+    setTaken(episodes);
+    setSelected((prev) => new Set([...prev].filter((id) => !episodes.has(id))));
+  }, []);
+
+  // The episodes queued or downloading now, or null when the server refuses or doesn't answer: the list still shows.
+  const readGoing = useCallback(async (): Promise<unknown[] | null> => {
+    try {
+      const runs = await runtime.http.request<LiveRunCard[]>('/api/runs?live=1', {
+        signal: AbortSignal.timeout(5000),
+      });
+      return runs.map((run) => run['episodeId']);
+    } catch {
+      return null;
+    }
+  }, [runtime.http]);
+
   const loadRef = useRef<(at?: string, forceWasRunning?: boolean) => Promise<void>>(
     async () => {},
   );
@@ -232,7 +239,7 @@ export function LanguagesScreen() {
         pollTimerRef.current = null;
       }
       const mine = ++loadsRef.current;
-      const before = sentRef.current;
+      const before = takenRef.current;
       const wasRunning = forceWasRunning || Boolean(dataRef.current?.scan.running);
       const stopHadFocus =
         document.activeElement instanceof HTMLElement &&
@@ -241,27 +248,13 @@ export function LanguagesScreen() {
       try {
         const got = await runtime.http.request<LanguagesPayload>('/api/languages');
         const finished = wasRunning && !got.scan.running;
-        let runs: LiveRunCard[] | null = null;
-        if (finished && mine === loadsRef.current) {
-          try {
-            // Read for this check alone: the app refreshes the shared queue by itself, and its answer can be older.
-            runs = await runtime.http.request<LiveRunCard[]>('/api/runs?live=1', {
-              signal: AbortSignal.timeout(5000),
-            });
-          } catch {
-            // Refused or unanswered, the check still counts. What was queued before it stays hidden until the next one.
-          }
-        }
+        const going = finished && mine === loadsRef.current ? await readGoing() : null;
         if (!mountedRef.current || mine !== loadsRef.current) {
           return;
         }
-        if (runs) {
+        if (going) {
           // What a new check still lists is offered, unless it is going on now or was queued while this loaded.
-          const still = new Set(episodesOf(runs));
-          sentRef.current = new Set(
-            [...sentRef.current].filter((id) => !before.has(id) || still.has(id)),
-          );
-          setSent(sentRef.current);
+          take(new Set([...going, ...[...takenRef.current].filter((id) => !before.has(id))]));
         }
         setPollError('');
         dataRef.current = got;
@@ -278,11 +271,7 @@ export function LanguagesScreen() {
             void loadRef.current();
           }, 1000);
         } else if (finished) {
-          const busy = new Set([
-            ...episodesOf(runtime.queryClient.getQueryData(queryKeys.runs.live) ?? []),
-            ...sentRef.current,
-          ]);
-          const free = got.items.filter((item) => !busy.has(item.episodeId)).length;
+          const free = got.items.filter((item) => !takenRef.current.has(item.episodeId)).length;
           say(
             got.stopped
               ? 'Check stopped'
@@ -309,21 +298,22 @@ export function LanguagesScreen() {
         }
       }
     },
-    [focusSelector, runtime.http, runtime.queryClient],
+    [focusSelector, readGoing, runtime.http, take],
   );
 
   useEffect(() => {
     loadRef.current = load;
   }, [load]);
 
-  // Initial load of /api/languages, /api/inbox, /api/ui/config.
+  // Initial load of /api/languages, /api/inbox, /api/ui/config and the current downloads.
   const fetchInitial = useCallback(() => {
     void Promise.all([
       runtime.http.request<LanguagesPayload>('/api/languages'),
       runtime.http.request<InboxPayload>('/api/inbox'),
       runtime.http.request<UiConfigPayload>('/api/ui/config'),
+      readGoing(),
     ]).then(
-      ([found, inbox, uiCfg]) => {
+      ([found, inbox, uiCfg, going]) => {
         if (!isMounted()) {
           return;
         }
@@ -335,6 +325,7 @@ export function LanguagesScreen() {
           found.items.length === 0 && !found.checked && !found.scan.running;
         setQuestions(extractQuestions(inbox));
         setPrefer(prefVal);
+        take(new Set(going));
         dataRef.current = found;
         setData(found);
         setIsSet(!isNever || hasAnyAudioSetting(cfg));
@@ -351,7 +342,7 @@ export function LanguagesScreen() {
         setLoadError(caught instanceof Error ? caught.message : String(caught));
       },
     );
-  }, [isMounted, runtime.http]);
+  }, [isMounted, readGoing, runtime.http, take]);
 
   const initialLoad = useCallback(() => {
     setLoadError(null);
@@ -363,12 +354,10 @@ export function LanguagesScreen() {
     fetchInitial();
   }, [fetchInitial]);
 
-  const offered = useMemo(() => {
-    const busy = new Set(going);
-    return (data?.items ?? []).filter(
-      (item) => !sent.has(item.episodeId) && !busy.has(item.episodeId),
-    );
-  }, [data, going, sent]);
+  const offered = useMemo(
+    () => (data?.items ?? []).filter((item) => !taken.has(item.episodeId)),
+    [data, taken],
+  );
 
   const seriesList = useMemo(() => asSeriesArt(appState?.series), [appState?.series]);
 
@@ -550,15 +539,13 @@ export function LanguagesScreen() {
       } finally {
         if (mountedRef.current) {
           if (queued.size > 0) {
-            sentRef.current = new Set([...sentRef.current, ...queued]);
-            setSent(sentRef.current);
-            setSelected((prev) => new Set([...prev].filter((id) => !queued.has(id))));
+            take(new Set([...takenRef.current, ...queued]));
           }
           end();
         }
       }
     },
-    [begin, confirm, end, focusSelector, hasProfileLadder, offered, reviewDownload, runtime.http, selected],
+    [begin, confirm, end, focusSelector, hasProfileLadder, offered, reviewDownload, runtime.http, selected, take],
   );
 
   const handleAnswer = useCallback(

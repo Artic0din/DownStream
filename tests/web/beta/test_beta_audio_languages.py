@@ -1,12 +1,10 @@
 """Audio and Languages (#459), each at 390px and 1280px: the core path against the fakes, then each state the design
 draws, some of the server's answers replaced to reach what the fakes do not give (a refusal, a check running)."""
 
-import contextlib
 import json
 import re
 
 import pytest
-from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import Page, Route, expect
 
 from beta_harness import (
@@ -1087,7 +1085,7 @@ def test_a_check_offers_an_episode_again_after_its_download_failed(downstream, t
 
 @pytest.mark.parametrize("step", ["queued", "downloading"])
 def test_a_check_does_not_offer_an_episode_still_going(downstream, tmp_path, page, step):
-    streams = hold(page, "runs/live", "GET")
+    hold(page, "runs/live", "GET")
     answer(page, "runs", [])
     answer(page, "languages", scan(items=LACKING))
     answer(page, "languages/check", {"running": True}, method="POST")
@@ -1110,9 +1108,34 @@ def test_a_check_does_not_offer_an_episode_still_going(downstream, tmp_path, pag
     expect(page.get_by_role("heading", name="Without an Accepted Language 2")).to_be_visible()
     expect(tick(page, 1)).to_have_count(0)
 
-    answer(page, "runs", [])  # it failed, and the live stream says the queue changed
-    streams[-1].fulfill(body="data: []\n\nid: 1\ndata: []\n\n", content_type="text/event-stream")
+    answer(page, "runs", [])  # it failed
+    check_again(page)
+    expect(page.locator("#live")).to_have_text("3 episodes without their audio")
     expect(tick(page, 1)).to_be_visible()
+
+
+def test_a_check_offers_an_episode_the_live_stream_still_lists(downstream, tmp_path, page):
+    streams = hold(page, "runs/live", "GET")
+    answer(page, "runs", [])
+    answer(page, "languages", scan(items=LACKING[:2]))
+    answer(page, "languages/check", {"running": True}, method="POST")
+    open_at(downstream, tmp_path, page, "downloads/languages", **AUDIO)
+    tick(page, 1).check()
+    answer(page, "runs", [going(1, "queued")])  # queued on another screen
+    streams[-1].fulfill(body=f"data: {json.dumps([going(1, 'queued')])}\n\n", content_type="text/event-stream")
+    check_again(page)
+    expect(page.locator("#live")).to_have_text("1 episode without their audio")
+    expect(tick(page, 1)).to_have_count(0)
+
+    answer(page, "runs", "DownStream runs unavailable", status=503)  # it ended, and the app's own read of that failed
+    _until_route(page, lambda: len(streams) == 2)
+    streams[-1].fulfill(body="data: []\n\nid: 1\ndata: []\n\n", content_type="text/event-stream")
+    page.wait_for_timeout(300)
+    answer(page, "runs", [])
+    check_again(page)
+    expect(page.locator("#live")).to_have_text("2 episodes without their audio")
+    expect(tick(page, 1)).to_be_visible()
+    expect(tick(page, 1)).not_to_be_checked()
 
 
 @pytest.mark.parametrize("answered", [True, False], ids=["refused", "unanswered"])
@@ -1145,58 +1168,15 @@ def test_a_check_shows_what_it_found_when_the_queue_cannot_be_read(downstream, t
     expect(page.get_by_role("main").get_by_role("alert")).to_have_count(0)
 
 
-def test_a_queue_read_given_up_on_never_replaces_a_newer_queue(downstream, tmp_path, page):
-    streams = hold(page, "runs/live", "GET")
-    runs: list[Route] = []
-    page.route(re.compile(r"/api/runs\?live=1$"), lambda route: runs.append(route))
-    answer(page, "languages", scan(items=LACKING[:2]))
-    answer(page, "languages/check", {"running": True}, method="POST")
-    open_at(downstream, tmp_path, page, "downloads/languages", **AUDIO)
-    _until_route(page, lambda: len(runs) == 1 and streams)
-    runs[0].fulfill(json=[])
-    expect(tick(page, 2)).to_be_visible()
-    check_again(page)
-    _until_route(page, lambda: len(runs) == 2)
-    expect(page.locator("#live")).to_have_text("2 episodes without their audio", timeout=10_000)
-
-    streams[-1].fulfill(body=f"data: {json.dumps([going(2)])}\n\n", content_type="text/event-stream")
-    expect(tick(page, 2)).to_have_count(0)
-    with contextlib.suppress(PlaywrightError):  # ended by the page
-        runs[1].fulfill(json=[])
-    page.wait_for_timeout(300)
-    expect(tick(page, 2)).to_have_count(0)
-
-
-def test_a_check_leaves_the_apps_own_queue_read_alone(downstream, tmp_path, page):
-    streams = hold(page, "runs/live", "GET")
-    runs: list[Route] = []
-    page.route(re.compile(r"/api/runs\?live=1$"), lambda route: runs.append(route))
-    answer(page, "languages", scan(items=LACKING[:2]))
-    answer(page, "languages/check", {"running": True}, method="POST")
-    open_at(downstream, tmp_path, page, "downloads/languages", **AUDIO)
-    _until_route(page, lambda: len(runs) == 1 and streams)
-    runs[0].fulfill(json=[])
-    expect(tick(page, 2)).to_be_visible()
-    check_again(page)
-    _until_route(page, lambda: len(runs) == 2)
-
-    # S01E02 is queued from another screen: the live stream says the queue changed, so the app reads it
-    streams[-1].fulfill(body="data: []\n\nid: 1\ndata: []\n\n", content_type="text/event-stream")
-    _until_route(page, lambda: len(runs) == 3)
-    expect(page.locator("#live")).to_have_text("2 episodes without their audio", timeout=10_000)  # the check gave up
-    runs[2].fulfill(json=[going(2, "queued")])
-    expect(tick(page, 2)).to_have_count(0)
-
-
 def test_a_poll_answered_while_stop_reads_the_queue_does_not_offer_a_queued_episode(downstream, tmp_path, page):
-    streams = hold(page, "runs/live", "GET")
+    hold(page, "runs/live", "GET")
     runs: list[Route] = []
     page.route(re.compile(r"/api/runs\?live=1$"), lambda route: runs.append(route))
     polls = hold(page, "languages", "GET")
     answer(page, "ui/download", {}, method="POST")
     answer(page, "languages/stop", {"stopped": True}, method="POST")
     open_at(downstream, tmp_path, page, "downloads/languages", **AUDIO)
-    _until_route(page, lambda: len(polls) == 1 and len(runs) == 1 and streams)
+    _until_route(page, lambda: len(polls) == 1 and len(runs) == 1)
     runs[0].fulfill(json=[])
     polls[0].fulfill(json=scan(items=LACKING[:2], scan=CHECKING))
     download_again(page, 1)
@@ -1216,35 +1196,26 @@ def test_a_poll_answered_while_stop_reads_the_queue_does_not_offer_a_queued_epis
     expect(tick(page, 1)).to_have_count(0)
 
 
-@pytest.mark.parametrize("read", ["by-the-check", "by-the-check-with-the-download", "already-on-its-way"])
-def test_an_episode_queued_while_a_check_reads_the_queue_stays_hidden(downstream, tmp_path, page, read):
-    streams = hold(page, "runs/live", "GET")
+@pytest.mark.parametrize("queued", ["before-it-is-answered", "with-it"])
+def test_an_episode_queued_while_a_check_reads_the_queue_stays_hidden(downstream, tmp_path, page, queued):
+    hold(page, "runs/live", "GET")
     runs: list[Route] = []
     page.route(re.compile(r"/api/runs\?live=1$"), lambda route: runs.append(route))
     polls, downloads = hold(page, "languages", "GET"), hold(page, "ui/download")
     open_at(downstream, tmp_path, page, "downloads/languages", **AUDIO)
-    _until_route(page, lambda: len(polls) == 1 and len(runs) == 1 and streams)
+    _until_route(page, lambda: len(polls) == 1 and len(runs) == 1)
     runs[0].fulfill(json=[])
     polls[0].fulfill(json=scan(items=LACKING[:2], scan=CHECKING))
     _until_route(page, lambda: len(polls) == 2)
 
-    if read == "already-on-its-way":  # for the live stream, before the download and before the check ends
-        streams[-1].fulfill(body="data: []\n\nid: 1\ndata: []\n\n", content_type="text/event-stream")
-        _until_route(page, lambda: len(runs) == 2)
-    else:
-        polls[1].fulfill(json=scan(items=LACKING[:2]))
-        _until_route(page, lambda: len(runs) == 2)
+    polls[1].fulfill(json=scan(items=LACKING[:2]))
+    _until_route(page, lambda: len(runs) == 2)
     download_again(page, 1)
     _until_route(page, lambda: len(downloads) == 1)
     downloads[0].fulfill(json={})
-    if read != "by-the-check-with-the-download":
+    if queued == "before-it-is-answered":
         expect(page.locator("#live")).to_have_text("1 episode queued")
-    if read == "already-on-its-way":
-        polls[1].fulfill(json=scan(items=LACKING[:2]))
-        _until_route(page, lambda: len(runs) == 3)
-        runs[2].fulfill(json=[going(1, "queued")])
-    else:
-        runs[1].fulfill(json=[])
+    runs[1].fulfill(json=[])
 
     expect(page.locator("#live")).to_have_text("1 episode without their audio")
     expect(tick(page, 2)).to_be_visible()
