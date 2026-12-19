@@ -265,7 +265,7 @@ def test_boolean_account_names_an_installed_service(tmp_path, monkeypatch, reloa
 
     for name in ("OLDALIAS", "BOOL", 9):
         with pytest.raises(
-            ValueError, match=rf"serve\.server_accounts\.{name}: no installed service has this tag or alias"
+            ValueError, match=rf"serve\.server_accounts\.{name}: DownStream has no service with this tag or alias"
         ):
             check({"BOOLSVC": True, name: True})
     for name in ("BOOLSVC", "boolsvc", "Bool-Plus", "BOOL-PLUS"):

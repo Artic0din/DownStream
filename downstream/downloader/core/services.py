@@ -211,7 +211,10 @@ def _bound_target_names(node: ast.AST) -> set[str]:
 
 
 # The methods that change a list or a set.
-_IN_PLACE = frozenset("add append clear discard extend insert pop remove reverse sort update".split())
+_IN_PLACE = frozenset(
+    "add append clear difference_update discard extend insert intersection_update pop remove reverse sort"
+    " symmetric_difference_update update".split()
+)
 
 
 def _assigned_names_in_stmt(stmt: ast.stmt) -> set[str]:
@@ -253,6 +256,10 @@ def _may_change_aliases(node: ast.AST) -> bool:
             case ast.Subscript(value=ast.Attribute(attr="ALIASES"), ctx=ast.Store() | ast.Del()):
                 return True
             case ast.Attribute(value=ast.Attribute(attr="ALIASES"), attr=method) if method in _IN_PLACE:
+                return True
+            case ast.Attribute(
+                value=ast.Call(func=ast.Name(id="getattr"), args=[_, ast.Constant(value="ALIASES"), *_]), attr=method
+            ) if method in _IN_PLACE:
                 return True
             case ast.Call(func=ast.Name(id="getattr" | "hasattr"), args=args):
                 reads.update(args)

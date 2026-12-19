@@ -291,7 +291,7 @@ def validate_server_accounts(
         if spec is True:
             if canonical_tag not in registry.get_tags():
                 raise ValueError(
-                    f"serve.server_accounts.{tag}: no installed service has this tag or alias. Use the service's tag, "
+                    f"serve.server_accounts.{tag}: DownStream has no service with this tag or alias. Use the service's tag, "
                     "which is the name of its folder. If you just added the service, restart DownStream."
                 )
             continue

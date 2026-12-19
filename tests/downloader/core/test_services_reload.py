@@ -311,7 +311,9 @@ def test_reload_refuses_a_boolean_account_under_an_alias_the_edit_removed(
     assert auth_policy.server_account_spec("FOO") is True
 
     (service_dir / "FOO" / "__init__.py").write_text(edited)
-    with pytest.raises(EngineError, match=r"serve\.server_accounts\.foo1: no installed service has this tag or alias"):
+    with pytest.raises(
+        EngineError, match=r"serve\.server_accounts\.foo1: DownStream has no service with this tag or alias"
+    ):
         reload_with_accounts({"foo1": True})
     assert services.MODULES["FOO"] is running and services.ALIASES["FOO"] == ("foo1",)
     assert config.serve is serve and auth_policy.server_account_spec("FOO") is True
@@ -350,6 +352,14 @@ OLD = "class FOO:\n    ALIASES = ('old',)\n"
         ),
         pytest.param("class FOO:\n    ALIASES = ['old']\nFOO.ALIASES.append('new')\n", None, id="list_append"),
         pytest.param("class FOO:\n    ALIASES = ['old']\nFOO.ALIASES[0] = 'new'\n", None, id="list_item"),
+        pytest.param(
+            "class FOO:\n    ALIASES = ['old']\ngetattr(FOO, 'ALIASES').append('new')\n", None, id="getattr_append"
+        ),
+        pytest.param(
+            "class FOO:\n    ALIASES = {'old'}\nFOO.ALIASES.difference_update({'old'})\n",
+            None,
+            id="set_difference_update",
+        ),
         # tuple unpacking in the class body, and of a name the aliases use
         pytest.param(
             "class FOO:\n    ALIASES = ('old',)\n    ALIASES, X = ('new',), 1\n", None, id="unpacked_in_class_body"
@@ -359,6 +369,17 @@ OLD = "class FOO:\n    ALIASES = ('old',)\n"
         pytest.param(OLD + "    for ALIASES in [('new',)]:\n        pass\n", None, id="for_target_in_class_body"),
         pytest.param(OLD + "    X = (ALIASES := ('new',))\n", None, id="walrus_in_class_body"),
         pytest.param(OLD + "    match ('new',):\n        case ALIASES:\n            pass\n", None, id="match_capture"),
+        pytest.param(OLD + "    match ['new']:\n        case [*ALIASES]:\n            pass\n", None, id="match_star"),
+        pytest.param(
+            OLD + "    match {'new': 1}:\n        case {**ALIASES}:\n            pass\n", None, id="match_mapping"
+        ),
+        pytest.param(
+            OLD + "    try:\n        1 / 0\n    except ZeroDivisionError as ALIASES:\n        pass\n",
+            None,
+            id="except_as",
+        ),
+        pytest.param(OLD + "    import string as ALIASES\n", None, id="import_as"),
+        pytest.param(OLD + "    async def ALIASES(self):\n        pass\n", None, id="async_def"),
         pytest.param(OLD + "    @property\n    def ALIASES(self):\n        return ('new',)\n", None, id="property"),
         pytest.param("class FOO:\n    ALIASES = ['old']\n    ALIASES.append('new')\n", None, id="append_in_class_body"),
         pytest.param("class FOO:\n    ALIASES = ['old']\n    ALIASES[0] = 'new'\n", None, id="item_in_class_body"),
@@ -394,7 +415,9 @@ OLD = "class FOO:\n    ALIASES = ('old',)\n"
             None,
             id="base_augmented",
         ),
-        # reading the aliases doesn't change them
+        # neither a type on its own nor reading the aliases changes them
+        pytest.param(OLD + "    ALIASES: tuple\n", ("old",), id="only_typed"),
+        pytest.param("N = ('old',)\nN: tuple\nclass FOO:\n    ALIASES = N\n", ("old",), id="only_typed_name"),
         pytest.param(
             OLD
             + "    def names(self):\n        return self.ALIASES.index('old'), self.ALIASES[0], getattr(self, 'ALIASES', ())\n",
