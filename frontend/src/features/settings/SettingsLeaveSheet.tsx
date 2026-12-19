@@ -27,6 +27,7 @@ export function SettingsLeaveSheet({
   const savingRef = useRef(false);
   const nextHrefRef = useRef<string | null>(null);
   const blockedByKeyboardRef = useRef(false);
+  const capturedEraRef = useRef(0);
   const onDiscardRef = useRef(onDiscard);
   const onRefuseRef = useRef(onRefuse);
 
@@ -51,6 +52,7 @@ export function SettingsLeaveSheet({
         nextHrefRef.current = typeof next.fullPath === 'string' ? next.fullPath : next.pathname;
         blockedByKeyboardRef.current = isLastInputKeyboard();
         setCapturedDraft(pending);
+        capturedEraRef.current = store.getEra();
         setPassword('');
         setError(null);
         return true;
@@ -108,7 +110,8 @@ export function SettingsLeaveSheet({
     if (needsPassword && !password) {
       return false;
     }
-    const current = store.getPending() ?? pendingDraft;
+    const current =
+      store.getPending() ?? (capturedEraRef.current === store.getEra() ? pendingDraft : null);
     if (!current) {
       if (blocker.status === 'blocked') {
         blocker.proceed();

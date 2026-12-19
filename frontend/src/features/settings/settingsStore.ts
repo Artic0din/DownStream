@@ -3,6 +3,7 @@ import { queryKeys, type StatePayload } from '../../query/index';
 import {
   buildSettingsUnits,
   computeWorkerRoutes,
+  normField,
   toStr,
   type SettingsConfig,
   type SettingsDraft,
@@ -24,18 +25,62 @@ export function isDraftHeld(draft: SettingsDraft | null | undefined): boolean {
   return Object.keys(draft.fields).length > 0 || Object.keys(draft.routes).length > 0;
 }
 
+function without<T>(values: Record<string, T>, taken: Record<string, unknown>): Record<string, T> {
+  return Object.fromEntries(Object.entries(values).filter(([name]) => !(name in taken)));
+}
+
+/**
+ * The config to save `edits` against: the one `kept` was first edited against while another tab's
+ * change to one of its values is unresolved, so the server refuses the save. Otherwise `now`.
+ */
+export function baselineFor(
+  kept: SettingsDraft | null,
+  edits: Pick<SettingsDraft, 'fields' | 'routes'>,
+  now: SettingsConfig,
+): SettingsConfig {
+  if (!kept) {
+    return now;
+  }
+  const was = kept.baseConfig;
+  const clashes = (before: unknown, after: unknown, typed: unknown) =>
+    before !== after && typed !== before && typed !== after;
+  const workerOf = (config: SettingsConfig, tag: string) =>
+    config.service_defaults?.[tag]?.worker ?? '';
+  const changedElsewhere =
+    Object.entries(edits.fields).some(
+      ([name, typed]) =>
+        name in kept.fields &&
+        clashes(
+          normField(name, was.settings[name]),
+          normField(name, now.settings[name]),
+          normField(name, typed),
+        ),
+    ) ||
+    Object.entries(edits.routes).some(
+      ([tag, worker]) =>
+        tag in kept.routes && clashes(workerOf(was, tag), workerOf(now, tag), worker),
+    );
+  return changedElsewhere ? was : now;
+}
+
 export function mergeDraftOver(
   base: SettingsDraft,
   incoming: SettingsDraft | null,
+  now: SettingsConfig = base.baseConfig,
 ): SettingsDraft {
   if (!incoming) {
     return base;
   }
+  const own = {
+    fields: without(incoming.fields, base.fields),
+    routes: without(incoming.routes, base.routes),
+  };
   return {
     ...base,
     fields: { ...base.fields, ...incoming.fields },
     routes: { ...base.routes, ...incoming.routes },
     fieldErrors: incoming.fieldErrors.length > 0 ? incoming.fieldErrors : base.fieldErrors,
+    baseConfig: baselineFor(incoming, own, now) === now ? base.baseConfig : incoming.baseConfig,
   };
 }
 
@@ -205,7 +250,9 @@ export class SettingsStore {
   }
 
   async dropAllDrafts(): Promise<void> {
+    this.era += 1; // a save or leave prompt from before the restore brings nothing back
     this.draft = null;
+    this.warmCache = null;
     this.notify();
     await this.reader?.drop();
   }
