@@ -29,6 +29,7 @@ from downstream.downloader.core.service_repo import (
     refresh_repo,
     repos_base,
     resolve_service_repo,
+    surviving_untracked_services,
 )
 from downstream.downloader.core.utilities import import_module_by_path
 from downstream.downloader.core.utils.collections import ci_get
@@ -40,13 +41,16 @@ DIRTY_REPOS: list[str] = []
 SHADOWED: list[str] = []
 
 
-def _scan_service_dirs(service_dirs: Iterable[Path]) -> tuple[list[Path], list[str]]:
+def _scan_service_dirs(
+    service_dirs: Iterable[Path], extra: Mapping[Path, list[Path]] | None = None
+) -> tuple[list[Path], list[str]]:
+    """Pick one path for each tag. ``extra`` maps a service dir to paths that rank just after its own."""
     seen: dict[str, Path] = {}
     shadowed: list[str] = []
     for service_dir in service_dirs:
         if not service_dir.is_dir():
             continue
-        for path in service_dir.glob("*/__init__.py"):
+        for path in (*service_dir.glob("*/__init__.py"), *(extra or {}).get(service_dir, ())):
             if not path.is_file():
                 continue
             tag = path.parent.stem
@@ -67,10 +71,11 @@ def discover_candidate_service_paths(
     """Discover candidate ``TAG/__init__.py`` paths without cloning repos or mutating live globals.
 
     ``staged`` maps a clone dir name to a staged clone (``StagedServiceRepos.overrides``), which
-    stands in for the live clone of that repo.
+    stands in for the live clone of that repo, plus the live clone's untracked services that promotion keeps.
     """
     raw = list(service_entries) if isinstance(service_entries, (list, tuple)) else [service_entries]
     service_dirs: list[Path] = []
+    untracked: dict[Path, list[Path]] = {}
     base: Path | None = None
     live_base: Path | None = None
     for entry in raw:
@@ -82,6 +87,7 @@ def discover_candidate_service_paths(
             _, _, dest_name = parse_spec(entry)
             if staged and dest_name in staged:
                 service_dirs.append(staged[dest_name])
+                untracked[staged[dest_name]] = surviving_untracked_services(base / dest_name, staged[dest_name])
                 continue
             dest = base / dest_name
             if dest.is_dir():
@@ -94,7 +100,7 @@ def discover_candidate_service_paths(
                     service_dirs.append(fallback_dest)
         else:
             service_dirs.append(Path(entry).expanduser())
-    paths, _ = _scan_service_dirs(service_dirs)
+    paths, _ = _scan_service_dirs(service_dirs, untracked)
     return paths
 
 

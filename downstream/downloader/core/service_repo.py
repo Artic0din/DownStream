@@ -363,6 +363,34 @@ def promote_staged_repo(staged: StagedServiceRepo) -> Callable[[], None]:
     return undo
 
 
+def surviving_untracked_services(dest: Path, staged: Path) -> list[Path]:
+    """The ``TAG/__init__.py`` files only the live clone at ``dest`` has and promoting the clone at ``staged`` keeps.
+
+    In both modes promotion keeps an untracked file, git-ignored or not, unless the staged commit has something
+    in its place. Links are skipped, because what they point at can be outside the clone or removed by promotion.
+    """
+    inits = []
+    for init in dest.glob("*/__init__.py"):
+        service, replacement = init.parent, staged / init.parent.name
+        if service.name.startswith(".") or service.is_symlink() or init.is_symlink() or not init.is_file():
+            continue
+        if replacement.is_symlink() or replacement.is_file() or os.path.lexists(replacement / init.name):
+            continue
+        inits.append(init)
+    if not inits:
+        return []
+    # list the tracked files, not the untracked ones: git reports an untracked nested repo without its files
+    try:
+        listed = _run_git(
+            [str(binaries.Git), "-C", str(dest), "ls-files", "-z", "--", ":(glob)*/__init__.py"], check=True
+        )
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
+        log.warning("could not list the untracked services at %s, validating without them: %s", dest, stderr_text(e))
+        return []
+    tracked = set(os.fsdecode(listed.stdout).split("\0"))
+    return [init for init in inits if init.relative_to(dest).as_posix() not in tracked]
+
+
 class StagedServiceRepos:
     """The candidate clones of one config reload, held in a ``.staging-*`` dir until promotion or cleanup."""
 
