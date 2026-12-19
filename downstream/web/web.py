@@ -4550,8 +4550,9 @@ async def series_tracks(request):
                         "error": f"Track listing is not supported for remote service {svc_tag}",
                     }
                     continue
+                downloader = worker_engine.system.config()
                 parts = sonarr_sync.list_tracks(page, config, req, EVERY_TRACK, **dl_kwargs)
-                req = tracks.with_global_priorities(req, worker_engine.system.config())
+                req = tracks.with_global_priorities(req, downloader)
             except (
                 EngineError,
                 ValueError,

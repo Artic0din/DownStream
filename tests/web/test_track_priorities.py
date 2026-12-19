@@ -14,7 +14,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from downstream.downloader.commands.dl import apply_priority_lists, dl
 from downstream.downloader.core.config import config as downloader_config
-from downstream.downloader.core.engine import EmbeddedEngine, FakeEngine
+from downstream.downloader.core.engine import EmbeddedEngine, EngineConfig, FakeEngine
 from downstream.downloader.core.run_plan import cast_plan
 from downstream.downloader.core.titles import Episode
 from downstream.downloader.core.tracks import Tracks
@@ -250,6 +250,14 @@ def test_default_video_is_the_one_the_downloader_keeps(
     else:
         # the picker holds one video, and the downloader keeps one for each named range, codec and language
         assert default in kept["video"]
+        if request_name != "named-codecs":  # there the picker takes the best of them, not the first codec named
+            assert default == kept["video"][0]
+
+
+def test_a_hybrid_that_can_be_built_is_kept_over_a_codec_list() -> None:
+    part = {"video": VIDEOS["dv-bases"], "audio": AUDIO["no-atmos"]}
+    default = picker_default(part, {"range": ["HYBRID"], "vcodec_priority": ["AVC"]})
+    assert (default["video"], default["video_range"]) == ("dv", "HYBRID")
 
 
 @pytest.mark.parametrize("request_name", AUDIO_REQUESTS)
@@ -388,3 +396,8 @@ async def test_the_tracks_endpoint_reads_the_lists_each_layer_sets(
         season = (await answer.json())["seasons"]["1"]
     assert "error" not in season
     assert (season["defaults"]["video"], season["defaults"]["audio"]) == expected
+
+
+def test_the_engine_config_carries_the_video_and_audio_lists() -> None:
+    lists = {"video": {"range_priority": ["SDR"]}, "audio": {"codec_priority": ["AAC"]}}
+    assert EngineConfig(**lists).to_dict().items() >= lists.items()
