@@ -30,6 +30,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import threading
 import time
@@ -70,7 +71,9 @@ importing: set[int] = set()  # movies handed to Radarr right now: the sync and a
 importing_lock = threading.Lock()
 starting_lock = threading.Lock()  # one download of a movie admitted at a time: two services picked at once are two jobs
 search_slots = threading.Semaphore(SEARCHES_AT_ONCE)  # bounds total in-flight searches across overlapping requests
-imports_ended = 0  # each import's end, told or not: the live stream carries it, the Movies screens load again (#257)
+# Each import's end, told or not: the live stream carries it, the Movies screens load again (#257). It starts at random,
+# so a page back after a restart never finds the count it left (#268); below 2**52, a browser's Number() stays exact.
+imports_ended = secrets.randbelow(2**52)
 
 
 def radarr_setup(coord=None) -> tuple[str, str]:

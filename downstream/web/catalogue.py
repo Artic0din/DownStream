@@ -36,8 +36,10 @@ class Shelf:
         self.fetch = fetch
         self.artwork = artwork
         self.marker = marker
-        self.published = marker() if marker else 0
-        self.observed = self.published
+        self.observed = marker() if marker else 0
+        # One behind until this process has read the library: the saved one may miss an import that ended as the last
+        # process stopped, and a page that was answered from it must be told of the first read (#268).
+        self.published = self.observed - 1 if marker else 0
         self.loop = asyncio.get_running_loop()
         self.wake = asyncio.Event()
         self.lock = asyncio.Lock()
@@ -145,14 +147,14 @@ class Shelf:
             except TimeoutError:
                 pass
             self.wake.clear()
-            self.observed = self.marker() if self.marker else 0
+            before, self.observed = self.observed, self.marker() if self.marker else 0
             try:
                 await self.read(refresh=True)
                 if self.name == "tv" and len(self.artwork.sources) == 2:
                     await self.artwork.prune()
             except Exception as exc:
                 # A live reader can retry the unpublished import on its next tick.
-                self.observed = self.published
+                self.observed = max(before, self.published)
                 LOG.warning(
                     "Could not sync %s catalogue (%s), keeping previous snapshot", self.name, type(exc).__name__
                 )

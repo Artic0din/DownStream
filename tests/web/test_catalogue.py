@@ -234,13 +234,52 @@ async def test_import_during_cold_read_wakes_sync(db, tmp_path, live_stream):
         assert await asyncio.to_thread(started.wait, 2)
         marker = 1
         if live_stream:
-            assert shelf.import_marker() == 0
+            assert shelf.import_marker() == -1  # nothing read yet
         assert shelf.wake.is_set() == live_stream
     finally:
         release.set()
         await reading
     assert shelf.wake.is_set()
     assert shelf.published == 0
+
+
+async def test_the_first_read_after_a_restart_is_told_though_no_import_ended_since(db, tmp_path):
+    library = {"art": {}, "movies": ["downloading"]}
+    art = artwork.Artwork(tmp_path)
+    await catalogue.Shelf(db, "movies", lambda: "one", lambda: library, art, lambda: 3).read()
+    library = {"art": {}, "movies": ["on disk"]}  # its import ended as that process stopped
+
+    shelf = catalogue.Shelf(db, "movies", lambda: "one", lambda: library, art, lambda: 9)
+    assert (await shelf.read())["movies"] == ["downloading"]  # saved: what a page that reconnects now is answered
+    saved = shelf.import_marker()
+    await shelf.read(refresh=True)
+    assert shelf.import_marker() == shelf.published == 9 != saved
+    await shelf.read(refresh=True)
+    assert shelf.import_marker() == 9  # told once
+
+
+async def test_radarr_down_at_startup_is_not_asked_again_by_every_live_reader(db, tmp_path, monkeypatch):
+    monkeypatch.setattr(catalogue, "STARTUP_DELAY", 0)
+    asked, failed = [], asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def fetch():
+        asked.append(True)
+        loop.call_soon_threadsafe(failed.set)
+        raise OSError("connection refused")
+
+    shelf = catalogue.Shelf(db, "movies", lambda: "one", fetch, artwork.Artwork(tmp_path), lambda: 9)
+    task = asyncio.create_task(shelf.sync())
+    try:
+        await asyncio.wait_for(failed.wait(), 2)
+        async with shelf.lock:
+            pass  # that read is over
+        await asyncio.sleep(0)
+        shelf.import_marker()
+        assert not shelf.wake.is_set() and len(asked) == 1
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 async def test_movie_request_rejects_connection_changed_before_shelf_read(db, tmp_path, monkeypatch):
@@ -305,7 +344,7 @@ async def test_refresh_callback_failure_keeps_catalogue_available(db, tmp_path, 
     shelf.on_refresh = broken_callback
     marker = 1
     assert await shelf.read() == data
-    assert shelf.published == (0 if restore else 1)
+    assert shelf.published == (-1 if restore else 1)
     assert await shelf.read() == data
     assert "ValueError" in caplog.text
 

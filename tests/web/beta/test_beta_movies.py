@@ -6,13 +6,15 @@ Downloader has The Long Harbor on Apple TV+ (2160p DV) and on Disney+ (1080p SDR
 """
 
 import asyncio
+import importlib
 import re
 
 import pytest
 
 from playwright.sync_api import Page, expect
 
-from beta_harness import FILM, FILM_PAGES, assert_accessible, configured, wait_until, with_radarr
+from beta_harness import FILM, FILM_PAGES, _until_route, assert_accessible, configured, wait_until, with_radarr
+from downstream.web import catalogue, movies
 
 ON_DISK = {"id": 2, "tmdbId": 700002, "title": "Night Ferry", "year": 2019, "monitored": True, "hasFile": True}
 NOWHERE = {"id": 3, "tmdbId": 700003, "title": "Quiet Coast", "year": 2024, "monitored": True, "hasFile": False}
@@ -766,6 +768,203 @@ def test_a_refresh_that_fails_keeps_the_shelf_shown(downstream, tmp_path, page: 
     page.wait_for_timeout(300)  # the failed answer handled
     expect(page.get_by_role("heading", name="Can’t Reach Radarr")).to_be_hidden()
     expect(downloading).to_be_visible()
+
+
+def status_on(page: Page, screen_of: str, word: str | re.Pattern):
+    """The Long Harbor's status, on the shelf's tile or on the movie's own page."""
+    if screen_of == "shelf":
+        return page.locator('.lib-tile[data-item-key="700001"] .lib-status-pill').filter(has_text=word)
+    return page.locator(".detail-pills").filter(has_text=word)
+
+
+def movies_url(server, screen_of: str) -> str:
+    return f"{server.url}/#/movies" + ("" if screen_of == "shelf" else f"/{FILM['tmdbId']}")
+
+
+def two_refreshes(server, page: Page, monkeypatch) -> list:
+    """Two imports end, one after the other: the refresh each asks for, held until the test answers it."""
+    held: list = []
+    page.route(re.compile(r"/api/movies$"), lambda route: held.append(route))
+    for n in (1, 2):
+        import_ends(server, monkeypatch)
+        _until_route(page, lambda n=n: len(held) == n)
+    return held
+
+
+def answer(server, page: Page, route, status: str | None) -> None:
+    """One held refresh answered, its movie on that status (None: Radarr can't be reached), and drawn."""
+    with page.expect_response(lambda r: r.request == route.request) as answered:
+        if status is None:
+            route.fulfill(status=502, body="Radarr is down")
+        else:
+            listed = page.request.get(f"{server.url}/api/movies", headers={"X-DownStream": "1"}).json()
+            rows = [{**m, "status": status} if m["tmdbId"] == FILM["tmdbId"] else m for m in listed["movies"]]
+            route.fulfill(json={**listed, "movies": rows})
+    answered.value.finished()
+    page.evaluate("() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))")
+
+
+@pytest.mark.parametrize("newer_answers_first", [False, True], ids=["older-first", "newer-first"])
+@pytest.mark.parametrize(
+    "older, newer, shown",
+    [("imported", None, "On disk"), ("imported", "missing", "Missing"), (None, None, "Downloading")],
+    ids=["newer-fails", "both-succeed", "both-fail"],
+)
+@pytest.mark.parametrize("screen_of", ["shelf", "movie"])
+def test_two_refreshes_that_overlap_show_the_newest_that_succeeded(
+    downstream, tmp_path, page: Page, monkeypatch, screen_of, older, newer, shown, newer_answers_first
+):
+    server = waiting_on_radarr(downstream, tmp_path, page)
+    page.goto(movies_url(server, screen_of))
+    expect(status_on(page, screen_of, "Downloading")).to_be_visible()
+    held = two_refreshes(server, page, monkeypatch)
+    answers = [(held[0], older), (held[1], newer)]
+    for route, status in reversed(answers) if newer_answers_first else answers:
+        answer(server, page, route, status)
+    expect(status_on(page, screen_of, shown)).to_be_visible()
+    expect(page.get_by_role("heading", name="Can’t Reach Radarr")).to_have_count(0)
+
+    # the other screen opens on the cached answer, its own refresh still held: the newest that succeeded there too
+    other = "movie" if screen_of == "shelf" else "shelf"
+    page.goto(movies_url(server, other))
+    expect(status_on(page, other, shown)).to_be_visible()
+
+
+def test_a_movie_gone_from_radarr_stays_gone_when_the_newer_refresh_fails(
+    downstream, tmp_path, page: Page, monkeypatch
+):
+    server = waiting_on_radarr(downstream, tmp_path, page)
+    page.goto(movies_url(server, "movie"))
+    expect(status_on(page, "movie", "Downloading")).to_be_visible()
+    older, newer = two_refreshes(server, page, monkeypatch)
+    with page.expect_response(lambda r: r.request == older.request):
+        older.fulfill(json={"radarr": True, "movies": [], "ended": 0})
+    gone = page.get_by_role("heading", name="Can’t Find This Movie")
+    expect(gone).to_be_visible()
+    answer(server, page, newer, None)
+    expect(gone).to_be_visible()
+
+
+def test_a_refresh_left_over_from_another_movie_never_shows_on_this_one(downstream, tmp_path, page: Page, monkeypatch):
+    server = waiting_on_radarr(downstream, tmp_path, page)
+    page.goto(movies_url(server, "movie"))
+    expect(status_on(page, "movie", "Downloading")).to_be_visible()
+    held = two_refreshes(server, page, monkeypatch)
+    page.evaluate(f"location.hash = '#/movies/{ON_DISK['tmdbId']}'")
+    _until_route(page, lambda: len(held) == 3)  # Night Ferry's own, not answered yet
+    answer(server, page, held[0], "imported")
+    expect(page.get_by_role("heading", name=FILM["title"], level=1)).to_have_count(0)
+    answer(server, page, held[2], "imported")
+    expect(page.get_by_role("heading", name=ON_DISK["title"], level=1)).to_be_visible()
+
+
+class Restarts:
+    """The page's server, stopped and started again as a new process at the same address. Its live stream is the real
+    one: cut as a stopped server cuts it, and let back only once the test says the new process is up."""
+
+    def __init__(self, downstream, tmp_path, page: Page, monkeypatch):
+        self.downstream, self.page, self.monkeypatch = downstream, page, monkeypatch
+        self.asked: list = []  # every refresh of the movies that reached a server
+        importlib.reload(movies)  # a process counts from its own start
+        self.server = self.first = waiting_on_radarr(downstream, tmp_path, page)
+        self.film = self.server.sonarr.radarr[0]
+        self.file = next((tmp_path / "downloads").rglob("film.mkv"))
+        self.up = True
+        page.add_init_script(
+            "window.EventSource = class extends EventSource { constructor(url) { super(url);"
+            " (window.streams ??= []).push(this); this.addEventListener('message', e => { this.last = e; }); } }"
+        )
+        page.route(re.compile(r"/api/"), self.reach)
+
+    @property
+    def shelf(self) -> catalogue.Shelf:
+        return self.server.web.app[catalogue.SHELVES]["movies"]
+
+    def reach(self, route) -> None:
+        if not self.up:
+            route.abort()
+            return
+        if route.request.url.endswith("/api/movies"):
+            self.asked.append(route.request)
+        route.continue_(url=route.request.url.replace(self.first.url, self.server.url))
+
+    def cut(self) -> None:
+        self.page.evaluate("() => { const s = streams.at(-1); s.close(); s.onerror(new Event('error')); }")
+
+    def stop(self) -> None:
+        """Radarr takes the file as this process stops: the library it saved still has the movie waiting."""
+        self.up = False
+        self.shelf.source = lambda: ""  # a stopped process saves nothing more
+        self.cut()
+        self.film["hasFile"] = True
+        self.file.unlink()
+
+    def start(self, imports: int = 0, *, synced: bool) -> None:
+        """On the same data folder: its settings, sign-in and saved library. synced: its first read of Radarr is over
+        before the page is back, else that read waits for sync()."""
+        importlib.reload(movies)
+        self.monkeypatch.setattr(catalogue, "STARTUP_DELAY", 3600)
+        self.server = self.downstream(sweep=False)
+        self.server.sonarr.radarr = [self.film, ON_DISK]
+        self.server.web.movies.imports_ended += imports
+        if synced:
+            self.sync()
+            wait_until(lambda: self.shelf.current and self.shelf.current["data"]["movies"][0]["hasFile"])
+        self.up = True
+
+    def sync(self) -> None:
+        self.shelf.loop.call_soon_threadsafe(self.shelf.wake.set)
+
+
+@pytest.mark.parametrize(
+    "imports, synced",
+    [(0, False), (0, True), (1, True)],
+    ids=["no-imports-before-its-first-read", "no-imports", "one-import-each"],
+)
+@pytest.mark.parametrize("screen_of", ["shelf", "movie"])
+def test_an_import_that_ends_across_a_restart_shows_once_the_page_reconnects(
+    downstream, tmp_path, page: Page, monkeypatch, screen_of, imports, synced
+):
+    host = Restarts(downstream, tmp_path, page, monkeypatch)
+    host.server.web.movies.imports_ended += imports
+    page.goto(movies_url(host.server, screen_of))
+    expect(status_on(page, screen_of, "Downloading")).to_be_visible()
+    page.evaluate("window.kept = 1")
+    host.stop()
+    before = len(host.asked)
+    host.start(imports, synced=synced)  # as many imports as the page last heard of from the old process
+    _until_route(page, lambda: len(host.asked) > before, 15_000)
+    if not synced:
+        expect(status_on(page, screen_of, "Downloading")).to_have_count(0)  # answered from the saved library
+        host.sync()
+    expect(status_on(page, screen_of, "On disk")).to_be_visible()
+    assert page.evaluate("window.kept") == 1
+
+    # the same process from now on, and no new import: each frame, and a reconnect, ask for nothing
+    page.wait_for_timeout(600)
+    asked = len(host.asked)
+    page.evaluate("() => { for (let i = 0; i < 3; i++) streams.at(-1).onmessage(streams.at(-1).last); }")
+    streams = page.evaluate("streams.length")
+    host.cut()
+    page.wait_for_function("n => streams.length > n && streams.at(-1).last", arg=streams)
+    page.wait_for_timeout(300)
+    assert len(host.asked) == asked
+
+
+@pytest.mark.parametrize("screen_of", ["shelf", "movie"])
+def test_a_screen_whose_first_refresh_died_with_the_server_refreshes_once_it_is_back(
+    downstream, tmp_path, page: Page, monkeypatch, screen_of
+):
+    host = Restarts(downstream, tmp_path, page, monkeypatch)
+    page.goto(movies_url(host.server, "movie" if screen_of == "shelf" else "shelf"))
+    expect(page.locator(".detail-pills, .lib-tile").first).to_be_visible()
+    host.up = False  # this screen opens on the cached movies, and its own refresh never arrives
+    with page.expect_event("requestfailed", lambda r: r.url.endswith("/api/movies")):
+        page.evaluate("url => { location.hash = new URL(url).hash; }", movies_url(host.first, screen_of))
+    expect(status_on(page, screen_of, "Downloading")).to_be_visible()
+    host.stop()
+    host.start(synced=True)
+    expect(status_on(page, screen_of, "On disk")).to_be_visible(timeout=15_000)
 
 
 def test_on_disk_details_refresh_after_replacement_without_losing_edits(downstream, tmp_path, screen, monkeypatch):

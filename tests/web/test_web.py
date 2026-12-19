@@ -4312,6 +4312,7 @@ def live_stream_app(tmp_path, monkeypatch):
         return await real_sleep(delay, result)
 
     monkeypatch.setattr(web.asyncio, "sleep", tick)
+    monkeypatch.setattr(web.movies, "imports_ended", 0)  # a random number at each start: no mark of its own here
     return web, auth, ticks
 
 
@@ -4533,6 +4534,24 @@ def test_a_live_stream_marks_each_movie_import_that_ends_after_its_queues_mark(t
         f"id: {mark}\ndata: []\n\n".encode(),
         b"data: []\n\n",
     ]
+
+
+def test_without_radarr_the_movies_answer_carries_the_live_streams_count(tmp_path, monkeypatch):
+    """An open Movies screen asks again when the two differ: without it, on every frame of a TV download."""
+    from aiohttp.test_utils import TestClient, TestServer
+
+    web, auth, _ = live_stream_app(tmp_path, monkeypatch)
+    monkeypatch.setattr(web.movies, "imports_ended", 2**52)
+
+    async def go():
+        async with TestClient(TestServer(web.app)) as client:
+            client.session.cookie_jar.update_cookies({web.SESSION_COOKIE: web.session_value(auth)})
+            mark = (await next_event(await client.get("/api/runs/live"))).split(b"\n")[0]
+            return mark, await (await client.get("/api/movies")).json()
+
+    mark, answer = asyncio.run(go())
+    assert mark == b"id: ~4503599627370496"
+    assert answer == {"radarr": False, "movies": [], "ended": 2**52}
 
 
 def test_a_live_stream_marks_a_queue_changed_to_one_with_the_same_crc32(tmp_path, monkeypatch):

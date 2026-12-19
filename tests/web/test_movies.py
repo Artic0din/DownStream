@@ -1062,8 +1062,8 @@ def test_each_import_that_ends_told_or_failed_is_counted_for_the_movies_screens_
         return outcome
 
     monkeypatch.setattr(movies, "import_movie", import_movie)
+    monkeypatch.setattr(movies, "imports_ended", 0)
     args = (MATRIX, downloads, URL, KEY, sync.COORDINATOR)
-    assert movies.imports_ended == 0
     assert movies.import_and_tell(*args) is False  # Radarr has the file: On Disk
     assert movies.imports_ended == 1
     assert movies.import_and_tell(*args) is True  # failed: Failed, with a Retry
@@ -1074,6 +1074,16 @@ def test_each_import_that_ends_told_or_failed_is_counted_for_the_movies_screens_
     finally:
         movies.importing.discard(603)
     assert movies.imports_ended == 2
+
+
+def test_a_restart_never_takes_up_the_count_of_the_one_before_whatever_the_clock_says(env, monkeypatch):
+    _, movies, _, _, _ = env
+    monkeypatch.setattr(time, "time", lambda: 0.0)  # a clock that reads the same, or went back, at each start
+    monkeypatch.setattr(time, "time_ns", lambda: 0)
+    starts = [importlib.reload(movies).imports_ended for _ in range(5)]
+    assert len(set(starts)) == 5
+    # a page reads it with Number(): whole, and exact with every import still to come
+    assert all(type(start) is int and 0 <= start <= 2**52 for start in starts)
 
 
 def test_a_coordinators_own_radarr_is_the_one_asked(env):
@@ -1632,6 +1642,7 @@ def test_an_import_that_ends_while_radarr_answers_leaves_api_movies_on_the_count
             web.movies.imports_ended = 1  # an import ends during the first read
         return []
 
+    monkeypatch.setattr(web.movies, "imports_ended", 0)
     monkeypatch.setattr(web.radarr, "radarr_movies", listing)
 
     async def steps(web, browser, script):
