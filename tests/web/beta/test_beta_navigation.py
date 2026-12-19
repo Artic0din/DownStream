@@ -441,6 +441,7 @@ def test_a_screens_fresh_sign_ins_outlast_an_older_state(downstream, tmp_path, s
     )
     screen.goto(f"{server.url}/#/series")
     expect(screen.get_by_role("heading", name="Library", exact=True)).to_be_visible()
+    expect(screen.locator('[data-item-key="900001"]')).to_be_visible()  # else its answer serves the next visit
     hold.append(True)
     place(screen, "Settings").click()
     place(screen, "Library").click()  # its state, held
