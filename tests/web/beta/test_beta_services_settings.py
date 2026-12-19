@@ -1315,6 +1315,7 @@ def test_a_restore_answered_while_settings_is_being_read_brings_no_draft_back(
     loads = hold(page, "/api/ui/config", "GET")
     page.evaluate("location.hash = '#/settings'")  # the index, with the draft, while the restore is on its way
     before = next_held(page, loads)
+    old = before.fetch()  # read before the restore, answered after it
     with page.expect_response(re.compile("/api/restore$")):
         restore.continue_()
     wait_until(lambda: saved(server, "late_warning_hours") == (37,))
@@ -1322,7 +1323,7 @@ def test_a_restore_answered_while_settings_is_being_read_brings_no_draft_back(
     if read_again == "refused":
         next_held(page, loads).fulfill(status=502, content_type="text/plain", body="DownStream is restarting")
     page.unroute(re.compile("/api/ui/config$"))
-    before.continue_()
+    before.fulfill(response=old)
     for load in loads:
         load.continue_()
     if read_again == "refused":
