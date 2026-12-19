@@ -45,6 +45,7 @@ import requests
 
 from downstream.downloader.core.engine import EngineError, SyncEngine
 from downstream.downloader.core.remote_protocol import APIErrorCode
+from downstream.downloader.core.utilities import every_subtitle
 from downstream.web import eligibility, jobs, options, profiles, quality, radarr, recheck, sources, state_db
 from downstream.web import sync as sonarr_sync
 from downstream.web.coordinator import JobCoordinator
@@ -948,7 +949,7 @@ def movie_languages(settings: dict, kind: str) -> list[str]:
     value = settings.get(f"movie_{kind}", "")
     if isinstance(value, str):
         codes = list(dict.fromkeys(c for c in re.split(r"[,\s]+", value) if c))
-        if all(movie_language(c) for c in codes):
+        if all(movie_language(c) or (kind == "subtitles" and every_subtitle(c)) for c in codes):
             return codes
     raise ValueError(f"Movie {kind.removesuffix('s')} languages must be codes like en, fr (-es leaves one out)")
 

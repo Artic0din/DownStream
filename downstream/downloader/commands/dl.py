@@ -114,6 +114,7 @@ from downstream.downloader.core.tracks.subtitle_template import TemplateError, r
 from downstream.downloader.core.tracks.track import Track, assert_fragments_decrypted, fix_data_reference_indexes
 from downstream.downloader.core.utilities import (
     SDH_MODES,
+    every_subtitle,
     find_font_with_fallbacks,
     get_debug_logger,
     get_system_fonts,
@@ -2126,7 +2127,7 @@ class dl:
         if forced_s_lang or fsl_excl or forced_subs_only:
             # services read forced_subs from raw ctx params, so the implication must be pushed there too
             forced_subs = True
-            if "all" in forced_s_lang:
+            if any(map(every_subtitle, forced_s_lang)):
                 forced_s_lang = []
             if parent_params is not None:
                 parent_params["forced_subs"] = True

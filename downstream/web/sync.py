@@ -111,6 +111,7 @@ from downstream.downloader.core.engine import (
     get_default_loop_bridge,
 )
 from downstream.downloader.core.placement import fit_utf8_name, stage_beside
+from downstream.downloader.core.utilities import every_subtitle
 from downstream.migration import legacy_web_config_path, resolve_env
 from downstream.web import i18n, jobs, options, profiles, quality, sources, state_db
 from downstream.web.cdm import NO_CDM
@@ -7842,7 +7843,7 @@ def apply_ladder_tracks(
     missing = {
         base_lang(w)
         for w in request.get("s_lang") or []
-        if str(w) not in ("all", "orig") and not str(w).startswith("-")
+        if str(w) != "orig" and not every_subtitle(w) and not str(w).startswith("-")
     } - have
     if missing and (fixed := subs_dropped(request, missing)):
         request.clear()

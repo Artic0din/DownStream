@@ -7218,6 +7218,54 @@ def test_only_the_missing_subtitle_languages_are_dropped(tmp_path, monkeypatch):
     }
 
 
+@pytest.mark.parametrize(
+    ("asked", "sent"),
+    [
+        ({"s_lang": ["all"]}, {"s_lang": ["all"]}),
+        ({"s_lang": ["best"]}, {"s_lang": ["best"]}),
+        ({"s_lang": ["BEST"]}, {"s_lang": ["BEST"]}),
+        ({"s_lang": ["ALL"]}, {"s_lang": ["ALL"]}),
+        ({"s_lang": ["best", "-es"]}, {"s_lang": ["best", "-es"]}),
+        ({"s_lang": ["best", "fr"]}, {"s_lang": ["best"]}),
+        ({"s_lang": ["best"], "forced_s_lang": ["fr"]}, {"s_lang": ["best"], "forced_s_lang": ["fr"]}),
+        ({"s_lang": ["fr"]}, {"no_subs": True}),
+        ({"s_lang": ["fr"], "require_subs": ["fr"]}, {"s_lang": ["fr"], "require_subs": ["fr"]}),
+        ({}, {}),
+    ],
+)
+@pytest.mark.parametrize("listed", [["en", "es-419"], []])
+def test_a_ladder_keeps_subtitles_asked_for_in_every_language(tmp_path, monkeypatch, asked, sent, listed):
+    sync = load(tmp_path, monkeypatch)
+    ladder = {"name": "HD", "steps": [{"codec": "AVC", "range": "SDR", "min": 1080, "max": 1080}]}
+    tracks = [
+        {
+            "video": [{"height": 1080, "codec": "AVC", "range": "SDR"}],
+            "subtitles": [{"language": code} for code in listed],
+        }
+    ]
+    request = dict(asked)
+    assert sync.apply_ladder_tracks({"service": "NF"}, request, ladder, tracks) == 1
+    assert request == {**sent, "vcodec": ["AVC"], "quality": [1080], "range": ["SDR"]}
+
+
+def test_a_series_that_asks_for_best_subtitles_downloads_with_them(tmp_path, monkeypatch):
+    sync = load(tmp_path, monkeypatch)
+    config = sync.read_file()
+    config["series"][111].update(ladder="1080p", options={"--s-lang": "best, fr"})
+    listed = {
+        "video": [{"height": 1080, "codec": "AVC", "range": "SDR"}],
+        "subtitles": [{"language": "en"}, {"language": "es-419"}],
+    }
+    fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
+    fake.on_call("catalogue.list_tracks", lambda *a, **kw: TrackList(raw={"episodes": [listed]}))
+    sync.set_engine(fake.sync())
+    monkeypatch.setattr(sync, "no_cdm", lambda tag, config=None, engine=None: "")
+    downloads = []
+    monkeypatch.setattr(sync, "run_job_retrying", lambda payload, run=None: downloads.append(payload))
+    sync.sync(config, {}, [episode(111, 2, 5)], manual=True, kind="manual")
+    assert [(d.get("s_lang"), d.get("no_subs")) for d in downloads] == [(["best"], None)]
+
+
 def test_a_download_stopped_for_missing_subtitles_goes_again_without_them(tmp_path, monkeypatch):
     # Any series, with no ladder (or --remote): Downloader's own error says which, the download goes again once, at once
     sync = load(tmp_path, monkeypatch)

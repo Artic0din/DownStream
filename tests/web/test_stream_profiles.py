@@ -374,6 +374,21 @@ def test_manual_forced_tracks_are_kept_but_do_not_satisfy_dialogue():
     assert request["s_lang"] == ["en"] and request["forced_s_lang"] == ["fr"] and request["forced_subs"]
 
 
+def test_a_manual_choice_of_best_subtitles_needs_no_forced_track():
+    from downstream.web import profiles
+
+    ladder = movies.movie_ladder({}, config_for())
+    manual = {"service": "NF", "_manual_profile": True}
+    for key in ("s_lang", "forced_s_lang"):
+        expected = profiles.select(ladder, "NF", listing(), {key: ["all"], "forced_subs": True}, manual)
+        assert expected.options["s_lang"] == ["en"]
+        for every in ("best", "BEST", "ALL"):
+            request = {key: [every], "forced_subs": True}
+            assert profiles.select(ladder, "NF", listing(), request, manual) == expected
+        missing = profiles.select(ladder, "NF", listing(), {key: ["en"], "forced_subs": True}, manual)
+        assert missing.reasons == ["Required subtitles unavailable"]
+
+
 def test_explicit_profile_filters_and_language_choices():
     from downstream.web import profiles
 
