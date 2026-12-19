@@ -323,9 +323,9 @@ def test_scrypt_and_config_writes_run_off_the_event_loop(tmp_path: Path, monkeyp
         hash_threads.append(threading.get_ident())
         return real_hash(password, salt)
 
-    def tracked_write(config: dict, *, restore: bool = False) -> None:
+    def tracked_write(config: dict) -> None:
         write_threads.append((threading.get_ident(), web.CONFIG_LOCK.locked()))
-        real_write(config, restore=restore)
+        real_write(config)
 
     monkeypatch.setattr(web, "hash_password", tracked_hash)
     monkeypatch.setattr(web, "write_config", tracked_write)

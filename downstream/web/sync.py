@@ -123,6 +123,7 @@ from downstream.web.config_store import (
 from downstream.web.config_store import (
     ConfigStore,
     SettingsSnapshot,
+    series_by_id,
 )
 from downstream.web.coordinator import RETRY_FIRST as RETRY_FIRST
 from downstream.web.coordinator import JobCoordinator, StartReservation
@@ -413,7 +414,7 @@ def async_engine(coordinator: JobCoordinator | None = None) -> Engine:
 
 
 def read_file(coordinator: JobCoordinator | None = None) -> dict:
-    return current_coordinator(coordinator).config_store.read_for_sync()
+    return series_by_id(current_coordinator(coordinator).config_store.read_copy())
 
 
 def load_settings(config: dict | None = None, *, coordinator: JobCoordinator | None = None) -> dict:

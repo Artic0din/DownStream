@@ -11,6 +11,7 @@ import copy
 import logging
 import math
 import os
+import re
 import threading
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
@@ -131,18 +132,20 @@ SETTINGS_FROM_ENV: dict[str, str] = {
 ConfigStamp = tuple[str, tuple[int, int, int]] | tuple[()]
 
 
-def _series_id(key: Any) -> Any:
-    if isinstance(key, str) and key.isascii() and key.isdigit():
-        try:
-            return int(key)
-        except ValueError:  # Beyond Python's integer digit limit.
-            pass
-    return key
+def series_by_id(config: Mapping[str, Any]) -> Mapping[str, Any]:
+    """``config`` with its series keyed by number, for looking one up: a hand-edited '71663' is the same series as 71663.
 
-
-def _series_by_id(series: Mapping) -> dict:
-    # As in the upgrade scan, the last occurrence of a TVDB ID wins.
-    return {_series_id(key): show for key, show in series.items()}
+    When the file holds both, the plain one counts wherever each stands: a save moves the quoted ones to the end.
+    Never save or back up the result: those need every key as the file has it.
+    """
+    series = config.get("series")
+    if not isinstance(series, Mapping) or not any(isinstance(key, str) for key in series):
+        return config
+    by_id: dict[Any, Any] = {}
+    for key in sorted(series, key=lambda k: len(k) if isinstance(k, str) else 0):  # 89, then '89', then '0089'
+        quoted = isinstance(key, str) and re.fullmatch(r"[0-9]{1,10}", key)
+        by_id.setdefault(int(key) if quoted else key, series[key])
+    return {**config, "series": by_id}
 
 
 def _freeze_value(value: Any, *, _active: set[int] | None = None, strict: bool = False) -> Any:
@@ -204,20 +207,6 @@ class ConfigSnapshot:
 
     def copy(self) -> dict[str, Any]:
         return copy.deepcopy(self._data)
-
-    def copy_for_save(self, config: dict[str, Any]) -> dict[str, Any]:
-        """Apply edits to the winning entry, keeping the original keys and any shadowed entries."""
-        series = config.get("series")
-        original = self._data.get("series")
-        if not isinstance(original, dict) or not isinstance(series, dict):
-            return copy.deepcopy(config)
-        if not any(isinstance(k, str) for k in original) or any(_series_id(k) != k for k in series):
-            return copy.deepcopy(config)
-        keys = {_series_id(k): k for k in original}
-        saved = {k: v for k, v in original.items() if _series_id(k) in series}
-        for tvdb, show in series.items():
-            saved[keys.get(tvdb, tvdb)] = show
-        return copy.deepcopy({**config, "series": saved})
 
     def auth(self) -> dict[str, Any]:
         auth = self._data.get("auth")
@@ -580,13 +569,6 @@ class ConfigStore:
         """Deep-copied raw YAML dict that callers may freely mutate."""
         return self.snapshot().copy()
 
-    def read_for_sync(self) -> dict[str, Any]:
-        """Resolve series IDs without adding web defaults or dropping other sections."""
-        config = self.read_copy()
-        if isinstance(config.get("series"), dict):
-            config["series"] = _series_by_id(config["series"])
-        return config
-
     def read_auth(self) -> dict[str, Any]:
         """Shallow copy of the auth section for hot middleware checks."""
         return self.snapshot().auth()
@@ -670,7 +652,7 @@ class ConfigStore:
             "auth": _as_dict("auth"),
             "defaults": _as_dict("defaults"),
             "service_defaults": _as_dict("service_defaults"),
-            "series": _series_by_id(_as_dict("series")),
+            "series": _as_dict("series"),
             "movies": _as_dict("movies"),  # kept through every save of the page, as series are
             "notifications": _as_dict("notifications"),
             "tmdb_countries": tmdb_countries
@@ -685,14 +667,11 @@ class ConfigStore:
         self,
         config: dict[str, Any],
         *,
-        preserve_series_keys: bool = True,
         writer: Callable[[Path, str, int], None] | None = None,
         serializer: Callable[[Path, dict[str, Any]], str] | None = None,
     ) -> None:
         """Validate, atomically persist YAML with mode 0600, publish its verified stamp, and fire write hooks."""
-        # Re-probe disk state before saving so recoverable read failures clear and we use the current YAML keys.
-        previous = self.snapshot()
-        committed_data = previous.copy_for_save(config) if preserve_series_keys else copy.deepcopy(config)
+        committed_data = copy.deepcopy(config)
         # Validate snapshot freezeability (rejecting cyclic YAML aliases) before modifying disk.
         _freeze_value(committed_data, strict=True)
         committed_settings = SettingsSnapshot.from_settings(
@@ -700,6 +679,8 @@ class ConfigStore:
             data_dir=self.data_dir(),
         )
         target = self.config_path()
+        # Re-probe disk state first so transient read failures recover if fixed, while unreadable/corrupt files are never overwritten.
+        self.snapshot()
         try:
             _, disk_stamp = self._current_disk_stamp(target)
         except OSError as exc:
@@ -765,5 +746,5 @@ class ConfigStore:
         with self.lock:
             config = self.read_normalized() if normalized else self.read_copy()
             result = mutator(config)
-            self.write(config, preserve_series_keys=normalized, writer=writer)
+            self.write(config, writer=writer)
             return result
