@@ -16638,14 +16638,22 @@ def proxy_user(request) -> str:
     )
 
 
-def logged_in(request, auth: dict) -> bool:
+def session_signature(request, auth: dict) -> str | None:
+    """The signature of the request's session when this server made it and it hasn't expired. It may be revoked."""
     session = read_session(request.cookies.get(SESSION_COOKIE, ""))
     secret = auth.get("secret")
     if not session or session[0] < time.time() or not isinstance(secret, str) or not secret:
-        return False
+        return None
     _, signed, signature = session
     expected = hmac.new(secret.encode(), signed.encode(), "sha256").hexdigest()
     if not hmac.compare_digest(signature.encode(), expected.encode()):
+        return None
+    return signature
+
+
+def logged_in(request, auth: dict) -> bool:
+    signature = session_signature(request, auth)
+    if signature is None:
         return False
     revoked = revoked_sessions(_coordinator(request))
     return revoked is not None and signature not in revoked  # a list it can't read: no session is trusted
@@ -17486,11 +17494,13 @@ async def logout(request):
     with sonarr_sync.on_coordinator(coord):
         auth = read_auth()
     saved = True
-    if logged_in(request, auth):
+    signature = session_signature(request, auth)
+    # Not logged_in, which says no to a list it can't read too: the save then fails, and the answer says so
+    if signature and signature not in (revoked_sessions(coord) or {}):
         try:
             await asyncio.to_thread(forget_session, request.cookies[SESSION_COOKIE], coord)
-        except OSError as e:  # the cookie still goes from this browser, but the answer says the sign-out wasn't kept
-            saved = False
+        except (OSError, TypeError) as e:  # TypeError: a damaged list, whose times aren't numbers
+            saved = False  # the cookie still goes from this browser, but the answer says the sign-out wasn't kept
             print(f"Logout: could not save the sign-out: {no_credentials(e)}", flush=True)
         if getattr(request, "can_read_body", False):
             raw = await request.read()
