@@ -186,7 +186,8 @@ function MoviesShelfView() {
               run(null);
               return;
             }
-            if (isFirst && (lastEndedRef.current ?? 0) > (seenEndedRef.current ?? 0)) {
+            // any difference, not only a higher count: a restarted server can count from lower down
+            if (isFirst && lastEndedRef.current !== null && lastEndedRef.current !== seenEndedRef.current) {
               seenEndedRef.current = lastEndedRef.current;
               run(null);
             }

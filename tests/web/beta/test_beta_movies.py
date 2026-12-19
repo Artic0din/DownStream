@@ -867,6 +867,43 @@ def test_a_refresh_left_over_from_another_movie_never_shows_on_this_one(downstre
     expect(page.get_by_role("heading", name=ON_DISK["title"], level=1)).to_be_visible()
 
 
+@pytest.mark.parametrize("screen_of", ["shelf", "movie"])
+def test_a_first_answer_from_before_a_restart_is_asked_for_again(downstream, tmp_path, page: Page, screen_of):
+    """The old process's answer arrives after the new one's first frame, and the new one counts from lower down."""
+    server = waiting_on_radarr(downstream, tmp_path, page)
+    listed = page.request.get(f"{server.url}/api/movies", headers={"X-DownStream": "1"}).json()
+    held: list = []
+    page.route(re.compile(r"/api/movies$"), lambda route: held.append(route))
+    page.add_init_script(
+        "window.EventSource = class extends EventSource { constructor(url) { super(url);"
+        " this.addEventListener('message', () => { window.heard = true; }); } }"
+    )
+    page.goto(movies_url(server, screen_of))
+    _until_route(page, lambda: len(held) == 1)
+    page.wait_for_function("window.heard")
+    held[0].fulfill(json={**listed, "ended": listed["ended"] + 1})
+    _until_route(page, lambda: len(held) == 2)
+    answer(server, page, held[1], "imported")
+    expect(status_on(page, screen_of, "On disk")).to_be_visible()
+
+
+@pytest.mark.parametrize("screen_of", ["shelf", "movie"])
+def test_an_answer_before_the_live_stream_opens_asks_for_the_movies_once(downstream, tmp_path, page: Page, screen_of):
+    """A process that counts from 0 answers -1 until its first read of Radarr."""
+    server = waiting_on_radarr(downstream, tmp_path, page)
+    listed = page.request.get(f"{server.url}/api/movies", headers={"X-DownStream": "1"}).json()
+    asked: list = []
+    page.route(re.compile(r"/api/runs/live"), lambda route: route.abort())
+    page.route(
+        re.compile(r"/api/movies$"),
+        lambda route: (asked.append(route), route.fulfill(json={**listed, "ended": -1})),
+    )
+    page.goto(movies_url(server, screen_of))
+    expect(status_on(page, screen_of, "Downloading")).to_be_visible()
+    page.wait_for_timeout(500)
+    assert len(asked) == 1
+
+
 class Restarts:
     """The page's server, stopped and started again as a new process at the same address. Its live stream is the real
     one: cut as a stopped server cuts it, and let back only once the test says the new process is up."""

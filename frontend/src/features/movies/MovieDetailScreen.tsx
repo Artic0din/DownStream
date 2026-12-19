@@ -245,7 +245,8 @@ export function MovieDetailScreen({ tmdb }: MovieDetailScreenProps) {
               setLadderValue(found.setup?.ladder ?? '');
               setFormDirty(false);
             }
-            if (isFirst && (lastEndedRef.current ?? 0) > endedVal) {
+            // any difference, not only a higher count: a restarted server can count from lower down
+            if (isFirst && lastEndedRef.current !== null && lastEndedRef.current !== endedVal) {
               seenEndedRef.current = lastEndedRef.current;
               run(true);
             }
