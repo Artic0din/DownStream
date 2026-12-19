@@ -14,6 +14,8 @@ export interface ActiveDraftReader {
   read: () => (SettingsDraft & {
     save?: (extra?: Record<string, unknown>) => Promise<void>;
   }) | null;
+  /** The draft this screen holds, to change in place. */
+  held: () => SettingsDraft | null;
   take: (failed: SettingsDraft) => void;
   drop: () => Promise<void> | void;
 }
@@ -25,68 +27,63 @@ export function isDraftHeld(draft: SettingsDraft | null | undefined): boolean {
   return Object.keys(draft.fields).length > 0 || Object.keys(draft.routes).length > 0;
 }
 
-function without<T>(values: Record<string, T>, taken: Record<string, unknown>): Record<string, T> {
-  return Object.fromEntries(Object.entries(values).filter(([name]) => !(name in taken)));
+/** Each edit as [setting name or service, what was typed, what `config` has]. */
+export function editsAgainst(
+  edits: Pick<SettingsDraft, 'fields' | 'routes'>,
+  config: SettingsConfig,
+): Array<[string, unknown, unknown]> {
+  return [
+    ...Object.entries(edits.fields).map(([name, typed]): [string, unknown, unknown] => [
+      name,
+      normField(name, typed),
+      normField(name, config.settings[name]),
+    ]),
+    ...Object.entries(edits.routes).map(([tag, worker]): [string, unknown, unknown] => [
+      tag,
+      worker,
+      config.service_defaults?.[tag]?.worker ?? '',
+    ]),
+  ];
 }
 
 /**
- * The config to save `edits` against: the one `kept` was first edited against while another tab's
- * change to one of its values is unresolved, so the server refuses the save. Otherwise `now`.
+ * What each edit was first typed over: as `known` remembers it, else what `shown` has.
+ * An edit that puts the remembered value back was typed over what is shown now.
  */
-export function baselineFor(
-  kept: SettingsDraft | null,
+export function typedOver(
   edits: Pick<SettingsDraft, 'fields' | 'routes'>,
-  now: SettingsConfig,
-): SettingsConfig {
-  if (!kept) {
-    return now;
-  }
-  const was = kept.baseConfig;
-  const clashes = (before: unknown, after: unknown, typed: unknown) =>
-    before !== after && typed !== before && typed !== after;
-  const workerOf = (config: SettingsConfig, tag: string) =>
-    config.service_defaults?.[tag]?.worker ?? '';
-  const changedElsewhere =
-    Object.entries(edits.fields).some(
-      ([name, typed]) =>
-        name in kept.fields &&
-        clashes(
-          normField(name, was.settings[name]),
-          normField(name, now.settings[name]),
-          normField(name, typed),
-        ),
-    ) ||
-    Object.entries(edits.routes).some(
-      ([tag, worker]) =>
-        tag in kept.routes && clashes(workerOf(was, tag), workerOf(now, tag), worker),
-    );
-  return changedElsewhere ? was : now;
+  known: Record<string, unknown>,
+  shown: SettingsConfig,
+): Record<string, unknown> {
+  return Object.fromEntries(
+    editsAgainst(edits, shown).map(([key, typed, value]) => [
+      key,
+      key in known && !Object.is(known[key], typed) ? known[key] : value,
+    ]),
+  );
 }
 
 export function mergeDraftOver(
   base: SettingsDraft,
   incoming: SettingsDraft | null,
-  now: SettingsConfig = base.baseConfig,
 ): SettingsDraft {
   if (!incoming) {
     return base;
   }
-  const own = {
-    fields: without(incoming.fields, base.fields),
-    routes: without(incoming.routes, base.routes),
-  };
   return {
-    ...base,
     fields: { ...base.fields, ...incoming.fields },
     routes: { ...base.routes, ...incoming.routes },
+    typedOver: { ...base.typedOver, ...incoming.typedOver },
     fieldErrors: incoming.fieldErrors.length > 0 ? incoming.fieldErrors : base.fieldErrors,
-    baseConfig: baselineFor(incoming, own, now) === now ? base.baseConfig : incoming.baseConfig,
+    baseConfig: incoming.baseConfig,
   };
 }
 
 export class SettingsStore {
   private readonly runtime: AppRuntime;
   private readonly listeners = new Set<() => void>();
+  /** What each save on its way sends. */
+  readonly sending = new Set<SettingsDraft>();
   private draft: SettingsDraft | null = null;
   private warmCache: SettingsWarmCache | null = null;
   private reader: ActiveDraftReader | null = null;
@@ -197,6 +194,7 @@ export class SettingsStore {
       this.draft = {
         fields: snapshot.fields,
         routes: snapshot.routes,
+        typedOver: snapshot.typedOver,
         fieldErrors: snapshot.fieldErrors,
         baseConfig: snapshot.baseConfig,
       };
@@ -235,6 +233,71 @@ export class SettingsStore {
 
   setLeavingPromise(promise: Promise<void> | null): void {
     this.leavingPromise = promise;
+  }
+
+  /** The edits whose setting another tab changed since they were first typed, going by `now`. */
+  changedElsewhere(draft: SettingsDraft, now: SettingsConfig): string[] {
+    // A save made here can be in `now` before its answer is taken in
+    const ours = [...this.sending]
+      .flatMap((sent) => editsAgainst(sent, now))
+      .filter(([, typed, value]) => Object.is(value, typed))
+      .map(([key]) => key);
+    return editsAgainst(draft, now)
+      .filter(
+        ([key, typed, value]) =>
+          !Object.is(value, typed) &&
+          !Object.is(value, draft.typedOver[key]) &&
+          !ours.includes(key),
+      )
+      .map(([key]) => key);
+  }
+
+  /**
+   * The settings to save a draft against. The server refuses a save that names no version it
+   * knows, and then writes none of it.
+   */
+  baseFor(draft: SettingsDraft): SettingsConfig {
+    return this.changedElsewhere(draft, draft.baseConfig).length > 0
+      ? { ...draft.baseConfig, versions: {} }
+      : draft.baseConfig;
+  }
+
+  private held(): SettingsDraft | null {
+    return this.reader ? this.reader.held() : this.draft;
+  }
+
+  /** What was typed while a save was on its way was typed over what it saved. */
+  takeSaved(sent: SettingsDraft, saved: SettingsConfig, mineEra: number): void {
+    const draft = mineEra === this.era ? this.held() : null;
+    if (!draft) {
+      return;
+    }
+    for (const [key, , value] of editsAgainst(sent, saved)) {
+      if (key in draft.typedOver) {
+        draft.typedOver[key] = value;
+      }
+    }
+    draft.baseConfig = saved;
+  }
+
+  /** A worker renamed or removed here is not another tab's change: unsaved routing choices follow it. */
+  followWorker(was: string, now: string, saved: SettingsConfig, drawn: SettingsDraft | null): void {
+    for (const draft of [drawn, this.held(), ...this.sending]) {
+      if (!draft) {
+        continue;
+      }
+      draft.routes = Object.fromEntries(
+        Object.entries(draft.routes)
+          .filter(([, worker]) => now || worker !== was)
+          .map(([tag, worker]) => [tag, worker === was ? now : worker]),
+      );
+      for (const tag of Object.keys(saved.service_defaults ?? {})) {
+        if (draft.typedOver[tag] === was) {
+          draft.typedOver[tag] = now;
+        }
+      }
+      draft.baseConfig = saved;
+    }
   }
 
   takeFailedSave(failed: SettingsDraft, mineEra: number): void {
@@ -312,7 +375,7 @@ export class SettingsStore {
       draft.fields,
       computeWorkerRoutes(draft.routes, draft.baseConfig),
     );
-    const saved = await this.saveSettings(draft.baseConfig, units, extra);
+    const saved = await this.saveSettings(this.baseFor(draft), units, extra);
     if (this.draft === draft) {
       this.draft = null;
       this.notify();

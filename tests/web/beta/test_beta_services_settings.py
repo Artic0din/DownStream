@@ -1617,6 +1617,301 @@ def test_a_save_that_failed_settles_no_conflict(downstream, tmp_path, page: Page
     assert saved(server, "late_warning_hours") == (50,)
 
 
+def test_an_edit_typed_beside_a_conflict_is_not_part_of_it(downstream, tmp_path, page: Page):
+    config = configured(tmp_path)
+    config["settings"].update(late_warning_hours=24, burst_minutes=10)
+    server = visit(downstream, tmp_path, page, "settings/automation", config)
+    main = page.get_by_role("main")
+    late = main.get_by_label("Late Warning (hours)")
+    burst = main.get_by_label("Frequent Release Checks For (minutes)")
+    late.fill("37")
+    main.get_by_role("link", name="Settings", exact=True).click()
+    another_tab_saves(page, server, late_warning_hours=50, burst_minutes=20)
+    open_place(page, "Automation")
+    expect(burst).to_have_value("20")
+    burst.fill("12")  # over the other tab's 20, in plain sight
+    open_place(page, "Automation")
+    expect(on_screen(main, "Changed elsewhere since you typed this")).to_have_count(1)  # Late Warning only
+    late.fill("50")  # the other tab's value after all
+    assert save_on_leaving(page) == 200
+    assert saved(server, "late_warning_hours", "burst_minutes") == (50, 12)
+
+
+def test_an_edit_typed_beside_a_conflict_is_refused_when_its_own_setting_changes(downstream, tmp_path, page: Page):
+    config = configured(tmp_path)
+    config["settings"].update(late_warning_hours=24, burst_minutes=20)
+    server = visit(downstream, tmp_path, page, "settings/automation", config)
+    main = page.get_by_role("main")
+    late = main.get_by_label("Late Warning (hours)")
+    burst = main.get_by_label("Frequent Release Checks For (minutes)")
+    late.fill("37")
+    main.get_by_role("link", name="Settings", exact=True).click()
+    another_tab_saves(page, server, late_warning_hours=50, burst_minutes=10)
+    open_place(page, "Automation")
+    expect(burst).to_have_value("10")
+    burst.fill("12")
+    main.get_by_role("link", name="Settings", exact=True).click()
+    another_tab_saves(page, server, burst_minutes=20)  # back to what it was when Late Warning was typed
+    open_place(page, "Automation")
+    late.fill("50")
+    assert save_on_leaving(page) == 409
+    assert saved(server, "late_warning_hours", "burst_minutes") == (50, 20)
+
+
+def test_an_unrelated_conflict_the_other_tab_undid_hides_no_other(downstream, tmp_path, page: Page):
+    config = configured(tmp_path)
+    config["settings"].update(late_warning_hours=24, burst_minutes=20)
+    server = visit(downstream, tmp_path, page, "settings/automation", config)
+    main = page.get_by_role("main")
+    main.get_by_label("Late Warning (hours)").fill("37")
+    main.get_by_role("link", name="Settings", exact=True).click()
+    another_tab_saves(page, server, late_warning_hours=50, burst_minutes=10)
+    open_place(page, "Automation")
+    main.get_by_label("Frequent Release Checks For (minutes)").fill("12")
+    another_tab_saves(page, server, late_warning_hours=24, burst_minutes=20)  # all as it was at first
+    assert save_on_leaving(page) == 409
+    assert saved(server, "late_warning_hours", "burst_minutes") == (24, 20)
+
+
+def with_workers(tmp_path) -> dict:
+    """Three workers besides Built-in, and Apple TV+ on the first."""
+    config = configured(tmp_path)
+    config["settings"]["workers"] = [
+        {"name": name, "url": f"http://{name}.test:8788", "enabled": True}
+        for name in ("eu-worker", "us-worker", "uk-worker")
+    ]
+    config["service_defaults"] = {"ATVP": {"options": {}, "service_options": {}, "worker": "eu-worker"}}
+    return config
+
+
+@pytest.mark.parametrize("edit", ["field", "route"])
+def test_an_edit_in_another_section_is_saved_once_the_conflict_is_settled(downstream, tmp_path, page: Page, edit):
+    config = with_workers(tmp_path)
+    config["settings"].update(late_warning_hours=24, history_days=60)
+    server = visit(downstream, tmp_path, page, "settings/automation", config)
+    main = page.get_by_role("main")
+    route = page.get_by_role("region", name="Service Routing").get_by_label("Apple TV+")
+
+    def other() -> tuple:
+        return *saved(server, "history_days"), server.config()["service_defaults"]["ATVP"]["worker"]
+
+    main.get_by_label("Late Warning (hours)").fill("37")
+    main.get_by_role("link", name="Settings", exact=True).click()
+    another_tab_saves(page, server, late_warning_hours=50, history_days=90)
+    entry = {"options": {}, "service_options": {}, "worker": "us-worker"}
+    assert save_config(page, server.url, {"service_defaults": {"ATVP": entry}}).ok
+    if edit == "field":
+        open_place(page, "Maintenance")
+        expect(main.get_by_label("History Days")).to_have_value("90")
+        main.get_by_label("History Days").fill("45")
+    else:
+        open_place(page, "Connections")
+        expect(route).to_have_value("us-worker")
+        route.select_option("uk-worker")
+    assert save_on_leaving(page) == 409  # Late Warning still conflicts, so neither is written
+    assert (*saved(server, "late_warning_hours"), *other()) == (50, 90, "us-worker")
+    page.get_by_role("dialog").get_by_role("button", name="Continue Editing").click()
+    open_place(page, "Automation")
+    expect(on_screen(main, "Changed elsewhere since you typed this")).to_be_visible()
+    page.get_by_role("button", name="Save").click()
+    wait_until(lambda: saved(server, "late_warning_hours") == (37,))
+    expect(page.get_by_role("button", name="Save")).to_be_disabled()
+    assert save_on_leaving(page) == 200
+    assert (*saved(server, "late_warning_hours"), *other()) == (
+        (37, 45, "us-worker") if edit == "field" else (37, 90, "uk-worker")
+    )
+
+
+def test_an_edit_typed_over_the_same_value_from_another_tab_is_saved(downstream, tmp_path, page: Page):
+    server = visit(downstream, tmp_path, page, "settings/automation")
+    main = page.get_by_role("main")
+    late = main.get_by_label("Late Warning (hours)")
+    late.fill("37")
+    main.get_by_role("link", name="Settings", exact=True).click()
+    another_tab_saves(page, server, late_warning_hours=37)
+    open_place(page, "Automation")
+    expect(late).to_have_value("37")
+    expect(page.get_by_role("button", name="Save")).to_be_disabled()  # nothing left to save
+    late.fill("40")
+    assert save_on_leaving(page) == 200
+    assert saved(server, "late_warning_hours") == (40,)
+
+
+def test_a_draft_another_tab_saved_too_is_refused_over_its_next_change(downstream, tmp_path, page: Page):
+    server = visit(downstream, tmp_path, page, "settings/automation")
+    main = page.get_by_role("main")
+    main.get_by_label("Late Warning (hours)").fill("37")
+    main.get_by_role("link", name="Settings", exact=True).click()
+    another_tab_saves(page, server, late_warning_hours=37)
+    open_place(page, "Maintenance")
+    main.get_by_label("History Days").fill("45")
+    main.get_by_role("link", name="Settings", exact=True).click()
+    another_tab_saves(page, server, late_warning_hours=50)
+    open_place(page, "Maintenance")  # reads the 50
+    assert save_on_leaving(page) == 409
+    assert saved(server, "late_warning_hours", "history_days") == (50, 60)
+
+
+def test_an_original_value_typed_back_is_refused_over_a_later_change(downstream, tmp_path, page: Page):
+    config = configured(tmp_path)
+    config["settings"]["late_warning_hours"] = 24
+    server = visit(downstream, tmp_path, page, "settings/automation", config)
+    main = page.get_by_role("main")
+    late = main.get_by_label("Late Warning (hours)")
+    late.fill("37")
+    main.get_by_role("link", name="Settings", exact=True).click()
+    another_tab_saves(page, server, late_warning_hours=50)
+    open_place(page, "Automation")
+    late.fill("24")  # over the 50, in plain sight
+    main.get_by_role("link", name="Settings", exact=True).click()
+    another_tab_saves(page, server, late_warning_hours=60)
+    open_place(page, "Automation")
+    expect(on_screen(main, "Changed elsewhere since you typed this")).to_be_visible()
+    assert save_on_leaving(page) == 409
+    assert saved(server, "late_warning_hours") == (60,)
+
+
+def test_an_edit_typed_while_a_save_runs_is_refused_if_its_setting_changed(downstream, tmp_path, page: Page):
+    config = configured(tmp_path)
+    config["settings"].update(late_warning_hours=24, burst_minutes=10)
+    server = visit(downstream, tmp_path, page, "settings/automation", config)
+    main = page.get_by_role("main")
+    main.get_by_label("Late Warning (hours)").fill("37")
+    saves = hold(page, "/api/ui/config", "PUT")
+    page.get_by_role("button", name="Save").click()
+    save = next_held(page, saves)
+    page.unroute(re.compile("/api/ui/config$"))
+    main.get_by_label("Frequent Release Checks For (minutes)").fill("12")
+    another_tab_saves(page, server, burst_minutes=20)
+    with page.expect_response(re.compile("/api/ui/config$")):
+        save.continue_()
+    expect(live(page)).to_have_text("Saved")
+    expect(on_screen(main, "Changed elsewhere since you typed this")).to_have_count(1)  # before Save goes over it
+    assert save_on_leaving(page) == 409
+    assert saved(server, "late_warning_hours", "burst_minutes") == (37, 20)
+
+
+@pytest.mark.parametrize("then", ["answered", "section opened before it is taken in", "section opened after"])
+def test_a_save_made_here_is_not_another_tabs_change(downstream, tmp_path, page: Page, then):
+    config = configured(tmp_path)
+    config["settings"]["late_warning_hours"] = 24
+    server = visit(downstream, tmp_path, page, "settings/automation", config)
+    main = page.get_by_role("main")
+    late = main.get_by_label("Late Warning (hours)")
+    late.fill("37")
+    saves = hold(page, "/api/ui/config", "PUT")
+    page.get_by_role("button", name="Save").click()
+    save = next_held(page, saves)
+    page.unroute(re.compile("/api/ui/config$"))
+    late.fill("38")  # typed on while the 37 is on its way
+    main.get_by_role("link", name="Settings", exact=True).click()
+    expect(main.get_by_role("link", name=re.compile(r"^Automation\b"))).to_contain_text("Unsaved")
+    if then == "answered":
+        with page.expect_response(re.compile("/api/ui/config$")):
+            save.continue_()
+        page.evaluate(TAKEN_IN)
+        assert saved(server, "late_warning_hours") == (37,)
+    else:
+        answer = save.fetch() if then == "section opened after" else None
+        open_place(page, "Automation")
+        expect(late).to_have_value("38")
+        expect(on_screen(main, "Changed elsewhere since you typed this")).to_have_count(0)
+    assert save_on_leaving(page) == 200
+    assert saved(server, "late_warning_hours") == (38,)
+    if then != "answered":
+        save.fulfill(response=answer) if answer else save.abort()
+
+
+@pytest.mark.parametrize("then", ["stayed", "left", "opened again first"])
+@pytest.mark.parametrize("renamed", ["eu-worker", "us-worker"])
+def test_a_save_that_fails_after_a_worker_is_renamed_follows_the_rename(
+    downstream, tmp_path, page: Page, renamed, then
+):
+    server = visit(downstream, tmp_path, page, "settings/connections", with_workers(tmp_path))
+    main = page.get_by_role("main")
+    cache = page.get_by_role("region", name="Downloader").get_by_label("Cache Folder")
+    route = page.get_by_role("region", name="Service Routing").get_by_label("Apple TV+")
+    workers, sheet = page.get_by_role("region", name="Workers"), page.get_by_role("dialog")
+    route.select_option("us-worker")
+    open_place(page, "Connections")
+    expect(route).to_have_value("us-worker")
+    cache.fill("/srv/cache-typed")
+    saves = hold(page, "/api/ui/config", "PUT")
+    page.get_by_role("button", name="Save").click()
+    save = next_held(page, saves)
+    page.unroute(re.compile("/api/ui/config$"))
+    if then == "opened again first":
+        open_place(page, "Connections")
+    workers.get_by_role("button", name=re.compile(renamed)).click()
+    sheet.get_by_label("Name").fill("de-worker")
+    sheet.get_by_role("button", name="Save").click()
+    expect(sheet).to_have_count(0)
+    expect(workers.get_by_role("button", name=re.compile("de-worker"))).to_be_visible()
+    if then == "left":
+        main.get_by_role("link", name="Settings", exact=True).click()
+        expect(main.get_by_role("link", name=re.compile(r"^Connections\b"))).to_be_visible()
+    with page.expect_response(re.compile("/api/ui/config$")):
+        save.fulfill(status=502, content_type="text/plain", body="DownStream is restarting")
+    page.evaluate(TAKEN_IN)
+    picked = "de-worker" if renamed == "us-worker" else "us-worker"
+    if then == "left":
+        expect(main.get_by_role("link", name=re.compile(r"^Connections\b"))).to_contain_text("Unsaved")
+    else:
+        expect(cache).to_have_value("/srv/cache-typed")
+        expect(route).to_have_value(picked)
+    assert saved(server, "cache_dir") == ("",)
+    assert save_on_leaving(page) == 200
+    assert saved(server, "cache_dir") == ("/srv/cache-typed",)
+    assert server.config()["service_defaults"]["ATVP"]["worker"] == picked
+
+
+def test_a_worker_renamed_while_connections_is_left_is_not_another_tabs_change(downstream, tmp_path, page: Page):
+    server = visit(downstream, tmp_path, page, "settings/connections", with_workers(tmp_path))
+    page.get_by_role("region", name="Service Routing").get_by_label("Apple TV+").select_option("us-worker")
+    page.get_by_role("region", name="Workers").get_by_role("button", name=re.compile("eu-worker")).click()
+    sheet = page.get_by_role("dialog")
+    sheet.get_by_label("Name").fill("de-worker")
+    saves = hold(page, "/api/ui/config", "PUT")
+    sheet.get_by_role("button", name="Save").click()
+    save = next_held(page, saves)
+    page.unroute(re.compile("/api/ui/config$"))
+    page.evaluate("location.hash = '#/settings'")  # as the browser's Back does
+    connections = page.get_by_role("main").get_by_role("link", name=re.compile(r"^Connections\b"))
+    expect(connections).to_contain_text("Unsaved")
+    with page.expect_response(re.compile("/api/ui/config$")):
+        save.continue_()
+    page.evaluate(TAKEN_IN)
+    assert server.config()["service_defaults"]["ATVP"]["worker"] == "de-worker"
+    assert save_on_leaving(page) == 200
+    assert server.config()["service_defaults"]["ATVP"]["worker"] == "us-worker"
+
+
+def test_a_failed_save_keeps_its_conflict_when_another_save_is_answered_first(downstream, tmp_path, page: Page):
+    config = configured(tmp_path)
+    config["settings"].update(late_warning_hours=24, history_days=60)
+    server = visit(downstream, tmp_path, page, "settings/maintenance", config)
+    main = page.get_by_role("main")
+    main.get_by_label("History Days").fill("45")
+    open_place(page, "Automation")
+    another_tab_saves(page, server, history_days=90)
+    main.get_by_label("Late Warning (hours)").fill("37")
+    saves = hold(page, "/api/ui/config", "PUT")
+    page.get_by_role("button", name="Save").click()
+    first = next_held(page, saves)
+    open_place(page, "Maintenance")
+    expect(on_screen(main, "Changed elsewhere since you typed this")).to_be_visible()
+    page.get_by_role("button", name="Save").click()
+    second = next_held(page, saves)
+    page.unroute(re.compile("/api/ui/config$"))
+    with page.expect_response(re.compile("/api/ui/config$")):
+        first.continue_()
+    page.evaluate(TAKEN_IN)
+    second.fulfill(status=502, content_type="text/plain", body="DownStream is restarting")
+    expect(on_screen(main, "DownStream is restarting")).to_be_visible()
+    assert save_on_leaving(page) == 409
+    assert saved(server, "late_warning_hours", "history_days") == (37, 90)
+
+
 def test_the_fields_of_each_section_are_named_by_it(downstream, tmp_path, page: Page):
     server = visit(downstream, tmp_path, page, "settings/connections")
     for name in (

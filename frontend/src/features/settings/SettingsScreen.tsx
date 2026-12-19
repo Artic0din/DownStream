@@ -46,10 +46,11 @@ import {
 } from './SettingsDialogs';
 import { SettingsLeaveSheet } from './SettingsLeaveSheet';
 import {
-  baselineFor,
+  editsAgainst,
   getSettingsStore,
   isDraftHeld,
   mergeDraftOver,
+  typedOver,
   type SettingsStore,
 } from './settingsStore';
 import {
@@ -218,6 +219,7 @@ function splitDraftForPart(
   return {
     fields,
     routes,
+    typedOver: draft.typedOver,
     fieldErrors,
     baseConfig: draft.baseConfig,
   };
@@ -225,24 +227,11 @@ function splitDraftForPart(
 
 function computeMovedErrors(
   draft: SettingsDraft | null,
-  currentSettings: SettingsValues,
+  changedElsewhere: readonly string[],
 ): Array<readonly [string, string]> {
-  if (!draft) {
-    return [];
-  }
-  const errors: Array<readonly [string, string]> = [];
-  for (const [name, typed] of Object.entries(draft.fields)) {
-    if (KEY_FIELDS.has(name)) {
-      continue;
-    }
-    const nowVal = normField(name, currentSettings[name]);
-    const baseVal = normField(name, draft.baseConfig.settings[name]);
-    const typedVal = normField(name, typed);
-    if (nowVal !== baseVal && nowVal !== typedVal) {
-      errors.push([name, 'Changed elsewhere since you typed this. Save puts yours in its place.']);
-    }
-  }
-  return errors;
+  return changedElsewhere
+    .filter((name) => draft && name in draft.fields && !KEY_FIELDS.has(name))
+    .map((name) => [name, 'Changed elsewhere since you typed this. Save puts yours in its place.']);
 }
 
 function sameFormValue(a: string | boolean | string[] | undefined, b: string | boolean | string[] | undefined): boolean {
@@ -456,8 +445,8 @@ export function SettingsScreen({ part }: SettingsScreenProps) {
   const formRoutesRef = useRef(formRoutes);
   const restDraftRef = useRef(restDraft);
   const hubDraftRef = useRef(hubDraft);
-  // The draft this form was drawn with. Its baseConfig is what those values were first edited against.
-  const keptDraftRef = useRef<SettingsDraft | null>(null);
+  // What edits were first typed over, where that is not what the form was drawn from
+  const typedOverRef = useRef<Record<string, unknown>>({});
   const fieldErrorsRef = useRef(fieldErrors);
   const formErrorRef = useRef(formError);
   const servicesRef = useRef(services);
@@ -465,6 +454,7 @@ export function SettingsScreen({ part }: SettingsScreenProps) {
 
   const inFlightSaveRef = useRef<{
     changes: Record<string, unknown>;
+    sent: SettingsDraft;
     done: Promise<void>;
   } | null>(null);
   const loadSeqRef = useRef(0);
@@ -609,7 +599,6 @@ export function SettingsScreen({ part }: SettingsScreenProps) {
         return;
       }
 
-      keptDraftRef.current = keptDraft;
       const here = splitDraftForPart(keptDraft, part, true);
       const rest = splitDraftForPart(keptDraft, part, false);
       const nextFields = readPartFieldsFromSettings(part, cfg.settings, here?.fields);
@@ -624,11 +613,18 @@ export function SettingsScreen({ part }: SettingsScreenProps) {
       restDraftRef.current =
         isDraftHeld(rest) || (rest?.fieldErrors.length ?? 0) > 0 ? rest : null;
 
-      const movedErrors = computeMovedErrors(here, cfg.settings);
+      typedOverRef.current = { ...keptDraft?.typedOver };
+      for (const [key, typed, value] of here ? editsAgainst(here, cfg) : []) {
+        if (Object.is(typed, value)) {
+          delete typedOverRef.current[key]; // saved already, so typing here starts again from it
+        }
+      }
+
+      const movedErrors = computeMovedErrors(here, here ? store.changedElsewhere(here, cfg) : []);
       const allErrors = [...movedErrors, ...(here?.fieldErrors ?? [])];
       applyRefusals(allErrors);
     },
-    [applyRefusals, part],
+    [applyRefusals, part, store],
   );
 
   // Recheck polling for Availability part
@@ -764,20 +760,21 @@ export function SettingsScreen({ part }: SettingsScreenProps) {
         Object.entries(routed).map(([tag, entry]) => [tag, entry.worker ?? '']),
       );
       const changes = buildSettingsUnits(mergedFields, routed);
+      const edits = { fields: mergedFields, routes: sentRoutes };
+      const sent: SettingsDraft = {
+        ...edits,
+        typedOver: typedOver(edits, typedOverRef.current, currentConfig),
+        fieldErrors: [],
+        baseConfig: currentConfig,
+      };
+      typedOverRef.current = { ...typedOverRef.current, ...sent.typedOver };
       const mineEra = store.getEra();
-      const kept = keptDraftRef.current;
-      const baseline = baselineFor(
-        kept,
-        { fields: mergedFields, routes: sentRoutes },
-        currentConfig,
-      );
       // Save in a section shows what changed elsewhere first, so it goes over it on purpose
-      const beforeConfig = leaving ? baseline : currentConfig;
-      // From here on this section's edits are typed over what is being saved
-      keptDraftRef.current = leaving ? null : splitDraftForPart(kept, activePart, false);
+      const beforeConfig = leaving ? store.baseFor(sent) : currentConfig;
 
       const promise = (async () => {
         let saved: SettingsConfig;
+        store.sending.add(sent);
         try {
           saved = await store.saveSettings(beforeConfig, changes, extra);
         } catch (caught: unknown) {
@@ -785,23 +782,21 @@ export function SettingsScreen({ part }: SettingsScreenProps) {
           const status = caught instanceof HttpError ? caught.status : 0;
           const names = Object.keys(mergedFields);
           const failedDraft: SettingsDraft = {
-            fields: mergedFields,
-            routes: sentRoutes,
-            baseConfig: baseline,
+            ...sent,
             fieldErrors: [[status === 400 && names.length === 1 ? (names[0] ?? '') : '', err.message]],
           };
           if (!mountedRef.current) {
             store.takeFailedSave(failedDraft, mineEra);
-          } else if (mineEra === store.getEra()) {
-            keptDraftRef.current = kept;
           }
           throw err;
         } finally {
+          store.sending.delete(sent);
           if (inFlightSaveRef.current?.changes === changes) {
             inFlightSaveRef.current = null;
           }
         }
 
+        store.takeSaved(sent, saved, mineEra);
         if (!mountedRef.current || mineEra !== store.getEra()) {
           return;
         }
@@ -848,7 +843,7 @@ export function SettingsScreen({ part }: SettingsScreenProps) {
         say('Saved');
       })();
 
-      inFlightSaveRef.current = { changes, done: promise.catch(() => undefined) };
+      inFlightSaveRef.current = { changes, sent, done: promise.catch(() => undefined) };
       return promise;
     },
     [store],
@@ -904,7 +899,8 @@ export function SettingsScreen({ part }: SettingsScreenProps) {
     return {
       ...edits,
       fieldErrors: [...(rest?.fieldErrors ?? []), ...errs],
-      baseConfig: baselineFor(keptDraftRef.current, edits, afterConfig),
+      typedOver: typedOver(edits, typedOverRef.current, afterConfig),
+      baseConfig: currentConfig,
       save: async (extra?: Record<string, unknown>) => {
         await inFlightSaveRef.current?.done;
         await commitSave(extra, true);
@@ -918,13 +914,24 @@ export function SettingsScreen({ part }: SettingsScreenProps) {
     discardedRef.current = false;
     touchedRef.current = false;
 
+    const held = () => {
+      const draft = readCurrentDraft();
+      if (!draft || !partRef.current || !configRef.current) {
+        return draft ?? initialKeptRef.current;
+      }
+      // What is being sent stays remembered, in case that save fails
+      typedOverRef.current = { ...draft.typedOver, ...inFlightSaveRef.current?.sent.typedOver };
+      return { ...draft, typedOver: typedOverRef.current };
+    };
+
     const myReader = {
       read: readCurrentDraft,
+      held,
       take: (failed: SettingsDraft) => {
         const activePart = partRef.current;
         const currentConfig = configRef.current;
         if (!activePart || !currentConfig) {
-          const merged = mergeDraftOver(failed, hubDraftRef.current, currentConfig ?? undefined);
+          const merged = mergeDraftOver(failed, hubDraftRef.current);
           setHubDraft(merged);
           hubDraftRef.current = merged;
           if (!activePart && currentConfig) {
@@ -932,7 +939,8 @@ export function SettingsScreen({ part }: SettingsScreenProps) {
           }
           return;
         }
-        keptDraftRef.current = mergeDraftOver(failed, readCurrentDraft(), currentConfig);
+        held();
+        typedOverRef.current = { ...failed.typedOver, ...typedOverRef.current };
         const here = splitDraftForPart(failed, activePart, true);
         const rest = splitDraftForPart(failed, activePart, false);
         const typed = computePartEdits(activePart, formFieldsRef.current, currentConfig.settings);
@@ -967,7 +975,10 @@ export function SettingsScreen({ part }: SettingsScreenProps) {
               return next;
             });
           }
-          const movedErrors = computeMovedErrors(here, currentConfig.settings);
+          const movedErrors = computeMovedErrors(
+            here,
+            store.changedElsewhere(here, currentConfig),
+          );
           applyRefusals([...movedErrors, ...here.fieldErrors]);
         }
 
@@ -982,7 +993,7 @@ export function SettingsScreen({ part }: SettingsScreenProps) {
         hubDraftRef.current = null;
         setRestDraft(null);
         restDraftRef.current = null;
-        keptDraftRef.current = null;
+        typedOverRef.current = {};
         initialKeptRef.current = null;
         configRef.current = null; // the old form reads as empty until the fresh one is drawn
         await loadData(null, null);
@@ -1010,6 +1021,7 @@ export function SettingsScreen({ part }: SettingsScreenProps) {
             store.setDraft({
               fields: snapshot.fields,
               routes: snapshot.routes,
+              typedOver: snapshot.typedOver,
               fieldErrors: snapshot.fieldErrors,
               baseConfig: snapshot.baseConfig,
             });
@@ -1184,34 +1196,19 @@ export function SettingsScreen({ part }: SettingsScreenProps) {
       if (!currentConfig) {
         return;
       }
-      const keep = readCurrentDraft();
       const mineEra = store.getEra();
       const saved = await store.saveSettings(currentConfig, units);
-      if (keep && wasName) {
-        const updatedRoutes: Record<string, string> = {};
-        for (const [tag, worker] of Object.entries(keep.routes)) {
-          if (worker === wasName) {
-            if (nowName) {
-              updatedRoutes[tag] = nowName;
-            }
-          } else {
-            updatedRoutes[tag] = worker;
-          }
-        }
-        keep.routes = updatedRoutes;
-        // Renamed here, not by another tab
-        const defaults = { ...keep.baseConfig.service_defaults };
-        for (const [tag, entry] of Object.entries(defaults)) {
-          if (entry.worker === wasName) {
-            defaults[tag] = { ...entry, worker: nowName };
-          }
-        }
-        keep.baseConfig = { ...keep.baseConfig, service_defaults: defaults };
+      const restored = mineEra !== store.getEra();
+      // The form is drawn again with what a save on its way sends: unsaved, should that save fail
+      const sent = inFlightSaveRef.current?.sent;
+      const typed = readCurrentDraft();
+      const keep = sent ? mergeDraftOver(sent, typed) : typed;
+      if (wasName && !restored) {
+        store.followWorker(wasName, nowName, saved, keep);
       }
       if (!mountedRef.current) {
         return;
       }
-      const restored = mineEra !== store.getEra();
       if (!restored) {
         setConfig(saved);
         configRef.current = saved;
