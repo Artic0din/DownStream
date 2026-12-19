@@ -10,6 +10,7 @@ import pytest
 from playwright.sync_api import Page, Route, expect
 
 from beta_harness import (
+    _until_route,
     edit_listing,
     FAILED_RUN,
     FILM,
@@ -465,7 +466,7 @@ def test_stale_async_modals_and_timers_do_not_leak_after_route_leave(downstream,
     page.goto(f"{server.url}/#/series/900001")
     expect(page.get_by_role("button", name="Series Settings")).to_be_visible()
     page.get_by_role("button", name="Series Settings").click()
-    wait_until(lambda: len(held_rel) == 1)
+    _until_route(page, lambda: len(held_rel) == 1)
 
     # Navigate away before release request finishes and before 1500ms upgrade poll fires.
     page.evaluate("location.hash = '#/downloads/stats'")
@@ -512,7 +513,7 @@ def test_stale_async_modals_and_timers_do_not_leak_after_route_leave(downstream,
     page.goto(f"{server.url}/#/downloads/log/{FAILED_RUN}")
     expect(page.get_by_role("button", name="Error ref abc12345")).to_be_visible()
     page.get_by_role("button", name="Error ref abc12345").click()
-    wait_until(lambda: len(held_ref) == 1)
+    _until_route(page, lambda: len(held_ref) == 1)
     page.get_by_role("dialog").get_by_role("button", name="Close").click()
     held_ref[0].fulfill(json={"log": "late trace"})
     page.wait_for_timeout(150)
@@ -531,6 +532,7 @@ def test_stale_async_modals_and_timers_do_not_leak_after_route_leave(downstream,
     expect(job_options).to_be_visible()
     with page.expect_request(options_url, timeout=5000):
         job_options.click()
+    _until_route(page, lambda: len(held_opts) == 1)
     page.evaluate("location.hash = '#/downloads/stats'")
     expect(page.get_by_role("heading", name="Stats", level=1)).to_be_visible()
     assert len(held_opts) == 1
@@ -691,14 +693,14 @@ def test_downloads_encodes_special_ids_in_action_urls(downstream, tmp_path, page
     page.goto(f"{server.url}/#/downloads")
     page.get_by_role("textbox", name="Enter code").fill("1234")
     page.get_by_role("button", name="Send").click()
-    wait_until(lambda: any("/input" in u for u in seen_urls))
+    _until_route(page, lambda: any("/input" in u for u in seen_urls))
     assert any("run%231%3Fa%3Db/input" in u for u in seen_urls), f"Unencoded input URL: {seen_urls}"
 
     page.get_by_role("button", name="Stop Harbor Lights S01E05").click()
     page.get_by_role("button", name="Cancel job", exact=True).click()
-    wait_until(lambda: any("/stop" in u for u in seen_urls))
+    _until_route(page, lambda: any("/stop" in u for u in seen_urls))
     assert any("run%231%3Fa%3Db/stop" in u for u in seen_urls), f"Unencoded stop URL: {seen_urls}"
 
     page.get_by_role("button", name="Resume Harbor Lights").click()
-    wait_until(lambda: any("/resume" in u for u in seen_urls))
+    _until_route(page, lambda: any("/resume" in u for u in seen_urls))
     assert any("job%232%3Fx%3Dy/resume" in u for u in seen_urls), f"Unencoded resume URL: {seen_urls}"

@@ -10,6 +10,7 @@ import re
 from playwright.sync_api import Page, expect
 
 from beta_harness import (
+    _until_route,
     edit_listing,
     searchable_services,
     DOWNLOADER_KEY,
@@ -50,15 +51,6 @@ window.EventSource = class extends Opened {
 def settled(dialog) -> None:
     """Its entrance over: a scan mid-fade measures the colours half-way."""
     dialog.evaluate("d => Promise.allSettled(d.getAnimations({ subtree: true }).map(a => a.finished))")
-
-
-def _until_route(page: Page, check, timeout_ms: int = 5_000) -> None:
-    """Pump Playwright's event loop while waiting on an intercepted route."""
-    for _ in range(timeout_ms // 50):
-        if check():
-            return
-        page.wait_for_timeout(50)
-    raise AssertionError(f"route condition still not true after {timeout_ms} ms")
 
 
 def test_a_sheet_takes_focus_holds_the_page_and_gives_it_back(downstream, tmp_path, screen):
