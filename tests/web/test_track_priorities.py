@@ -11,12 +11,13 @@ from typing import Any
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
+from langcodes import Language
 
 from downstream.downloader.commands.dl import apply_priority_lists, dl
 from downstream.downloader.core.config import config as downloader_config
 from downstream.downloader.core.engine import EmbeddedEngine, EngineConfig, FakeEngine
 from downstream.downloader.core.run_plan import cast_plan
-from downstream.downloader.core.titles import Episode
+from downstream.downloader.core.titles import Episode, Series
 from downstream.downloader.core.tracks import Tracks
 from downstream.downloader.core.wire import build_tracks
 from downstream.web import tracks
@@ -239,6 +240,12 @@ def downloader_keeps(
     """The track ids ``dl.result`` keeps for the same listing and job request, or None when it skips the episode."""
 
     class Listed(harness.FakeService):
+        def get_titles(self) -> Series:
+            titles = super().get_titles()
+            for title in titles:
+                title.language = Language.get(part["title"]["language"])
+            return titles
+
         def get_tracks(self, title: Episode) -> Tracks:
             return build_tracks(part)
 
@@ -294,6 +301,24 @@ def test_default_audio_is_what_the_downloader_keeps(
     request = {"best_available": True, **AUDIO_REQUESTS[request_name]}
     kept = downloader_keeps(monkeypatch, caplog, part, request)
     assert sorted(picker_default(part, request)["audio"]) == sorted(kept["audio"] if kept else [])
+
+
+@pytest.mark.parametrize("list_", [{"acodec_priority": ["AAC"]}, {"audio_quality_priority": ["2.0"]}])
+@pytest.mark.parametrize(
+    "languages", [{"a_lang": ["en", "en-AU"]}, {"a_lang": ["en", "orig"]}, {"lang": ["orig", "en"]}]
+)
+def test_a_region_asked_for_with_its_language_leaves_out_the_other_regions(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, languages: dict, list_: dict
+) -> None:
+    listing = [
+        audio("au-ec3", "EC3", "5.1", 640, language="en-AU", is_original=True, is_original_lang=True),
+        audio("gb-aac", "AAC", "2.0", 256, language="en-GB"),
+        audio("au-aac", "AAC", "2.0", 128, language="en-AU", is_original=True, is_original_lang=True),
+    ]
+    part = {"title": {"language": "en-AU"}, "video": [video("v", "AVC", "SDR", language="en-AU")], "audio": listing}
+    request = {"best_available": True, **languages, **list_}
+    kept = downloader_keeps(monkeypatch, caplog, part, request)
+    assert kept and picker_default(part, request)["audio"] == kept["audio"] == ["au-aac"]
 
 
 @pytest.mark.parametrize("channels", ["stereo", "NaN", "inf", float("nan"), float("inf"), "9" * 400])

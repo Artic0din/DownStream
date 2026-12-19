@@ -586,7 +586,9 @@ def _preferred_audio_ids(
     listed.select_audio(lambda a: str(a.language) not in dropped)
     if not listed.audio:
         return []
-    listed.sort_audio(codec_priority=codec_priority, channel_priority=channel_priority)
+    wanted = a_inc or l_inc or ["orig"]
+    languages = resolve_sort_langs(wanted, original, exact=exact)
+    listed.sort_audio(languages, codec_priority, exact, channel_priority)
     named = [_canonical_audio_codec(tok) for tok in _normalize_tokens(request.get("acodec"))]
     codecs = [a.codec for tok in named for a in listed.audio if _audio_codec_matches(by_id[a.id], {tok})]
     with_descriptive = bool(request.get("audio_description") or request.get("audio_description_only"))
@@ -595,8 +597,7 @@ def _preferred_audio_ids(
         picked = select_best_audio(listed.audio, languages, list(dict.fromkeys(codecs)), with_descriptive, exact)
         return [a.id for a in picked]
 
-    wanted = a_inc or l_inc or ["orig"]
-    picked = best(resolve_sort_langs(wanted, original, exact=exact))
+    picked = best(languages)
     if not picked and "orig" in wanted:  # as without a list: the picker offers the best of what there is
         picked = best([str(listed.audio[0].language)])
     return picked
