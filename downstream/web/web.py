@@ -11493,7 +11493,7 @@ def _season_qualities_multi(
     out: dict[str, dict] = {
         k: v for k, v in (before or {}).items() if seasons is not None and k.isdigit() and int(k) not in seasons
     }
-    if seasons is None and _listing_failed(found):
+    if seasons is None and _listing_failed(found):  # the others may be on a source that didn't answer
         out = {k: v for k, v in (before or {}).items() if k.isdigit() and int(k) not in all_seasons}
     asked, failed = 0, 0
     gap = SERVICE_LIST_PAUSE if pause is None else pause
@@ -12111,8 +12111,7 @@ async def probe_qualities(request):
     def _work() -> dict:
         client = sonarr_sync._sonarr_client(coord)
         target = sonarr_sync.sonarr_target(coordinator=coord)
-        hit = _read_service_list_entry(tvdb, coord) if tvdb else None
-        hit = current_service_list(tvdb, hit, show, config) if tvdb else None
+        hit = current_service_list(tvdb, _read_service_list_entry(tvdb, coord), show, config) if tvdb else None
         before = dict(hit.get("qualities") or {}) if hit else {}
         prev_checked = hit.get("qualities_checked") if hit else None
 
