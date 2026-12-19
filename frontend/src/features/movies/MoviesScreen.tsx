@@ -145,8 +145,9 @@ function MoviesShelfView() {
 
   const mountedRef = useRef(true);
   const askedRef = useRef(0);
+  const shownRef = useRef(0); // the newest refresh that succeeded: only then is an older answer stale
   const seenEndedRef = useRef<number | null>(null);
-  const lastEndedRef = useRef(0);
+  const lastEndedRef = useRef<number | null>(null);
 
   const fetchMovies = useCallback(
     (initialSnapshot: TypedMoviesPayload | null = null) => {
@@ -154,18 +155,19 @@ function MoviesShelfView() {
         const now = ++askedRef.current;
         const source = snapshot
           ? Promise.resolve(snapshot)
-          : runtime.http.request<MoviesPayload>('/api/movies').then((res) => {
-              runtime.queryClient.setQueryData(queryKeys.movies, res);
-              return asMoviesPayload(res) ?? { radarr: false, movies: [] };
-            });
+          : runtime.http
+              .request<MoviesPayload>('/api/movies')
+              .then((res) => asMoviesPayload(res) ?? { radarr: false, movies: [] });
 
         void source.then(
           (data) => {
-            if (!mountedRef.current || now !== askedRef.current) {
+            if (!mountedRef.current || now <= shownRef.current) {
               return;
             }
+            shownRef.current = now;
             const isFirst = seenEndedRef.current === null;
             if (!snapshot) {
+              runtime.queryClient.setQueryData(queryKeys.movies, data);
               seenEndedRef.current = data.ended ?? 0;
             }
             setLoadError(null);
@@ -184,7 +186,8 @@ function MoviesShelfView() {
               run(null);
               return;
             }
-            if (isFirst && lastEndedRef.current > (seenEndedRef.current ?? 0)) {
+            // any difference, not only a higher count: a restarted server can count from lower down
+            if (isFirst && lastEndedRef.current !== null && lastEndedRef.current !== seenEndedRef.current) {
               seenEndedRef.current = lastEndedRef.current;
               run(null);
             }
@@ -212,8 +215,9 @@ function MoviesShelfView() {
     const stopLive = runtime.live.subscribe((cards, queue) => {
       const nowIds = movieRunIds(cards);
       const nextEnded = endedMarker(queue);
+      // no answer yet, and none may come if the server restarted: the stream's own last count is compared
+      const more = nextEnded !== (seenEndedRef.current ?? lastEndedRef.current ?? nextEnded);
       lastEndedRef.current = nextEnded;
-      const more = nextEnded !== (seenEndedRef.current ?? nextEnded);
       if (more || (lastIds !== null && nowIds !== lastIds)) {
         if (more) {
           seenEndedRef.current = nextEnded;
