@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "downstream"
-version = "2.0.7"
+version = "2.0.8"
 description = "Unified streaming archival downloader, built-in service adapters, and Sonarr web scheduler."
 readme = "README.md"
 license = "GPL-3.0-only"

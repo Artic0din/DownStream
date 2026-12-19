@@ -1,15 +1,16 @@
 from __future__ import annotations
 
 import ast
+import importlib.util
 import inspect
 import logging
 import platform
 import re
-import shutil
 import sys
 import threading
 import time
 from collections.abc import Iterable, Mapping
+from contextlib import suppress
 from importlib.machinery import EXTENSION_SUFFIXES
 from pathlib import Path
 from typing import Any
@@ -177,6 +178,7 @@ def _resolve_relative_module_file(source_file: Path, package_root: Path, level: 
 
 
 def _collect_binding(stmt: ast.stmt, env: dict[str, Any]) -> None:
+    """Record the strings ``stmt`` assigns in ``env``, and forget every other name it may change."""
     targets: list[ast.expr] = []
     value: ast.expr | None = None
     if isinstance(stmt, ast.Assign):
@@ -185,21 +187,15 @@ def _collect_binding(stmt: ast.stmt, env: dict[str, Any]) -> None:
     elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
         targets = [stmt.target]
         value = stmt.value
-    elif isinstance(stmt, ast.AugAssign):
-        if isinstance(stmt.target, ast.Name):
-            env.pop(stmt.target.id, None)
-        return
-    if value is None:
-        return
-    evaluated: Any = _eval_static_strings(value, env)
-    if evaluated is None:
-        evaluated = _eval_static_str(value, env)
-    for target in targets:
-        if isinstance(target, ast.Name):
-            if evaluated is None:
-                env.pop(target.id, None)
-            else:
-                env[target.id] = evaluated
+    evaluated: Any = None
+    if value is not None:
+        evaluated = _eval_static_strings(value, env)
+        if evaluated is None:
+            evaluated = _eval_static_str(value, env)
+    for name in _assigned_names_in_stmt(stmt):
+        env.pop(name, None)
+    if evaluated is not None:
+        env.update((target.id, evaluated) for target in targets if isinstance(target, ast.Name))
 
 
 def _bound_target_names(node: ast.AST) -> set[str]:
@@ -214,38 +210,64 @@ def _bound_target_names(node: ast.AST) -> set[str]:
     return names
 
 
+# The methods that change a list or a set.
+_IN_PLACE = frozenset(
+    "add append clear difference_update discard extend insert intersection_update pop remove reverse sort"
+    " symmetric_difference_update update".split()
+)
+
+
 def _assigned_names_in_stmt(stmt: ast.stmt) -> set[str]:
-    """Collect names bound or deleted inside a compound statement outside nested scopes."""
+    """Collect names ``stmt`` binds, deletes or changes in place, outside nested scopes."""
     names: set[str] = set()
-    stack: list[ast.AST] = list(ast.iter_child_nodes(stmt))
+    stack: list[ast.AST] = [stmt]
     while stack:
         node = stack.pop()
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            if getattr(node, "name", None):
-                names.add(node.name)
-            continue
-        if isinstance(node, ast.Assign):
-            for target in node.targets:
-                names.update(_bound_target_names(target))
-        elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
-            names.update(_bound_target_names(node.target))
-        elif isinstance(node, ast.Delete):
-            for target in node.targets:
-                names.update(_bound_target_names(target))
-        elif isinstance(node, (ast.Import, ast.ImportFrom)):
-            for alias in node.names:
-                if alias.name != "*":
-                    names.add(alias.asname or alias.name.split(".", 1)[0])
-        elif isinstance(node, (ast.For, ast.AsyncFor)):
-            names.update(_bound_target_names(node.target))
-        elif isinstance(node, ast.ExceptHandler) and node.name:
-            names.add(node.name)
-        elif isinstance(node, ast.withitem) and node.optional_vars is not None:
-            names.update(_bound_target_names(node.optional_vars))
-        elif isinstance(node, ast.NamedExpr):
-            names.update(_bound_target_names(node.target))
+        match node:
+            case ast.FunctionDef(name=name) | ast.AsyncFunctionDef(name=name) | ast.ClassDef(name=name):
+                names.add(name)
+                continue
+            case ast.AnnAssign(target=ast.Name(), value=None):  # binds nothing, but Python can run the type
+                stack.append(node.annotation)
+                continue
+            case (
+                ast.Name(id=name, ctx=ast.Store() | ast.Del())
+                | ast.Subscript(value=ast.Name(id=name), ctx=ast.Store() | ast.Del())
+                | ast.ExceptHandler(name=str(name))
+                | ast.MatchAs(name=str(name))
+                | ast.MatchStar(name=str(name))
+                | ast.MatchMapping(rest=str(name))
+            ):
+                names.add(name)
+            case ast.Attribute(value=ast.Name(id=name), attr=method) if method in _IN_PLACE:
+                names.add(name)
+            case ast.alias(name=module, asname=asname):
+                names.add(asname or module.split(".", 1)[0])
         stack.extend(ast.iter_child_nodes(node))
     return names
+
+
+def _may_change_aliases(node: ast.AST) -> bool:
+    """Whether code under ``node`` may set, delete or change ``ALIASES`` on an object, not counting a class body's own."""
+    reads: set[ast.AST] = set()
+    for child in ast.walk(node):
+        match child:
+            case ast.Attribute(attr="ALIASES", ctx=ast.Store() | ast.Del()):
+                return True
+            case ast.Subscript(value=ast.Attribute(attr="ALIASES"), ctx=ast.Store() | ast.Del()):
+                return True
+            case ast.Attribute(value=ast.Attribute(attr="ALIASES"), attr=method) if method in _IN_PLACE:
+                return True
+            case ast.Attribute(
+                value=ast.Call(func=ast.Name(id="getattr"), args=[_, ast.Constant(value="ALIASES"), *_]), attr=method
+            ) if method in _IN_PLACE:
+                return True
+            case ast.Call(func=ast.Name(id="getattr" | "hasattr"), args=args):
+                reads.update(args)
+            # the name as text, for setattr(), delattr() or a namespace dict
+            case ast.Constant(value="ALIASES") | ast.keyword(arg="ALIASES") if child not in reads:
+                return True
+    return False
 
 
 def _extract_aliases_from_source(
@@ -261,6 +283,10 @@ def _extract_aliases_from_source(
     Returns a ``tuple[str, ...]`` when statically proven, ``()`` when the class declares no aliases
     (or ``_UNSET`` when ``_allow_unset=True``), and ``None`` when the source is unreadable or broken or
     ``ALIASES`` or the class definition is dynamic/compiled/unprovable.
+
+    After the class, only a module-level ``Class.ALIASES = ...`` is read. Any other code in the file that may change
+    ``ALIASES`` gives ``None``. A change made by another file, by ``exec()`` or through a second name for the same
+    list isn't seen.
     """
     pkg_root = path.parent if package_root is None else package_root
     try:
@@ -295,6 +321,7 @@ def _extract_aliases_from_source(
     reexports: dict[str, tuple[int, str | None, str]] = {}
     no_aliases_bases: set[str] = {"object"}
     empty_aliases_bases: set[str] = set()
+    reassigned: dict[ast.ClassDef, tuple[str, ...] | None] = {}
 
     def _invalidate_module_name(name: str) -> None:
         classes.pop(name, None)
@@ -304,6 +331,15 @@ def _extract_aliases_from_source(
         empty_aliases_bases.discard(name)
 
     for stmt in tree.body:
+        if _may_change_aliases(stmt):
+            match stmt:
+                case (
+                    ast.Assign(targets=[ast.Attribute(value=ast.Name(id=owner), attr="ALIASES")], value=value)
+                    | ast.AnnAssign(target=ast.Attribute(value=ast.Name(id=owner), attr="ALIASES"), value=value)
+                ) if owner in classes and value is not None and not _may_change_aliases(value):
+                    reassigned[classes[owner][0]] = _eval_static_strings(value, module_env)
+                    continue
+            return None
         if isinstance(stmt, ast.ClassDef):
             classes[stmt.name] = (
                 stmt,
@@ -382,6 +418,8 @@ def _extract_aliases_from_source(
         visited: frozenset[int],
     ) -> tuple[str, ...] | None | object:
         cls_node, env_at_def, reexports_at_def, classes_at_def, no_aliases_at_def, empty_aliases_at_def = entry
+        if cls_node in reassigned:
+            return reassigned[cls_node]
         node_id = id(cls_node)
         if node_id in visited:
             return None
@@ -399,14 +437,6 @@ def _extract_aliases_from_source(
                 else:
                     class_env["ALIASES"] = result
                 continue
-            if isinstance(stmt, ast.Delete):
-                deleted = {name for t in stmt.targets for name in _bound_target_names(t)}
-                for name in deleted:
-                    class_env.pop(name, None)
-                if "ALIASES" in deleted:
-                    assigned = True
-                    result = None
-                continue
             if isinstance(stmt, ast.Assign) and any(
                 isinstance(t, ast.Name) and t.id == "ALIASES" for t in stmt.targets
             ):
@@ -420,17 +450,9 @@ def _extract_aliases_from_source(
             ):
                 assigned = True
                 result = _eval_static_strings(stmt.value, class_env)
-            elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                class_env.pop(stmt.name, None)
-                continue
-            elif not isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
-                written = _assigned_names_in_stmt(stmt)
-                for name in written:
-                    class_env.pop(name, None)
-                if "ALIASES" in written:
-                    assigned = True
-                    result = None
-                continue
+            elif "ALIASES" in _assigned_names_in_stmt(stmt):
+                assigned = True
+                result = None
             _collect_binding(stmt, class_env)
         if assigned:
             return result
@@ -572,7 +594,7 @@ class CandidateServiceMetadata:
             if not isinstance(accounts, Mapping):
                 continue
             tags_to_resolve.extend(
-                str(tag) for tag, spec in accounts.items() if spec is not True and isinstance(spec, dict) and spec
+                str(tag) for tag, spec in accounts.items() if spec is True or (isinstance(spec, dict) and spec)
             )
         if not tags_to_resolve:
             return None
@@ -580,6 +602,9 @@ class CandidateServiceMetadata:
         for tag in dict.fromkeys(tags_to_resolve):
             metadata.get_tag(tag)
         return metadata
+
+    def get_tags(self) -> list[str]:
+        return [path.parent.stem for path in self._paths]
 
     def get_tag(self, value: str) -> str:
         value_lower = value.lower()
@@ -762,6 +787,22 @@ def service_source_dir(tag: str) -> Path | None:
     return None
 
 
+def _drop_bytecode(init: Path) -> None:
+    """Delete the bytecode Python would reuse for the service at ``init``, wherever ``sys.pycache_prefix`` keeps it.
+
+    It deletes file by file, because a relocated cache can hold other services' bytecode or lie beside the source.
+    A folder linked into the service's isn't its own, and other services may use it, so its bytecode stays. The same
+    goes for a linked bytecode folder, or a linked one it lies in below ``sys.pycache_prefix``.
+    """
+    source = init.resolve()  # the path import_module_by_path() imports, and so names the bytecode after
+    root = Path(source.anchor if sys.pycache_prefix is None else sys.pycache_prefix)
+    for path in source.parent.rglob("*.py") if source.name == "__init__.py" else (source,):
+        with suppress(OSError, NotImplementedError):  # NotImplementedError: this Python keeps no bytecode
+            compiled = Path(importlib.util.cache_from_source(path))
+            if compiled.parent.resolve() == root.resolve() / compiled.parent.relative_to(root):
+                compiled.unlink()
+
+
 def reload_services(tags: Iterable[str]) -> list[str]:
     """Re-import the given service tags after a repo refresh; returns load errors.
 
@@ -773,8 +814,6 @@ def reload_services(tags: Iterable[str]) -> list[str]:
     if not wanted:
         return []
     with RELOAD_LOCK:
-        import importlib
-
         import downstream.services as services_pkg
 
         for tag in wanted:
@@ -803,8 +842,7 @@ def reload_services(tags: Iterable[str]) -> list[str]:
                 continue
             if found[tag].parent.parent in local:
                 # Bytecode is checked by whole-second mtime and size: a same-size edit within a second reuses it.
-                for cache in found[tag].parent.rglob("__pycache__"):
-                    shutil.rmtree(cache, ignore_errors=True)
+                _drop_bytecode(found[tag])
             try:
                 MODULES[tag] = load_service(found[tag])
                 ALIASES[tag] = getattr(MODULES[tag], "ALIASES", ())

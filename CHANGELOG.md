@@ -6,6 +6,12 @@ Every change worth knowing, newest first. The format follows
 
 ## [Unreleased]
 
+## [2.0.8] - 2026-12-19
+
+### Fixed
+
+- Reloading a local service always ran its current code and noticed aliases set after its class, and a `server_accounts` entry set to `true` was refused when it named no installed service: until you correct or remove such an entry, `serve` doesn't start and DownStream doesn't apply config changes. (#641)
+
 ## [2.0.7] - 2026-12-19
 
 ### Fixed

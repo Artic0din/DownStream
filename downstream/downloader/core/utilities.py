@@ -94,7 +94,7 @@ def import_module_by_path(path: Path, *, service: bool = False) -> ModuleType:
                 setattr(services_pkg, bind_service_tag, existing)
             return existing
     elif service and resolved.name == "__init__.py":
-        tag = resolved.parent.stem
+        tag = path.parent.stem  # not the folder a link leads to: a reload drops the service's modules by its tag
         name = f"downstream.services.{tag}"
         submodule_locations = [str(resolved.parent)]
         bind_service_tag = tag

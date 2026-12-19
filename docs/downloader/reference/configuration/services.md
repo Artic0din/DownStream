@@ -403,6 +403,10 @@ not read a bare `cookies/EXAMPLE1.txt`), and each account keeps its own persiste
 `cache/_accounts/EXAMPLE1/<profile>/`, so refreshed tokens survive the remote session but never
 cross accounts. `serve` refuses to start when a listed profile has neither an entry under
 `credentials` nor a cookie file.
+It also refuses to start when an entry set to `true` names no installed service, by tag or alias.
+A reload that fails either check keeps the running config. The check never runs a new service's code, so
+it can't know an alias that the code works out as it runs: use the tag for such a service.
+
 `/api/search`, `/api/list-titles` and `/api/list-tracks` use the same pool, matched on the
 client's reported region, and return `FORBIDDEN` to an API key without the opt-in. Rotation is
 per process and does not track which accounts are in use, so concurrent remote sessions can
