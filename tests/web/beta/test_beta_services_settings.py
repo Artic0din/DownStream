@@ -1174,12 +1174,23 @@ def leave_settings(page: Page) -> None:
     page.get_by_role("navigation").get_by_role("link", name=re.compile(r"^Library\b")).click()
 
 
-def save_on_leaving(page: Page) -> int:
-    """Save Changes in the leave prompt. Returns what the server answered, which the page has read too."""
+def save_on_leaving(page: Page, held=None, answer_held=None) -> int:
+    """Save Changes in the leave prompt. Returns what the server answered, which the page has read too.
+
+    It waits for a save on its way: `answer_held` answers that one, the request `held`, once it was asked for."""
     leave_settings(page)
     dialog = page.get_by_role("dialog")
-    with page.expect_response(lambda r: r.url.endswith("/api/ui/config") and r.request.method == "PUT") as answer:
+    with page.expect_response(
+        lambda r: (
+            r.url.endswith("/api/ui/config")
+            and r.request.method == "PUT"
+            and (held is None or r.request != held.request)
+        )
+    ) as answer:
         dialog.get_by_role("button", name="Save Changes").click()
+        if answer_held:
+            expect(dialog.get_by_role("button", name="Saving")).to_be_visible()
+            answer_held()
     if answer.value.ok:
         expect(page.get_by_role("heading", name="Library", exact=True)).to_be_visible()
     else:
@@ -1769,38 +1780,123 @@ def test_a_draft_another_tab_saved_too_is_refused_over_its_next_change(downstrea
     assert saved(server, "late_warning_hours", "history_days") == (50, 60)
 
 
-def test_an_original_value_typed_back_is_refused_over_a_later_change(downstream, tmp_path, page: Page):
+def test_an_original_value_typed_back_is_refused_over_another_tabs_change(downstream, tmp_path, page: Page):
     config = configured(tmp_path)
-    config["settings"]["late_warning_hours"] = 24
+    config["settings"].update(late_warning_hours=24, history_days=60)
     server = visit(downstream, tmp_path, page, "settings/automation", config)
     main = page.get_by_role("main")
     late = main.get_by_label("Late Warning (hours)")
     late.fill("37")
+    open_place(page, "Maintenance")
+    main.get_by_label("History Days").fill("45")
     main.get_by_role("link", name="Settings", exact=True).click()
     another_tab_saves(page, server, late_warning_hours=50)
     open_place(page, "Automation")
-    late.fill("24")  # over the 50, in plain sight
-    main.get_by_role("link", name="Settings", exact=True).click()
-    another_tab_saves(page, server, late_warning_hours=60)
+    late.fill("24")  # the 50 was never shown
     open_place(page, "Automation")
     expect(on_screen(main, "Changed elsewhere since you typed this")).to_be_visible()
     assert save_on_leaving(page) == 409
-    assert saved(server, "late_warning_hours") == (60,)
+    assert saved(server, "late_warning_hours", "history_days") == (50, 60)
 
 
-def test_an_original_value_typed_back_over_another_tabs_change_is_saved(downstream, tmp_path, page: Page):
+def test_an_original_route_picked_again_is_refused_over_another_tabs_change(downstream, tmp_path, page: Page):
+    server = visit(downstream, tmp_path, page, "settings/connections", with_workers(tmp_path))
+    route = page.get_by_role("region", name="Service Routing").get_by_label("Apple TV+")
+    route.select_option("us-worker")
+    page.get_by_role("main").get_by_role("link", name="Settings", exact=True).click()
+    entry = {"options": {}, "service_options": {}, "worker": "uk-worker"}
+    assert save_config(page, server.url, {"service_defaults": {"ATVP": entry}}).ok
+    open_place(page, "Connections")
+    route.select_option("eu-worker")
+    assert save_on_leaving(page) == 409
+    assert server.config()["service_defaults"]["ATVP"]["worker"] == "uk-worker"
+
+
+@pytest.mark.parametrize(("second", "third"), [("45", "46"), ("90", "60")], ids=["another", "the first again"])
+def test_an_edit_is_saved_when_an_older_save_is_answered_last(downstream, tmp_path, page: Page, second, third):
+    config = configured(tmp_path)
+    config["settings"].update(late_warning_hours=24, history_days=60)
+    server = visit(downstream, tmp_path, page, "settings/automation", config)
+    main = page.get_by_role("main")
+    main.get_by_label("Late Warning (hours)").fill("37")
+    saves = hold(page, "/api/ui/config", "PUT")
+    page.get_by_role("button", name="Save").click()
+    first = next_held(page, saves)
+    page.unroute(re.compile("/api/ui/config$"))
+    answer = first.fetch()  # saved, and the page not told yet
+    open_place(page, "Maintenance")
+    history = main.get_by_label("History Days")
+    history.fill(second)
+    page.get_by_role("button", name="Save").click()
+    expect(page.get_by_role("button", name="Save")).to_be_disabled()
+    history.fill(third)
+    main.get_by_role("link", name="Settings", exact=True).click()
+    with page.expect_response(re.compile("/api/ui/config$")):
+        first.fulfill(response=answer)
+    page.evaluate(TAKEN_IN)
+    assert save_on_leaving(page) == 200
+    assert saved(server, "late_warning_hours", "history_days") == (37, int(third))
+
+
+def test_the_newest_save_of_a_setting_is_what_the_next_edit_is_typed_over(downstream, tmp_path, page: Page):
     config = configured(tmp_path)
     config["settings"]["late_warning_hours"] = 24
     server = visit(downstream, tmp_path, page, "settings/automation", config)
     main = page.get_by_role("main")
     late = main.get_by_label("Late Warning (hours)")
     late.fill("37")
-    main.get_by_role("link", name="Settings", exact=True).click()
-    another_tab_saves(page, server, late_warning_hours=50)
+    saves = hold(page, "/api/ui/config", "PUT")
+    page.get_by_role("button", name="Save").click()
+    first = next_held(page, saves)
+    page.unroute(re.compile("/api/ui/config$"))
+    answer = first.fetch()
     open_place(page, "Automation")
-    late.fill("24")  # over the 50, in plain sight
+    late.fill("38")
+    page.get_by_role("button", name="Save").click()
+    expect(page.get_by_role("button", name="Save")).to_be_disabled()
+    late.fill("39")
+    main.get_by_role("link", name="Settings", exact=True).click()
+    with page.expect_response(re.compile("/api/ui/config$")):
+        first.fulfill(response=answer)
+    page.evaluate(TAKEN_IN)
     assert save_on_leaving(page) == 200
-    assert saved(server, "late_warning_hours") == (24,)
+    assert saved(server, "late_warning_hours") == (39,)
+
+
+def test_an_edit_over_a_save_the_server_tidied_is_saved(downstream, tmp_path, page: Page):
+    server = visit(downstream, tmp_path, page, "settings/connections")
+    cache = page.get_by_role("region", name="Downloader").get_by_label("Cache Folder")
+    cache.fill("/srv/cache/")
+    saves = hold(page, "/api/ui/config", "PUT")
+    page.get_by_role("button", name="Save").click()
+    save = next_held(page, saves)
+    page.unroute(re.compile("/api/ui/config$"))
+    cache.fill("/srv/cache-2")
+    answer = save.fetch()
+    assert saved(server, "cache_dir") == ("/srv/cache",)
+    open_place(page, "Connections")
+    expect(cache).to_have_value("/srv/cache-2")
+    assert save_on_leaving(page, save, lambda: save.fulfill(response=answer)) == 200
+    assert saved(server, "cache_dir") == ("/srv/cache-2",)
+
+
+def test_an_edit_typed_during_a_save_is_kept_in_another_section(downstream, tmp_path, page: Page):
+    config = configured(tmp_path)
+    config["settings"]["late_warning_hours"] = 24
+    server = visit(downstream, tmp_path, page, "settings/automation", config)
+    late = page.get_by_role("main").get_by_label("Late Warning (hours)")
+    late.fill("37")
+    saves = hold(page, "/api/ui/config", "PUT")
+    page.get_by_role("button", name="Save").click()
+    save = next_held(page, saves)
+    page.unroute(re.compile("/api/ui/config$"))
+    late.fill("38")
+    open_place(page, "Maintenance")  # reads the 24
+    with page.expect_response(re.compile("/api/ui/config$")):
+        save.continue_()
+    page.evaluate(TAKEN_IN)
+    assert save_on_leaving(page) == 200
+    assert saved(server, "late_warning_hours") == (38,)
 
 
 def test_an_edit_typed_while_a_save_runs_is_refused_if_its_setting_changed(downstream, tmp_path, page: Page):
@@ -1848,10 +1944,11 @@ def test_a_save_made_here_is_not_another_tabs_change(downstream, tmp_path, page:
         open_place(page, "Automation")
         expect(late).to_have_value("38")
         expect(on_screen(main, "Changed elsewhere since you typed this")).to_have_count(0)
-    assert save_on_leaving(page) == 200
+    if then == "answered":
+        assert save_on_leaving(page) == 200
+    else:
+        assert save_on_leaving(page, save, lambda: save.fulfill(response=answer) if answer else save.abort()) == 200
     assert saved(server, "late_warning_hours") == (38,)
-    if then != "answered":
-        save.fulfill(response=answer) if answer else save.abort()
 
 
 @pytest.mark.parametrize("then", ["stayed", "left", "opened again first"])

@@ -161,8 +161,6 @@ export interface SettingsDraft {
   /** What each edit was first typed over, by setting name or service. */
   typedOver: Record<string, unknown>;
   fieldErrors: Array<readonly [string, string]>;
-  /** The settings as last read. */
-  baseConfig: SettingsConfig;
 }
 
 export interface SettingsWarmCache {

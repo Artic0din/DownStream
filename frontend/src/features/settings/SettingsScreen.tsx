@@ -220,7 +220,6 @@ function splitDraftForPart(
     routes,
     typedOver: draft.typedOver,
     fieldErrors,
-    baseConfig: draft.baseConfig,
   };
 }
 
@@ -452,9 +451,7 @@ export function SettingsScreen({ part }: SettingsScreenProps) {
   const partRef = useRef(part);
 
   const inFlightSaveRef = useRef<{
-    changes: Record<string, unknown>;
     sent: SettingsDraft;
-    done: Promise<void>;
   } | null>(null);
   const loadSeqRef = useRef(0);
   const recheckRevRef = useRef(0);
@@ -752,35 +749,42 @@ export function SettingsScreen({ part }: SettingsScreenProps) {
       const askedFields = { ...formFieldsRef.current };
       const askedRoutes = { ...formRoutesRef.current };
       const also = leaving ? restDraftRef.current : null;
-      const localEdits = computePartEdits(activePart, askedFields, currentConfig.settings);
-      const mergedFields = { ...(also?.fields ?? {}), ...localEdits };
-      const mergedRoutesInput = { ...(also?.routes ?? {}), ...askedRoutes };
-      const routed = computeWorkerRoutes(mergedRoutesInput, currentConfig);
-      const sentRoutes = Object.fromEntries(
-        Object.entries(routed).map(([tag, entry]) => [tag, entry.worker ?? '']),
-      );
-      const changes = buildSettingsUnits(mergedFields, routed);
-      const edits = { fields: mergedFields, routes: sentRoutes };
+      const routed = computeWorkerRoutes(askedRoutes, currentConfig);
+      const edits = {
+        fields: {
+          ...(also?.fields ?? {}),
+          ...computePartEdits(activePart, askedFields, currentConfig.settings),
+        },
+        routes: {
+          ...(also?.routes ?? {}),
+          ...Object.fromEntries(
+            Object.entries(routed).map(([tag, entry]) => [tag, entry.worker ?? '']),
+          ),
+        },
+      };
       const sent: SettingsDraft = {
         ...edits,
         typedOver: typedOver(edits, typedOverRef.current, currentConfig),
         fieldErrors: [],
-        baseConfig: currentConfig,
       };
       typedOverRef.current = { ...typedOverRef.current, ...sent.typedOver };
       const mineEra = store.getEra();
-      // Save in a section shows what changed elsewhere first, so it goes over it on purpose
-      const beforeConfig = leaving ? store.baseFor(sent) : currentConfig;
 
       const promise = (async () => {
         let saved: SettingsConfig;
-        store.sending.add(sent);
         try {
-          saved = await store.saveSettings(beforeConfig, changes, extra);
+          // Save in a section shows what changed elsewhere first, so it goes over it on purpose
+          const base = leaving ? await store.baseFor(sent) : currentConfig;
+          if (mineEra !== store.getEra()) {
+            return;
+          }
+          const changes = buildSettingsUnits(edits.fields, computeWorkerRoutes(edits.routes, base));
+          saved = await store.saveSettings(base, changes, extra);
+          store.takeSaved(sent, saved, mineEra);
         } catch (caught: unknown) {
           const err = caught instanceof Error ? caught : new Error(String(caught));
           const status = caught instanceof HttpError ? caught.status : 0;
-          const names = Object.keys(mergedFields);
+          const names = Object.keys(edits.fields);
           const failedDraft: SettingsDraft = {
             ...sent,
             fieldErrors: [[status === 400 && names.length === 1 ? (names[0] ?? '') : '', err.message]],
@@ -790,13 +794,11 @@ export function SettingsScreen({ part }: SettingsScreenProps) {
           }
           throw err;
         } finally {
-          store.sending.delete(sent);
-          if (inFlightSaveRef.current?.changes === changes) {
+          if (inFlightSaveRef.current?.sent === sent) {
             inFlightSaveRef.current = null;
           }
         }
 
-        store.takeSaved(sent, saved, mineEra);
         if (!mountedRef.current || mineEra !== store.getEra()) {
           return;
         }
@@ -852,7 +854,8 @@ export function SettingsScreen({ part }: SettingsScreenProps) {
         say('Saved');
       })();
 
-      inFlightSaveRef.current = { changes, sent, done: promise.catch(() => undefined) };
+      inFlightSaveRef.current = { sent };
+      store.startSave(sent, promise);
       return promise;
     },
     [applyRefusals, store],
@@ -866,20 +869,14 @@ export function SettingsScreen({ part }: SettingsScreenProps) {
       return hubDraftRef.current;
     }
 
-    const sent = inFlightSaveRef.current?.changes ?? {};
-    const sentSettings =
-      typeof sent['settings'] === 'object' && sent['settings'] !== null
-        ? (sent['settings'] as Record<string, unknown>)
-        : {};
-    const sentSd =
-      typeof sent['service_defaults'] === 'object' && sent['service_defaults'] !== null
-        ? (sent['service_defaults'] as Record<string, { worker?: string }>)
-        : {};
-
+    const sent = inFlightSaveRef.current?.sent;
     const afterConfig: SettingsConfig = {
       ...currentConfig,
-      settings: { ...currentConfig.settings, ...sentSettings },
-      service_defaults: { ...(currentConfig.service_defaults ?? {}), ...sentSd },
+      settings: { ...currentConfig.settings, ...sent?.fields },
+      service_defaults: {
+        ...currentConfig.service_defaults,
+        ...computeWorkerRoutes(sent?.routes ?? {}, currentConfig),
+      },
     };
 
     const fields = computePartEdits(activePart, formFieldsRef.current, afterConfig.settings);
@@ -909,13 +906,15 @@ export function SettingsScreen({ part }: SettingsScreenProps) {
       ...edits,
       fieldErrors: [...(rest?.fieldErrors ?? []), ...errs],
       typedOver: typedOver(edits, typedOverRef.current, afterConfig),
-      baseConfig: currentConfig,
       save: async (extra?: Record<string, unknown>) => {
-        await inFlightSaveRef.current?.done;
-        await commitSave(extra, true);
+        const mineEra = store.getEra();
+        await store.savesAnswered();
+        if (mineEra === store.getEra()) {
+          await commitSave(extra, true);
+        }
       },
     };
-  }, [commitSave]);
+  }, [commitSave, store]);
 
   // Register live reader on the store and persist draft on unmount when staying inside /settings
   useEffect(() => {
@@ -1032,7 +1031,6 @@ export function SettingsScreen({ part }: SettingsScreenProps) {
               routes: snapshot.routes,
               typedOver: snapshot.typedOver,
               fieldErrors: snapshot.fieldErrors,
-              baseConfig: snapshot.baseConfig,
             });
           } else {
             store.setDraft(null);
@@ -1212,7 +1210,7 @@ export function SettingsScreen({ part }: SettingsScreenProps) {
       const typed = readCurrentDraft();
       const keep = sent ? mergeDraftOver(sent, typed) : typed;
       if (wasName && !restored) {
-        store.followWorker(wasName, nowName, saved, keep);
+        store.followWorker(wasName, nowName, keep);
       }
       if (!mountedRef.current) {
         return;
@@ -2905,7 +2903,6 @@ export function SettingsScreen({ part }: SettingsScreenProps) {
         }
         onConfirm={async (pw) => {
           await commitSave({ password: pw });
-          clearRefusals();
         }}
         onClose={() => {
           setProxyConfirmOpen(false);
