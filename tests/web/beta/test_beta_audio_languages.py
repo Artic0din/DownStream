@@ -1230,6 +1230,7 @@ def test_a_queue_read_answered_after_a_newer_one_does_not_offer_a_queued_episode
 
     runs[1].fulfill(json=[])
     page.wait_for_timeout(300)
+    expect(page.locator("#live")).to_have_text("Check stopped")  # not what the older check found
     expect(tick(page, 2)).to_be_visible()
     expect(tick(page, 1)).to_have_count(0)
 
