@@ -376,7 +376,13 @@ def test_session_boundary_clears_held_refresh_downloads_and_setup_drafts(
     phase["stage"] = "hold_state"
     page.goto(f"{server.url}/#/series")
     expect(page.get_by_role("button", name="Sort & filter (1)")).to_be_visible()
-    _until_route(page, lambda: len(held_state) >= 1)
+
+    def holds_a_refresh():
+        if not held_state:  # a slow page can still be reading the last answer, which Series then shares: ask again
+            page.evaluate("window.dispatchEvent(new Event('visibilitychange'))")
+        return held_state
+
+    _until_route(page, holds_a_refresh)
     stale_response = fetch_session_response(held_state[0])
     assert stale_response is not None
     stale_answer = stale_response.json()
