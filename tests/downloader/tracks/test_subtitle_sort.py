@@ -172,7 +172,7 @@ def test_a_regional_priority_outranks_its_sibling(group_by: str) -> None:
     assert langs(t) == ["en-US", "en-GB", "fr"]
 
 
-@pytest.mark.parametrize("token", ["all", "best"])
+@pytest.mark.parametrize("token", ["all", "best", "ALL", "Best"])
 def test_magic_token_alone_floats_the_original_language(many: Tracks, token: str) -> None:
     many.sort_subtitles(by_language=[token], group_by="language")
     assert langs(many) == ["ja", "ar", "bg", "en", "es", "fr"]

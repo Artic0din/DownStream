@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import random
 from dataclasses import fields
 from typing import Any
 
@@ -11,6 +12,7 @@ import pytest
 from downstream.downloader.core.titles import Episode
 from downstream.downloader.core.tracks import Audio, Subtitle, Tracks, Video
 from downstream.downloader.core.tracks.selection import Kept, Skip, TrackSelection
+from downstream.downloader.core.utilities import SDH_MODES
 
 
 def selection(**flags: Any) -> TrackSelection:
@@ -146,3 +148,36 @@ def test_the_selection_can_run_on_every_title_of_a_run() -> None:
 
 def test_a_service_without_subtitles_drops_them_and_their_requirement() -> None:
     assert kept(selection(require_subs=["ko"]).select(standard(), True)) == {"video": ["v"], "audio": ["a"], "subs": []}
+
+
+@pytest.mark.parametrize("every", ["best", "Best", "BEST", "ALL"])
+def test_best_keeps_the_subtitles_all_keeps(every: str) -> None:
+    tags = ["en", "en-GB", "es", "es-419", "es-ES", "pt-BR", "pt-PT", "fr", "ja", "und"]
+    kinds: list[dict[str, bool]] = [{}, {"forced": True}, {"sdh": True}, {"cc": True}]
+    pick = random.Random(393)
+    kept_some = 0
+    for _ in range(200):
+        listed = [(pick.choice(tags), pick.choice(kinds)) for _ in range(pick.randrange(7))]
+        flags: dict[str, Any] = {
+            "s_lang": ["all", *pick.sample(["fr", "ko", "orig"], pick.randrange(2))],
+            "s_lang_excl": pick.sample(["es", "es-419", "pt-BR", "orig"], pick.randrange(3)),
+            "forced_s_lang": pick.sample(["en", "es", "orig"], pick.randrange(2)),
+            "fsl_excl": pick.sample(["es", "pt-BR"], pick.randrange(2)),
+            "require_subs": pick.choice([[], [], ["en"], ["all"], ["all", "pt-BR"]]),
+            "forced_subs": pick.random() < 0.5,
+            "forced_subs_only": pick.random() < 0.2,
+            "sdh_mode": pick.choice(SDH_MODES),
+            "exact_lang": pick.random() < 0.5,
+        }
+        named = {k: [every if t == "all" else t for t in flags[k]] for k in ("s_lang", "require_subs")}
+
+        outcomes = []
+        for sel in (selection(**flags), selection(**{**flags, **named})):
+            title = episode(video(), audio(), *(subtitle(f"s{i}", tag, **kind) for i, (tag, kind) in enumerate(listed)))
+            caption = sel.rejects_caption(subtitle("cc", "es", cc=True), title)
+            result = sel.select(title, False)
+            outcomes.append((caption, result if isinstance(result, Skip) else kept(result)["subs"]))
+        expected, got = outcomes
+        assert got == expected, (listed, flags)
+        kept_some += isinstance(expected[1], list) and bool(expected[1])
+    assert kept_some > 50

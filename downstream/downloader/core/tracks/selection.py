@@ -21,6 +21,7 @@ from downstream.downloader.core.tracks.video import HDR10_RANGES, HYBRID_BASE_RA
 from downstream.downloader.core.utilities import (
     as_requested,
     embedded_audio_langs,
+    every_subtitle,
     find_missing_langs,
     matched_language_tags,
     matching_languages,
@@ -129,7 +130,7 @@ class TrackSelection:
         excluded = resolve_sort_langs(self.s_lang_excl, title.language, exact=self.exact_lang)
         if excluded and matched_language_tags(excluded, [caption.language], self.exact_lang, every_variant=True):
             return True
-        if not self.s_lang or "all" in self.s_lang:
+        if not self.s_lang or any(map(every_subtitle, self.s_lang)):
             return False
         s_lang = resolve_sort_langs(self.s_lang, title.language, exact=self.exact_lang)
         if not s_lang:
@@ -207,7 +208,7 @@ class TrackSelection:
             ("video", self.require_video if keep_videos else [], [v.language for v in title.tracks.videos]),
             (
                 "subtitle",
-                self.require_subs if keep_subtitles else [],
+                [tok for tok in self.require_subs if not every_subtitle(tok)] if keep_subtitles else [],
                 [
                     t.language
                     for t in title.tracks.subtitles
@@ -493,7 +494,7 @@ class TrackSelection:
                         s_excl_r, [t.language for t in title.tracks.subtitles], self.exact_lang, every_variant=True
                     )
                     title.tracks.select_subtitles(lambda x: str(x.language) not in drop)
-                if keep_subtitles and s_lang and "all" not in s_lang:
+                if keep_subtitles and s_lang and not any(map(every_subtitle, s_lang)):
                     s_orig_token = orig_token(s_lang, title.language, self.exact_lang)
                     s_lang = resolve_sort_langs(s_lang, title.language, exact=self.exact_lang)
                     # the pool selection draws from: forced tracks count only when -fs keeps them

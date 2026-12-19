@@ -9,6 +9,8 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any
 
+from downstream.downloader.core.utilities import every_subtitle
+
 from . import quality
 
 Row = Mapping[str, Any]
@@ -341,7 +343,7 @@ def _subtitles(part: Row, policy: Row, req: Row, show: Row) -> list[dict] | None
         if req.get("forced_subs_only") and not forced:
             return None
         if show.get("_manual_profile") and any(
-            not any(lang(t, c) for t in forced) for c in codes if not c.startswith("-") and c != "all"
+            not any(lang(t, c) for t in forced) for c in codes if not c.startswith("-") and not every_subtitle(c)
         ):
             return None
         selected.extend(forced)

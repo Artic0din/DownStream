@@ -1127,8 +1127,82 @@ def _probe_seasons(
     }
 
 
-def _season_sort_key(season_key: str) -> tuple[int, str]:
-    return (int(season_key), season_key) if season_key.isdigit() else (999_999, season_key)
+def _text(value: object) -> bool:
+    return value is None or isinstance(value, str)
+
+
+def _flag(value: object) -> bool:
+    return value is None or isinstance(value, bool)
+
+
+def _number(value: object) -> bool:
+    # The bounds also refuse NaN, infinity and integers too large for a float.
+    return value is None or (isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value < 1e12)
+
+
+# Text that int() can always read digits from, such as "5.1.4".
+_CHANNELS = re.compile(r"[ -~]{0,32}")
+_SEASON_NUMBER = re.compile(r"\d{1,9}")
+
+# The types the probe writes for each cached field that winners and the view read. Other fields pass through.
+_TRACK: dict[str, Any] = {
+    **dict.fromkeys(("height", "width", "bitrate"), _number),
+    **dict.fromkeys(("codec", "range", "language"), _text),
+    **dict.fromkeys(("atmos", "is_original", "is_original_lang", "descriptive", "hdr10_base", "hdr10plus"), _flag),
+    **dict.fromkeys(("forced", "sdh", "cc"), _flag),
+    "channels": lambda value: _number(value) or (isinstance(value, str) and bool(_CHANNELS.fullmatch(value))),
+    "layers": [_text],
+}
+_ACCESS = {"availability": {"access": _text, "paid": _flag}}
+_QUALITY = {
+    **_TRACK,
+    **dict.fromkeys(("video", "audio", "matched_video"), _text),
+    "step": _number,
+    "tracks": [_TRACK],
+    "matched_track": lambda value: value is None or _well_formed(value, _TRACK),
+    "sample_parts": [{"video": [_TRACK], "audio": [_TRACK], "subtitles": [_TRACK], "title": _ACCESS, **_ACCESS}],
+}
+_SEASON = {
+    "episodes": _number,
+    "episode_titles": [lambda value: isinstance(value, str)],
+    "quality_stale": _flag,
+    "access": lambda value: isinstance(value, Mapping) and all(map(_text, value.values())),
+    "quality": lambda value: value is None or _well_formed(value, _QUALITY),
+}
+_SERVICE_ROW = {
+    **dict.fromkeys(("service", "display_service", "name", "status", "match", "url", "title", "catalog"), _text),
+    "probe_failed": _flag,
+    "service_options": {"--catalog": _text},
+}
+
+
+def _well_formed(value: Any, shape: Any) -> bool:
+    """Whether every field of ``shape`` that ``value`` has is the right type."""
+    if isinstance(shape, dict):
+        return isinstance(value, Mapping) and all(_well_formed(value[k], shape[k]) for k in shape if k in value)
+    if isinstance(shape, list):
+        return isinstance(value, (list, tuple)) and all(_well_formed(item, shape[0]) for item in value)
+    return shape(value)
+
+
+def _read_cached_row(row: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Copy a cached row without its malformed seasons, or None when the service itself is malformed.
+
+    A malformed piece drops its whole season, because what is left could still win on half the evidence.
+    """
+    if not row.get("service") or not _well_formed(row, _SERVICE_ROW):
+        return None
+    if "seasons" not in row:
+        return dict(row)
+    seasons = row["seasons"] if isinstance(row["seasons"], Mapping) else {}
+    return {
+        **row,
+        "seasons": {
+            str(key): season
+            for key, season in seasons.items()
+            if _SEASON_NUMBER.fullmatch(str(key)) and _well_formed(season, _SEASON)
+        },
+    }
 
 
 def _season_estimate(
@@ -1296,10 +1370,9 @@ def _evaluate_rows(
 
     refreshed_rows: list[dict[str, Any]] = []
     for raw in service_results:
-        if not isinstance(raw, Mapping):
+        if not isinstance(raw, Mapping) or (row := _read_cached_row(raw)) is None:
             continue
-        tag = str(raw.get("service") or "")
-        row = dict(raw)
+        tag = row["service"]
         priorities[tag] = sources.priority_rank(tag, show, config)
         if attached_tags is not None:
             row["configured"] = sources.listing_key(row) in {
@@ -1320,19 +1393,13 @@ def _evaluate_rows(
             )
         else:
             row["eligibility"] = "unavailable"
-        raw_seasons = raw.get("seasons")
-        if isinstance(raw_seasons, Mapping):
+        if "seasons" in row:
             rebuilt_seasons: dict[str, Any] = {}
-            for season_key, season_info in raw_seasons.items():
-                if not isinstance(season_info, Mapping):
-                    rebuilt_seasons[str(season_key)] = season_info
-                    continue
-                key = str(season_key)
+            for key, season_info in row["seasons"].items():
                 if key not in ladders:
                     ladders[key] = _season_ladder(ladder, show, config, key)
                 active = ladders[key]
-                raw_quality = season_info.get("quality")
-                evidence = raw_quality if isinstance(raw_quality, Mapping) else None
+                evidence = season_info.get("quality")
                 step, track, video_label = quality.evaluate_season_quality(
                     evidence, ladder=active, generate_dv=_gen_dv(tag)
                 )
@@ -1386,7 +1453,7 @@ def _evaluate_rows(
         refreshed_rows.append(row)
 
     winners, configured = {}, {}
-    for key in sorted(candidates, key=_season_sort_key):
+    for key in sorted(candidates, key=int):
         ranked = sources.rank_candidates(candidates[key], ladder=ladders[key], show=show, config=config)
         winners[key] = _winner(ranked, priorities)
         if not attached_tags:

@@ -86,7 +86,7 @@ default of each one. `--subs-only`, `--no-subs` and `--skip-subtitle-errors` are
 ### Choosing languages
 
 By default (`--s-lang all`) downstream keeps every subtitle language the service offers.
-To narrow it down, pass a comma-separated list of language tags:
+`best` means the same. To narrow it down, pass a comma-separated list of language tags:
 
 ```shell title="English and Spanish subtitles only"
 downstream-dl dl --s-lang en,es EXAMPLE 81234567
@@ -134,8 +134,8 @@ downstream-dl dl --s-lang all --forced-s-lang en EXAMPLE 81234567
 ```
 
 If you pass both flags, `-fsl` wins and keeps only forced tracks in its languages.
-It also understands `orig` (the title's original language) and `all` (every forced
-track, same as plain `-fs`).
+It also understands `orig` (the title's original language) and `all` or `best` (every
+forced track, same as plain `-fs`).
 
 To download the forced tracks and no other subtitle, use `-fso` / `--forced-subs-only`.
 It implies `-fs`, and `--s-lang` and `-fsl` still select the languages:

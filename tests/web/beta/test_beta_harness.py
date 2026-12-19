@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from beta_harness import HEADERS, _until_route, configured, jobs_for, wait_until
+from beta_harness import HEADERS, _until_route, assert_accessible, configured, jobs_for, wait_until
 
 
 def test_a_route_delivered_during_the_last_playwright_wait_counts():
@@ -54,6 +54,13 @@ def test_the_app_runs_offline_against_the_fakes(downstream, tmp_path, page, offl
     with page.expect_event("requestfailed", lambda request: request.url == outside) as failed:  # not the page's own
         page.evaluate("url => { new Image().src = url; }", outside)
     assert failed.value in offline_page
+
+
+def test_contrast_is_checked_after_the_page_fades_in(page):
+    page.set_content("""<!doctype html><html lang="en"><title>Fade</title>
+      <style>main { animation: fade 1s } @keyframes fade { from { opacity: .1 } to { opacity: 1 } }</style>
+      <main><h1>Readable once it has faded in</h1></main></html>""")
+    assert_accessible(page)
 
 
 def test_a_held_sweep_is_the_sync_the_server_runs(downstream, tmp_path):

@@ -339,3 +339,25 @@ def test_a_standalone_range_beside_hybrid_does_not_add_a_hybrid_base(
     with pytest.raises(Planned) as planned:
         run_hdr(monkeypatch, caplog, videos, ["HYBRID", "HDR10"], to_end=True, video_only=True)
     assert planned.value.base_ids == expected
+
+
+@pytest.mark.parametrize("every", ["best", "BEST", "ALL"])
+@pytest.mark.parametrize(
+    "flags",
+    [
+        {"s_lang": ["all"]},
+        {"s_lang": ["all", "ko"]},
+        {"s_lang": ["all", "-es"]},
+        {"s_lang": ["all"], "forced_subs": True},
+        {"forced_s_lang": ["all"]},
+        {"s_lang": ["en"], "forced_s_lang": ["all", "-es"]},
+    ],
+)
+def test_best_gives_the_subtitles_of_all_in_the_same_order(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, flags: dict[str, Any], every: str
+) -> None:
+    subs = [("en", ""), ("es-419", ""), ("pt-BR", ""), ("pt-BR", "sdh"), ("es-419", "forced"), ("fr", "forced")]
+    service = RegionalService("pt-BR", ["pt-BR:AAC"], subs)
+    expected = run(monkeypatch, caplog, service, **flags)["subs"]
+    named = {k: [every if t == "all" else t for t in v] if isinstance(v, list) else v for k, v in flags.items()}
+    assert run(monkeypatch, caplog, service, **named)["subs"] == expected != []
