@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from downstream.downloader.core import binaries
+from downstream.downloader.core.utils.redact import no_credentials
 
 log = logging.getLogger("services")
 
@@ -243,7 +244,7 @@ class StagedServiceRepo:
 
     spec: str
     dest: Path  # the live clone dir this revision creates or updates
-    path: Path  # the staged clone dir, or ``dest`` itself when staging failed and the live copy is pinned
+    path: Path  # the staged clone dir, or ``dest`` itself when the live copy is pinned
     sha: str
     force: bool = False
     live_head: str | None = None  # the live clone's HEAD when staged, None for a new clone
@@ -262,7 +263,8 @@ def stage_service_repo(
     clone as it is, when that clone is fresh, when it is dirty and ``force`` is off (promotion
     would refuse it), when git is missing, or when a new clone fails. A stale clone that cannot
     be staged is pinned: ``path`` is the live clone, so promotion only stamps it and discovery
-    does not fetch a revision that validation never saw.
+    does not fetch a revision that validation never saw. Without ``force``, so is one whose staged
+    commit does not descend from the live HEAD, or can't be shown to.
     """
     if not binaries.Git:
         return None
@@ -294,7 +296,58 @@ def stage_service_repo(
     if not sha:
         shutil.rmtree(staged, ignore_errors=True)
         return None
+    if live_head and not force and sha != live_head and not _fast_forwards(url, branch, staged, sha, dest, live_head):
+        shutil.rmtree(staged, ignore_errors=True)
+        return StagedServiceRepo(spec=spec, dest=dest, path=dest, sha=live_head, live_head=live_head)
     return StagedServiceRepo(spec=spec, dest=dest, path=staged, sha=sha, force=force, live_head=live_head)
+
+
+def _fast_forwards(url: str, branch: str | None, staged: Path, sha: str, dest: Path, live_head: str) -> bool:
+    """Whether ``sha`` descends from ``live_head``. Logs why not, without Git's own text: it can hold the URL's secrets."""
+    name = no_credentials(dest.name)
+    try:
+        if _descends(url, branch, staged, sha, dest, live_head):
+            return True
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
+        log.warning(
+            "could not check the history of service repo %s, using existing copy until the next refresh: %s",
+            name,
+            stderr_text(e) if isinstance(e, subprocess.TimeoutExpired) else "git could not read it",
+        )
+        return False
+    log.warning(
+        "did not update service repo %s, using existing copy: upstream commit %s does not descend from %s, the one in use"
+        " (set services_repo_force to move to it and discard local changes)",
+        name,
+        sha[:12],
+        live_head[:12],
+    )
+    return False
+
+
+def _descends(url: str, branch: str | None, staged: Path, sha: str, dest: Path, live_head: str) -> bool:
+    """Look for ``live_head`` in the history of ``sha``, and raise when that history can't be read to its end.
+
+    Both clones hold one commit, so a throwaway copy of the live one fetches the history. The server sends it only
+    down to ``live_head``, or all of it when that isn't there. A partial clone (``--filter``) would make that cheaper,
+    but there each commit the server lacks starts a nested fetch, without end.
+    """
+    git = str(binaries.Git)
+    named = _run_git([git, "-C", str(staged), "rev-parse", "--symbolic-full-name", "HEAD"], check=True)
+    ref = os.fsdecode(named.stdout).strip()  # by name: a server can refuse to send a commit by its hash
+    if ref == "HEAD" and branch:  # detached, so ``branch`` is a tag
+        ref = f"refs/tags/{branch}"
+    with tempfile.TemporaryDirectory(prefix=".history-", dir=staged.parent, ignore_cleanup_errors=True) as tmp:
+        _run_git([git, "clone", "-q", "--bare", "--no-local", "--depth", "1", "--", str(dest), tmp], check=True)
+        history = [git, "--git-dir", tmp]
+        _run_git(
+            [*history, "fetch", "-q", "--no-tags", f"--negotiation-tip={live_head}", "--", url, ref],
+            check=True,
+            timeout=GIT_NETWORK_TIMEOUT,
+        )
+        # rev-list fails on a missing commit, so a history cut short never passes for a rewritten one
+        commits = _run_git([*history, "rev-list", sha], check=True).stdout.decode().split()
+    return live_head in commits
 
 
 def promote_staged_repo(staged: StagedServiceRepo) -> Callable[[], None]:
