@@ -116,9 +116,7 @@ def test_space_cancels_a_confirmation_without_a_press_or_dismissal_animation(dow
 
 
 @pytest.mark.parametrize("preference", ["no-preference", "reduce"])
-@pytest.mark.parametrize(
-    "click_during_load", [False, pytest.param(True, marks=pytest.mark.browser_context_args(service_workers="block"))]
-)
+@pytest.mark.parametrize("click_during_load", [False, True])
 def test_screen_changes_crossfade_only_for_pointer_navigation(
     downstream, tmp_path, screen, preference, click_during_load
 ):

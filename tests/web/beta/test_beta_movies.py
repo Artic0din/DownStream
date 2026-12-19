@@ -271,7 +271,6 @@ def test_movie_details_show_release_dates_without_a_timezone_shift(downstream, t
     expect(dates.locator(".cell")).to_have_text(["Digital Unknown", "Physical Unknown", "Theatrical Unknown"])
 
 
-@pytest.mark.browser_context_args(service_workers="block")
 def test_a_search_ranks_the_services_that_have_the_movie_and_the_shelf_then_names_the_best(
     downstream, tmp_path, screen
 ):

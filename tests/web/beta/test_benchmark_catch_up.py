@@ -5,7 +5,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import pytest
-from playwright.sync_api import Browser, expect
+from playwright.sync_api import expect
+from pytest_playwright import CreateContextCallback
 
 from tools.ci import benchmark_observer as observer
 from tools.ci.benchmark_fixture import start_offline_server
@@ -25,13 +26,13 @@ def library(request):
 
 
 @pytest.fixture
-def catch_up(browser: Browser, library):
+def catch_up(new_context: CreateContextCallback, library):
     server, _ = library
 
     # Only the response-order and failure controls intercept requests.
     @contextmanager
     def open_page(profile):
-        with browser.new_context(**PROFILES[profile], service_workers="block") as context:
+        with new_context(**PROFILES[profile]) as context:
             page = context.new_page()
             server.log_in(page)
             page.set_default_timeout(5000)
