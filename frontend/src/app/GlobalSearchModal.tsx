@@ -281,6 +281,13 @@ function GlobalSearchDialog({ query, savedScrollTop }: GlobalSearchDialogProps) 
     };
   }, [restored, clearPendingSearchItemSelector, closeGlobalSearch]);
 
+  const search = (next: string) => {
+    if (bodyRef.current) {
+      bodyRef.current.scrollTop = 0;
+    }
+    updateGlobalSearch({ query: next, scrollTop: 0 });
+  };
+
   // Lazily fetch movies & calendar/missing episodes in the background on open.
   useEffect(() => {
     let cancelled = false;
@@ -543,7 +550,7 @@ function GlobalSearchDialog({ query, savedScrollTop }: GlobalSearchDialogProps) 
             placeholder="Movies, TV and episodes"
             value={query}
             onChange={(event) => {
-              updateGlobalSearch({ query: event.target.value, scrollTop: 0 });
+              search(event.target.value);
             }}
           />
           {query ? (
@@ -552,7 +559,7 @@ function GlobalSearchDialog({ query, savedScrollTop }: GlobalSearchDialogProps) 
               className="icon-btn gs-clear"
               aria-label="Clear search"
               onClick={() => {
-                updateGlobalSearch({ query: '', scrollTop: 0 });
+                search('');
                 inputRef.current?.focus();
               }}
             >
@@ -589,7 +596,7 @@ function GlobalSearchDialog({ query, savedScrollTop }: GlobalSearchDialogProps) 
                     type="button"
                     className="btn sm"
                     onClick={() => {
-                      updateGlobalSearch({ query: chip, scrollTop: 0 });
+                      search(chip);
                       inputRef.current?.focus();
                     }}
                   >

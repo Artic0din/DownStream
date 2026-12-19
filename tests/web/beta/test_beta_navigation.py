@@ -642,6 +642,27 @@ def test_back_from_a_search_result_restores_the_search_where_it_was_opened(
     expect_search_restored(screen, kind, top)
 
 
+@pytest.mark.parametrize("returned", [False, True], ids=["first-search", "after-back"])
+def test_editing_a_scrolled_search_starts_again_at_the_top(downstream, tmp_path, screen, monkeypatch, returned):
+    harbor(downstream, tmp_path, screen, monkeypatch)
+    if returned:
+        top = open_from_search(screen, "movie")
+        back(screen, TITLES["movie"][3])
+        expect_search_restored(screen, "movie", top)
+    else:
+        screen.get_by_role("button", name="Search everything").click()
+    dialog = screen.get_by_role("dialog", name="Search everything")
+    search, results = dialog.get_by_role("searchbox"), dialog.locator(".gs-body")
+    if not returned:
+        expect(search).to_be_focused()
+        search.fill("Harbor")
+        dialog.locator('[data-gs-item="series:900001"]').scroll_into_view_if_needed()
+        expect(results).not_to_have_js_property("scrollTop", 0)
+    search.fill("Harb")
+    expect(results).to_have_js_property("scrollTop", 0)
+    expect(search).to_be_focused()
+
+
 def test_back_from_an_episode_then_its_series_restores_the_episode_then_the_search(
     downstream, tmp_path, screen, monkeypatch
 ):
