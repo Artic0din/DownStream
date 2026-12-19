@@ -5597,6 +5597,20 @@ def test_logout_is_not_a_success_when_the_revoked_list_holds_no_times(tmp_path, 
     assert web.LOGGED_OUT_FILE.read_text() == '{"another-session": "soon"}'
 
 
+@pytest.mark.parametrize("revoked_list, status", [("{}", 200), ("{", 503)])
+@pytest.mark.parametrize("devices", ["[{}]", "[1]"])
+def test_logout_still_answers_when_the_list_of_devices_is_damaged(tmp_path, monkeypatch, devices, revoked_list, status):
+    web, cookie = signed_in_web(tmp_path, monkeypatch)
+    web.LOGGED_OUT_FILE.write_text(revoked_list)
+    web.sonarr_sync.PUSH.subs_file.write_text(devices)
+
+    answer = logout_with(web, cookie, endpoint="https://push.example/this")
+
+    assert (answer[0], answer[2]) == (status, "0")
+    assert web.sonarr_sync.PUSH.subs_file.read_text() == devices
+    assert refused_everywhere(web, cookie)
+
+
 def test_logout_is_not_a_success_on_a_read_only_disk(tmp_path, monkeypatch):
     web, cookie = signed_in_web(tmp_path, monkeypatch)
     web.LOGGED_OUT_FILE.write_text("{}")

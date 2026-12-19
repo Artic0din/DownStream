@@ -17514,7 +17514,7 @@ async def logout(request):
                     push = coord.push()
                     try:
                         await asyncio.to_thread(push.unsubscribe, endpoint)
-                    except OSError as e:
+                    except (OSError, KeyError, TypeError) as e:  # the last two: a damaged entry in the list
                         print(f"Push: could not drop device on logout: {no_credentials(e)}", flush=True)
     response = web.json_response({"logged_in": False}) if saved else web.Response(status=503, text=LOGOUT_NOT_SAVED)
     response.del_cookie(SESSION_COOKIE, path="/")
