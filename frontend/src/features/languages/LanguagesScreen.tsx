@@ -1,7 +1,8 @@
+import { useQuery } from '@tanstack/react-query';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { HttpError } from '../../api/index';
+import { HttpError, type LiveRunCard } from '../../api/index';
 import { useAppRuntime, useAppState, useCounts } from '../../app/index';
-import type { InboxPayload, UiConfigPayload } from '../../query/index';
+import { runsLiveQueryOptions, type InboxPayload, type UiConfigPayload } from '../../query/index';
 import {
   EmptyState,
   FailedScreen,
@@ -83,8 +84,8 @@ interface ProfileReviewPending {
   resolve: (groups: DownloadPreviewBody[]) => void;
 }
 
-function fileKey(item: LanguageItem): string {
-  return `${String(item.episodeId)}:${String(item.episodeFileId ?? '')}`;
+function episodesOf(runs: readonly LiveRunCard[]): unknown[] {
+  return runs.map((run) => run['episodeId']);
 }
 
 const pause = (ms: number) => new Promise<void>((resolve) => window.setTimeout(resolve, ms));
@@ -140,8 +141,10 @@ export function LanguagesScreen() {
   const [prefer, setPrefer] = useState('');
   const [isSet, setIsSet] = useState(true);
   const [selected, setSelected] = useState<Set<number>>(() => new Set());
-  // Files already queued to be replaced: the server lists them until a later check, so a redraw brings them back.
-  const [sent, setSent] = useState<Set<string>>(() => new Set());
+  // Episodes queued since the last check: the server lists them until the next, so a redraw brings them back.
+  const [sent, setSent] = useState<Set<number>>(() => new Set());
+  // Queued or downloading now, from any screen. The live stream keeps it current.
+  const { data: going } = useQuery({ ...runsLiveQueryOptions(runtime.http), select: episodesOf });
   const [askedMap, setAskedMap] = useState<Record<number, AskedState>>({});
   const [loadError, setLoadError] = useState<string | null>(null);
   const [pollError, setPollError] = useState('');
@@ -151,6 +154,7 @@ export function LanguagesScreen() {
   const [reviewPending, setReviewPending] = useState<ProfileReviewPending | null>(null);
   const [pendingFocus, setPendingFocus] = useState<{ sel: string; seq: number } | null>(null);
 
+  const busyRef = useRef(false);
   const mountedRef = useRef(true);
   const isMounted = useCallback(() => mountedRef.current, []);
   const pollTimerRef = useRef<number | null>(null);
@@ -173,6 +177,24 @@ export function LanguagesScreen() {
         pollTimerRef.current = null;
       }
     };
+  }, []);
+
+  // One action at a time: the ref refuses a click before the busy redraw, the state one before the redraw after it.
+  const begin = useCallback(
+    (key: string) => {
+      if (busyRef.current || busyBtn !== null) {
+        return false;
+      }
+      busyRef.current = true;
+      setBusyBtn(key);
+      return true;
+    },
+    [busyBtn],
+  );
+  // Only for the action whose begin() said yes.
+  const end = useCallback(() => {
+    busyRef.current = false;
+    setBusyBtn(null);
   }, []);
 
   const focusSelector = useCallback((selector: string) => {
@@ -211,8 +233,15 @@ export function LanguagesScreen() {
 
       try {
         const got = await runtime.http.request<LanguagesPayload>('/api/languages');
+        const finished = wasRunning && !got.scan.running;
+        const runs = finished
+          ? await runtime.queryClient.query(runsLiveQueryOptions(runtime.http))
+          : [];
         if (!mountedRef.current || mine !== loadsRef.current) {
           return;
+        }
+        if (finished) {
+          setSent(new Set()); // what a new check still lists is offered, unless it is going on now
         }
         setPollError('');
         dataRef.current = got;
@@ -228,13 +257,17 @@ export function LanguagesScreen() {
           pollTimerRef.current = window.setTimeout(() => {
             void loadRef.current();
           }, 1000);
-        } else if (wasRunning) {
+        } else if (finished) {
+          const busy = new Set(episodesOf(runs));
+          const free = got.items.filter((item) => !busy.has(item.episodeId)).length;
           say(
             got.stopped
               ? 'Check stopped'
               : got.scan.errors && got.items.length === 0
                 ? 'Not every series could be checked'
-                : `${plural(got.items.length, 'episode')} without their audio`,
+                : free === 0 && got.items.length > 0
+                  ? `${plural(got.items.length, 'episode')} queued`
+                  : `${plural(free, 'episode')} without their audio`,
           );
         }
       } catch (caught: unknown) {
@@ -253,7 +286,7 @@ export function LanguagesScreen() {
         }
       }
     },
-    [focusSelector, runtime.http],
+    [focusSelector, runtime.http, runtime.queryClient],
   );
 
   useEffect(() => {
@@ -307,10 +340,12 @@ export function LanguagesScreen() {
     fetchInitial();
   }, [fetchInitial]);
 
-  const offered = useMemo(
-    () => (data?.items ?? []).filter((item) => !sent.has(fileKey(item))),
-    [data, sent],
-  );
+  const offered = useMemo(() => {
+    const busy = new Set(going);
+    return (data?.items ?? []).filter(
+      (item) => !sent.has(item.episodeId) && !busy.has(item.episodeId),
+    );
+  }, [data, going, sent]);
 
   const seriesList = useMemo(() => asSeriesArt(appState?.series), [appState?.series]);
 
@@ -339,10 +374,9 @@ export function LanguagesScreen() {
   );
 
   const handleCheck = useCallback(async () => {
-    if (busyBtn !== null) {
+    if (!begin('check')) {
       return;
     }
-    setBusyBtn('check');
     try {
       await runtime.http.request('/api/languages/check', { method: 'POST', body: {} });
       if (!mountedRef.current) {
@@ -362,16 +396,15 @@ export function LanguagesScreen() {
       say(message);
     } finally {
       if (mountedRef.current) {
-        setBusyBtn(null);
+        end();
       }
     }
-  }, [busyBtn, load, runtime.http]);
+  }, [begin, end, load, runtime.http]);
 
   const handleStop = useCallback(async () => {
-    if (busyBtn !== null) {
+    if (!begin('stop')) {
       return;
     }
-    setBusyBtn('stop');
     try {
       await runtime.http.request('/api/languages/stop', { method: 'POST', body: {} });
       if (!mountedRef.current) {
@@ -388,18 +421,15 @@ export function LanguagesScreen() {
       say(message);
     } finally {
       if (mountedRef.current) {
-        setBusyBtn(null);
+        end();
       }
     }
-  }, [busyBtn, load, runtime.http]);
+  }, [begin, end, load, runtime.http]);
 
   const handleGo = useCallback(
     async (kind: 'accepted' | 'preferred') => {
-      if (busyBtn !== null) {
-        return;
-      }
       const picked = offered.filter((i) => i.lacks === kind && selected.has(i.episodeId));
-      if (picked.length === 0) {
+      if (picked.length === 0 || !begin(`go:${kind}`)) {
         return;
       }
       const episodeIds = picked.map((i) => i.episodeId);
@@ -411,7 +441,6 @@ export function LanguagesScreen() {
       }
 
       const queued = new Set<number>();
-      setBusyBtn(`go:${kind}`);
       try {
         if (kind !== 'preferred') {
           const confirmed = await confirm({
@@ -498,25 +527,23 @@ export function LanguagesScreen() {
       } finally {
         if (mountedRef.current) {
           if (queued.size > 0) {
-            const files = picked.filter((i) => queued.has(i.episodeId)).map(fileKey);
-            setSent((prev) => new Set([...prev, ...files]));
+            setSent((prev) => new Set([...prev, ...queued]));
             setSelected((prev) => new Set([...prev].filter((id) => !queued.has(id))));
           }
-          setBusyBtn(null);
+          end();
         }
       }
     },
-    [busyBtn, confirm, focusSelector, hasProfileLadder, offered, reviewDownload, runtime.http, selected],
+    [begin, confirm, end, focusSelector, hasProfileLadder, offered, reviewDownload, runtime.http, selected],
   );
 
   const handleAnswer = useCallback(
     async (item: AudioQuestionItem, choice: 'add' | 'whole') => {
       const episode = item.action.episode;
       const key = `aq:${String(episode)}:${choice}`;
-      if (busyBtn !== null) {
+      if (!begin(key)) {
         return;
       }
-      setBusyBtn(key);
       let caughtErr: unknown = null;
       try {
         await runtime.http.request(`/api/audio-upgrade/${String(episode)}`, {
@@ -530,7 +557,7 @@ export function LanguagesScreen() {
       if (!isMounted()) {
         return;
       }
-      setBusyBtn(null);
+      end();
       void askCounts();
 
       if (caughtErr) {
@@ -578,7 +605,7 @@ export function LanguagesScreen() {
         );
       }
     },
-    [askCounts, busyBtn, focusSelector, isMounted, runtime.http],
+    [askCounts, begin, end, focusSelector, isMounted, runtime.http],
   );
 
   const backNav = (
@@ -1049,6 +1076,8 @@ export function LanguagesScreen() {
           {renderPart('accepted')}
           {renderPart('preferred')}
         </>
+      ) : data.items.length > 0 ? (
+        <EmptyState icon="clock" title={`${plural(data.items.length, 'Episode')} Queued`} />
       ) : data.scan.running ? null : !data.checked ? (
         <EmptyState
           icon="lang"
@@ -1068,7 +1097,7 @@ export function LanguagesScreen() {
             </button>
           }
         />
-      ) : data.stopped || data.scan.errors || data.items.length > 0 ? null : (
+      ) : data.stopped || data.scan.errors ? null : (
         <EmptyState
           icon="check"
           title="Every File Has Its Audio"
