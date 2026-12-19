@@ -6,6 +6,12 @@ Every change worth knowing, newest first. The format follows
 
 ## [Unreleased]
 
+## [2.0.3] - 2026-12-19
+
+### Fixed
+
+- Remote sessions now return the newest version of all their cache files, and leave none behind on the server, when the cache folder is changed more than once while they are open. (#590)
+
 ## [2.0.2] - 2026-12-19
 
 ### Fixed
