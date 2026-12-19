@@ -1950,7 +1950,7 @@ def test_service_lists_are_refreshed_weekly_one_series_at_a_time(tmp_path, monke
     monkeypatch.setattr(
         web,
         "season_qualities",
-        lambda show, serie, found, before: befores.update({serie["id"]: before}) or {},
+        lambda show, serie, found, before, outcomes: befores.update({serie["id"]: before}) or {},
     )
     elsewhere = []
     monkeypatch.setattr(
@@ -22882,7 +22882,8 @@ def test_probe_qualities_validates_ints_merges_concurrently_and_clears_remote(tm
             b_remote = await r_remote.json()
             # Concurrent/patch merge adds season 2 without clobbering another season already saved under the lock.
             fail_s2[0] = False
-            web.keep_service_list(
+            await web._run_ui_sync(
+                web.keep_service_list,
                 7,
                 show,
                 {
@@ -22894,7 +22895,8 @@ def test_probe_qualities_validates_ints_merges_concurrently_and_clears_remote(tm
             r_s2 = await client.post("/api/probe/qualities", json={"tvdbId": 7, "seasons": [2]}, headers=h)
             # Older per-season write timestamp must not overwrite a newer season quality.
             older_t = 1
-            web.keep_service_list(
+            await web._run_ui_sync(
+                web.keep_service_list,
                 7,
                 show,
                 {"available": {}, "titles": []},
