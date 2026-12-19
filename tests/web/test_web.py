@@ -11252,6 +11252,81 @@ def test_upgrades_never_says_a_check_ended_without_what_it_found(tmp_path, monke
     assert listed()["scan"]["running"]  # one started while the list was read: the page keeps reading
 
 
+@pytest.mark.parametrize("key", [123, "123"], ids=["plain", "quoted"])
+def test_upgrade_suggestions_for_series_ids_in_yaml(tmp_path, monkeypatch, key):
+    import yaml
+
+    web = reloaded_web(tmp_path, monkeypatch)
+    show = {"service": "NF", "title": "example", "ladder": "1080p Balanced"}
+    config = {**web.stream_profiles.templates(), "series": {key: show}}
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(config))
+    stamp = web.profile_fingerprint(show, config)
+    assert stamp
+    item = {
+        "tvdbId": 123,
+        "episodeId": 1,
+        "sxxeyy": "S01E01",
+        "episodeFileId": 70,
+        "decision": {"score": 900},
+        "profile_stamp": stamp,
+    }
+    web.write_atomic(web.UPGRADES_FILE, json.dumps({"items": [item], "scanned": [123]}))
+    files = {1: 70}
+    monkeypatch.setattr(web, "files_now", lambda _: files)
+
+    def listed(**query):
+        response = asyncio.run(web.upgrades(SimpleNamespace(query=query)))
+        assert response.status == 200
+        return json.loads(response.text)
+
+    expected = [{**item, "running": False}]
+    assert listed()["items"] == expected
+    assert listed(tvdb="123") == {"items": expected, "scanned": True}
+    assert listed(tvdb="456") == {"items": [], "scanned": False}
+
+    files[1] = 71
+    assert listed()["items"] == []
+    files.clear()
+    assert listed()["items"] == []
+    files[1] = 70
+    config["scoring_rules"][0]["points"] += 1
+    web.write_atomic(path, yaml.safe_dump(config))
+    assert listed()["items"] == []
+    config["scoring_rules"][0]["points"] -= 1
+    show["ladder"] = "4K HDR"
+    web.write_atomic(path, yaml.safe_dump(config))
+    assert listed()["items"] == []
+
+
+@pytest.mark.parametrize("keys", [("123",), (123, "123"), ("123", 123)])
+def test_series_ids_in_yaml_use_the_last_entry_and_keep_the_original_keys_on_save(tmp_path, monkeypatch, keys):
+    import yaml
+
+    web = reloaded_web(tmp_path, monkeypatch)
+    path = tmp_path / "config.yaml"
+    series = {key: {"title": f"show-{i}"} for i, key in enumerate(keys)}
+    original = yaml.safe_dump({"series": series, "movies": {"123": {}}}, sort_keys=False)
+    path.write_text(original)
+    stamp = web.file_stamp(path)
+    config = web.read_config()
+    expected = {123: series[keys[-1]]}
+    assert config["series"] == web.CONFIG_STORE.read_normalized_readonly()["series"] == expected
+    assert web.sonarr_sync.read_file()["series"] == expected
+    assert config["movies"] == {"123": {}}
+    assert web.CONFIG_STORE.read_copy()["series"] == series
+    assert path.read_text() == original and web.file_stamp(path) == stamp
+
+    config["settings"]["country"] = "NZ"
+    web.write_config(config)
+    assert yaml.safe_load(path.read_text())["series"] == series
+    assert web.release_learned(123, "09:30", 0)
+    series[keys[-1]]["release_time"] = "09:30"
+    assert yaml.safe_load(path.read_text())["series"] == series
+    web.CONFIG_STORE.invalidate()
+    assert web.read_config()["series"] == expected
+
+
 def test_an_upgrade_find_is_left_out_once_sonarr_has_another_file_for_its_episode(tmp_path, monkeypatch):
     # #524: a find was for the file it was checked against. A file Sonarr imported by itself since makes it moot, and
     # Replace would download over that new file
