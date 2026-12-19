@@ -251,14 +251,15 @@ def test_resume_queue_uses_current_records_after_unreachable_probe(tmp_path: Pat
         return jobs.AttemptObservation("unreachable")
 
     monkeypatch.setattr(sync, "probe_attempt", probe)
-    monkeypatch.setattr(sync, "settle_publish_journals", lambda records, _coord: sweeps.append(records))
+    monkeypatch.setattr(sync, "settle_publish_journals", lambda active: sweeps.append(active.live_attempts()))
     monkeypatch.setattr(web, "run_sync", lambda ids, **kwargs: starts.append(ids))
 
     resumed = web.resume_queue(coord)
 
     assert starts == ([] if cancel else [[21]])
     assert resumed == (0 if cancel else 1)
-    assert sweeps == [jobs.JobStore(store.path).load()]
+    child = jobs.JobStore(store.path).load()[0].children[0]
+    assert sweeps == [{} if cancel else {child.id: "A"}]  # what the sweep takes for live is what the store says now
 
 
 # ---- LoopSupervisor tests ----
