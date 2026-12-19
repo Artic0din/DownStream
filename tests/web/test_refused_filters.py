@@ -105,7 +105,7 @@ class StandIn(TitleSource):
         return Series([Episode(id_=f"ep-{n}", service=StandIn, title="Show", season=1, number=n) for n in (1, 2)])
 
     def content(self, title: Episode) -> Tracks:
-        if failure := self.failing.get(title.number):
+        if failure := self.failing.get(getattr(title, "number", 1)):  # a film has none
             raise failure()
         return Tracks(
             Video(
@@ -326,13 +326,10 @@ def test_a_sign_in_region_or_network_failure_is_never_a_refusal(
 
 
 @pytest.fixture(params=["local", "relay"])
-def downloads(
+def work(
     request: pytest.FixtureRequest, adapter: type[StandIn], monkeypatch: pytest.MonkeyPatch, tmp_path: Any
-) -> Callable[[dict[str, Any]], list[list[str]]]:
-    """Download one episode with a ladder that tries its unlisted first step, and give the codecs of each job.
-
-    The first job runs the worker's own code against the stand-in, here or through a ``remote_services`` relay.
-    """
+) -> Callable[[dict[str, Any]], WorkerResult]:
+    """Fail a job in the worker's own code against the stand-in, here or through a ``remote_services`` relay."""
     remote: dict[str, Any] = {}
     if request.param == "relay":
         remote = {"remote": "far"}
@@ -342,7 +339,29 @@ def downloads(
     monkeypatch.setattr(ip_info, "get_ip_info", lambda *args, **kwargs: None)
     monkeypatch.setattr(download_worker, "relay_prompts", lambda *args, **kwargs: None)
     monkeypatch.setattr(config.directories, "temp", tmp_path / "temp")
-    monkeypatch.setattr(config, "output_template", {"series": "{title}"})
+    monkeypatch.setattr(config, "output_template", {"series": "{title}", "movies": "{title}"})
+
+    def run(params: dict[str, Any]) -> WorkerResult:
+        params = {k: v for k, v in params.items() if k not in ("service", "title_id", "output_dir")} | remote
+        payload, result = tmp_path / "payload.json", tmp_path / "result.json"
+        payload.write_text(json.dumps(vars(JobPayload("job", adapter.tag, "show", params))))
+        assert download_worker.main(["worker", str(payload), str(result)]) == 1
+        return WorkerResult(**json.loads(result.read_text()))
+
+    return run
+
+
+@pytest.fixture
+def downloads(
+    work: Callable[[dict[str, Any]], WorkerResult],
+    adapter: type[StandIn],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> Callable[[dict[str, Any]], list[list[str]]]:
+    """Download one episode with a ladder that tries its unlisted first step, and give the codecs of each job.
+
+    The first job is the worker's own.
+    """
     module = load(tmp_path, monkeypatch)
     monkeypatch.setattr(module, "no_cdm", lambda *args, **kwargs: "")
 
@@ -366,20 +385,12 @@ def downloads(
             asked.append(payload["vcodec"])
             if len(asked) > 1:
                 return []
-            result = work({**payload, **remote, "wanted": ["S01E01"]})
+            result = work({**payload, "wanted": ["S01E01"]})
             raise module.JobFailed(str(result.message), error_code=str(result.error_code))
 
         monkeypatch.setattr(module, "run_job_retrying", job)
         module.sync(settings, {}, [episode(111, 1, 1)], manual=True, kind="manual")
         return asked
-
-    def work(params: dict[str, Any]) -> WorkerResult:
-        for key in ("service", "title_id", "output_dir"):
-            params.pop(key)
-        payload, result = tmp_path / "payload.json", tmp_path / "result.json"
-        payload.write_text(json.dumps(vars(JobPayload("job", adapter.tag, "show", params))))
-        assert download_worker.main(["worker", str(payload), str(result)]) == 1
-        return WorkerResult(**json.loads(result.read_text()))
 
     return run
 
