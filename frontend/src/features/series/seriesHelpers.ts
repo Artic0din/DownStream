@@ -154,7 +154,11 @@ export function release(
     return null;
   }
   const u = state?.config.series?.[String(tvdb)] ?? {};
-  const own = Boolean(u.release_time) || (u.release_day ?? 0) < 0;
+  // As the server's release_slot: its own time, else its broadcast's; with neither, only days before count (midnight).
+  const own = Boolean(u.release_time || u.broadcast?.time) || (u.release_day ?? 0) < 0;
+  // With a broadcast gap, the airing itself says when in the evening this episode comes.
+  const clock = (airing: string) =>
+    u.release_time || (u.broadcast?.gap ? airing : u.broadcast?.time) || '00:00';
   const d = new Date(iso);
   const rz = own
     ? (u.release_time && u.release_zone) || state?.config.settings?.timezone || ''
@@ -162,7 +166,7 @@ export function release(
   if (rz) {
     try {
       const a = new Date(wall(d.getTime(), rz));
-      const [h = 0, m = 0] = (u.release_time || '00:00').split(':').map(Number);
+      const [h = 0, m = 0] = clock(a.toISOString().slice(11, 16)).split(':').map(Number);
       const at = zoned(
         Date.UTC(
           a.getUTCFullYear(),
@@ -182,13 +186,17 @@ export function release(
       // Fall back to local browser wall-clock conversion.
     }
   }
-  const date = new Date(d.getFullYear(), d.getMonth(), d.getDate() + (own ? u.release_day ?? 0 : 0));
-  const tStr = own ? u.release_time || '00:00' : hm(d);
-  const [h = 0, m = 0] = tStr.split(':').map(Number);
+  // This clock may not be the server's. A broadcast's airing is on its own time already, so only its day moves.
+  const days = own ? u.release_day ?? 0 : 0;
+  const [h = 0, m = 0] = (u.release_time || (u.broadcast?.time ? hm(d) : '00:00')).split(':').map(Number);
+  const at =
+    u.release_time || days
+      ? new Date(d.getFullYear(), d.getMonth(), d.getDate() + days, h || 0, m || 0)
+      : d;
   return {
-    date,
-    time: tStr,
-    at: new Date(date.getFullYear(), date.getMonth(), date.getDate(), h || 0, m || 0),
+    date: new Date(at.getFullYear(), at.getMonth(), at.getDate()),
+    time: hm(at),
+    at,
   };
 }
 

@@ -20,14 +20,17 @@ from beta_harness import (
     SEEDED,
     SERIES,
     SIGN_IN_PROMPT,
+    activate,
     assert_accessible,
     configured,
     edit_listing,
+    is_webkit,
     searchable_services,
     jobs_for,
     on_screen,
     rich,
     save_config,
+    tab_key,
     wait_until,
 )
 
@@ -371,7 +374,7 @@ def test_set_up_results_are_picked_from_the_keyboard(downstream, tmp_path, scree
     results = dialog.locator(".m31-result-btn")
     expect(results).to_have_count(2)
     results.first.focus()
-    screen.keyboard.press("Tab")
+    screen.keyboard.press(tab_key(screen))
     screen.keyboard.press("Enter")
     expect(results.nth(1)).to_be_focused()  # focus stays on the one picked
     expect(results.nth(1)).to_have_attribute("aria-pressed", "true")
@@ -562,7 +565,7 @@ def test_a_result_picked_after_a_check_drops_that_check(downstream, tmp_path, pa
     results.first.click()
     dialog.locator("[data-match-check]").click()
     expect(dialog.locator(".m31-good")).to_be_visible()
-    results.nth(1).click()  # another result, once the first is checked
+    activate(results.nth(1))  # another result, once the first is checked
     expect(dialog.locator(".m31-good")).to_have_count(0)  # its check was of the first: dropped
     expect(results.nth(1)).to_be_focused()
     expect(dialog.locator("[data-match-check]")).to_be_in_viewport()
@@ -1312,6 +1315,34 @@ def test_a_release_zone_this_browser_cannot_read_is_shown_on_local_time(downstre
     expect(page.get_by_role("link", name=re.compile("^Harbor Lights"))).to_contain_text("Tomorrow 06:00")
 
 
+@MELBOURNE
+@pytest.mark.parametrize("days", [1, -1])
+def test_a_broadcast_out_on_another_day_shows_one_moment_on_every_screen(downstream, tmp_path, page, days):
+    out = NOW.astimezone(MEL).date() + timedelta(days=2)
+    config = configured(tmp_path)
+    config["settings"]["timezone"] = "Australia/Melbourne"
+    config["series"][900001].update(
+        release_day=days,
+        broadcast={"from": "S01E05", "start": (out - timedelta(days=days)).isoformat(), "time": "21:00"},
+    )
+    server = signed_in(downstream, tmp_path, page, config)
+    page.clock.set_fixed_time(NOW)
+    calendar = page.request.get(f"{server.url}/api/calendar?start={out - timedelta(days=2)}&days=7").json()
+    moment = datetime(out.year, out.month, out.day, 21, tzinfo=MEL)
+    assert [e["release"] for e in calendar if e["sxxeyy"] == "S01E05"] == [moment.isoformat()]  # the server's own
+    page.goto(f"{server.url}/#/")
+    expect(page.locator("[data-home-hero]")).to_contain_text(f"Upcoming · {out:%a} 21:00")
+    page.goto(f"{server.url}/#/series")
+    expect(page.locator('.lib-tile[data-item-key="900001"]')).to_contain_text(f"{out:%a} 21:00")
+    dated = re.compile(rf"{out:%a} {out.day} \w+( {out.year})? · 21:00")
+    page.goto(f"{server.url}/#/series/900001")
+    expect(page.locator('[data-episode-row="1005"]')).to_contain_text(dated)
+    page.goto(f"{server.url}/#/series/900001/episodes")
+    expect(page.locator('[data-ep="1005"] .ep-pill')).to_have_text(dated)
+    page.goto(f"{server.url}/#/series/900001/episodes/1005")
+    expect(page.locator(".detail-pill")).to_have_text(dated)
+
+
 def test_series_settings_actions_stay_in_reach_through_the_last_override(downstream, tmp_path, screen):
     title = "HarborLights" * 6
     changed(screen, "state", airing(None, title=title))
@@ -1796,9 +1827,12 @@ def test_series_settings_cancel_and_discard_leave_without_saving(downstream, tmp
     writes = []
     page.on("request", lambda r: writes.append(r.url) if r.method == "PUT" or r.url.endswith("/api/hidden") else None)
     settings = page.get_by_role("button", name="Series Settings")
-    settings.click()
+    activate(settings)
     hide = page.get_by_role("switch", name="Hide from Schedule")
-    hide.check()
+    if is_webkit(page):
+        hide.press("Space")
+    else:
+        hide.check()
     page.get_by_role("button", name="Cancel", exact=True).click()
     page.get_by_role("button", name="Continue Editing").click()
     expect(hide).to_be_focused()
@@ -1815,7 +1849,7 @@ def series_settings_from_list(downstream, tmp_path, page: Page):
     opened(downstream, tmp_path, page)
     page.get_by_role("link", name=re.compile("^Harbor Lights")).click()
     settings = page.get_by_role("button", name="Series Settings")
-    settings.click()
+    activate(settings)
     return settings
 
 

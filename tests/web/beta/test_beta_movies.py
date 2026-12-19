@@ -13,7 +13,16 @@ import pytest
 
 from playwright.sync_api import Page, expect
 
-from beta_harness import FILM, FILM_PAGES, _until_route, assert_accessible, configured, wait_until, with_radarr
+from beta_harness import (
+    FILM,
+    FILM_PAGES,
+    _until_route,
+    assert_accessible,
+    configured,
+    tab_key,
+    wait_until,
+    with_radarr,
+)
 from downstream.web import catalogue, movies
 
 ON_DISK = {"id": 2, "tmdbId": 700002, "title": "Night Ferry", "year": 2019, "monitored": True, "hasFile": True}
@@ -153,8 +162,8 @@ def assert_tab_stays_on_the_shelf(page: Page, top: int):
     expect(focused).to_be_in_viewport()
     href = focused.get_attribute("href")
     # Tabbing past the card's Choose button moves to the next in-viewport card without jumping scrollTop.
-    page.keyboard.press("Tab")
-    page.keyboard.press("Tab")
+    page.keyboard.press(tab_key(page))
+    page.keyboard.press(tab_key(page))
     expect(focused).to_be_in_viewport()
     expect(focused).not_to_have_attribute("href", href)
     expect(scroll).to_have_js_property("scrollTop", top)
@@ -866,7 +875,7 @@ class Restarts:
         self.downstream, self.page, self.monkeypatch = downstream, page, monkeypatch
         self.asked: list = []  # every refresh of the movies that reached a server
         importlib.reload(movies)  # a process counts from its own start
-        self.server = self.first = waiting_on_radarr(downstream, tmp_path, page)
+        self.server = waiting_on_radarr(downstream, tmp_path, page)
         self.film = self.server.sonarr.radarr[0]
         self.file = next((tmp_path / "downloads").rglob("film.mkv"))
         self.up = True
@@ -886,7 +895,7 @@ class Restarts:
             return
         if route.request.url.endswith("/api/movies"):
             self.asked.append(route.request)
-        route.continue_(url=route.request.url.replace(self.first.url, self.server.url))
+        route.continue_()
 
     def cut(self) -> None:
         self.page.evaluate("() => { const s = streams.at(-1); s.close(); s.onerror(new Event('error')); }")
@@ -904,7 +913,7 @@ class Restarts:
         before the page is back, else that read waits for sync()."""
         importlib.reload(movies)
         self.monkeypatch.setattr(catalogue, "STARTUP_DELAY", 3600)
-        self.server = self.downstream(sweep=False)
+        self.server = self.downstream(sweep=False, replaces=self.server)
         self.server.sonarr.radarr = [self.film, ON_DISK]
         self.server.web.movies.imports_ended += imports
         if synced:
@@ -960,7 +969,7 @@ def test_a_screen_whose_first_refresh_died_with_the_server_refreshes_once_it_is_
     expect(page.locator(".detail-pills, .lib-tile").first).to_be_visible()
     host.up = False  # this screen opens on the cached movies, and its own refresh never arrives
     with page.expect_event("requestfailed", lambda r: r.url.endswith("/api/movies")):
-        page.evaluate("url => { location.hash = new URL(url).hash; }", movies_url(host.first, screen_of))
+        page.evaluate("url => { location.hash = new URL(url).hash; }", movies_url(host.server, screen_of))
     expect(status_on(page, screen_of, "Downloading")).to_be_visible()
     host.stop()
     host.start(synced=True)

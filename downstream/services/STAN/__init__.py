@@ -26,7 +26,7 @@ from downstream.downloader.core.credential import Credential
 from downstream.downloader.core.drm import Widevine
 from downstream.downloader.core.manifests import DASH
 from downstream.downloader.core.search_result import SearchResult
-from downstream.downloader.core.service import Service
+from downstream.downloader.core.service import FiltersRejected, Service
 from downstream.downloader.core.titles import Episode, Movie, Movies, Series, Title_T, Titles_T
 from downstream.downloader.core.tracks import Chapter, Chapters, Tracks, Video
 
@@ -290,13 +290,13 @@ class STAN(Service):
 
     def _get_tracks_variant(self, title: Title_T, codec: Video.Codec | None, range_: Video.Range) -> Tracks:
         if range_ != Video.Range.SDR:
-            raise ValueError("Stan web playback currently supports SDR video only")
+            raise FiltersRejected("Stan web playback currently supports SDR video only")
         if codec is None or codec == Video.Codec.HEVC:
             video_codec = "h265"
         elif codec == Video.Codec.AVC:
             video_codec = "h264"
         else:
-            raise ValueError("Stan supports AVC or HEVC for this web client")
+            raise FiltersRejected("Stan supports AVC or HEVC for this web client")
 
         allocation = self._auth.prepare_stream_allocation()
         concurrency_url = self._endpoint("concurrency", "v1")
