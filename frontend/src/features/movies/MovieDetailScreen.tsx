@@ -37,11 +37,14 @@ import {
 } from '../../ui/index';
 import { asAppState } from '../series/seriesHelpers';
 import {
+  UNSEARCHED_FILE,
   asMoviesPayload,
   displayTag,
   endedMarker,
   isUpgradeHit,
   movieRunIds,
+  searchCoversFile,
+  searchedAnotherFile,
   spokenLine,
   statusWord,
   suggestionHit,
@@ -355,6 +358,7 @@ export function MovieDetailScreen({ tmdb }: MovieDetailScreenProps) {
     method: 'POST' | 'PUT',
     doneMessage: (answer: unknown) => string,
     keepDraft = true,
+    refresh?: (answer: unknown) => boolean,
   ) => {
     if (busyAction !== null) {
       return;
@@ -368,7 +372,7 @@ export function MovieDetailScreen({ tmdb }: MovieDetailScreenProps) {
         }
         setBusyAction(null);
         say(doneMessage(answer));
-        loadMovie(keepDraft);
+        loadMovie(keepDraft, refresh?.(answer));
       },
       (caught: unknown) => {
         if (!mountedRef.current) {
@@ -396,7 +400,7 @@ export function MovieDetailScreen({ tmdb }: MovieDetailScreenProps) {
             title: hit.title,
             ...(hit.catalog ? { catalog: hit.catalog } : {}),
             ...(hit.decision?.stamp !== undefined ? { profile_stamp: hit.decision.stamp } : {}),
-            ...(fileId ? { movieFileId: hit.decision?.movieFileId ?? fileId } : {}),
+            ...(fileId ? { movieFileId: hit.decision?.movieFileId ?? movie.search?.movie_file_id } : {}),
             ...(tracks?.audio || tracks?.subtitles ? { tracks: {
               ...(tracks.audio ? { audio: tracks.audio } : {}),
               ...(tracks.subtitles ? { subtitles: tracks.subtitles } : {}),
@@ -433,6 +437,7 @@ export function MovieDetailScreen({ tmdb }: MovieDetailScreenProps) {
           : 'Not found';
       },
       true,
+      (answer) => searchedAnotherFile(answer, movie),
     );
   };
 
@@ -455,6 +460,7 @@ export function MovieDetailScreen({ tmdb }: MovieDetailScreenProps) {
   };
 
   const search = movie.search;
+  const covered = searchCoversFile(movie);
   const recommended = search
     ? imported
       ? suggestionHit(search)
@@ -499,7 +505,7 @@ export function MovieDetailScreen({ tmdb }: MovieDetailScreenProps) {
     const actionKey = `get-${String(i)}`;
     const rowBusy = busyAction === actionKey;
     const disabled =
-      busyAction !== null || movie.status === 'downloading' || Boolean(movie.waiting) || !h.ladder_fit || (imported && !movie.movieFileId);
+      busyAction !== null || movie.status === 'downloading' || Boolean(movie.waiting) || !h.ladder_fit || (imported && !movie.movieFileId) || !covered;
 
     const retryCheck = !h.ladder_fit && !!h.track_error && !h.track_error.startsWith('Outside quality ladder ');
     const extraContent = h.track_error ? null : h.decision ? (
@@ -711,7 +717,9 @@ export function MovieDetailScreen({ tmdb }: MovieDetailScreenProps) {
             <span role="alert">{errorSlot.message}</span>
             <button type="button" className="btn sm" onClick={handleSearch} disabled={busyAction !== null}>Review again</button>
           </div>
-        ) : null}
+        ) : covered ? null : (
+          <p className="fnote">{UNSEARCHED_FILE}</p>
+        )}
 
         {search && search.searched.length > 0 ? (
           <p className="fnote">

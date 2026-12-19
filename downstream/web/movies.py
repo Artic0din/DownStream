@@ -559,6 +559,7 @@ class MovieSearchReport:
     ladder_stamp: str = ""  # digest of ladder steps and service priority
     movie_title: str = ""  # Radarr title when searched, so metadata edits invalidate stale matches
     movie_year: int | None = None
+    movie_file_id: int | None = None  # Radarr's file when searched, the only one a replacement may take the place of
 
     @property
     def best(self) -> MovieCandidate | None:
@@ -574,6 +575,7 @@ class MovieSearchReport:
             "ladder_stamp": self.ladder_stamp,
             "movie_title": self.movie_title,
             "movie_year": self.movie_year,
+            "movie_file_id": self.movie_file_id,
             "searched_at": self.searched_at,
         }
 
@@ -814,6 +816,7 @@ def _search_report(
         ladder_stamp=ladder_fingerprint(ladder, config),
         movie_title=str(movie.get("title") or ""),
         movie_year=movie.get("year") or None,
+        movie_file_id=(movie.get("movieFile") or {}).get("id") if movie.get("hasFile") else None,
         searched_at=started,
     )
 
@@ -1546,8 +1549,17 @@ def where(
     return "missing", why
 
 
-def last_search(own: dict, entry: dict, config: dict, movie: dict | None = None) -> dict | None:
-    """The movie's last search, while the ladder, service priority, and Radarr identity still match."""
+def covers_file(report: Mapping, movie: Mapping) -> bool:
+    """Whether the search was made for the file Radarr has now, or there is none to replace. A search saved before its
+    file was kept covers none."""
+    return not movie.get("hasFile") or report.get("movie_file_id") == (movie.get("movieFile") or {}).get("id")
+
+
+def last_search(
+    own: dict, entry: dict, config: dict, movie: dict | None = None, *, any_file: bool = False
+) -> dict | None:
+    """The movie's last search, while the ladder, service priority, and Radarr identity still match. any_file: one made
+    for another file too, to show but never to replace from."""
     report, ladder = own.get("search"), movie_ladder(entry, config)
     if not isinstance(report, dict) or (report.get("ladder_name") or "") != (ladder["name"] if ladder else ""):
         return None
@@ -1570,6 +1582,8 @@ def last_search(own: dict, entry: dict, config: dict, movie: dict | None = None)
             movie.get("year") or None
         ):
             return None
+    if movie is not None and not any_file and not covers_file(report, movie):
+        return None
     return report
 
 
@@ -1915,7 +1929,7 @@ def listing(url: str, key: str, coord, *, library: list[dict] | None = None) -> 
             tmdb = m["tmdbId"]
             has_waiting = (folders is None or f"radarr-{tmdb}" in folders) and bool(waiting(tmdb, downloads))
             status, why = where(m, own, busy, downloads, job_failures.get(tmdb), url=url, has_waiting=has_waiting)
-            search = last_search(own, entry, config, m)
+            search = last_search(own, entry, config, m, any_file=True)
             out.append(
                 {
                     "id": m.get("id"),
@@ -2067,6 +2081,8 @@ def download_now(
                 f"An earlier download for {describe(movie)} is waiting in {movie_root(tmdb, downloads).name}; "
                 "clear it before redownloading"
             )
+        if had_file and service and not covers_file(own.get("search") or {}, movie):  # none picked: searched for below
+            raise NotNow("The last search doesn't cover the file Radarr has now. Search again before replacing it.")
         config = sonarr_sync.read_file(coord)
         entry = movie_entries(config).get(tmdb) or {}
         active = "profile" in (movie_ladder(entry, config) or {})
