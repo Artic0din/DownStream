@@ -360,6 +360,21 @@ OLD = "class FOO:\n    ALIASES = ('old',)\n"
             None,
             id="set_difference_update",
         ),
+        pytest.param(
+            "class FOO:\n    ALIASES = {'old'}\nFOO.ALIASES.intersection_update({'new'})\n",
+            None,
+            id="set_intersection_update",
+        ),
+        pytest.param(
+            "class FOO:\n    ALIASES = {'old'}\nFOO.ALIASES.symmetric_difference_update({'new'})\n",
+            None,
+            id="set_symmetric_difference_update",
+        ),
+        pytest.param(
+            OLD + "if getattr(FOO, 'ALIASES', None):\n    setattr(FOO, 'ALIASES', ('new',))\n",
+            None,
+            id="getattr_then_setattr",
+        ),
         # tuple unpacking in the class body, and of a name the aliases use
         pytest.param(
             "class FOO:\n    ALIASES = ('old',)\n    ALIASES, X = ('new',), 1\n", None, id="unpacked_in_class_body"
