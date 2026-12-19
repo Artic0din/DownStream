@@ -7218,8 +7218,9 @@ def _write_downloader_yaml_file(path: Path, old: str, new: str) -> tuple[Path, b
     try:
         write_path.parent.mkdir(parents=True, exist_ok=True)
         write_atomic(write_path, new)
-    except BaseException:
-        archive.unlink(missing_ok=True)
+    except Exception:
+        with suppress(OSError):  # the write's own error is the one to report
+            archive.unlink(missing_ok=True)
         raise
     try:
         _prune_downloader_yaml()

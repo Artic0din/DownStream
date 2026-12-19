@@ -1489,6 +1489,51 @@ def test_a_failed_downloader_save_leaves_the_config_and_its_history_unchanged(do
     assert before.keys() - after.keys() == ({min(before)} if kept == 10 else set())
 
 
+def test_a_failed_undo_still_reports_why_the_downloader_save_failed(downloader_save, monkeypatch):
+    import os
+
+    conf, history = downloader_save.conf, downloader_save.history
+    downloader_save.keep(3)
+    before = _folder_contents(history)
+    replace, unlink = os.replace, Path.unlink
+
+    def disk_full(src, dst):
+        if Path(dst) == conf:
+            raise OSError(28, "No space left on device")
+        replace(src, dst)
+
+    def refuse(path, missing_ok=False):
+        if path.parent == history:
+            raise PermissionError(13, "Permission denied")
+        unlink(path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(os, "replace", disk_full)
+    monkeypatch.setattr(Path, "unlink", refuse)
+    with pytest.raises(OSError, match="No space left"):
+        downloader_save.save()
+    assert conf.read_text() == "tag: old\n"
+    after = _folder_contents(history)
+    assert before.items() < after.items()
+    assert [after[name] for name in after.keys() - before.keys()] == ["tag: old\n"]
+
+
+def test_an_interrupted_downloader_save_keeps_the_version_it_replaced(downloader_save, monkeypatch):
+    """An interrupt can land after the new file is in place, so the old version must stay in the history."""
+    conf, history, web = downloader_save.conf, downloader_save.history, downloader_save.web
+    write = web.write_atomic
+
+    def interrupted(path, *args, **kwargs):
+        write(path, *args, **kwargs)
+        if Path(path) == conf:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(web, "write_atomic", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        web._write_downloader_yaml_file(conf, "tag: old\n", "tag: new\n")
+    assert conf.read_text() == "tag: new\n"
+    assert list(_folder_contents(history).values()) == ["tag: old\n"]
+
+
 def test_a_config_folder_that_cannot_be_made_leaves_the_downloader_history_unchanged(downloader_save, monkeypatch):
     conf, history = downloader_save.conf, downloader_save.history
     downloader_save.keep(10)
@@ -1518,6 +1563,7 @@ def test_an_old_downloader_version_that_cannot_be_removed_does_not_fail_the_save
     odd.mkdir()  # a folder, which unlink refuses
     answer = downloader_save.save()
     assert answer["saved"] is True and conf.read_text() == "tag: new\n"
+    assert odd.is_dir()
     kept = [p.read_text() for p in sorted(history.glob("*.yaml"), reverse=True) if p != odd]
     assert kept == ["tag: old\n", *(f"tag: T{n}\n" for n in range(9, 0, -1))]
 
@@ -19933,7 +19979,7 @@ def test_downloader_settings_read_after_acquiring_the_route_lock(tmp_path, monke
     conf.write_text(before)
     thread = threading.get_ident()
     lock = cdm._ROUTE_LOCK
-    history = []
+    history = tmp_path / "history"
 
     class InterveningRouteEdit:
         def __enter__(self):
@@ -19954,12 +20000,12 @@ def test_downloader_settings_read_after_acquiring_the_route_lock(tmp_path, monke
     monkeypatch.setattr(cdm, "ROUTE_LOCK", InterveningRouteEdit(), raising=False)
     monkeypatch.setattr(web, "cdm_paths", lambda: paths)
     monkeypatch.setattr(web, "reauth", reauth)
-    monkeypatch.setattr(web, "keep_downloader_yaml", history.append)
+    monkeypatch.setattr(web, "CONFIG_HISTORY", history)
     request = SimpleNamespace(match_info={"action": "apply"}, json=body, app={})
     with pytest.raises(HTTPConflict):
         asyncio.run(web.downloader_yaml(request))
     assert conf.read_text() == intervening
-    assert not history
+    assert not history.exists()
 
 
 def test_cdm_action_resolves_directories_after_settings_save(tmp_path, monkeypatch):
