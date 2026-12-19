@@ -177,8 +177,7 @@ CATEGORIES: dict[APIErrorCode, tuple[str, str]] = {
     APIErrorCode.SERVICE_UNAVAILABLE: ("Service temporarily unavailable", "service_unavailable"),
     APIErrorCode.INVALID_INPUT: ("Invalid input", "validation_failed"),
     APIErrorCode.FILTERS_REJECTED: (
-        "The streaming service refused the codec or range. "
-        "Ask again without vcodec and range_, or choose a codec and range it offers",
+        "The streaming service refused the codec or range. Leave both out, or choose ones it offers",
         "filters_rejected",
     ),
     APIErrorCode.INTERNAL_ERROR: ("An unexpected error occurred", ""),
