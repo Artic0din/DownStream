@@ -3,7 +3,7 @@
 import pytest
 from playwright.sync_api import Locator, Page, expect
 
-from beta_harness import configured
+from beta_harness import configured, is_webkit
 
 
 def open_screen(downstream, tmp_path, page: Page, preference="no-preference", path="series/900001") -> None:
@@ -63,6 +63,11 @@ def test_series_settings_skips_keyboard_motion_and_restores_pointer_feedback(dow
         opening = motion(page)
         assert ("dialog-opacity" in opening) == (preference == "no-preference")
         assert ("dialog-translate" in opening) == (preference == "no-preference")
+        if is_webkit(page):  # Safari didn't focus the button it clicked, so open the sheet again from the keyboard
+            page.keyboard.press("Escape")
+            expect(sheet).to_be_hidden()
+            settings.press("Enter")
+            expect(sheet).to_be_visible()
         page.keyboard.press("Escape")
         expect_visible_focus(settings)
         assert motion(page) == []

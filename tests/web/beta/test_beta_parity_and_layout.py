@@ -39,6 +39,7 @@ from beta_harness import (
     assert_accessible,
     configured,
     devised,
+    is_webkit,
     on_screen,
     wait_until,
     with_radarr,
@@ -377,12 +378,17 @@ def test_episode_disclosure_motion_and_focus(
             expect(chevron).not_to_have_css("transition-duration", "0s")
             expect(chevron).to_have_css("rotate", rotation)
 
+    def expect_focus():
+        if is_webkit(screen):  # Safari on a Mac doesn't focus a clicked button
+            toggle.focus()
+        expect(toggle).to_be_focused()
+
     check(initially_open)
     toggle.dblclick()
-    expect(toggle).to_be_focused()
+    expect_focus()
     check(initially_open)
     toggle.click()
-    expect(toggle).to_be_focused()
+    expect_focus()
     check(not initially_open)
     screen.keyboard.press("Enter")
     expect(toggle).to_be_focused()

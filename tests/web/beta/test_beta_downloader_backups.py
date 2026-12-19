@@ -16,6 +16,7 @@ from beta_harness import (
     LOG_LINE,
     PASSWORD,
     SETTLED,
+    activate,
     assert_accessible,
     configured,
     offsite,
@@ -418,7 +419,7 @@ def test_advanced_settings_preserve_types_comments_and_per_service_options(downs
     page.get_by_role("switch", name="Enabled").check()
     page.get_by_role("button", name="Remove Services item 2").click()
     save = page.get_by_role("button", name="Save Settings")
-    save.click()
+    activate(save)
     page.get_by_role("dialog").get_by_role("button", name="Cancel").click()
     closed(page)
     expect(save).to_be_focused()

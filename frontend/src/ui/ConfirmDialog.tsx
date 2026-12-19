@@ -122,7 +122,6 @@ export function ConfirmDialog({
           ref={cancelRef}
           className="btn lg"
           type="button"
-          autoFocus
           onClick={() => {
             onResolve(false);
           }}

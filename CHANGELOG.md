@@ -6,6 +6,39 @@ Every change worth knowing, newest first. The format follows
 
 ## [Unreleased]
 
+## [2.0.5] - 2026-12-19
+
+### Fixed
+
+- Reloading the downloader's configuration no longer fails when `server_accounts` names a service you added by hand to a Git service repository by its alias or in a different letter case. (#591)
+
+## [2.0.4] - 2026-12-19
+
+### Fixed
+
+- Fixed Amazon and Stan episodes being marked as unavailable when the service didn't offer the video codec or range in your quality settings. (#600)
+- Corrected the release day and time shown for a series that has a broadcast schedule and a release day but no release time. (#605)
+- Fixed sign-out reporting success when DownStream couldn't record it. The sign-in page now says so and points to Sign Out Other Devices. (#609)
+
+## [2.0.3] - 2026-12-19
+
+### Fixed
+
+- Remote sessions now return the newest version of all their cache files, and leave none behind on the server, when the cache folder is changed more than once while they are open. (#590)
+
+## [2.0.2] - 2026-12-19
+
+### Fixed
+
+- A Downloader settings save that failed no longer added a duplicate to the version history or removed its oldest version. (#594)
+- Fixed missing upgrade suggestions for series with a quoted TVDB ID in the configuration file. The sync, Schedule and service listings now find these series too, so automatic downloads can start for them. (#586)
+
+## [2.0.1] - 2026-12-19
+
+### Fixed
+
+- Fixed a startup issue that counted cancelled episodes as resumed and could miss replacement downloads. (#583)
+
 ## [2.0.0] - 2026-12-19
 
 DownStream is now one app in one container, with a rebuilt web interface, movies through Radarr and a library that

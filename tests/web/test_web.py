@@ -1416,6 +1416,158 @@ def test_downloader_form_returns_values_matching_its_revision(tmp_path, monkeypa
     assert saved["base"] == web.fingerprint(f"tag: {saved['settings']['tag']}\n")
 
 
+@pytest.fixture(params=["settings", "apply"])
+def downloader_save(request, tmp_path, monkeypatch):
+    """Each route that saves downstream.yaml, with a config and a history of its own."""
+    from downstream.downloader.core.engine.types import ReloadResult
+    from downstream.web import web
+
+    conf = tmp_path / "config" / "downstream.yaml"
+    conf.parent.mkdir()
+    conf.write_text("tag: old\n")
+    history = tmp_path / "history"
+    monkeypatch.setattr(web, "CONFIG_HISTORY", history)
+    monkeypatch.setattr(web, "cdm_paths", lambda: (conf, None, None))
+    monkeypatch.setattr(web, "reauth", AsyncMock())
+    monkeypatch.setattr(web, "_engine", lambda _: FakeEngine())
+    monkeypatch.setattr(web, "_reload_config_async", AsyncMock(return_value=ReloadResult(applied=True)))
+
+    async def body():
+        edits = "settings" if request.param == "settings" else "fields"
+        return {"base": web.fingerprint(conf.read_text()), edits: {"tag": "new"}}
+
+    def save():
+        handler = web.downloader_settings if request.param == "settings" else web.downloader_yaml
+        post = SimpleNamespace(method="POST", match_info={"action": "apply"}, json=body)
+        return json.loads(asyncio.run(handler(post)).text)
+
+    def keep(count):
+        history.mkdir()
+        for n in range(count):
+            (history / f"20260101-000000-{n:06d}.yaml").write_text(f"tag: T{n}\n")
+
+    return SimpleNamespace(web=web, conf=conf, history=history, save=save, keep=keep)
+
+
+def _folder_contents(folder):
+    return {p.name: p.read_text() for p in folder.iterdir()}
+
+
+@pytest.mark.parametrize("kept", [3, 10])  # room for another version, and none
+def test_a_failed_downloader_save_leaves_the_config_and_its_history_unchanged(downloader_save, monkeypatch, kept):
+    import os
+    import stat
+
+    conf, history = downloader_save.conf, downloader_save.history
+    downloader_save.keep(kept)
+    before = _folder_contents(history)
+    at_write = {}
+    replace = os.replace
+
+    def disk_full(src, dst):
+        if Path(dst) == conf:
+            at_write.update(_folder_contents(history))
+            raise OSError(28, "No space left on device")
+        replace(src, dst)
+
+    with monkeypatch.context() as broken:
+        broken.setattr(os, "replace", disk_full)
+        with pytest.raises(OSError, match="No space left"):
+            downloader_save.save()
+    assert _folder_contents(conf.parent) == {"downstream.yaml": "tag: old\n"}
+    assert _folder_contents(history) == before
+    # A crash at that moment would have lost nothing: the old file was kept and no version was gone yet
+    assert sorted(at_write.values()) == sorted([*before.values(), "tag: old\n"])
+
+    answer = downloader_save.save()
+    assert answer["saved"] is True and conf.read_text() == "tag: new\n"
+    after = _folder_contents(history)
+    assert len(after) == min(kept + 1, downloader_save.web.CONFIG_KEEP)
+    (archived,) = after.keys() - before.keys()
+    assert after[archived] == "tag: old\n"
+    assert stat.S_IMODE((history / archived).stat().st_mode) == 0o600
+    assert before.keys() - after.keys() == ({min(before)} if kept == 10 else set())
+
+
+def test_a_failed_undo_still_reports_why_the_downloader_save_failed(downloader_save, monkeypatch):
+    import os
+
+    conf, history = downloader_save.conf, downloader_save.history
+    downloader_save.keep(3)
+    before = _folder_contents(history)
+    replace, unlink = os.replace, Path.unlink
+
+    def disk_full(src, dst):
+        if Path(dst) == conf:
+            raise OSError(28, "No space left on device")
+        replace(src, dst)
+
+    def refuse(path, missing_ok=False):
+        if path.parent == history:
+            raise PermissionError(13, "Permission denied")
+        unlink(path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(os, "replace", disk_full)
+    monkeypatch.setattr(Path, "unlink", refuse)
+    with pytest.raises(OSError, match="No space left"):
+        downloader_save.save()
+    assert conf.read_text() == "tag: old\n"
+    after = _folder_contents(history)
+    assert before.items() < after.items()
+    assert [after[name] for name in after.keys() - before.keys()] == ["tag: old\n"]
+
+
+def test_an_interrupted_downloader_save_keeps_the_version_it_replaced(downloader_save, monkeypatch):
+    """An interrupt can land after the new file is in place, so the old version must stay in the history."""
+    conf, history, web = downloader_save.conf, downloader_save.history, downloader_save.web
+    write = web.write_atomic
+
+    def interrupted(path, *args, **kwargs):
+        write(path, *args, **kwargs)
+        if Path(path) == conf:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(web, "write_atomic", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        web._write_downloader_yaml_file(conf, "tag: old\n", "tag: new\n")
+    assert conf.read_text() == "tag: new\n"
+    assert list(_folder_contents(history).values()) == ["tag: old\n"]
+
+
+def test_a_config_folder_that_cannot_be_made_leaves_the_downloader_history_unchanged(downloader_save, monkeypatch):
+    conf, history = downloader_save.conf, downloader_save.history
+    downloader_save.keep(10)
+    before = _folder_contents(history)
+    blocked = conf.parent.parent / "blocked"
+    blocked.write_text("a file where the folder should go")
+    monkeypatch.setattr(downloader_save.web, "_writable_downloader_yaml", lambda _: blocked / "downstream.yaml")
+    with pytest.raises(OSError):
+        downloader_save.save()
+    assert conf.read_text() == "tag: old\n"
+    assert _folder_contents(history) == before
+
+
+def test_a_downloader_history_that_cannot_be_written_stops_the_save(downloader_save):
+    conf, history = downloader_save.conf, downloader_save.history
+    history.write_text("a file where the folder should go")
+    with pytest.raises(OSError):
+        downloader_save.save()
+    assert _folder_contents(conf.parent) == {"downstream.yaml": "tag: old\n"}
+    assert history.read_text() == "a file where the folder should go"
+
+
+def test_an_old_downloader_version_that_cannot_be_removed_does_not_fail_the_save(downloader_save):
+    conf, history = downloader_save.conf, downloader_save.history
+    downloader_save.keep(10)
+    odd = history / "20250101-000000-000000.yaml"
+    odd.mkdir()  # a folder, which unlink refuses
+    answer = downloader_save.save()
+    assert answer["saved"] is True and conf.read_text() == "tag: new\n"
+    assert odd.is_dir()
+    kept = [p.read_text() for p in sorted(history.glob("*.yaml"), reverse=True) if p != odd]
+    assert kept == ["tag: old\n", *(f"tag: T{n}\n" for n in range(9, 0, -1))]
+
+
 def test_a_broken_downloader_yaml_is_left_intact_and_the_alerts_still_go(tmp_path, monkeypatch):
     import asyncio
     from datetime import datetime, timezone
@@ -5474,16 +5626,24 @@ def test_a_session_cookie_copied_before_logging_out_is_refused_after(tmp_path, m
     assert asyncio.run(go()) is False
 
 
-def logout_with(web, cookie):
-    """(status, body, the Set-Cookie Max-Age for the session cookie) of one POST /api/logout."""
+def logout_with(web, *cookies, endpoint=None):
+    """(status, body, the Set-Cookie Max-Age for the session cookie) of one POST /api/logout. Several cookies: a list,
+    of as many sign-outs sent at once."""
     from aiohttp.test_utils import TestClient, TestServer
 
     async def go():
-        async with TestClient(TestServer(web.app)) as client:
-            resp = await client.post("/api/logout", headers={"X-DownStream": "1"}, cookies={web.SESSION_COOKIE: cookie})
-            return resp.status, await resp.text(), resp.cookies[web.SESSION_COOKIE]["max-age"]
+        async with TestClient(TestServer(web.build_app(register_loops=False))) as client:
 
-    return asyncio.run(go())
+            async def one(cookie):
+                sent = {web.SESSION_COOKIE: cookie} if cookie else {}
+                body = {"endpoint": endpoint} if endpoint else None
+                resp = await client.post("/api/logout", json=body, headers={"X-DownStream": "1"}, cookies=sent)
+                return resp.status, await resp.text(), resp.cookies[web.SESSION_COOKIE]["max-age"]
+
+            return await asyncio.gather(*map(one, cookies))
+
+    answers = asyncio.run(go())
+    return answers if len(cookies) > 1 else answers[0]
 
 
 def test_logout_saves_the_revocation_and_clears_the_cookie(tmp_path, monkeypatch):
@@ -5517,6 +5677,189 @@ def test_logout_says_so_when_the_revocation_cannot_be_saved(tmp_path, monkeypatc
     assert "this browser" in body and "until it expires" in body and "Sign Out Other Devices" in body
     assert not web.LOGGED_OUT_FILE.exists()
     assert "Logout: could not save the sign-out: [Errno 28] No space left on device" in capsys.readouterr().out
+
+
+def signed_in_web(tmp_path, monkeypatch):
+    """The app with a password, and the cookie of one open session."""
+    web = reloaded_web(tmp_path, monkeypatch)
+    auth = {"password": web.hash_password("made-up-password"), "secret": "made-up-secret"}
+    web.write_config({**web.read_config(), "auth": auth})
+    return web, web.session_value(web.read_auth())
+
+
+def refused_everywhere(web, cookie):
+    """Whether the page must sign in with this cookie, and every route that needs a sign-in answers 401 to it."""
+    from aiohttp.test_utils import TestClient, TestServer
+
+    app = web.build_app(register_loops=False)  # an app runs in one event loop only: a new one, on the same state
+    routes = {(r.method, re.sub(r"{[^}]+}", "1", r.resource.canonical)) for r in app.router.routes() if r.resource}
+    closed = [r for r in routes if not web._is_open_path(r[1]) and r[1] != web.sonarr_events.PATH]
+
+    async def go():
+        async with TestClient(TestServer(app), cookies={web.SESSION_COOKIE: cookie}) as client:
+            if (await (await client.get("/api/session")).json())["logged_in"]:
+                return False
+            answers = [(await client.request(*r, headers={"X-DownStream": "1"})).status for r in closed]
+            assert answers.count(401) > 100
+            return set(answers) <= {401, 404}  # 404: an {action} that isn't one, or the dashboard, off without its key
+
+    return asyncio.run(go())
+
+
+def break_revoked_list(web, monkeypatch, how):
+    file = web.LOGGED_OUT_FILE
+    if how == "a folder in its place":  # a real read error, also for root
+        return file.mkdir()
+    if how != "no permission":
+        return file.write_text(how)
+    file.write_text('{"another-session": 9999999999}')
+    real_read = type(file).read_text
+
+    def denied(path, *args, **kwargs):
+        if path == file:
+            raise PermissionError(13, "Permission denied")
+        return real_read(path, *args, **kwargs)
+
+    monkeypatch.setattr(type(file), "read_text", denied)
+
+
+@pytest.mark.parametrize("how", ["", "{", "[]", "null", "a folder in its place", "no permission"])
+def test_logout_is_not_a_success_while_the_revoked_list_cannot_be_read(tmp_path, monkeypatch, capsys, how):
+    # #267: nobody is trusted then, which logout took for "already signed out"; a copy worked again with the list
+    web, cookie = signed_in_web(tmp_path, monkeypatch)
+    for device in ("this", "other"):
+        web.sonarr_sync.PUSH.add({"endpoint": f"https://push.example/{device}", "keys": {"p256dh": "k", "auth": "a"}})
+    break_revoked_list(web, monkeypatch, how)
+    before = None if web.LOGGED_OUT_FILE.is_dir() else web.LOGGED_OUT_FILE.read_bytes()
+
+    status, body, max_age = logout_with(web, cookie, endpoint="https://push.example/this")
+
+    assert (status, body, max_age) == (503, web.LOGOUT_NOT_SAVED, "0")
+    assert [s["endpoint"] for s in web.sonarr_sync.PUSH.subscriptions()] == ["https://push.example/other"]
+    assert "Logout: could not save the sign-out: " in capsys.readouterr().out
+    assert refused_everywhere(web, cookie)
+    assert before is None or web.LOGGED_OUT_FILE.read_bytes() == before  # left as it was
+
+
+def test_logout_is_not_a_success_when_the_revoked_list_holds_no_times(tmp_path, monkeypatch):
+    web, cookie = signed_in_web(tmp_path, monkeypatch)
+    web.LOGGED_OUT_FILE.write_text('{"another-session": "soon"}')
+
+    assert logout_with(web, cookie) == (503, web.LOGOUT_NOT_SAVED, "0")
+    assert web.LOGGED_OUT_FILE.read_text() == '{"another-session": "soon"}'
+
+
+@pytest.mark.parametrize("revoked_list, status", [("{}", 200), ("{", 503)])
+@pytest.mark.parametrize("devices", ["[{}]", "[1]"])
+def test_logout_still_answers_when_the_list_of_devices_is_damaged(tmp_path, monkeypatch, devices, revoked_list, status):
+    web, cookie = signed_in_web(tmp_path, monkeypatch)
+    web.LOGGED_OUT_FILE.write_text(revoked_list)
+    web.sonarr_sync.PUSH.subs_file.write_text(devices)
+
+    answer = logout_with(web, cookie, endpoint="https://push.example/this")
+
+    assert (answer[0], answer[2]) == (status, "0")
+    assert web.sonarr_sync.PUSH.subs_file.read_text() == devices
+    assert refused_everywhere(web, cookie)
+
+
+def test_logout_is_not_a_success_on_a_read_only_disk(tmp_path, monkeypatch):
+    web, cookie = signed_in_web(tmp_path, monkeypatch)
+    web.LOGGED_OUT_FILE.write_text("{}")
+
+    def read_only(path, *_args, **_kwargs):
+        raise OSError(30, "Read-only file system")
+
+    monkeypatch.setattr(web, "write_atomic", read_only)
+
+    assert logout_with(web, cookie) == (503, web.LOGOUT_NOT_SAVED, "0")
+    assert web.LOGGED_OUT_FILE.read_text() == "{}"
+
+
+def test_signing_in_after_a_logout_that_was_not_kept_ends_every_copy(tmp_path, monkeypatch):
+    from aiohttp.test_utils import TestClient, TestServer
+
+    web, cookie = signed_in_web(tmp_path, monkeypatch)
+    web.LOGGED_OUT_FILE.write_text("{")
+    assert logout_with(web, cookie)[0] == 503
+
+    async def sign_in():
+        async with TestClient(TestServer(web.build_app(register_loops=False))) as client:
+            body = {"password": "made-up-password"}
+            return (await client.post("/api/login", json=body, headers={"X-DownStream": "1"})).status
+
+    assert asyncio.run(sign_in()) == 200
+    web = reloaded_web(tmp_path, monkeypatch)  # a restart
+    assert refused_everywhere(web, cookie)
+
+
+def test_logout_is_kept_when_the_revoked_list_can_be_read_again_in_time(tmp_path, monkeypatch):
+    web, cookie = signed_in_web(tmp_path, monkeypatch)
+    with monkeypatch.context() as patch:
+        patch.setattr(web, "revoked_sessions", lambda _coord=None: None)  # unreadable at the check, not at the save
+        status, body, _ = logout_with(web, cookie)
+
+    assert (status, json.loads(body)) == (200, {"logged_in": False})
+    assert refused_everywhere(web, cookie)
+
+
+@pytest.mark.parametrize("kept", ["{}", None])
+def test_two_logouts_at_once_stay_signed_out_after_a_restart(tmp_path, monkeypatch, kept):
+    web, first = signed_in_web(tmp_path, monkeypatch)
+    second = web.session_value(web.read_auth())
+    if kept is not None:  # otherwise the list is missing, as before the first sign-out
+        web.LOGGED_OUT_FILE.write_text(kept)
+
+    assert [answer[0] for answer in logout_with(web, first, second)] == [200, 200]
+    web = reloaded_web(tmp_path, monkeypatch)  # a restart
+    assert refused_everywhere(web, first) and refused_everywhere(web, second)
+
+
+def test_two_logouts_at_once_with_an_unreadable_list_both_say_so(tmp_path, monkeypatch):
+    web, first = signed_in_web(tmp_path, monkeypatch)
+    web.LOGGED_OUT_FILE.write_text("{")
+
+    answers = logout_with(web, first, web.session_value(web.read_auth()))
+
+    assert answers == [(503, web.LOGOUT_NOT_SAVED, "0")] * 2
+    assert web.LOGGED_OUT_FILE.read_text() == "{"
+
+
+@pytest.mark.parametrize("revoked_list", ["{}", "{"])
+@pytest.mark.parametrize("cookie_is", ["missing", "tampered", "expired", "another server's"])
+def test_logout_without_a_valid_session_answers_200_and_changes_nothing(tmp_path, monkeypatch, cookie_is, revoked_list):
+    web, valid = signed_in_web(tmp_path, monkeypatch)
+    web.sonarr_sync.PUSH.add({"endpoint": "https://push.example/owner", "keys": {"p256dh": "k", "auth": "a"}})
+    web.LOGGED_OUT_FILE.write_text(revoked_list)
+    expires, _, rest = valid.partition(".")
+    cookie = {
+        "missing": None,
+        "tampered": f"{int(expires) + 1}.{rest}",
+        "another server's": web.session_value({"secret": "another-secret"}),
+    }.get(cookie_is)
+    if cookie_is == "expired":
+        with monkeypatch.context() as patch:
+            patch.setattr(web, "SESSION_DAYS", -1)
+            cookie = web.session_value(web.read_auth())
+
+    status, body, max_age = logout_with(web, cookie, endpoint="https://push.example/owner")
+
+    assert (status, json.loads(body), max_age) == (200, {"logged_in": False}, "0")
+    assert len(web.sonarr_sync.PUSH.subscriptions()) == 1  # no stranger turns the owner's notifications off
+    assert web.LOGGED_OUT_FILE.read_text() == revoked_list
+
+
+def test_logout_of_a_session_already_signed_out_answers_200(tmp_path, monkeypatch):
+    web, cookie = signed_in_web(tmp_path, monkeypatch)
+    logout_with(web, cookie)
+    before = web.LOGGED_OUT_FILE.read_bytes()
+    web.sonarr_sync.PUSH.add({"endpoint": "https://push.example/owner", "keys": {"p256dh": "k", "auth": "a"}})
+
+    status, body, max_age = logout_with(web, cookie, endpoint="https://push.example/owner")
+
+    assert (status, json.loads(body), max_age) == (200, {"logged_in": False}, "0")
+    assert web.LOGGED_OUT_FILE.read_bytes() == before
+    assert len(web.sonarr_sync.PUSH.subscriptions()) == 1  # a copy of it can't turn the owner's notifications off
 
 
 def test_a_session_cookie_with_a_non_ascii_digit_is_refused_not_a_500(tmp_path, monkeypatch):
@@ -11250,6 +11593,118 @@ def test_upgrades_never_says_a_check_ended_without_what_it_found(tmp_path, monke
 
     monkeypatch.setattr(web, "files_now", check_starts_meanwhile)
     assert listed()["scan"]["running"]  # one started while the list was read: the page keeps reading
+
+
+@pytest.mark.parametrize(
+    "keys",
+    [(123,), ("123",), (123, "123"), ("123", 123)],
+    ids=["plain", "quoted", "both, quoted last", "both, plain last"],
+)
+def test_upgrades_lists_a_series_whether_or_not_its_id_is_quoted(tmp_path, monkeypatch, keys):
+    # #406: the scan reads '123' as 123, so a find was compared with no series at all and hidden as out of date
+    import yaml
+
+    web = reloaded_web(tmp_path, monkeypatch)
+    show = {"service": "NF", "title": "example", "ladder": "1080p Balanced"}
+    series = {key: {**show, "ladder": "4K HDR"} for key in keys}
+    series[123 if 123 in keys else "123"] = show  # both in the file: the plain one counts
+    config = {**web.stream_profiles.templates(), "series": series}
+    path = tmp_path / "config.yaml"
+    save = lambda: web.write_atomic(path, yaml.safe_dump(config, sort_keys=False))
+    save()
+    written, stamp = path.read_bytes(), web.file_stamp(path)
+    scanned = {int(k): v for k, v in web.sonarr_sync.read_file()["series"].items()}  # as the scan reads them
+    find = {
+        "tvdbId": 123,
+        "episodeId": 1,
+        "sxxeyy": "S01E01",
+        "episodeFileId": 70,
+        "decision": {"score": 900},
+        "profile_stamp": web.profile_fingerprint(scanned[123], config),
+    }
+    assert find["profile_stamp"]
+    web.write_atomic(web.UPGRADES_FILE, json.dumps({"items": [find], "scanned": [123]}))
+    files = {1: 70}
+    monkeypatch.setattr(web, "files_now", lambda _: files)
+    listed = lambda **query: json.loads(asyncio.run(web.upgrades(SimpleNamespace(query=query))).text)
+
+    expected = [{**find, "running": False}]
+    assert listed()["items"] == expected
+    assert listed(tvdb="123") == {"items": expected, "scanned": True}
+    assert listed(tvdb="456") == {"items": [], "scanned": False}
+
+    files[1] = 71  # another file in Sonarr now
+    assert listed()["items"] == []
+    files.clear()  # or none
+    assert listed()["items"] == []
+    files[1] = 70
+    assert listed()["items"] == expected
+    assert (path.read_bytes(), web.file_stamp(path)) == (written, stamp)  # reading never writes the file
+
+    config["scoring_rules"][0]["points"] += 1
+    save()
+    assert listed()["items"] == []
+    config["scoring_rules"][0]["points"] -= 1
+    save()
+    assert listed()["items"] == expected
+    show["ladder"] = "4K HDR"
+    save()
+    assert listed()["items"] == []
+
+
+def test_a_series_is_found_by_number_when_its_id_is_quoted(tmp_path, monkeypatch):
+    web = reloaded_web(tmp_path, monkeypatch)
+    page = "https://nf/x"
+    (tmp_path / "config.yaml").write_text(
+        f"series:\n  '123': {{service: NF, title: '{page}'}}\n  '0089': {{}}\n  other: {{}}\nmovies: {{'603': {{}}}}\n"
+    )
+    show = {"service": "NF", "title": page}
+    config = web.sonarr_sync.read_file()
+    assert config == {"series": {123: show, 89: {}, "other": {}}, "movies": {"603": {}}}  # series only
+
+    web.keep_service_list(123, show, {"available": {}, "titles": [], "count": 0})
+    kept = json.loads(asyncio.run(web.service_list(SimpleNamespace(match_info={"tvdb": "123"}))).text)
+    assert (kept["service"], kept["title"]) == ("NF", page)
+
+
+def test_saves_backups_and_restores_keep_series_ids_as_the_file_has_them(tmp_path, monkeypatch):
+    # looking a series up by number must never reach the file: an entry would be dropped, or written over another
+    import yaml
+
+    web = reloaded_web(tmp_path, monkeypatch)
+
+    async def no_reauth(request, password):
+        return None
+
+    monkeypatch.setattr(web, "reauth", no_reauth)
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        "series:\n"
+        "  '123': {service: NF, title: quoted}\n"
+        "  123: &show {service: NF, title: plain}\n"
+        "  '0089': {service: NF, title: zeros}\n"
+        "  '456': *show\n"
+    )
+    series = yaml.safe_load(path.read_text())["series"]
+    assert list(series) == ["123", 123, "0089", "456"]
+    used = lambda: {key: show["title"] for key, show in web.sonarr_sync.read_file()["series"].items()}
+    assert used() == {123: "plain", 89: "zeros", 456: "plain"}
+
+    def request(**body):
+        async def sent():
+            return body
+
+        return SimpleNamespace(json=sent)
+
+    asyncio.run(web.hide_series(request(tvdbId=7, hidden=True)))
+    assert yaml.safe_load(path.read_text())["series"] == series
+    assert used() == {123: "plain", 89: "zeros", 456: "plain"}  # whatever order the save left them in
+    assert yaml.safe_load(json.loads(asyncio.run(web.backup(request())).text)["text"])["series"] == series
+
+    asyncio.run(web.restore(request(text="series: {'123': {service: NF, title: restored}}")))
+    assert yaml.safe_load((tmp_path / "config-before-restore.yaml").read_text())["series"] == series
+    restored = yaml.safe_load(path.read_text())["series"]
+    assert list(restored) == [123] and restored[123]["title"] == "restored"
 
 
 def test_an_upgrade_find_is_left_out_once_sonarr_has_another_file_for_its_episode(tmp_path, monkeypatch):
@@ -19827,7 +20282,7 @@ def test_downloader_settings_read_after_acquiring_the_route_lock(tmp_path, monke
     conf.write_text(before)
     thread = threading.get_ident()
     lock = cdm._ROUTE_LOCK
-    history = []
+    history = tmp_path / "history"
 
     class InterveningRouteEdit:
         def __enter__(self):
@@ -19848,12 +20303,12 @@ def test_downloader_settings_read_after_acquiring_the_route_lock(tmp_path, monke
     monkeypatch.setattr(cdm, "ROUTE_LOCK", InterveningRouteEdit(), raising=False)
     monkeypatch.setattr(web, "cdm_paths", lambda: paths)
     monkeypatch.setattr(web, "reauth", reauth)
-    monkeypatch.setattr(web, "keep_downloader_yaml", history.append)
+    monkeypatch.setattr(web, "CONFIG_HISTORY", history)
     request = SimpleNamespace(match_info={"action": "apply"}, json=body, app={})
     with pytest.raises(HTTPConflict):
         asyncio.run(web.downloader_yaml(request))
     assert conf.read_text() == intervening
-    assert not history
+    assert not history.exists()
 
 
 def test_cdm_action_resolves_directories_after_settings_save(tmp_path, monkeypatch):

@@ -7,6 +7,7 @@ import base64
 import functools
 import hashlib
 import logging
+import os
 import shutil
 import uuid
 import zlib
@@ -113,27 +114,34 @@ def write_client_cache(cache_data: Any, cache_tag: str, *, cache_root: Path | No
             log.warning(f"Skipping session cache key {sanitize_log(safe_name)}: {e}")
 
 
-def collect_cache_files(cache_tag: str, *, cache_root: Path | None = None) -> dict[str, str]:
+def collect_cache_files(cache_tag: str, *, cache_roots: Iterable[Path] | None = None) -> dict[str, str]:
     """Read the cache directory ``cache_tag`` back as a ``cache`` map for the client.
 
-    ``cache_root`` is the root the session was made under. When a config reload has moved ``directories.cache``
-    since, the files the service's Cacher wrote under the live root are newer, so they win.
+    ``cache_roots`` holds the roots to read, or None for the live one. The newest file wins when a key is under
+    several roots, and the later root wins a tie.
     """
-    cache_data: dict[str, str] = {}
-    live_root = Path(config.directories.cache)
-    for root in dict.fromkeys((Path(cache_root) if cache_root is not None else live_root, live_root)):
+    newest: dict[str, tuple[int, str]] = {}
+    for root in (Path(config.directories.cache),) if cache_roots is None else cache_roots:
         cache_dir = root / cache_tag
-        if not cache_dir.is_dir():
+        try:
+            os.listdir(cache_dir)  # rglob() hides the error of a directory it cannot read
+            files = sorted(cache_dir.rglob("*.json"))
+        except FileNotFoundError:
             continue
-        for f in sorted(cache_dir.rglob("*.json")):
+        except OSError as e:
+            log.warning(f"Skipping session cache {cache_dir}: {e}")
+            continue
+        for f in files:
             key = f.relative_to(cache_dir).as_posix()[: -len(".json")]
             if f.stem.startswith("titles_") or not safe_cache_key(key):
                 continue
             try:
-                cache_data[key] = base64.b64encode(zlib.compress(f.read_bytes())).decode("ascii")
+                modified = f.stat().st_mtime_ns
+                if key not in newest or modified >= newest[key][0]:
+                    newest[key] = modified, base64.b64encode(zlib.compress(f.read_bytes())).decode("ascii")
             except OSError:
                 pass
-    return cache_data
+    return {key: content for key, (_, content) in newest.items()}
 
 
 def keyed_cache(

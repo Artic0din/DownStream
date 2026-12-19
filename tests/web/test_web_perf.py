@@ -989,7 +989,7 @@ def test_the_owner_signs_in_again_when_the_revoked_sessions_list_is_corrupt(tmp_
             web.LOGGED_OUT_FILE.write_text("{")  # the list that revoked it is now corrupt
             stolen.session.cookie_jar.update_cookies({web.SESSION_COOKIE: copied})
             revoked = (await stolen.get("/api/state", headers=page)).status
-            out = await stolen.post("/api/logout", headers=page)  # no 500: the cookie is still dropped
+            out = await stolen.post("/api/logout", headers=page)  # 503 (#267), the cookie still dropped
             dropped = out.cookies[web.SESSION_COOKIE]
             logout = (
                 out.status,
@@ -1011,7 +1011,7 @@ def test_the_owner_signs_in_again_when_the_revoked_sessions_list_is_corrupt(tmp_
                 still_revoked,
             )
 
-    assert asyncio.run(go()) == (401, (200, True), 401, 200, True, 401)
+    assert asyncio.run(go()) == (401, (503, True), 401, 200, True, 401)
     assert web.read_config()["auth"]["secret"] != "s1"  # a new secret: every session from before is gone
 
 

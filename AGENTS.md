@@ -22,6 +22,23 @@ hook=$(git rev-parse --git-path hooks/pre-push) &&
   cp -n tools/ci/pre-push "$hook"
 ```
 
+`cp -n` leaves an existing copy unchanged, and every worktree of that clone shares the installed hook. `python3 tools/ci/check_local.py` warns when that copy differs from `tools/ci/pre-push`. It does not execute or replace the installed hook.
+
+If the warning appears, compare the files first. Refresh only when the installed file is still a DownStream copy of `tools/ci/pre-push`:
+
+```sh
+hook=$(git rev-parse --git-path hooks/pre-push) &&
+  diff -u "$hook" tools/ci/pre-push
+```
+
+```sh
+hook=$(git rev-parse --git-path hooks/pre-push) &&
+  cp tools/ci/pre-push "$hook" &&
+  chmod +x "$hook"
+```
+
+Leave a customized hook in place and fold in the current `tools/ci/pre-push` yourself.
+
 Push from a clean checkout with every outgoing branch and tag pointing to `HEAD`. Leave it untouched until the push finishes. Deleting refs alone skips checks.
 
 The hook lints the files changed since the previous remote tip: Ruff, Bandit, mypy for the downloader, the frontend typecheck and ESLint. For a new branch, it compares with the common ancestor of the main or integration branch. Tests run in CI, not before a push.

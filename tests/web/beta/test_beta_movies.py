@@ -12,7 +12,7 @@ import pytest
 
 from playwright.sync_api import Page, expect
 
-from beta_harness import FILM, FILM_PAGES, assert_accessible, configured, wait_until, with_radarr
+from beta_harness import FILM, FILM_PAGES, assert_accessible, configured, tab_key, wait_until, with_radarr
 
 ON_DISK = {"id": 2, "tmdbId": 700002, "title": "Night Ferry", "year": 2019, "monitored": True, "hasFile": True}
 NOWHERE = {"id": 3, "tmdbId": 700003, "title": "Quiet Coast", "year": 2024, "monitored": True, "hasFile": False}
@@ -151,8 +151,8 @@ def assert_tab_stays_on_the_shelf(page: Page, top: int):
     expect(focused).to_be_in_viewport()
     href = focused.get_attribute("href")
     # Tabbing past the card's Choose button moves to the next in-viewport card without jumping scrollTop.
-    page.keyboard.press("Tab")
-    page.keyboard.press("Tab")
+    page.keyboard.press(tab_key(page))
+    page.keyboard.press(tab_key(page))
     expect(focused).to_be_in_viewport()
     expect(focused).not_to_have_attribute("href", href)
     expect(scroll).to_have_js_property("scrollTop", top)
