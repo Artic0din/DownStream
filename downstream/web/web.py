@@ -83,7 +83,7 @@ from downstream.web.files import (
 )
 from downstream.downloader.core.api.errors import EngineError
 from downstream.downloader.core.cdm.inventory import list_routable_device_names, scan_local_devices
-from downstream.downloader.core.engine import Engine, ReloadResult, RemoteWorkerEngine, probe_worker
+from downstream.downloader.core.engine import Engine, EngineConfig, ReloadResult, RemoteWorkerEngine, probe_worker
 from downstream.downloader.core.remote_protocol import APIErrorCode
 from downstream.web import (
     sync as sonarr_sync,
@@ -4417,6 +4417,7 @@ async def series_tracks(request):
         )
 
         now = datetime.now(timezone.utc)
+        downloaders: dict[str, EngineConfig] = {}
         seasons_out: dict[str, dict] = {}
         for season in requested_seasons:
             page, owner_src = tracks.resolve_season_page(
@@ -4550,9 +4551,10 @@ async def series_tracks(request):
                         "error": f"Track listing is not supported for remote service {svc_tag}",
                     }
                     continue
-                downloader = worker_engine.system.config()
+                if worker_name not in downloaders:
+                    downloaders[worker_name] = worker_engine.system.config()
                 parts = sonarr_sync.list_tracks(page, config, req, EVERY_TRACK, **dl_kwargs)
-                req = tracks.with_global_priorities(req, downloader)
+                req = tracks.with_global_priorities(req, downloaders[worker_name])
             except (
                 EngineError,
                 ValueError,

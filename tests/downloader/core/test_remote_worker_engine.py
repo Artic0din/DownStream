@@ -149,16 +149,24 @@ def _make_worker_app(state: dict[str, Any]) -> web.Application:
     return app
 
 
-@pytest.mark.parametrize("lists", [{"video": {"codec_priority": ["AVC"]}, "audio": {"codec_priority": ["AAC"]}}, {}])
+@pytest.mark.parametrize(
+    "lists",
+    [
+        {"video": {"codec_priority": ["AVC"]}, "audio": {"codec_priority": ["AAC"]}},
+        {},
+        {"video": "no", "audio": 123},
+    ],
+)
 async def test_the_worker_config_carries_its_track_priorities(lists: dict[str, Any]) -> None:
-    """A worker older than the two keys answers without them, which reads as no priorities."""
+    """A worker older than the two keys answers without them, which reads as no priorities, like a malformed answer."""
     async with TestServer(_make_worker_app({"track_lists": lists})) as server:
         engine = RemoteWorkerEngine(str(server.make_url("")).rstrip("/"), name="eu-worker")
         try:
             cfg = await engine.system.config()
         finally:
             await engine.close()
-    assert (cfg.video, cfg.audio) == (lists.get("video", {}), lists.get("audio", {}))
+    expected = [lists[key] if isinstance(lists.get(key), dict) else {} for key in ("video", "audio")]
+    assert [cfg.video, cfg.audio] == expected
 
 
 async def test_remote_worker_engine_roundtrip_errors_and_no_redirect() -> None:

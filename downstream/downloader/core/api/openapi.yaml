@@ -1489,10 +1489,10 @@ paths:
                         description: Default dl parameters from config (secret-looking keys masked)
                       video:
                         type: object
-                        description: The config's `video` section, with its AUTO priority lists
+                        description: The `range_priority` and `codec_priority` lists of the config's `video` section
                       audio:
                         type: object
-                        description: The config's `audio` section, with its priority lists
+                        description: The `codec_priority` and `channel_priority` lists of the config's `audio` section
                       serve:
                         type: object
                         properties:

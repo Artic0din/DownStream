@@ -105,6 +105,11 @@ VIDEOS: dict[str, list[dict]] = {
         video("en-sdr", "AVC", "SDR", kbps=9000),
         video("fr-dv", "HEVC", "DV", kbps=8000, language="fr"),
     ],
+    "regional-languages": [
+        video("en-gb-1080", "HEVC", "SDR", 1080, 9000, language="en-GB", is_original_lang=True),
+        video("en-us", "AVC", "SDR", kbps=6000, language="en-US", is_original_lang=True),
+        video("en-us-hevc", "HEVC", "HDR10", kbps=5000, language="en-US", is_original_lang=True),
+    ],
     "best-height-in-another-language": [
         video("fr-sdr", "HEVC", "SDR", kbps=14000, language="fr"),
         video("en-hdr10-1080", "HEVC", "HDR10", 1080, 8000),
@@ -147,6 +152,12 @@ AUDIO: dict[str, list[dict]] = {
         audio("en-aac", "AAC", "2.0", 128),
         audio("fr-aac", "AAC", "2.0", 128, language="fr"),
     ],
+    "regional-languages": [
+        audio("en-ec3", "EC3", "5.1", 640),
+        audio("en-gb-aac", "AAC", "2.0", 128, language="en-GB", is_original_lang=True),
+        audio("es-ec3", "EC3", "5.1", 640, language="es-419"),
+        audio("es-es-aac", "AAC", "2.0", 128, language="es-ES"),
+    ],
     "audio-description": [
         audio("ad-ec3", "EC3", "5.1", 640, descriptive=True),
         audio("ec3", "EC3", "5.1", 448),
@@ -160,6 +171,7 @@ VIDEO_REQUESTS: dict[str, dict[str, Any]] = {
     "range": {"range_priority": ["SDR"]},
     "range-order": {"range_priority": ["DV+HDR10+", "DV+HDR10", "HDR10", "SDR", "DV"]},
     "codec": {"vcodec_priority": ["AVC"]},
+    "codec-of-no-range": {"vcodec_priority": ["HEVC"]},
     "codec-order": {"vcodec_priority": ["OTHER", "AVC", "HEVC"]},
     "both": {"range_priority": ["HDR10", "SDR"], "vcodec_priority": ["AVC", "HEVC"]},
     "other-spellings": {"range_priority": ["hdr10p", "sdr"], "vcodec_priority": ["h.264"]},
@@ -180,6 +192,7 @@ VIDEO_REQUESTS: dict[str, dict[str, Any]] = {
     "language": {"lang": ["fr", "en"], "best_available": True, "range_priority": ["SDR"]},
     "video-language": {"v_lang": ["de"], "range_priority": ["SDR"]},
     "every-language": {"v_lang": ["all"], "range_priority": ["DV", "SDR"]},
+    "best-and-a-language": {"v_lang": ["best", "de"], "best_available": True, "range_priority": ["SDR"]},
     "excluded-language": {"v_lang": ["all", "-de"], "range_priority": ["DV", "SDR"]},
 }
 
@@ -198,6 +211,9 @@ AUDIO_REQUESTS: dict[str, dict[str, Any]] = {
     "no-atmos": {"no_atmos": True, "audio_quality_priority": ["5.1"]},
     "languages": {"a_lang": ["fr", "en"], "acodec_priority": ["AAC"]},
     "every-language": {"a_lang": ["all"], "acodec_priority": ["AAC"]},
+    "one-language": {"a_lang": ["en"], "acodec_priority": ["AAC"]},
+    "a-language-and-its-region": {"a_lang": ["en", "en-GB"], "audio_quality_priority": ["2.0"]},
+    "excluded-language": {"a_lang": ["all", "-es"], "acodec_priority": ["AAC"]},
     "with-description": {"audio_description": True, "acodec_priority": ["AAC"]},
     "description-only": {"audio_description_only": True, "audio_description": True, "acodec_priority": ["AAC"]},
 }
@@ -240,7 +256,7 @@ FILTERED_APART = {("missing-facts", "bitrate-range")}
 def test_default_video_is_the_one_the_downloader_keeps(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, listing: str, request_name: str
 ) -> None:
-    part = {"video": VIDEOS[listing], "audio": AUDIO["no-atmos"]}
+    part = {"title": {"language": "en"}, "video": VIDEOS[listing], "audio": AUDIO["no-atmos"]}
     # the audio languages are not what this test asks about
     request = {"a_lang": ["en"], **VIDEO_REQUESTS[request_name]}
     kept = downloader_keeps(monkeypatch, caplog, part, request)
@@ -250,7 +266,7 @@ def test_default_video_is_the_one_the_downloader_keeps(
     else:
         # the picker holds one video, and the downloader keeps one for each named range, codec and language
         assert default in kept["video"]
-        if request_name != "named-codecs":  # there the picker takes the best of them, not the first codec named
+        if request_name not in ("named-codecs", "named-ranges"):  # there the picker takes the best, not the first named
             assert default == kept["video"][0]
 
 
@@ -265,7 +281,7 @@ def test_a_hybrid_that_can_be_built_is_kept_over_a_codec_list() -> None:
 def test_default_audio_is_what_the_downloader_keeps(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, listing: str, request_name: str
 ) -> None:
-    part = {"video": [video("v", "AVC", "SDR")], "audio": AUDIO[listing]}
+    part = {"title": {"language": "en"}, "video": [video("v", "AVC", "SDR")], "audio": AUDIO[listing]}
     request = {"best_available": True, **AUDIO_REQUESTS[request_name]}
     kept = downloader_keeps(monkeypatch, caplog, part, request)
     assert sorted(picker_default(part, request)["audio"]) == sorted(kept["audio"] if kept else [])
@@ -292,8 +308,9 @@ def test_every_list_together_picks_the_first_choices() -> None:
         {"generate_dv": True, "range_priority": ["SDR"]},
         {"vcodec": ["HEVC"], "vcodec_priority": ["AVC"]},
         {"range_priority": ["HDR11"], "vcodec_priority": ["MPEG2"], "acodec_priority": ["TRUEHD"]},
+        {"audio_quality_priority": ["9" * 400]},
     ],
-    ids=["unset", "cleared", "named-range", "generate-dv", "named-codec", "unreadable"],
+    ids=["unset", "cleared", "named-range", "generate-dv", "named-codec", "unreadable", "endless-channels"],
 )
 def test_without_a_list_that_applies_the_default_stays_the_highest_quality(request_: dict[str, Any]) -> None:
     part = {"video": VIDEOS["one-height"], "audio": AUDIO["formats"]}
@@ -396,6 +413,16 @@ async def test_the_tracks_endpoint_reads_the_lists_each_layer_sets(
         season = (await answer.json())["seasons"]["1"]
     assert "error" not in season
     assert (season["defaults"]["video"], season["defaults"]["audio"]) == expected
+
+
+@pytest.mark.parametrize("section", ["no", 123, True, None, ["SDR"], {"range_priority": ["SDR"], "api_key": "hidden"}])
+async def test_the_downloader_reports_only_the_priority_lists(monkeypatch: pytest.MonkeyPatch, section: Any) -> None:
+    monkeypatch.setattr(downloader_config, "video", section)
+    monkeypatch.setattr(downloader_config, "audio", section)
+    reported = await EmbeddedEngine().system.config()
+    lists = {"range_priority": ["SDR"]} if isinstance(section, dict) else {}
+    assert (reported.video, reported.audio) == (lists, {})
+    assert tracks.with_global_priorities({}, reported)["range_priority"] == lists.get("range_priority")
 
 
 def test_the_engine_config_carries_the_video_and_audio_lists() -> None:

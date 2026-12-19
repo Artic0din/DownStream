@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime, timezone
 from typing import Any
 
@@ -13,6 +13,7 @@ import langcodes
 from downstream.downloader.core.dl_options import DEFAULT_DOWNLOAD_PARAMS
 from downstream.downloader.core.engine import EngineConfig
 from downstream.downloader.core.tracks.priority import PRIORITY_CONFIG
+from downstream.downloader.core.tracks.selection import select_best_audio
 from downstream.downloader.core.tracks.tracks import Tracks, select_videos
 from downstream.downloader.core.tracks.video import Video
 from downstream.downloader.core.utilities import inherited_exclusions, matched_language_tags, resolve_sort_langs
@@ -493,9 +494,18 @@ def _priority_list(request: Mapping[str, Any], name: str) -> list[str]:
         return []
 
 
+def _original_language(parts: Sequence[Mapping[str, Any]], listed: Iterable[Mapping[str, Any]]) -> str | None:
+    """The language "orig" means: the title's, or the first one marked as original in a listing without its title."""
+    title = next((part["title"] for part in parts if isinstance(part.get("title"), Mapping)), None)
+    if title is not None:
+        return title.get("language")
+    return next((raw.get("language") for raw in listed if raw.get("is_original") or raw.get("is_original_lang")), None)
+
+
 def _preferred_video_id(
     raw_video: Mapping[str, Mapping[str, Any]],
     request: Mapping[str, Any],
+    original: str | None,
     range_priority: Sequence[str],
     codec_priority: Sequence[str] | None,
 ) -> str | None:
@@ -508,11 +518,10 @@ def _preferred_video_id(
     if not request.get("vcodec"):  # the downloader takes LCEVC only when it is named
         listed.select_video(lambda v: v.codec != Video.Codec.LCEVC)
     exact = bool(request.get("exact_lang"))
-    original = next((v.language for v in listed.videos if v.is_original_lang), None)
     v_inc, v_excl = _partition_exclusions(_normalize_tokens(request.get("v_lang")))
     l_inc, l_excl = _partition_exclusions(_normalize_tokens(request.get("lang")))
     wanted = v_inc or l_inc or ["orig"]
-    languages = resolve_sort_langs(wanted, original, exact=exact)
+    languages = resolve_sort_langs([tok for tok in wanted if tok != "best"], original, exact=exact)
     dropped = matched_language_tags(
         resolve_sort_langs(inherited_exclusions(v_inc, v_excl, l_excl), original, exact=exact),
         [v.language for v in listed.videos],
@@ -522,7 +531,7 @@ def _preferred_video_id(
     listed.videos = [v for v in listed.videos if str(v.language) not in dropped]
     listed.sort_videos(languages, exact)
     every_language = bool({"all", "best"} & set(wanted))
-    if languages and not every_language:  # empty when no listed video is marked as the original language
+    if languages and "all" not in languages:  # empty when the original language is not known
         listed.videos = Tracks.by_language(listed.videos, languages, exact_match=exact)
     qualities = quality.requested_heights(request)
     if qualities:
@@ -544,21 +553,61 @@ def _preferred_video_id(
     return picked[0].id if picked else None
 
 
-def _prefer_audio(
+def _preferred_audio_ids(
     audio: Sequence[Mapping[str, Any]],
     raw_audio: Mapping[str, Mapping[str, Any]],
     request: Mapping[str, Any],
-) -> Sequence[Mapping[str, Any]]:
-    """The audio in the downloader's order when the request has an audio priority list, else as it is."""
-    codec_priority = _priority_list(request, "acodec_priority")
-    channel_priority = _priority_list(request, "audio_quality_priority")
-    if not codec_priority and not channel_priority:
-        return audio
-    listed = Tracks()
-    listed.audio = [deserialize_audio({**raw, "id": track_id}) for track_id, raw in raw_audio.items()]
-    listed.sort_audio(codec_priority=codec_priority, channel_priority=channel_priority)
+    original: str | None,
+    codec_priority: Sequence[str],
+    channel_priority: Sequence[str],
+) -> list[str]:
+    """What the downloader keeps of this audio, already filtered by everything but the language."""
     by_id = {item["id"]: item for item in audio}
-    return [by_id[track.id] for track in listed.audio]
+    listed = Tracks()  # in the service's order, which settles a tie
+    listed.audio = [
+        deserialize_audio({**raw, "id": track_id}) for track_id, raw in raw_audio.items() if track_id in by_id
+    ]
+    exact = bool(request.get("exact_lang"))
+    a_inc, a_excl = _partition_exclusions(_normalize_tokens(request.get("a_lang")))
+    l_inc, l_excl = _partition_exclusions(_normalize_tokens(request.get("lang")))
+    dropped = matched_language_tags(
+        resolve_sort_langs(inherited_exclusions(a_inc, a_excl, l_excl), original, exact=exact),
+        [a.language for a in listed.audio],
+        exact,
+        every_variant=True,
+    )
+    listed.select_audio(lambda a: str(a.language) not in dropped)
+    if not listed.audio:
+        return []
+    listed.sort_audio(codec_priority=codec_priority, channel_priority=channel_priority)
+    named = [_canonical_audio_codec(tok) for tok in _normalize_tokens(request.get("acodec"))]
+    codecs = [a.codec for tok in named for a in listed.audio if _audio_codec_matches(by_id[a.id], {tok})]
+    with_descriptive = bool(request.get("audio_description") or request.get("audio_description_only"))
+
+    def best(languages: Sequence[str]) -> list[str]:
+        picked = select_best_audio(listed.audio, languages, list(dict.fromkeys(codecs)), with_descriptive, exact)
+        return [a.id for a in picked]
+
+    wanted = a_inc or l_inc or ["orig"]
+    picked = best(resolve_sort_langs(wanted, original, exact=exact))
+    if not picked and "orig" in wanted:  # as without a list: the picker offers the best of what there is
+        picked = best([str(listed.audio[0].language)])
+    return picked
+
+
+def _known_ranges(parts: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """The parts with every missing or unknown video range as SDR, which is how the downloader reads it."""
+    return [
+        {
+            **part,
+            "video": [
+                raw if quality.norm_range_name(raw.get("range")) in Video.Range.__members__ else {**raw, "range": "SDR"}
+                for raw in (part.get("video") or ())
+                if isinstance(raw, Mapping)
+            ],
+        }
+        for part in parts
+    ]
 
 
 def _default_video_id(
@@ -608,7 +657,7 @@ def _default_video_id(
         hybrid_ok = want_hybrid and quality.parts_satisfy_hybrid(filtered, generate_dv=gen_dv)
         rank = by_priority and not hybrid_ok
         if rank:
-            filtered = quality.filter_parts_for_request(raw_parts, {**request, "quality": None})
+            filtered = quality.filter_parts_for_request(_known_ranges(raw_parts), {**request, "quality": None})
         matched_ids = {
             mid
             for part in filtered
@@ -617,7 +666,8 @@ def _default_video_id(
         }
         if rank:
             candidates = {track_id: raw for track_id, raw in raw_video.items() if track_id in matched_ids}
-            return _preferred_video_id(candidates, request, range_priority, codec_priority), "", None
+            original = _original_language(raw_parts, raw_video.values())
+            return _preferred_video_id(candidates, request, original, range_priority, codec_priority), "", None
         if matched_ids:
             req_max_kbps: int | None = None
             raw_vbr = request.get("vbitrate_range")
@@ -640,6 +690,7 @@ def _default_audio_ids(
     ladder: Mapping[str, Any] | None,
     request: Mapping[str, Any],
     parts: Sequence[Mapping[str, Any]],
+    raw_audio: Mapping[str, Mapping[str, Any]],
 ) -> list[str]:
     if request.get("no_audio"):
         return []
@@ -696,6 +747,12 @@ def _default_audio_ids(
 
     if not pool:
         return []
+
+    codec_priority = _priority_list(request, "acodec_priority")
+    channel_priority = _priority_list(request, "audio_quality_priority")
+    if not ladder and (codec_priority or channel_priority):
+        original = _original_language(parts, raw_audio.values())
+        return _preferred_audio_ids(pool, raw_audio, request, original, codec_priority, channel_priority)
 
     a_inc, a_excl = _partition_exclusions(_normalize_tokens(request.get("a_lang")))
     l_inc, l_excl = _partition_exclusions(_normalize_tokens(request.get("lang")))
@@ -968,11 +1025,9 @@ def compute_default_selection(
             "estimate": decision.public(),
         }
     default_video, video_range, video_max_kbps = _default_video_id(video, ladder, req, raw_parts, raw_video)
-    if not ladder:
-        audio = _prefer_audio(audio, raw_audio, req)
     defaults: dict[str, Any] = {
         "video": default_video,
-        "audio": _default_audio_ids(audio, ladder, req, raw_parts),
+        "audio": _default_audio_ids(audio, ladder, req, raw_parts, raw_audio),
         "subtitles": _default_subtitle_ids(subtitles, audio, ladder, req, raw_parts),
         "chapters": bool(chapters) and not bool(req.get("no_chapters")) and not chapters_only_blocked,
     }

@@ -7,7 +7,7 @@ the title has no listed one, so a priority list never skips a title.
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any
 
 from downstream.downloader.core.tracks.audio import Audio
@@ -83,7 +83,7 @@ def parse_channel_priority(values: Any) -> list[str]:
             layout = Audio.parse_channels(token)
         except (NotImplementedError, ValueError):
             return None
-        return str(layout) if Audio.channel_total(layout) > 0 else None
+        return str(layout) if 0 < Audio.channel_total(layout) < math.inf else None
 
     return parse_list(values, canonical, "channel layout", ["7.1", "5.1", "2.0", "1.0", "5.1.4"])
 
@@ -95,6 +95,13 @@ PRIORITY_CONFIG: dict[str, tuple[str, str, Callable[[Any], list[str]]]] = {
     "acodec_priority": ("audio", "codec_priority", parse_acodec_priority),
     "audio_quality_priority": ("audio", "channel_priority", parse_channel_priority),
 }
+
+
+def section_lists(config: Any, section: str) -> dict[str, Any]:
+    """The priority lists a configuration's section sets. A section that is not a mapping sets none."""
+    if not isinstance(config, Mapping):
+        return {}
+    return {key: config[key] for of, key, _ in PRIORITY_CONFIG.values() if of == section and key in config}
 
 
 def rank(priority: Sequence[str], label: str) -> int:
