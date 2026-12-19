@@ -6,6 +6,13 @@ Every change worth knowing, newest first. The format follows
 
 ## [Unreleased]
 
+## [2.0.9] - 2026-12-19
+
+### Fixed
+
+- Fixed Languages queuing the same episodes twice after a second click, a partly refused request or leaving the screen, and showed why a download review failed. (#606)
+- Fixed a series retry or a resumed queue letting an extra batch download over the limit when its episodes used different settings. (#650)
+
 ## [2.0.8] - 2026-12-19
 
 ### Fixed
