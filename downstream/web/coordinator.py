@@ -961,6 +961,16 @@ class JobCoordinator:
         item_id = jobs.episode_item(episode_id).id
         return next((child for child in job.children if child.request.id == item_id), None)
 
+    def live_attempts(self) -> dict[str, str]:
+        """The ID of each item that holds an attempt, and that attempt's ID."""
+        return {
+            child.id: child.attempt_job_id
+            for job in self.job_store().load()
+            if job.state in jobs.ACTIVE_JOB_STATES
+            for child in job.children
+            if child.attempt_job_id
+        }
+
     def durable_work_pending(self, batch: str | None, episode_id: int) -> bool:
         child = self.durable_child(batch, episode_id)
         return child is not None and child.state in jobs.ACTIVE_CHILD_STATES

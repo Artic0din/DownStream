@@ -1477,8 +1477,14 @@ def probe_attempt(
         )
     if not child.attempt_job_id:
         return jobs.AttemptObservation("missing")
+    coord = current_coordinator(coordinator)
     try:
-        coord = current_coordinator(coordinator)
+        published = _published_attempt(child, coord) is not None
+    except JobFailed:
+        published = True  # as far as anyone can tell: its run says what is wrong
+    if published:  # whatever its worker still knows of it
+        return jobs.AttemptObservation("completed", attempt_id=child.attempt_job_id)
+    try:
         active_engine = engine or coord.resolve_engine(
             effective_backend,
             job_id=child.attempt_job_id,
@@ -2572,6 +2578,7 @@ class EpisodeRun:
     failure_stage = ""
     failure_code = ""
     direct_output_dir: Path | None = None
+    publish_staging: Path | None = None  # the staging folder it published from: its journal goes with the outcome saved
     attempt_generation: int | None = None
 
     def __init__(
@@ -2912,6 +2919,7 @@ class EpisodeRun:
             self.fold_checks()
         try:
             self.save()
+            self.forget_publish()
             if not stale:
                 try:
                     for validated_service, result in validations.items():
@@ -2941,6 +2949,17 @@ class EpisodeRun:
             self.coordinator.active_run_cards.pop(self.id, None)
             self.coordinator.clear_stop_waiting(self.id)
         prune_runs()
+
+    def forget_publish(self) -> None:
+        """Remove the record of this run's publish once its item's outcome is saved; the next start removes one left
+        by a kill before this."""
+        if self.publish_staging is None:
+            return
+        with contextlib.suppress(OSError):
+            child = self.durable_child()
+            if child is None or child.state in jobs.TERMINAL_CHILD_STATES:
+                undo = self.card.get("outcome") != "downloaded"
+                _discard_staging(self.publish_staging, self.coordinator, undo=undo, forget=True)
 
     def take_over_failures(self, batch: str | None = None, automatic: bool = False) -> None:
         """A retry takes the place of this episode's failed, stopped, cancelled or cut-off attempts (in a job,
@@ -9761,11 +9780,14 @@ def _write_journal(journal: Path, entries: list[dict]) -> None:
     _fsync(journal.parent, folder=True)
 
 
-def _drop_journal(journal: Path, entries: list[dict]) -> None:
-    """Remove a finished publish's journal before its backups go; on an I/O error put it back and raise."""
-    journal.unlink(missing_ok=True)
+def _mark_published(journal: Path, entries: list[dict]) -> None:
+    """Mark a finished publish's journal done before its backups go; on an I/O error unmark it and raise.
+
+    The journal stays as the record of the publish until the item's outcome is saved. Its originals no longer matter,
+    and saying so lets the release before this mark read it as a finished publish too.
+    """
     try:
-        _fsync(journal.parent, folder=True)
+        _write_journal(journal, [{**entry, "done": True, "had_original": False} for entry in entries])
     except OSError:
         with contextlib.suppress(OSError):  # best effort: recovery can still find the backups this boot
             _write_journal(journal, entries)
@@ -9794,22 +9816,16 @@ def _published_by_journal(entry: dict, dst: Path, backups: list[Path]) -> bool:
     )
 
 
-def _settle_publish_journal(staging: Path, coord: JobCoordinator) -> list[str] | None:
-    """Finish or undo a publish that a kill left part done, so the destination never keeps a partial set.
+PublishEntry = tuple[dict, Path, Path, list[Path]]  # as written, then its staged file, destination and backups
 
-    A publish whose every file reached its destination is kept, and its destinations are returned. Any other is
-    moved back into staging, the originals it replaced are restored, and ``[]`` is returned. ``None`` means an
-    entry could not be restored: keep the journal, staging and the backups.
-    """
-    staging = staging.resolve()
-    journal = _publish_journal_path(staging, coord)
-    raw = read_json(journal, [], strict=True, invalid_raises=True)
-    if not raw:
-        return []
-    root = coord.downloads_dir().resolve()
-    entries: list[tuple[dict, Path, Path, list[Path]]] = []
+
+def _read_publish_journal(staging: Path, coord: JobCoordinator) -> list[PublishEntry]:
+    """The checked entries of a staging folder's journal, none when it has no journal; OSError for a bad one."""
+    journal = _publish_journal_path(staging, coord)  # by the folder's own name, also when a link took its place
+    staging, root = staging.resolve(), coord.downloads_dir().resolve()
+    entries: list[PublishEntry] = []
     try:
-        for item in raw:
+        for item in read_json(journal, [], strict=True, invalid_raises=True):
             src, dst = Path(item["src"]), Path(item["dst"])
             backups = [Path(p) for p in item["backups"]]
             # Checked now, not when written: a worker can swap a staging folder for a symlink after the kill.
@@ -9817,22 +9833,62 @@ def _settle_publish_journal(staging: Path, coord: JobCoordinator) -> list[str] |
                 raise ValueError("path outside the downloads folder")
             if type(item["ino"]) is not int or type(item["size"]) is not int or type(item["mtime"]) not in (int, float):
                 raise ValueError("bad file stamp")
+            if type(item["had_original"]) is not bool:
+                raise ValueError("bad original")
             entries.append((item, src, dst, backups))
     except (KeyError, TypeError, ValueError) as exc:
         raise OSError(f"Invalid publish journal {journal.name}") from exc
+    return entries
+
+
+def _publish_done(entries: list[PublishEntry]) -> bool:
+    return bool(entries) and all(item.get("done") is True for item, *_ in entries)
+
+
+def _publish_finished(entries: list[PublishEntry]) -> bool:
+    """True once every file was moved: the journal is marked done, or a kill came just before that."""
+    return _publish_done(entries) or (
+        bool(entries)
+        and all(not src.exists() and _published_by_journal(item, dst, backups) for item, src, dst, backups in entries)
+    )
+
+
+def _settle_publish_journal(
+    staging: Path, coord: JobCoordinator, *, undo: bool = False, forget: bool = False
+) -> list[str] | None:
+    """Finish or undo a publish that a kill left part done, so the destination never keeps a partial set.
+
+    A publish whose every file reached its destination is kept, its journal stays as its record (``forget`` removes
+    it), and its destinations are returned, or ``[]`` when one is no longer there. Any other is moved back into
+    staging, the originals it replaced are restored, and ``[]`` is returned. ``undo`` does that to a complete set too,
+    for an attempt that failed, but never to one marked done. ``None`` means an entry could not be restored: keep the
+    journal, staging and the backups.
+    """
+    journal = _publish_journal_path(staging, coord)
+    entries = _read_publish_journal(staging, coord)
+    if not entries:
+        return []
+    raw, done = [item for item, *_ in entries], _publish_done(entries)
     with contextlib.ExitStack() as stack:
-        for lock_dir in sorted({dst.parent.resolve() for _, _, dst, _ in entries}, key=str):
-            stack.enter_context(_publish_lock(lock_dir))
-        if read_json(journal, [], strict=True, invalid_raises=True) != raw:
-            return None  # settled or rewritten while this waited for the locks: act on nothing stale
-        if all(not src.exists() and _published_by_journal(item, dst, backups) for item, src, dst, backups in entries):
-            _flush_publish(_journal_paths(raw))
-            _drop_journal(journal, raw)
-            for *_, backups in entries:
+        if not done:  # one marked done moves nothing, so it need not wait for another publish to the folder
+            for lock_dir in sorted({dst.parent.resolve() for _, _, dst, _ in entries}, key=str):
+                stack.enter_context(_publish_lock(lock_dir))
+            if _read_publish_journal(staging, coord) != entries:
+                return None  # settled or rewritten while this waited for the locks: act on nothing stale
+        if done or (not undo and _publish_finished(entries)):
+            present = [not done or _published_by_journal(item, dst, backups) for item, _, dst, backups in entries]
+            if not done:
+                _flush_publish(_journal_paths(raw))
+                _mark_published(journal, raw)
+            for _, _, dst, backups in entries:
                 for backup in backups:
+                    if backup.exists() and not dst.exists():
+                        return None  # the file that replaced it is gone: this is the only copy left
                     with contextlib.suppress(OSError):
                         backup.unlink(missing_ok=True)
-            return [str(dst) for _, _, dst, _ in entries]
+            if forget and not any(backup.exists() for *_, backups in entries for backup in backups):
+                journal.unlink(missing_ok=True)
+            return [str(dst) for _, _, dst, _ in entries] if all(present) else []
         restored = True
         for item, src, dst, backups in reversed(entries):
             try:
@@ -9875,43 +9931,152 @@ def _taken_over(run: EpisodeRun) -> bool:
     return False
 
 
-def _discard_staging(staging: Path, coord: JobCoordinator) -> bool:
+def _discard_staging(staging: Path, coord: JobCoordinator, *, undo: bool = False, forget: bool = False) -> bool:
     """Delete a run's staging folder, first settling any interrupted publish; keep it, and say so, when that fails."""
     with contextlib.suppress(OSError):
-        if _settle_publish_journal(staging, coord) is not None:
+        if _settle_publish_journal(staging, coord, undo=undo, forget=forget) is not None:
             shutil.rmtree(staging, ignore_errors=True)
             return True
     return False
 
 
+def _publish_journals(coord: JobCoordinator) -> list[Path]:
+    return sorted((coord.runs_dir() / "publish-journals").glob("*.json"))
+
+
+def _publish_is_live(card: Mapping, coord: JobCoordinator) -> bool:
+    """Whether a journal's run card names the attempt its item still holds, so that attempt can publish again.
+
+    Ask after reading the journal. An attempt starts before it publishes and its ID is never used again once it ends,
+    so the one found ended here stays ended while its journal is settled.
+    """
+    attempt = coord.live_attempts().get(str(card.get("childId") or ""))
+    return attempt is not None and card.get("job_id") in (None, "", attempt)
+
+
 def settle_publish_journals(records: Iterable[jobs.DownstreamJob], coordinator: JobCoordinator | None = None) -> None:
-    """At startup, settle each interrupted publish whose attempt will not resume (a worker that forgot it, say).
+    """At startup, settle each interrupted publish whose attempt will not resume (a worker that forgot it, say), and
+    drop the record of each finished one whose outcome is saved.
 
     A live attempt's resumed run settles its own journal when it publishes again.
     """
     coord = current_coordinator(coordinator)
-    live = {
-        (job.id, child.id)
-        for job in records
-        if job.state in jobs.ACTIVE_JOB_STATES
-        for child in job.children
-        if child.attempt_job_id
-    }
-    runs_dir = coord.runs_dir()
-    journals_dir = runs_dir / "publish-journals"
-    if not journals_dir.is_dir():
-        return
-    for journal in sorted(journals_dir.glob("*.json")):
+    live = any(child.attempt_job_id for job in records if job.state in jobs.ACTIVE_JOB_STATES for child in job.children)
+    for journal in _publish_journals(coord):
         try:
             card = read_run_card(journal.stem, coordinator=coord, strict=True)
+            if live if card is None else _publish_is_live(card, coord):
+                continue
         except OSError:
             continue
-        if card is None:
-            if live:
-                continue
-        elif (card.get("batch"), card.get("childId")) in live:
+        _discard_staging(_staging_root(coord) / journal.stem, coord, forget=True)
+
+
+def _published_attempt(child: jobs.JobChild, coord: JobCoordinator) -> tuple[Path, list[PublishEntry]] | None:
+    """The staging folder and entries of the publish that moved every file of the attempt an item holds, if one did.
+
+    JobFailed when that attempt's journal cannot be read: its download ended, but not where its files are.
+    """
+    for journal in _publish_journals(coord):
+        card = None
+        with contextlib.suppress(OSError):
+            card = read_run_card(journal.stem, coordinator=coord, strict=True)
+        if card and card.get("childId") == child.id and card.get("job_id") == child.attempt_job_id:
+            staging = _staging_root(coord) / journal.stem
+            try:
+                entries = _read_publish_journal(staging, coord)
+            except OSError as exc:
+                raise _unreadable_publish(journal) from exc
+            if _publish_finished(entries):
+                return staging, entries
+    return None
+
+
+def _finish_published(run: EpisodeRun, child: jobs.JobChild, staging: Path, entries: list[PublishEntry]) -> None:
+    """Report a download whose files were all published before a kill: it moves and downloads nothing."""
+    run.attempt_generation = child.attempt_generation
+    run.publish_staging = staging
+    run.card.update(
+        job_id=child.attempt_job_id,
+        attempt_generation=child.attempt_generation,
+        output_files=[str(dst) for _, _, dst, _ in entries],
+    )
+    if gone := [dst.name for item, _, dst, backups in entries if not _published_by_journal(item, dst, backups)]:
+        raise JobFailed(
+            f"DownStream restarted after downloading these files, and they were moved or replaced since: "
+            f"{', '.join(gone)}. Retry to download them again."
+        )
+    with contextlib.suppress(OSError):
+        # Marks it done if the kill came first: once reported as downloaded, nothing may take it for a part publish.
+        _settle_publish_journal(staging, run.coordinator)
+    _delivered(run.coordinator, child)
+    run.finish("downloaded")
+
+
+def _name_key(path: Path) -> str:
+    """One spelling for the names that a case-insensitive or normalizing share takes for the same file."""
+    return unicodedata.normalize("NFC", str(path)).casefold()
+
+
+def _unreadable_publish(journal: Path) -> JobFailed:
+    return JobFailed(
+        "DownStream cannot read its record of an interrupted download of this item, so it left the output folder as it "
+        f"is. Check the files there, delete {journal.name} from runs/publish-journals in the data folder, then retry."
+    )
+
+
+def _unsettled_publish(entries: list[PublishEntry]) -> JobFailed:
+    left = []
+    for item, _, dst, backups in entries:
+        originals = [f"{p.name} (the original {dst.name})" for p in backups if p.exists()]
+        if _published_by_journal(item, dst, backups) or (originals and dst.exists()):
+            left.append(dst.name)
+        left += originals
+    return JobFailed(
+        f"DownStream could not clean up after an interrupted download. Nothing was published. Left in the output "
+        f"folder: {', '.join(left) or 'nothing'}. Check the folder's free space and permissions, or move these files, "
+        "then retry."
+    )
+
+
+def _other_publishes(run: EpisodeRun, staging: Path, wanted: Mapping[str, Path], *, settle: bool) -> dict[Path, Path]:
+    """Deal with the part-done publishes of other attempts, before this one picks its names in ``wanted``.
+
+    With ``settle``, each one that a dead attempt left at those names, or an earlier attempt of this item anywhere, is
+    finished or undone. Without, under the folder locks that stop any other publish there, one still left fails this
+    publish, unless its attempt is live. The destinations that part-done publishes still claim are returned, for this
+    one to treat as taken.
+    """
+    coord, item = run.coordinator, run.card.get("childId")
+    claimed: dict[Path, Path] = {}
+    for journal in _publish_journals(coord):
+        if journal.stem == staging.name:
             continue
-        _discard_staging(_staging_root(coord) / journal.stem, coord)
+        other = _staging_root(coord) / journal.stem
+        card = read_run_card(journal.stem, coordinator=coord, strict=True)
+        # An item has one live attempt, and this run holds its own: an earlier attempt of the same item has ended.
+        same_item = bool(item) and card is not None and card.get("childId") == item
+        try:
+            entries = _read_publish_journal(other, coord)
+        except OSError as exc:
+            if same_item and not settle:
+                raise _unreadable_publish(journal) from exc
+            continue  # it names no files that can be trusted: whatever is there is an ordinary collision
+        if not entries or _publish_done(entries):
+            continue
+        at_names = {_name_key(p) for _, src, dst, _ in entries for p in (dst, dst.with_name(src.name))} & wanted.keys()
+        if at_names and not same_item and card is not None and _publish_is_live(card, coord):
+            claimed.update((wanted[key], journal) for key in at_names & {_name_key(dst) for _, _, dst, _ in entries})
+        elif at_names or same_item:
+            # Without its run card, it may belong to any other attempt still live.
+            unknown = card is None and any(live != item for live in coord.live_attempts())
+            if settle and not unknown:
+                # A complete set goes only when its run reported a failure: after a kill it is a finished download.
+                _discard_staging(other, coord, undo=same_item and bool(card and card.get("outcome")), forget=True)
+            elif not settle:
+                raise _unsettled_publish(entries)
+        claimed.update((dst, journal) for _, _, dst, _ in entries)
+    return claimed
 
 
 def _publish_staged_direct_outputs(
@@ -9932,12 +10097,13 @@ def _publish_staged_direct_outputs(
     coord = run.coordinator
     staging_resolved = _validate_staging_dir(staging, coord)
     run.verify_ownership()
+    run.publish_staging = staging_resolved
     try:
         kept = _settle_publish_journal(staging_resolved, coord)
+        if kept is None:
+            raise _unsettled_publish(_read_publish_journal(staging_resolved, coord))
     except OSError as exc:
         raise JobFailed(f"Failed to recover an interrupted publish: {no_credentials(exc)}") from exc
-    if kept is None:
-        raise JobFailed("Failed to recover an interrupted publish")
     if kept:
         return "downloaded", kept
     effective_policy = "replace" if overwrite else str(policy or "refuse").strip().lower()
@@ -10001,6 +10167,8 @@ def _publish_staged_direct_outputs(
     target_dir = jobs.direct_output_path(str(out), downloads_root)
     target_dir.mkdir(parents=True, exist_ok=True)
     target_resolved = target_dir.resolve()
+    wanted = {_name_key(dst): dst for dst in (target_resolved / rel_path for rel_path, *_ in staged_entries)}
+    _other_publishes(run, staging_resolved, wanted, settle=True)
 
     lock_dirs = sorted(
         {
@@ -10014,9 +10182,10 @@ def _publish_staged_direct_outputs(
             stack.enter_context(_publish_lock(lock_dir))
         run.verify_ownership()
         target_dir = jobs.direct_output_path(str(out), downloads_root)
+        others = _other_publishes(run, staging_resolved, wanted, settle=False)
         planned: list[tuple[Path, Path, Path]] = []
-        # Destination -> the staged file that will be written there.
-        claimed_dsts: dict[Path, Path] = {}
+        # Destination -> the staged file that will be written there, or the journal of the publish that claims it.
+        claimed_dsts = dict(others)
         skipped_count = 0
         # A sidecar or standalone track named after a video (movie.en.srt) goes with the number keep_both gives it.
         videos = [rel for rel, _, is_video in staged_entries if is_video]
@@ -10055,6 +10224,10 @@ def _publish_staged_direct_outputs(
                 if effective_policy == "keep_both":
                     numbered_stems[rel_path] = _keep_both_stem(dst, tails, claimed_dsts)
                     dst = dst.with_name(numbered_stems[rel_path] + dst.suffix)
+                elif dst in others:
+                    raise JobFailed(
+                        f"Another download has not finished publishing {dst.name}. Resume or stop it, then retry."
+                    )
                 elif effective_policy != "replace":
                     raise JobFailed(f"Destination file already exists: {dst.name}")
             claimed_dsts[dst] = rel_path
@@ -10104,7 +10277,7 @@ def _publish_staged_direct_outputs(
                 moved.append((src, dst))  # first: a cross-device copy can land and then fail to remove its source
                 _move_with_exdev_fallback(src, dst, lambda copy, entry=entry: note_copy(entry, copy))
             _flush_publish(_journal_paths(entries))
-            _drop_journal(journal, entries)
+            _mark_published(journal, entries)
         except (OSError, jobs.AttemptConflict) as exc:
             undone = True
             for src, dst in reversed(moved):
@@ -10257,7 +10430,8 @@ def _submit_direct(
                 skipped_titles=run.card.get("skipped_titles") or [],
             )
     finally:
-        if not _has_unconfirmed_attempt(run) and not _taken_over(run) and _discard_staging(staging, coord):
+        # A set of files not marked done here is from a publish that failed, so none of it stays.
+        if not _has_unconfirmed_attempt(run) and not _taken_over(run) and _discard_staging(staging, coord, undo=True):
             run.card.pop("staging_dir", None)
 
 
@@ -10278,6 +10452,9 @@ def run_direct_child(
             no_mux = bool(isinstance(dl, dict) and dl.get("--no-mux"))
             existing_backend = child.attempt_backend or (child.submission.backend if child.submission else "")
             run.card["backend"] = existing_backend
+            if child.attempt_job_id and (published := _published_attempt(child, coord)):
+                _finish_published(run, child, *published)
+                return
             if child.attempt_job_id or child.submission:
                 recovered = resume_durable_attempt(run, batch, child, existing_backend)
                 if recovered == "finished":
@@ -10368,7 +10545,7 @@ def run_direct_child(
                             staging is not None
                             and not _has_unconfirmed_attempt(run)
                             and not _taken_over(run)
-                            and _discard_staging(staging, coord)
+                            and _discard_staging(staging, coord, undo=True)
                         ):
                             run.card.pop("staging_dir", None)
             else:

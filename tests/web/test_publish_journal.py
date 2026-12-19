@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import stat
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -104,6 +105,13 @@ def _cross_device(sync, m, *, kill_at: Path) -> None:
     m.setattr(Path, "unlink", unlink)
 
 
+def _marked_done(sync, stage: Path) -> bool:
+    """The publish finished; its journal stays as its record until the run's outcome is saved."""
+    return all(
+        entry.get("done") for entry in json.loads(sync._publish_journal_path(stage, sync.COORDINATOR).read_text())
+    )
+
+
 def _contents(folder: Path) -> dict[str, str]:
     return {p.name: p.read_text() for p in sorted(folder.iterdir()) if p.is_file()}
 
@@ -138,6 +146,8 @@ def test_kill_mid_publish_then_resume_publishes_every_file(env, monkeypatch):
     assert sorted(published) == sorted(str(out / name) for name in FILES)
     assert _contents(out) == {name: f"new {name}" for name in FILES}
     assert not list(out.glob(".downstream-backup-*"))
+    assert _marked_done(sync, stage)
+    run.finish("downloaded")
     assert not sync._publish_journal_path(stage, sync.COORDINATOR).exists()
 
 
@@ -367,19 +377,32 @@ def test_a_superseded_attempt_never_settles_a_journal(env, monkeypatch):
     assert (out / "movie.mkv").read_text() == "new movie.mkv"
 
 
-def test_published_files_are_flushed_before_the_journal_goes(env, monkeypatch):
+def test_published_files_are_flushed_before_the_journal_is_marked_done(env, monkeypatch):
     sync, run, stage, out = env
-    journal = sync._publish_journal_path(stage, sync.COORDINATOR)
     flushed: list[Path] = []
 
     def flush(paths):
-        assert journal.is_file()  # a power cut before this point still has the journal to undo the moves
+        assert not _marked_done(sync, stage)  # a power cut before this point still has the journal to undo the moves
         flushed.extend(paths)
 
     monkeypatch.setattr(sync, "_flush_publish", flush)
     _publish(sync, run, stage, out)
 
-    assert {out / name for name in FILES} <= set(flushed) and not journal.exists()
+    assert {out / name for name in FILES} <= set(flushed) and _marked_done(sync, stage)
+
+
+def test_a_finished_run_does_not_wait_for_another_publish_to_the_folder(env):
+    """That one can be copying a large file to another disk for minutes."""
+    sync, run, stage, out = env
+    _publish(sync, run, stage, out)
+
+    with sync._publish_lock(out):
+        finish = threading.Thread(target=run.finish, args=("downloaded",), daemon=True)
+        finish.start()
+        finish.join(10)
+        assert not finish.is_alive()
+
+    assert not sync._publish_journal_path(stage, sync.COORDINATOR).exists() and not stage.exists()
 
 
 def test_another_file_of_the_same_size_and_time_is_never_taken_for_the_publish(env, monkeypatch):
@@ -492,10 +515,10 @@ def test_a_share_whose_folders_refuse_fsync_still_writes_the_journal(env, monkey
 
     assert _publish(sync, run, stage, out)[0] == "downloaded"
     assert _contents(out) == {name: f"new {name}" for name in FILES}
-    assert not sync._publish_journal_path(stage, sync.COORDINATOR).exists()
+    assert _marked_done(sync, stage)
 
 
-def test_an_io_error_after_the_journal_goes_puts_it_back(env, monkeypatch):
+def test_an_io_error_as_the_journal_is_marked_done_unmarks_it(env, monkeypatch):
     sync, run, stage, out = env
     journal = sync._publish_journal_path(stage, sync.COORDINATOR)
     real_move, real_sync = sync._move_with_exdev_fallback, sync.fsync_directory
@@ -505,18 +528,18 @@ def test_an_io_error_after_the_journal_goes_puts_it_back(env, monkeypatch):
     monkeypatch.setattr(sync, "_move_with_exdev_fallback", real_move)
 
     def fsync_directory(folder):
-        if Path(folder) == journal.parent and not journal.exists():
+        if Path(folder) == journal.parent and _marked_done(sync, stage):
             raise OSError(errno.EIO, "Input/output error")
         return real_sync(folder)
 
     monkeypatch.setattr(sync, "fsync_directory", fsync_directory)
 
     assert not sync._discard_staging(stage, sync.COORDINATOR)
-    assert journal.is_file() and stage.is_dir()
+    assert not _marked_done(sync, stage) and stage.is_dir()
     assert len(list(out.glob(".downstream-backup-*"))) == 2
 
     monkeypatch.setattr(sync, "fsync_directory", real_sync)
-    assert sync._discard_staging(stage, sync.COORDINATOR)
+    assert sync._discard_staging(stage, sync.COORDINATOR, forget=True)
     assert not journal.exists() and not stage.exists()
     assert _contents(out) == {name: f"new {name}" for name in FILES}
 
