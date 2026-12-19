@@ -222,7 +222,7 @@ class EmbeddedAuth:
             session.end()
             cache_tag = session.cache_tag
             cache_data = (
-                request_cache.collect_cache_files(cache_tag, cache_root=session.cache_root)
+                request_cache.collect_cache_files(cache_tag, cache_roots=session.cache_roots)
                 if cache_tag and session_handlers.client_owns_login(session)
                 else {}
             )

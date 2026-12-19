@@ -17,7 +17,7 @@ import threading
 import time
 import uuid
 from collections import Counter, deque
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -46,7 +46,31 @@ SWEEP_INTERVAL = 5.0
 
 DRAIN_WARNING = "This server restarts for an update after the open downloads finish; this download continues"
 
-CacheTarget = tuple[str | None, Path | None]  # a session cache tag and the cache root it was made under
+CacheTarget = tuple[str | None, Iterable[Path] | None]  # a session cache tag and the cache roots it can be under
+
+_cache_moves: list[Path] = []  # every root a config reload made live, oldest first; append-only, as any thread reads it
+
+
+def record_cache_move(root: Path) -> None:
+    """Tell every remote session that ``directories.cache`` is now ``root``. Reloads call this from a worker thread."""
+    _cache_moves.append(root)
+
+
+class CacheRoots:
+    """Every cache root that was live since a remote session started, the most recently live one last.
+
+    The service's Cacher follows ``directories.cache``, so a session can have files under each of them. Each read
+    includes the moves so far, because a request or a login can write files after its session ended.
+    """
+
+    def __init__(self) -> None:
+        # Count first. A reload records a move after it makes it, so a move in between is still recorded for this one.
+        self._earlier_moves = len(_cache_moves)
+        self._first = Path(config.directories.cache)
+
+    def __iter__(self) -> Iterator[Path]:
+        roots = [self._first, *_cache_moves[self._earlier_moves :], Path(config.directories.cache)]
+        return reversed(dict.fromkeys(reversed(roots)))
 
 
 def session_not_found(session_id: str) -> APIError:
@@ -77,7 +101,7 @@ class SessionEntry:
     creator_ip: str | None = None
     owner_key: str | None = None  # X-Secret-Key that owns this session
     cache_tag: str | None = None
-    cache_root: Path | None = None  # directories.cache when the session was made; a config reload can move the live one
+    cache_roots: CacheRoots = field(default_factory=CacheRoots, repr=False, compare=False)
     server_account: str | None = None  # profile name when the server lent its own account
     licensing: LicensingMode = NO_DEVICE
     client_auth: bool = False  # the login is the client's: it succeeded without a server account
@@ -279,6 +303,7 @@ class PendingCreate:
     creator_ip: str | None
     named: bool = True
     ended: bool = False
+    cache_roots: CacheRoots = field(default_factory=CacheRoots, init=False, repr=False)
 
     def require_live(self) -> None:
         """Raise when a DELETE or a newer create of the same id ended it."""
@@ -389,7 +414,6 @@ class SessionStore:
         creator_ip: str | None = None,
         server_account: str | None = None,
         cache_tag: str | None = None,
-        cache_root: Path | None = None,
         policy: KeyPolicy | None = None,
         licensing: LicensingMode = NO_DEVICE,
         client_auth: bool = False,
@@ -436,7 +460,7 @@ class SessionStore:
                 creator_ip=creator_ip,
                 server_account=server_account,
                 cache_tag=cache_tag,
-                cache_root=Path(cache_root if cache_root is not None else config.directories.cache),
+                cache_roots=pending.cache_roots if pending is not None else CacheRoots(),
                 policy=policy,
                 licensing=licensing,
                 client_auth=client_auth,
@@ -508,7 +532,7 @@ class SessionStore:
         return not entry.in_use and entry.idle_seconds > self._idle_limit(entry)
 
     def _retire(self, entry: SessionEntry, reason: str | None) -> CacheTarget:
-        """End a remote session under the store lock and return its cache tag and root, for removal outside the lock.
+        """End a remote session under the store lock and return its cache tag and roots, for removal outside the lock.
 
         A reason goes to the dashboard delete event and schedules a staged service reload; the shutdown
         retire passes None and does neither.
@@ -520,7 +544,7 @@ class SessionStore:
         if reason is not None:
             _publish("delete", entry, reason)
             _schedule_pending_reload(entry.service_tag)
-        return entry.cache_tag, entry.cache_root
+        return entry.cache_tag, entry.cache_roots
 
     async def _end_after_work(self, entry: SessionEntry, busy: bool) -> None:
         """Close the service once its login and the request that holds the lock return, on a worker thread.
@@ -534,7 +558,7 @@ class SessionStore:
             if entry.service_instance is not None:
                 await asyncio.to_thread(entry.close_service)
             if busy:
-                await self.remove_cache_dirs([(entry.cache_tag, entry.cache_root)])
+                await self.remove_cache_dirs([(entry.cache_tag, entry.cache_roots)])
 
     def track_login(self, task: asyncio.Task[None]) -> None:
         """Hold a strong reference to a task that can outlive its remote session, so that close() can wait for it."""
@@ -591,25 +615,20 @@ class SessionStore:
     async def remove_cache_dirs(cls, cache_tags: Sequence[str | None | CacheTarget]) -> None:
         """Remove the cache directories of ended remote sessions on a worker thread, outside the store lock.
 
-        Each item is a ``(cache_tag, cache_root)`` pair from ``_retire``, or a bare tag under the live cache root.
+        Each item is a ``(cache_tag, cache_roots)`` pair from ``_retire``, or a bare tag under the live cache root.
         """
         targets = [tag if isinstance(tag, tuple) else (tag, None) for tag in cache_tags]
         if any(tag for tag, _ in targets):
-            await asyncio.to_thread(lambda: [cls.cleanup_cache_dir(tag, cache_root=root) for tag, root in targets])
+            await asyncio.to_thread(lambda: [cls.cleanup_cache_dir(tag, cache_roots=roots) for tag, roots in targets])
 
     @staticmethod
-    def cleanup_cache_dir(cache_tag: str | None, *, cache_root: Path | None = None) -> None:
-        """Remove the remote session cache directory and empty parents, under ``cache_root`` and the live cache root.
-
-        ``cache_root`` is the root the session was made under. A config reload can move ``directories.cache`` after
-        that, and the service's Cacher then writes the same tag under the new root.
-        """
+    def cleanup_cache_dir(cache_tag: str | None, *, cache_roots: Iterable[Path] | None = None) -> None:
+        """Remove the remote session cache directory and empty parents under each root, or under the live cache root."""
         if not cache_tag:
             return
         import shutil
 
-        live_root = Path(config.directories.cache)
-        for base_dir in dict.fromkeys((Path(cache_root) if cache_root is not None else live_root, live_root)):
+        for base_dir in cache_roots or (Path(config.directories.cache),):
             cache_dir = base_dir / cache_tag
             if cache_dir.is_dir():
                 try:

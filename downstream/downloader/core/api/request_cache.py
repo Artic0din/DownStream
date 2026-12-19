@@ -113,15 +113,14 @@ def write_client_cache(cache_data: Any, cache_tag: str, *, cache_root: Path | No
             log.warning(f"Skipping session cache key {sanitize_log(safe_name)}: {e}")
 
 
-def collect_cache_files(cache_tag: str, *, cache_root: Path | None = None) -> dict[str, str]:
+def collect_cache_files(cache_tag: str, *, cache_roots: Iterable[Path] | None = None) -> dict[str, str]:
     """Read the cache directory ``cache_tag`` back as a ``cache`` map for the client.
 
-    ``cache_root`` is the root the session was made under. When a config reload has moved ``directories.cache``
-    since, the files the service's Cacher wrote under the live root are newer, so they win.
+    ``cache_roots`` holds the roots to read, or None for the live one. A key under several roots has its newest value
+    under the last of them.
     """
     cache_data: dict[str, str] = {}
-    live_root = Path(config.directories.cache)
-    for root in dict.fromkeys((Path(cache_root) if cache_root is not None else live_root, live_root)):
+    for root in cache_roots or (Path(config.directories.cache),):
         cache_dir = root / cache_tag
         if not cache_dir.is_dir():
             continue
