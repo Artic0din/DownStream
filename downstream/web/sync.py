@@ -9315,7 +9315,9 @@ def resume_durable_attempt(
                 job_id=current_child.attempt_job_id,
             ),
         ):
-            return "submit"
+            if await_job_resume(run, batch):
+                return "submit"
+            run.finish("stopped")
         else:
             cause = no_credentials(error.cause)
             run.say(no_credentials(error))

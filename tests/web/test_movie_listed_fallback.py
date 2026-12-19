@@ -336,6 +336,35 @@ def test_the_listed_step_is_downloaded_on_a_remote_worker(film: Film) -> None:
         worker.close()
 
 
+def test_a_job_paused_over_a_restart_waits_before_it_takes_the_listed_step(film: Film) -> None:
+    worker = MockWorkerHTTP(film.downloads, services=["AMZN"])
+    staging = film.downloads / ".downstream-staging" / "before-the-restart"
+    staging.mkdir(parents=True)
+    seen = f"{worker.worker_downloads}/{staging.relative_to(film.downloads)}"
+    worker.jobs_data["00000001-hevc"] = {"job_id": "00000001-hevc", "parameters": {"output_dir": seen}, **REFUSED}
+    asked: list[str] = []
+    worker.on_start = lambda body: asked.append(body["vcodec"][0])
+    try:
+        film.admit()
+        _configure_worker(film.sync, worker, service="AMZN")
+        child = film.job.children[0].id
+        film.sync.job_store().start_child_attempt(film.batch, child, "00000001-hevc", backend="eu-worker")
+        film.sync.pause_job(film.batch, True)
+        worker.draining = True  # it takes no new download for now
+        running = threading.Thread(target=film.run, daemon=True)
+        running.start()
+        wait_for(lambda: film.job.children[0].listed_fallback_started)
+        running.join(0.5)
+        assert running.is_alive() and film.job.state == "paused"
+        worker.draining = False
+        film.sync.pause_job(film.batch, False)
+        running.join(10)
+        assert film.job.children[0].state == "completed" and asked == ["AVC"]
+    finally:
+        film.sync.COORDINATOR.close_workers()
+        worker.close()
+
+
 @pytest.mark.parametrize("wrote", [False, True], ids=["nothing-written", "video-written"])
 def test_a_restart_follows_a_remote_workers_first_step_to_the_listed_one(film: Film, wrote: bool) -> None:
     worker = MockWorkerHTTP(film.downloads, services=["AMZN"])
@@ -569,6 +598,17 @@ def test_a_restart_that_cant_tell_where_the_first_step_wrote_takes_no_other(film
     assert kill_and_restart(film, on_read="HEVC", change=forget) == "failed"
     assert film.engine.asked == ["HEVC"]
     assert film.card["cause"] == REFUSED["error_message"]
+
+
+def test_a_stop_after_a_restart_that_the_refusal_beat_still_ends_the_download(film: Film) -> None:
+    def stopped(engine: Engine) -> None:
+        film.monkeypatch.setattr(film.sync, "no_cdm", lambda *a, **kw: "No CDM configured")
+        engine.on_read = lambda job: film.sync.stop_waiting_runs(list(film.sync.COORDINATOR.active_runs))
+
+    film.monkeypatch.setattr(film, "restart", film.run)  # the same process: its patches are kept
+    assert kill_and_restart(film, on_read="HEVC", change=stopped) == "stopped"
+    assert film.engine.asked == ["HEVC"]
+    assert film.card["outcome"] == "stopped"
 
 
 def test_a_restart_tells_why_another_failure_ended_the_first_step(film: Film) -> None:
