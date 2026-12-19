@@ -1,8 +1,11 @@
 """Validate browser runs before startup and preserve failures through the command exit."""
 
 import json
+import os
+import signal
+import subprocess
 import sys
-from time import monotonic
+from time import monotonic, sleep
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -64,6 +67,11 @@ def browser_cli(monkeypatch, tmp_path):
     return output
 
 
+def mock_checkout(monkeypatch, read):
+    monkeypatch.setattr(runner, "provenance", read)
+    monkeypatch.setattr(runner, "final_provenance", read)
+
+
 @pytest.mark.parametrize("state", ["cold", "routes"])
 @pytest.mark.parametrize("choice", ["unknown", "movies"])
 def test_bad_selection_stops_before_browser_setup(browser_cli, state, choice, monkeypatch, capsys):
@@ -99,7 +107,7 @@ def test_exit_code_keeps_an_earlier_failure_even_when_the_last_cell_passes(brows
         report["cells"]["cold/movies"] = {"samples": [good]}
 
     monkeypatch.setenv("TZ", "Australia/Melbourne")
-    monkeypatch.setattr(runner, "provenance", lambda: {"instrumentation": "test"})
+    mock_checkout(monkeypatch, lambda: {"instrumentation": "test"})
     monkeypatch.setattr(runner, "benchmark", collect)
     assert runner.main() == expected
     cells = json.loads(browser_cli.read_text())["cells"]
@@ -120,7 +128,7 @@ def test_missing_worker_count_cannot_hide_a_known_failure_in_the_same_cell(brows
         }
 
     monkeypatch.setenv("TZ", "Australia/Melbourne")
-    monkeypatch.setattr(runner, "provenance", lambda: {"instrumentation": "test"})
+    mock_checkout(monkeypatch, lambda: {"instrumentation": "test"})
     monkeypatch.setattr(runner, "benchmark", collect)
     assert runner.main() == 1
     assert json.loads(capsys.readouterr().out.split(" ", 1)[1])["failed_worker_requests"] is None
@@ -144,7 +152,7 @@ def test_cli_separates_excluded_request_errors_from_valid_visits(browser_cli, mo
         }
 
     monkeypatch.setenv("TZ", "Australia/Melbourne")
-    monkeypatch.setattr(runner, "provenance", lambda: {"instrumentation": "test"})
+    mock_checkout(monkeypatch, lambda: {"instrumentation": "test"})
     monkeypatch.setattr(runner, "benchmark", collect)
     assert runner.main() == 1
     summary = json.loads(capsys.readouterr().out.split(" ", 1)[1])
@@ -173,7 +181,7 @@ def test_checkout_change_fails_the_command_even_when_every_sample_passes(browser
         checkout["build"] = "after"
 
     monkeypatch.setenv("TZ", "Australia/Melbourne")
-    monkeypatch.setattr(runner, "provenance", checkout.copy)
+    mock_checkout(monkeypatch, checkout.copy)
     monkeypatch.setattr(runner, "benchmark", collect)
     assert runner.main() == 1
     report = json.loads(browser_cli.read_text())
@@ -184,13 +192,11 @@ def test_checkout_change_fails_the_command_even_when_every_sample_passes(browser
 def test_final_git_failure_keeps_the_observation_and_rejects_the_run(browser_cli, monkeypatch, capfd):
     sys.argv.extend(["--state", "cold", "--only", "movies"])
     sample = {"outcome": "ok", "visible_ms": 20, "overflow_px": 0}
-    verify = runner.provenance
 
     def collect(args, folder, report):
         report["conditions"] = {"schema": 1}
         report["cells"]["cold/movies"] = {"samples": [sample.copy()]}
         monkeypatch.setenv("GIT_DIR", str(folder / "private-git-path"))
-        monkeypatch.setattr(runner, "provenance", verify)
 
     monkeypatch.setenv("TZ", "Australia/Melbourne")
     monkeypatch.setattr(runner, "provenance", lambda: {"instrumentation": "before"})
@@ -207,6 +213,150 @@ def test_final_git_failure_keeps_the_observation_and_rejects_the_run(browser_cli
         scorecard([report], report)
 
 
+@pytest.fixture
+def checkout_env(tmp_path, fault):
+    sample = {"outcome": "ok", "visible_ms": 31, "overflow_px": 0, **CONNECTED}
+    root = tmp_path / "checkout"
+    for name in ("tools/ci/benchmark_observer.js", "tests/web/beta/beta_harness.py", "downstream/web/dist/index.html"):
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    git = tmp_path / "git"
+    git.write_text("""#!/bin/sh
+if [ "${FAULT#single-}" = git ] && [ -f "$CASE/collected" ] && [ "$1" = log ]; then
+    echo "$PPID $$" > "$CASE/pids"
+    echo private-command-output >&2
+    exec sleep 8
+fi
+""")
+    git.chmod(0o700)
+    (tmp_path / "sitecustomize.py").write_text("""
+import json
+import os
+import sys
+import time
+from pathlib import Path
+from tools.ci import benchmark_frontend as runner
+
+case = Path(os.environ["CASE"])
+runner.ROOT = case / "checkout"
+
+index = runner.ROOT / "downstream/web/dist/index.html"
+fault = os.environ["FAULT"]
+if fault == "single-git":
+    os.killpg = os.kill
+    if (case / "collected").exists():
+        def delay_verifier_kill(event, args):
+            if event == "os.kill":
+                time.sleep(0.2)
+
+        sys.addaudithook(delay_verifier_kill)
+
+def collect(args, folder, report):
+    report["cells"]["cold/movies"] = {"samples": [json.loads(os.environ["SAMPLE"])]}
+    if fault == "changed":
+        index.write_text("new bundle")
+    (case / "collected").touch()
+
+def on_open(event, args):
+    if event != "open" or args[0] != str(index) or not (case / "collected").exists():
+        return
+    (case / "pids").write_text(str(os.getpid()))
+    if fault == "crash":
+        os._exit(23)
+    if fault == "bundle":
+        time.sleep(8)
+
+runner.benchmark = collect
+sys.addaudithook(on_open)
+""")
+    return {
+        **os.environ,
+        "FAULT": fault,
+        "SAMPLE": json.dumps(sample),
+        "CASE": str(tmp_path),
+        "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"],
+        "PYTHONPATH": str(tmp_path) + os.pathsep + str(runner.ROOT),
+    }
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Uses a shell Git stub and POSIX process IDs")
+@pytest.mark.parametrize(
+    "fault, expected",
+    [
+        ("normal", None),
+        ("changed", "checkout-changed"),
+        ("git", "checkout-unverified"),
+        ("single-git", "checkout-unverified"),
+        ("bundle", "checkout-unverified"),
+        ("crash", "checkout-unverified"),
+    ],
+)
+def test_final_checkout_saves_samples_and_stops_children(browser_cli, tmp_path, checkout_env, expected):
+    sample = json.loads(checkout_env["SAMPLE"])
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from tools.ci.benchmark_frontend import main; raise SystemExit(main())",
+            *sys.argv[1:],
+            "--state",
+            "cold",
+            "--timeout",
+            "60000",
+        ],
+        env=checkout_env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    for pid in (tmp_path / "pids").read_text().split():
+        with pytest.raises(ProcessLookupError):
+            os.kill(int(pid), 0)
+    raw = browser_cli.read_text()
+    assert str(tmp_path) not in raw
+    assert "private-command-output" not in raw + result.stdout + result.stderr
+    report = json.loads(raw)
+    assert report.get("aborted") == expected
+    assert result.returncode == int(expected is not None)
+    assert report["cells"]["cold/movies"]["samples"] == [sample]
+    if expected:
+        for before, after in [([report], {}), ([{}], report)]:
+            with pytest.raises(ValueError, match="aborted"):
+                scorecard(before, after)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Uses POSIX process groups")
+@pytest.mark.parametrize("fault", ["git", "bundle"])
+def test_blocked_verifier_stops_after_runner_dies(tmp_path, checkout_env):
+    (tmp_path / "collected").touch()
+    marker = tmp_path / "pids"
+    command = "from tools.ci import benchmark_frontend as b; b.FINAL_CHECK_SECONDS = 1; b.final_provenance()"
+    with subprocess.Popen([sys.executable, "-c", command], env=checkout_env) as parent:
+        try:
+            limit = monotonic() + 5
+            while not marker.exists() or not marker.read_text().strip():
+                assert parent.poll() is None and monotonic() < limit
+                sleep(0.02)
+            pids = [int(pid) for pid in marker.read_text().split()]
+            assert os.getpgid(pids[0]) == pids[0] != parent.pid
+        finally:
+            parent.kill()
+    assert parent.returncode == -signal.SIGKILL
+
+    limit = monotonic() + 2
+    for pid in pids:
+        while monotonic() < limit:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            sleep(0.02)
+        else:
+            os.killpg(pids[0], signal.SIGKILL)
+            pytest.fail(f"Checkout process {pid} outlived its deadline")
+
+
 def test_interrupt_during_final_verification_saves_the_report_before_propagating(browser_cli, monkeypatch):
     sys.argv.extend(["--state", "cold", "--only", "movies"])
     sample = {"outcome": "ok", "visible_ms": 20, "overflow_px": 0}
@@ -216,7 +366,7 @@ def test_interrupt_during_final_verification_saves_the_report_before_propagating
         report["cells"]["cold/movies"] = {"samples": [sample.copy()]}
 
     monkeypatch.setenv("TZ", "Australia/Melbourne")
-    monkeypatch.setattr(runner, "provenance", Mock(side_effect=[{"instrumentation": "before"}, interrupt]))
+    mock_checkout(monkeypatch, Mock(side_effect=[{"instrumentation": "before"}, interrupt]))
     monkeypatch.setattr(runner, "benchmark", collect)
     with pytest.raises(KeyboardInterrupt) as exc:
         runner.main()
@@ -231,6 +381,7 @@ def test_interrupt_during_final_verification_saves_the_report_before_propagating
     [
         (FileNotFoundError("private-checkout"), "checkout-unverified"),
         (PermissionError("private-bundle"), "checkout-unverified"),
+        (json.JSONDecodeError("private-json", "{", 1), "checkout-unverified"),
         (UnicodeDecodeError("utf-8", b"\xff", 0, 1, "private-input"), "checkout-unverified"),
         ({"instrumentation": "before", "bundle": None}, "checkout-changed"),
     ],
@@ -249,7 +400,7 @@ def test_final_checkout_error_does_not_mask_driver_failure(
 
     monkeypatch.setenv("TZ", "Australia/Melbourne")
     initial = {"instrumentation": "before", "bundle": "present"}
-    monkeypatch.setattr(runner, "provenance", Mock(side_effect=[initial, final_check]))
+    mock_checkout(monkeypatch, Mock(side_effect=[initial, final_check]))
     monkeypatch.setattr(runner, "benchmark", collect)
     with pytest.raises(RuntimeError) as exc:
         runner.main()

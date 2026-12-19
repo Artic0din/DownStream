@@ -9,9 +9,11 @@ import json
 import multiprocessing
 import os
 import platform
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from contextlib import closing, suppress
@@ -27,6 +29,7 @@ from tools.ci import benchmark_observer as observer  # noqa: E402
 from tools.ci.benchmark_journeys import journey_table  # noqa: E402
 from tools.ci.benchmark_scorecard import connection_failure, summarize  # noqa: E402
 
+FINAL_CHECK_SECONDS = 5
 PROFILES = {
     "desktop": {"viewport": {"width": 1280, "height": 800}, "device_scale_factor": 1},
     "mobile": {
@@ -386,10 +389,7 @@ def fingerprint(paths):
     return digest.hexdigest()
 
 
-def provenance():
-    def git(*args):
-        return subprocess.check_output(["git", *args], cwd=ROOT, text=True, stderr=subprocess.DEVNULL).strip()
-
+def file_provenance():
     tools = ROOT / "tools/ci"
     sources = [
         *tools.glob("benchmark_*.py"),
@@ -398,12 +398,85 @@ def provenance():
     ]
     dist = ROOT / "downstream/web/dist"
     return {
-        "build": git("log", "-1", "--format=%H", "--", "downstream", "frontend"),
-        "harness": git("rev-parse", "HEAD"),
-        "dirty": bool(git("status", "--porcelain", "--untracked-files=normal")),
         "instrumentation": fingerprint(sources),
         "bundle": fingerprint(p for p in dist.rglob("*") if p.is_file()) if (dist / "index.html").is_file() else None,
     }
+
+
+def checkout_output(child, deadline):
+    timeout = None if deadline is None else deadline - time.monotonic()
+    data, _ = child.communicate(timeout=timeout)
+    if child.returncode:
+        raise subprocess.CalledProcessError(child.returncode, child.args)
+    return data
+
+
+def git_provenance(deadline=None):
+    def git(*args):
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError
+        with subprocess.Popen(
+            ["git", *args], cwd=ROOT, text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+        ) as child:
+            try:
+                return checkout_output(child, deadline).strip()
+            except BaseException:
+                child.kill()
+                raise
+
+    return {
+        "build": git("log", "-1", "--format=%H", "--", "downstream", "frontend"),
+        "harness": git("rev-parse", "HEAD"),
+        "dirty": bool(git("status", "--porcelain", "--untracked-files=normal")),
+    }
+
+
+def provenance():
+    return git_provenance() | file_provenance()
+
+
+def _run_verifier(deadline):
+    checkout = git_provenance(deadline)
+    watchdog = threading.Timer(deadline - time.monotonic(), os._exit, (1,))
+    watchdog.start()
+    try:
+        print(json.dumps(checkout | file_provenance()))
+    finally:
+        watchdog.cancel()
+
+
+def final_provenance():
+    deadline = time.monotonic() + FINAL_CHECK_SECONDS
+    child = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import sys; from tools.ci.benchmark_frontend import _run_verifier; _run_verifier(float(sys.argv[1]))",
+            str(deadline),
+        ],
+        cwd=ROOT,
+        start_new_session=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        return json.loads(checkout_output(child, deadline))
+    except BaseException as error:
+        # A single-process kill would strand Git if it beat the verifier's timeout cleanup.
+        if os.name != "posix" or isinstance(error, subprocess.TimeoutExpired):
+            with suppress(subprocess.TimeoutExpired):
+                child.wait(timeout=deadline + 1 - time.monotonic())
+        # Git can outlive a crashed verifier. Its process group still has the verifier's PID.
+        with suppress(ProcessLookupError):
+            if os.name == "posix":
+                os.killpg(child.pid, signal.SIGKILL)
+            else:
+                child.kill()
+        with suppress(subprocess.TimeoutExpired):
+            child.wait(timeout=1)
+        raise
+    finally:
+        child.stdout.close()
 
 
 def host_load():
@@ -459,8 +532,8 @@ def main():
                 report["conditions"]["instrumentation"] = identity["instrumentation"]
             checkout_error = "checkout-unverified"
             try:
-                with suppress(OSError, subprocess.SubprocessError, UnicodeError):
-                    checkout_error = "checkout-changed" if identity != provenance() else None
+                with suppress(OSError, subprocess.SubprocessError, UnicodeError, json.JSONDecodeError):
+                    checkout_error = "checkout-changed" if identity != final_provenance() else None
             finally:
                 if checkout_error:
                     report["checkout_error" if "aborted" in report else "aborted"] = checkout_error
