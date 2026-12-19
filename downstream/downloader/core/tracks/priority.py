@@ -176,10 +176,11 @@ def audio_format_rank(track: Audio, priority: Sequence[str]) -> int:
 
 def channel_rank(track: Audio, priority: Sequence[str]) -> int:
     """The first listed layout the track matches, 5.1 matching 6.0 as ``-c`` does."""
-    if not track.channels:
+    total = Audio.channel_total(track.channels or 0)
+    if not total or not math.isfinite(total):
         return len(priority)
-    total = math.ceil(Audio.channel_total(track.channels))
     layouts: list[str | float] = [Audio.parse_channels(layout) for layout in priority]
     return next(
-        (i for i, layout in enumerate(layouts) if math.ceil(Audio.channel_total(layout)) == total), len(priority)
+        (i for i, layout in enumerate(layouts) if math.ceil(Audio.channel_total(layout)) == math.ceil(total)),
+        len(priority),
     )

@@ -14,6 +14,7 @@ from downstream.downloader.core.dl_options import DEFAULT_DOWNLOAD_PARAMS
 from downstream.downloader.core.engine import EngineConfig
 from downstream.downloader.core.tracks.priority import PRIORITY_CONFIG
 from downstream.downloader.core.tracks.selection import select_best_audio
+from downstream.downloader.core.tracks.audio import Audio
 from downstream.downloader.core.tracks.tracks import Tracks, select_videos
 from downstream.downloader.core.tracks.video import Video
 from downstream.downloader.core.utilities import inherited_exclusions, matched_language_tags, resolve_sort_langs
@@ -521,7 +522,8 @@ def _preferred_video_id(
     v_inc, v_excl = _partition_exclusions(_normalize_tokens(request.get("v_lang")))
     l_inc, l_excl = _partition_exclusions(_normalize_tokens(request.get("lang")))
     wanted = v_inc or l_inc or ["orig"]
-    languages = resolve_sort_langs([tok for tok in wanted if tok != "best"], original, exact=exact)
+    by_language = resolve_sort_langs(wanted, original, exact=exact)
+    languages = [language for language in by_language if language != "best"]
     dropped = matched_language_tags(
         resolve_sort_langs(inherited_exclusions(v_inc, v_excl, l_excl), original, exact=exact),
         [v.language for v in listed.videos],
@@ -529,11 +531,11 @@ def _preferred_video_id(
         every_variant=True,
     )
     listed.videos = [v for v in listed.videos if str(v.language) not in dropped]
-    listed.sort_videos(languages, exact)
+    listed.sort_videos(by_language, exact)
     every_language = bool({"all", "best"} & set(wanted))
     if languages and "all" not in languages:  # empty when the original language is not known
         listed.videos = Tracks.by_language(listed.videos, languages, exact_match=exact)
-    qualities = quality.requested_heights(request)
+    qualities = sorted(quality.requested_heights(request), reverse=True)  # highest first, as ``--quality`` sorts them
     if qualities:
         in_any_quality = listed.videos
         listed.by_resolutions(qualities)
@@ -553,6 +555,13 @@ def _preferred_video_id(
     return picked[0].id if picked else None
 
 
+def _listed_audio(raw: dict[str, Any]) -> Audio:
+    try:
+        return deserialize_audio(raw)
+    except ValueError:  # an unreadable layout ranks like an unknown one, and doesn't cost the whole listing
+        return deserialize_audio({**raw, "channels": None})
+
+
 def _preferred_audio_ids(
     audio: Sequence[Mapping[str, Any]],
     raw_audio: Mapping[str, Mapping[str, Any]],
@@ -564,9 +573,7 @@ def _preferred_audio_ids(
     """What the downloader keeps of this audio, already filtered by everything but the language."""
     by_id = {item["id"]: item for item in audio}
     listed = Tracks()  # in the service's order, which settles a tie
-    listed.audio = [
-        deserialize_audio({**raw, "id": track_id}) for track_id, raw in raw_audio.items() if track_id in by_id
-    ]
+    listed.audio = [_listed_audio({**raw, "id": track_id}) for track_id, raw in raw_audio.items() if track_id in by_id]
     exact = bool(request.get("exact_lang"))
     a_inc, a_excl = _partition_exclusions(_normalize_tokens(request.get("a_lang")))
     l_inc, l_excl = _partition_exclusions(_normalize_tokens(request.get("lang")))

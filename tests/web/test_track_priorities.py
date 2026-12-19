@@ -189,6 +189,7 @@ VIDEO_REQUESTS: dict[str, dict[str, Any]] = {
     "generate-dv": {"generate_dv": True, "range_priority": ["DV"], "vcodec_priority": ["AVC"]},
     "quality": {"quality": [1080], "range_priority": ["SDR"], "vcodec_priority": ["HEVC"]},
     "exact-height": {"quality": [2160], "best_available": True, "range_priority": ["HLG", "SDR"]},
+    "lowest-quality-first": {"quality": [1080, 2160], "best_available": True, "range_priority": ["SDR"]},
     "missing-quality": {"quality": [480], "range_priority": ["SDR"]},
     "best-available": {"quality": [480], "best_available": True, "vcodec_priority": ["AVC"]},
     "best-available-range": {"quality": [480], "best_available": True, "range_priority": ["HDR10", "SDR"]},
@@ -197,6 +198,7 @@ VIDEO_REQUESTS: dict[str, dict[str, Any]] = {
     "language": {"lang": ["fr", "en"], "best_available": True, "range_priority": ["SDR"]},
     "video-language": {"v_lang": ["de"], "range_priority": ["SDR"]},
     "every-language": {"v_lang": ["all"], "range_priority": ["DV", "SDR"]},
+    "best-languages": {"v_lang": ["best"], "range_priority": ["SDR"]},
     "best-and-a-language": {"v_lang": ["best", "de"], "best_available": True, "range_priority": ["SDR"]},
     "excluded-language": {"v_lang": ["all", "-de"], "range_priority": ["DV", "SDR"]},
     "exact-excluded-language": {"v_lang": ["all", "-en"], "exact_lang": True, "range_priority": ["SDR"]},
@@ -292,6 +294,18 @@ def test_default_audio_is_what_the_downloader_keeps(
     request = {"best_available": True, **AUDIO_REQUESTS[request_name]}
     kept = downloader_keeps(monkeypatch, caplog, part, request)
     assert sorted(picker_default(part, request)["audio"]) == sorted(kept["audio"] if kept else [])
+
+
+@pytest.mark.parametrize("channels", ["stereo", "NaN", "inf", float("nan"), float("inf"), "9" * 400])
+def test_an_unreadable_channel_layout_ranks_as_unlisted(channels: str | float) -> None:
+    listing = [
+        audio("odd", "EC3", channels, 640),
+        audio("aac-51", "AAC", "5.1", 192),
+        audio("aac-20", "AAC", "2.0", 128),
+    ]  # type: ignore[arg-type]
+    part = {"video": [video("v", "AVC", "SDR")], "audio": listing}
+    assert picker_default(part, {"audio_quality_priority": ["2.0"]})["audio"] == ["aac-20"]
+    assert picker_default(part, {"acodec_priority": ["EC3"]})["audio"] == ["odd"]
 
 
 def test_every_list_together_picks_the_first_choices() -> None:
