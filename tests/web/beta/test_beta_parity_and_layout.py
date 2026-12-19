@@ -34,6 +34,7 @@ from beta_harness import (
     PASSWORD,
     PLAYREADY,
     SERIES,
+    SETTLED,
     WIDEVINE,
     assert_accessible,
     configured,
@@ -685,7 +686,7 @@ def test_downloads_live_tracks_idle_collapse_history_filters_and_job_controls(do
             for scheme in ("light", "dark"):
                 page.emulate_media(color_scheme=scheme)
                 stop.hover()
-                stop.evaluate("el => Promise.all(el.getAnimations().map(a => a.finished))")
+                page.wait_for_function(SETTLED)
                 assert_accessible(page)
         finally:
             page.emulate_media(color_scheme=None)
