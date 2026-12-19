@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from collections.abc import Callable, Iterator
 from threading import Thread
@@ -14,27 +15,42 @@ import requests
 from aiohttp import web
 
 from downstream.downloader.core import remote_service
-from downstream.downloader.core.api import auth_policy, relay_pool, service_launch, service_options, session_store
+from downstream.downloader.core.api import (
+    auth_policy,
+    download_worker,
+    relay_pool,
+    service_launch,
+    service_options,
+    session_store,
+)
 from downstream.downloader.core.api.auth_policy import api_key_authentication
 from downstream.downloader.core.api.errors import EngineError
+from downstream.downloader.core.api.job_channel import JobPayload, WorkerResult
 from downstream.downloader.core.api.routes import setup_routes
 from downstream.downloader.core.cacher import Cacher
 from downstream.downloader.core.config import config
-from downstream.downloader.core.engine import EmbeddedEngine, RemoteWorkerEngine
+from downstream.downloader.core.engine import EmbeddedEngine, EngineConfig, FakeEngine, RemoteWorkerEngine, TrackList
 from downstream.downloader.core.engine.sync_adapter import SyncEngine, get_default_loop_bridge
 from downstream.downloader.core.service import Service, TrackRequest
 from downstream.downloader.core.services import Services
 from downstream.downloader.core.title_source import TitleSource
 from downstream.downloader.core.titles import Episode, Series
 from downstream.downloader.core.tracks import Chapters, Tracks, Video
+from downstream.downloader.core.utils import ip_info
 from downstream.services.AMZN import AMZN
 from downstream.services.STAN import STAN
 from downstream.web import quality, sync
 from tests.downloader.remote.sessions import stub_service_build
+from tests.web.test_sync import episode, load
 
 KEY = "refused-filters-key"
 BATCH = ["S01E01", "S01E02"]
 AV1_ONLY = {"name": "AV1 only", "steps": [{"codec": "AV1", "range": "", "min": 0, "max": 0}]}
+OTHER_FAILURES = [
+    Exception("Invalid credentials provided"),
+    Exception("Not available in your region"),
+    ConnectionError("Connection refused"),
+]
 REFUSED_LADDER = {"AMZN": quality.EVERY_TRACK, "STAN": AV1_ONLY}
 
 
@@ -53,19 +69,18 @@ class Accepted(Exception):
     """The adapter's own filter check let the request through."""
 
 
-class StandIn:
+class StandIn(TitleSource):
     """An adapter that checks filters with AMZN's or STAN's own code and answers every accepted request itself."""
 
-    LICENSE_FIRST = False
     drm_type = "Widevine"
     tag = "AMZN"
     failing: dict[int, Callable[[], Exception]] = {}
     asked: list[dict[str, Any]] = []
     get_tracks_for_variants = Service.get_tracks_for_variants
-    fairplay_bridge = TitleSource.fairplay_bridge
 
     def __init__(self, parent: Any) -> None:
         params = parent.params
+        self.ctx = SimpleNamespace(parent=parent)  # type: ignore[assignment]
         self.log = logging.getLogger("stand-in")
         self.session = requests.Session()
         self.cache = Cacher(self.tag)
@@ -74,6 +89,7 @@ class StandIn:
         self.track_request = TrackRequest(
             codecs=list(params.get("vcodec") or []),
             ranges=list(params.get("range_") or []) or [Video.Range.SDR],
+            best_available=bool(params.get("best_available")),
             range_fallback=bool(params.get("range_fallback")),
         )
         self.asked.append({"codecs": self.track_request.codecs, "range_fallback": self.track_request.range_fallback})
@@ -120,9 +136,6 @@ class StandIn:
 
     def get_chapters(self, title: Episode) -> Chapters:
         return Chapters()
-
-    def decrypts_samples(self, track: Any) -> bool:
-        return False
 
 
 @pytest.fixture(params=["AMZN", "STAN"])
@@ -285,15 +298,7 @@ def test_one_episode_without_a_manifest_is_asked_for_once(route: SimpleNamespace
 
 
 @pytest.mark.parametrize("adapter", ["AMZN"], indirect=True)
-@pytest.mark.parametrize(
-    "failure",
-    [
-        Exception("Invalid credentials provided"),
-        Exception("Not available in your region"),
-        ConnectionError("Connection refused"),
-    ],
-    ids=["sign-in", "region", "network"],
-)
+@pytest.mark.parametrize("failure", OTHER_FAILURES, ids=["sign-in", "region", "network"])
 def test_a_sign_in_region_or_network_failure_is_never_a_refusal(
     route: SimpleNamespace, adapter: type[StandIn], failure: Exception
 ) -> None:
@@ -307,3 +312,79 @@ def test_a_sign_in_region_or_network_failure_is_never_a_refusal(
     mixed = refusal(route, BATCH, adapter)
     assert mixed.details["refused_episodes"] == ["S1E01"]
     assert mixed.details["unavailable_episodes"] == ["S1E02"]
+
+
+@pytest.fixture(params=["local", "relay"])
+def downloads(
+    request: pytest.FixtureRequest, adapter: type[StandIn], monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> Callable[[dict[str, Any]], list[list[str]]]:
+    """Download one episode with a ladder that tries its unlisted first step, and give the codecs of each job.
+
+    The first job runs the worker's own code against the stand-in, here or through a ``remote_services`` relay.
+    """
+    remote: dict[str, Any] = {}
+    if request.param == "relay":
+        remote = {"remote": "far"}
+        far = {"url": request.getfixturevalue("server"), "api_key": KEY}
+        monkeypatch.setattr(config, "remote_services", {"far": far})
+        monkeypatch.setattr(remote_service, "remote_service_list", lambda name: [{"tag": adapter.tag}])
+    monkeypatch.setattr(ip_info, "get_ip_info", lambda *args, **kwargs: None)
+    monkeypatch.setattr(download_worker, "relay_prompts", lambda *args, **kwargs: None)
+    monkeypatch.setattr(config.directories, "temp", tmp_path / "temp")
+    monkeypatch.setattr(config, "output_template", {"series": "{title}"})
+    module = load(tmp_path, monkeypatch)
+    monkeypatch.setattr(module, "no_cdm", lambda *args, **kwargs: "")
+
+    def run(step: dict[str, Any]) -> list[list[str]]:
+        listed = {"video": [{"height": 1080, "codec": "AVC", "range": "SDR"}]}
+        engine = FakeEngine(services=[{"tag": adapter.tag, "cli_params": []}], config=EngineConfig(dl={}, cdm={}))
+        engine.on_call("catalogue.list_tracks", lambda *args, **kwargs: TrackList(raw={"episodes": [listed]}))
+        module.set_engine(engine.sync())
+        settings = module.read_file()
+        steps = [step, {"codec": "AVC", "range": "SDR", "min": 1080, "max": 1080}]
+        settings["quality_ladders"] = [{"name": "unlisted first", "blind": True, "steps": steps}]
+        settings["series"][111] = {
+            "service": adapter.tag,
+            "title": "show",
+            "ladder": "unlisted first",
+            "options": {"--best-available": True},
+        }
+        asked: list[list[str]] = []
+
+        def job(payload: dict[str, Any], run: Any = None) -> list[str]:
+            asked.append(payload["vcodec"])
+            if len(asked) > 1:
+                return []
+            result = work({**payload, **remote, "wanted": ["S01E01"]})
+            raise module.JobFailed(str(result.message), error_code=str(result.error_code))
+
+        monkeypatch.setattr(module, "run_job_retrying", job)
+        module.sync(settings, {}, [episode(111, 1, 1)], manual=True, kind="manual")
+        return asked
+
+    def work(params: dict[str, Any]) -> WorkerResult:
+        for key in ("service", "title_id", "output_dir"):
+            params.pop(key)
+        payload, result = tmp_path / "payload.json", tmp_path / "result.json"
+        payload.write_text(json.dumps(vars(JobPayload("job", adapter.tag, "show", params))))
+        assert download_worker.main(["worker", str(payload), str(result)]) == 1
+        return WorkerResult(**json.loads(result.read_text()))
+
+    return run
+
+
+@pytest.mark.parametrize("adapter", ["STAN"], indirect=True)
+@pytest.mark.parametrize("codec, range_", [("AV1", "SDR"), ("HEVC", "HDR10")], ids=["codec", "range"])
+def test_a_download_whose_unlisted_step_is_refused_takes_the_listed_step(
+    downloads: Callable[[dict[str, Any]], list[list[str]]], codec: str, range_: str
+) -> None:
+    assert downloads({"codec": codec, "range": range_, "min": 1080, "max": 1080}) == [[codec], ["AVC"]]
+
+
+@pytest.mark.parametrize("adapter", ["AMZN"], indirect=True)
+@pytest.mark.parametrize("failure", OTHER_FAILURES, ids=["sign-in", "region", "network"])
+def test_a_download_that_fails_for_another_reason_never_takes_the_listed_step(
+    downloads: Callable[[dict[str, Any]], list[list[str]]], adapter: type[StandIn], failure: Exception
+) -> None:
+    adapter.failing = {1: lambda: failure}
+    assert downloads({"codec": "HEVC", "range": "SDR", "min": 1080, "max": 1080}) == [["HEVC"]]

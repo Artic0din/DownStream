@@ -7738,9 +7738,12 @@ _DEFAULT_RANK_EPISODE_SOURCES = rank_episode_sources
 
 
 def missing_video_codec(error: JobFailed | EngineError) -> bool:
-    """A single title with a missing codec ends as a download error in the embedded worker."""
+    """The service lacks, or refuses, the codec or range asked for.
+
+    A single title with a missing codec ends as a download error in the embedded worker.
+    """
     code = getattr(error, "error_code", "")
-    return code == "TRACK_NOT_FOUND" or (
+    return code in ("TRACK_NOT_FOUND", "FILTERS_REJECTED") or (
         code == "DOWNLOAD_ERROR" and bool(re.search(r"There's no [A-Za-z0-9_., -]+ Video Track[.]{3}", str(error)))
     )
 
