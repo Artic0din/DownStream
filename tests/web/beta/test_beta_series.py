@@ -20,14 +20,17 @@ from beta_harness import (
     SEEDED,
     SERIES,
     SIGN_IN_PROMPT,
+    activate,
     assert_accessible,
     configured,
     edit_listing,
+    is_webkit,
     searchable_services,
     jobs_for,
     on_screen,
     rich,
     save_config,
+    tab_key,
     wait_until,
 )
 
@@ -371,7 +374,7 @@ def test_set_up_results_are_picked_from_the_keyboard(downstream, tmp_path, scree
     results = dialog.locator(".m31-result-btn")
     expect(results).to_have_count(2)
     results.first.focus()
-    screen.keyboard.press("Tab")
+    screen.keyboard.press(tab_key(screen))
     screen.keyboard.press("Enter")
     expect(results.nth(1)).to_be_focused()  # focus stays on the one picked
     expect(results.nth(1)).to_have_attribute("aria-pressed", "true")
@@ -562,7 +565,7 @@ def test_a_result_picked_after_a_check_drops_that_check(downstream, tmp_path, pa
     results.first.click()
     dialog.locator("[data-match-check]").click()
     expect(dialog.locator(".m31-good")).to_be_visible()
-    results.nth(1).click()  # another result, once the first is checked
+    activate(results.nth(1))  # another result, once the first is checked
     expect(dialog.locator(".m31-good")).to_have_count(0)  # its check was of the first: dropped
     expect(results.nth(1)).to_be_focused()
     expect(dialog.locator("[data-match-check]")).to_be_in_viewport()
@@ -1824,9 +1827,12 @@ def test_series_settings_cancel_and_discard_leave_without_saving(downstream, tmp
     writes = []
     page.on("request", lambda r: writes.append(r.url) if r.method == "PUT" or r.url.endswith("/api/hidden") else None)
     settings = page.get_by_role("button", name="Series Settings")
-    settings.click()
+    activate(settings)
     hide = page.get_by_role("switch", name="Hide from Schedule")
-    hide.check()
+    if is_webkit(page):
+        hide.press("Space")
+    else:
+        hide.check()
     page.get_by_role("button", name="Cancel", exact=True).click()
     page.get_by_role("button", name="Continue Editing").click()
     expect(hide).to_be_focused()
@@ -1843,7 +1849,7 @@ def series_settings_from_list(downstream, tmp_path, page: Page):
     opened(downstream, tmp_path, page)
     page.get_by_role("link", name=re.compile("^Harbor Lights")).click()
     settings = page.get_by_role("button", name="Series Settings")
-    settings.click()
+    activate(settings)
     return settings
 
 

@@ -1,25 +1,35 @@
 """System display preferences on the rendered web app (#361)."""
 
+from functools import partial
+
 import pytest
 from playwright.sync_api import Locator, Page, expect
 
-from beta_harness import airing_this_week, checked, configured, devised, upgradable
+from beta_harness import airing_this_week, checked, configured, devised, is_webkit, upgradable
 from test_beta_bulk_episodes import ATVP_URL, open_episodes
 from test_beta_catchup_stats import both_managed
 
 SETTLED = "() => document.getAnimations().every(a => a.effect.getTiming().iterations === Infinity)"
 
+# WebKit has no prefers-reduced-transparency, so only Chromium runs the cases that need it.
+reduced = partial(pytest.param, marks=pytest.mark.only_browser("chromium"))
+
 
 def display(page: Page, scheme: str, *, reduce=False, more=False, forced=False) -> None:
-    # Playwright's emulate_media doesn't expose reduced transparency.
     features = {
         "prefers-color-scheme": scheme,
         "prefers-reduced-transparency": "reduce" if reduce else "no-preference",
         "prefers-contrast": "more" if more else "no-preference",
         "forced-colors": "active" if forced else "none",
     }
-    session = page.context.new_cdp_session(page)
-    session.send("Emulation.setEmulatedMedia", {"features": [{"name": k, "value": v} for k, v in features.items()]})
+    if is_webkit(page):
+        assert features.pop("prefers-reduced-transparency") == "no-preference"
+        page.emulate_media(
+            color_scheme=scheme, contrast=features["prefers-contrast"], forced_colors=features["forced-colors"]
+        )
+    else:  # Playwright's emulate_media doesn't expose reduced transparency.
+        session = page.context.new_cdp_session(page)
+        session.send("Emulation.setEmulatedMedia", {"features": [{"name": k, "value": v} for k, v in features.items()]})
     for name, value in features.items():
         query = f"({name}: {value})"
         assert page.evaluate("q => matchMedia(q).matches", query), query
@@ -55,7 +65,7 @@ def assert_material(style: dict, *, opaque: bool) -> None:
 
 
 @pytest.mark.parametrize("scheme", ["light", "dark"])
-@pytest.mark.parametrize("reduce,more", [(False, False), (True, False), (False, True), (True, True)])
+@pytest.mark.parametrize("reduce,more", [(False, False), reduced(True, False), (False, True), reduced(True, True)])
 @pytest.mark.parametrize("width", [390, 900, 1280])
 def test_episodes_header_and_selection_bar(downstream, tmp_path, page: Page, scheme, reduce, more, width):
     page.set_viewport_size({"width": width, "height": 844})
@@ -90,7 +100,8 @@ def test_episodes_header_and_selection_bar(downstream, tmp_path, page: Page, sch
 @pytest.mark.parametrize("route", ["catchup", "upgrades"])
 @pytest.mark.parametrize("scheme", ["light", "dark"])
 @pytest.mark.parametrize("more", [False, True])
-def test_desktop_selection_bar_matches_page(downstream, tmp_path, page: Page, scheme, route, more):
+@pytest.mark.parametrize("reduce", [False, reduced(True)])
+def test_desktop_selection_bar_matches_page(downstream, tmp_path, page: Page, scheme, route, more, reduce):
     server = downstream(upgradable(tmp_path))
     server.log_in(page)
     if route == "upgrades":
@@ -99,11 +110,13 @@ def test_desktop_selection_bar_matches_page(downstream, tmp_path, page: Page, sc
     expect(page.get_by_role("heading", name="Harbor Lights")).to_be_visible()
     bar = page.get_by_role("toolbar", name="Selection")
     display(page, scheme, more=more)
-    assert paint(bar)["bg"][3] == 0
-    display(page, scheme, reduce=True, more=more)
     style = paint(bar)
-    assert_material(style, opaque=True)
-    assert style["bg"] == paint(page.locator(".app"))["bg"]
+    assert style["bg"][3] == 0
+    if reduce:
+        display(page, scheme, reduce=True, more=more)
+        style = paint(bar)
+        assert_material(style, opaque=True)
+        assert style["bg"] == paint(page.locator(".app"))["bg"]
     if more:
         assert style["edges"] == [0, 0, 0, 0]
 
@@ -128,7 +141,7 @@ def assert_artwork_badge(badge, *, reduce, more):
 
 
 @pytest.mark.parametrize("scheme", ["light", "dark"])
-@pytest.mark.parametrize("reduce,more", [(False, False), (True, False), (False, True), (True, True)])
+@pytest.mark.parametrize("reduce,more", [(False, False), reduced(True, False), (False, True), reduced(True, True)])
 def test_navigation_artwork_controls_and_badges(downstream, tmp_path, page: Page, scheme, reduce, more):
     page.set_viewport_size({"width": 390, "height": 844})
     server = downstream(both_managed(tmp_path))
@@ -175,7 +188,7 @@ def contrast(a, b):
 
 
 @pytest.mark.parametrize("scheme", ["light", "dark"])
-@pytest.mark.parametrize("reduce", [False, True])
+@pytest.mark.parametrize("reduce", [False, reduced(True)])
 def test_increased_contrast_on_navigation_focus_and_sheet(downstream, tmp_path, screen: Page, scheme, reduce):
     server = downstream(configured(tmp_path))
     server.log_in(screen)
@@ -223,11 +236,11 @@ def test_increased_contrast_on_selected_device_count(downstream, tmp_path, page:
 
 
 @pytest.mark.parametrize("scheme", ["light", "dark"])
-@pytest.mark.parametrize("both", [False, True])
-def test_forced_colours_keep_navigation_and_selection_visible(downstream, tmp_path, page: Page, scheme, both):
+@pytest.mark.parametrize(("reduce", "more"), [(False, False), (False, True), reduced(True, True)])
+def test_forced_colours_keep_navigation_and_selection_visible(downstream, tmp_path, page: Page, scheme, reduce, more):
     server = downstream(configured(tmp_path))
     page.goto(server.url)
-    display(page, scheme, forced=True, reduce=both, more=both)
+    display(page, scheme, forced=True, reduce=reduce, more=more)
     logo = paint(page.locator(".wordmark"))
     sign_in_bg = paint(page.locator(".setup-shell"))["bg"]
     assert contrast(logo["bg"], sign_in_bg) >= 3

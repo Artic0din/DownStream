@@ -5,7 +5,7 @@ import time
 import pytest
 from playwright.sync_api import Locator, Page, expect
 
-from beta_harness import configured
+from beta_harness import activate, configured, on_screen
 
 
 @pytest.fixture
@@ -19,7 +19,7 @@ def mobile(downstream, tmp_path, page: Page):
 @pytest.fixture
 def settings(page: Page, mobile):
     page.goto(f"{mobile}/#/series/900001")
-    page.get_by_role("button", name="Series Settings").click()
+    activate(page.get_by_role("button", name="Series Settings"))
     sheet = page.get_by_role("dialog", name="Harbor Lights Settings")
     expect(sheet.locator(".grab")).to_be_visible()
     settle(sheet)
@@ -153,9 +153,10 @@ def test_choose_tracks_drag_cancels_and_restores_focus(page, mobile):
     page.goto(f"{mobile}/#/series/900001/episodes")
     page.locator('.tick[value="1003"]').check()
     opener = page.get_by_role("button", name="Choose Tracks")
-    opener.click()
+    activate(opener)
     sheet = page.get_by_role("dialog", name="Choose Tracks")
     expect(sheet.locator(".grab")).to_be_visible()
+    expect(on_screen(page, "3 selected")).to_be_visible()  # the sheet grows once its tracks load
     settle(sheet)
     x, y = grab(page, sheet)
     page.mouse.move(x, y + 200)
