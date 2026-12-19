@@ -380,6 +380,9 @@ OLD = "class FOO:\n    ALIASES = ('old',)\n"
             "class FOO:\n    ALIASES = ('old',)\n    ALIASES, X = ('new',), 1\n", None, id="unpacked_in_class_body"
         ),
         pytest.param("N = ('old',)\nN, X = ('new',), 1\nclass FOO:\n    ALIASES = N\n", None, id="unpacked_name"),
+        pytest.param(
+            OLD + "    d = {}\n    if d == {}:\n        d[(ALIASES := ('new',))]: int\n", None, id="typed_item"
+        ),
         # other ways to rebind or change them in the class body, and a name the aliases use
         pytest.param(OLD + "    for ALIASES in [('new',)]:\n        pass\n", None, id="for_target_in_class_body"),
         pytest.param(OLD + "    X = (ALIASES := ('new',))\n", None, id="walrus_in_class_body"),
@@ -584,6 +587,17 @@ def test_reload_keeps_the_bytecode_behind_a_link_out_of_the_service(service_dir:
     (service_dir / "FOO" / "shared").symlink_to(shared)
     assert services.reload_services(["FOO"]) == []
     assert compiled.is_file()
+
+    # A linked bytecode folder isn't the service's own either.
+    shutil.rmtree(service_dir / "FOO" / "__pycache__", ignore_errors=True)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (service_dir / "FOO" / "__pycache__").symlink_to(elsewhere)
+    (service_dir / "FOO" / "unused.py").write_text("")  # not imported, so the reload doesn't write its bytecode again
+    linked = bytecode_of(service_dir / "FOO" / "unused.py")
+    linked.write_bytes(b"another service's")
+    assert services.reload_services(["FOO"]) == []
+    assert linked.read_bytes() == b"another service's"
 
     # A linked __init__.py is the service's own, but the folder it lives in isn't.
     (shared / "foo.py").write_text("class FOO:\n    VERSION = 5\n")

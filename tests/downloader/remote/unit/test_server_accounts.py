@@ -297,6 +297,24 @@ def test_boolean_account_for_a_service_that_fails_to_load_is_accepted_at_startup
         auth_policy.validate_server_accounts(cfg, resolve_candidate_services=False)
 
 
+def test_boolean_account_under_an_alias_a_failed_reload_did_not_bring_in_is_refused(tmp_path, monkeypatch):
+    from downstream.downloader.core import services as services_mod
+
+    init = tmp_path / "services" / "RUNSVC" / "__init__.py"
+    init.parent.mkdir(parents=True)
+    init.write_text("import no_such_module\nclass RUNSVC:\n    ALIASES = ('new-alias',)\n")
+    monkeypatch.setattr(services_mod, "SERVICES", [init])
+    monkeypatch.setattr(services_mod.config.directories, "services", [str(init.parent.parent)])
+    monkeypatch.setattr(services_mod, "MODULES", {"RUNSVC": object()})
+    monkeypatch.setattr(services_mod, "ALIASES", {"RUNSVC": ("old-alias",)})
+    monkeypatch.setattr(services_mod, "LOAD_ERRORS", ["RUNSVC: failed to import"])
+    cfg = SimpleNamespace(serve={"server_accounts": {"old-alias": True}}, credentials={}, directories=None)
+    assert auth_policy.validate_server_accounts(cfg, resolve_candidate_services=False) == {"old-alias": True}
+    cfg.serve["server_accounts"] = {"new-alias": True}
+    with pytest.raises(ValueError, match="new-alias: DownStream has no service"):
+        auth_policy.validate_server_accounts(cfg, resolve_candidate_services=False)
+
+
 def test_validate_server_accounts_resolves_candidate_service_alias_without_mutating_registry(tmp_path):
     from downstream.downloader.core.api.auth_policy import validate_server_accounts
     from downstream.downloader.core.services import Services

@@ -289,8 +289,8 @@ def validate_server_accounts(
         registry = candidate_metadata or Services
         canonical_tag = registry.get_tag(str(tag))
         if spec is True:
-            # A service that failed to load has no live aliases, but its source still declares them.
-            broken = set() if candidate_metadata else services.failed_tags(services.LOAD_ERRORS)
+            # A service that never loaded has no live aliases, but its source still declares them.
+            broken = set() if candidate_metadata else services.failed_tags(services.LOAD_ERRORS) - set(services.MODULES)
             declared = CandidateServiceMetadata(path for path in services.SERVICES if path.parent.stem in broken)
             if declared.get_tag(canonical_tag) not in registry.get_tags():
                 raise ValueError(
