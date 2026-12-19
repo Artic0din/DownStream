@@ -3955,6 +3955,7 @@ async def _refresh_series(
         raw_hit = cache.get(tvdb_str)
     cached_entry = raw_hit if isinstance(raw_hit, Mapping) else None
 
+    ladder = _series_ladder(show, config)
     plan_now = coord.now()
     plan = availability.plan_availability_refresh(
         target_services,
@@ -3966,6 +3967,8 @@ async def _refresh_series(
         only_services=only_services,
         now=plan_now,
         partial=bool(policy and policy.mode == "partial"),
+        show=show,
+        ladder=ladder,
         service_ttl=policy.ttl if policy else timedelta(hours=AVAILABILITY_CACHE_HOURS),
         probe_signature=full_probe_signature,
         legacy_probe_signature=legacy_probe_signature,
@@ -3973,8 +3976,6 @@ async def _refresh_series(
 
     if policy and not plan.to_probe:
         return None
-
-    ladder = _series_ladder(show, config)
 
     def _run_in_context(fn):
         with sonarr_sync.on_coordinator(coord):

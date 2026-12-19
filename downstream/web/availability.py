@@ -142,6 +142,41 @@ def probe_failed(row: Mapping[str, Any]) -> bool:
     )
 
 
+def _turned_off(ladder: Mapping[str, Any] | None, show: Mapping[str, Any] | None, tag: str) -> bool:
+    """Whether the series is Off and not attached to ``tag``, so the default profile there can't pick its winner."""
+    own = show or {}
+    return bool(
+        not ladder
+        and own.get("ladder")
+        and not own.get("season_ladders")
+        and all(src["service"] != tag for src in sources.series_sources(own))
+    )
+
+
+def _lacks_samples(
+    row: Mapping[str, Any],
+    ladder: Mapping[str, Any] | None,
+    show: Mapping[str, Any] | None,
+    config: Mapping[str, Any] | None,
+) -> bool:
+    """Whether a profile decides a season that was cached without the tracks it scores.
+
+    A failed check waits for its normal retry, so an outage can't cause a probe on every page view.
+    """
+    tag = str(row.get("service") or "")
+    seasons = row.get("seasons")
+    if row.get("status") != "found" or row.get("probe_failed") or not isinstance(seasons, Mapping):
+        return False
+    return not _turned_off(ladder, show, tag) and any(
+        _SEASON_NUMBER.fullmatch(key)
+        and isinstance(season, Mapping)
+        and isinstance(season.get("quality"), Mapping)
+        and "sample_parts" not in season["quality"]
+        and _season_estimate(_season_ladder(ladder, show, config, key), show, config, key, tag, ())
+        for key, season in seasons.items()
+    )
+
+
 def plan_availability_refresh(
     target_services: Sequence[Mapping[str, Any]],
     service_signatures: Mapping[str, str],
@@ -152,6 +187,8 @@ def plan_availability_refresh(
     force_refresh: bool = False,
     only_services: Sequence[str] | None = None,
     partial: bool = False,
+    show: Mapping[str, Any] | None = None,
+    ladder: Mapping[str, Any] | None = None,
     now: datetime | None = None,
     service_ttl: timedelta = timedelta(hours=DEFAULT_SERVICE_TTL_HOURS),
     probe_signature: str | None = None,
@@ -231,7 +268,7 @@ def plan_availability_refresh(
                     force = True
             if row_ts is None or now_utc - row_ts >= service_ttl:
                 expired = True
-            if partial and probe_failed(row):
+            if (partial and probe_failed(row)) or _lacks_samples(row, ladder, show, config):
                 failed = True
         if not ((only_set and not partial) or force or expired or failed):
             kept_rows[tag] = rows
@@ -835,7 +872,6 @@ def probe_service_availability_rows(
                     episodes,
                     probe_show,
                     list_tracks_fn,
-                    show=show,
                     ladder=ladder,
                     generate_dv=generate_dv,
                     sanitize_error_fn=sanitize_error_fn,
@@ -972,7 +1008,6 @@ def _probe_seasons(
     probe_show: dict[str, Any],
     list_tracks_fn: Callable[[dict[str, Any], str], Sequence[Mapping[str, Any]]],
     *,
-    show: Mapping[str, Any] | None = None,
     ladder: Mapping[str, Any] | None,
     generate_dv: bool,
     sanitize_error_fn: Callable[[Exception], str] | None,
@@ -1016,6 +1051,7 @@ def _probe_seasons(
                 prev_quality = prev_season.get("quality")
                 if (
                     isinstance(prev_quality, Mapping)
+                    and "sample_parts" in prev_quality
                     and not prev_season.get("quality_stale")
                     and isinstance(prev_eps, int)
                     and not isinstance(prev_eps, bool)
@@ -1053,8 +1089,8 @@ def _probe_seasons(
                         ladder=ladder,
                         generate_dv=generate_dv,
                     )
-                    if season_quality and ("profile" in (ladder or {}) or (show or {}).get("season_ladders")):
-                        season_quality["sample_parts"] = profiles.sample_parts(parts)
+                    # Always kept: the probe can't see a profile that is set on a source or service.
+                    season_quality["sample_parts"] = profiles.sample_parts(parts)
             except Exception as err:
                 track_failed = True
                 if _is_auth_error(err):
@@ -1179,6 +1215,8 @@ def _season_estimate(
 ) -> profiles.Decision | None:
     if ladder and "profile" not in ladder:
         return None
+    if _turned_off(ladder, show, tag):
+        evidence = ()
     page = next((src for src in sources.series_sources(show) if src["service"] == tag), {"service": tag})
     if str(season).isdigit():
         page = sync.season_page(page, int(season))
