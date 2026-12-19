@@ -5626,16 +5626,24 @@ def test_a_session_cookie_copied_before_logging_out_is_refused_after(tmp_path, m
     assert asyncio.run(go()) is False
 
 
-def logout_with(web, cookie):
-    """(status, body, the Set-Cookie Max-Age for the session cookie) of one POST /api/logout."""
+def logout_with(web, *cookies, endpoint=None):
+    """(status, body, the Set-Cookie Max-Age for the session cookie) of one POST /api/logout. Several cookies: a list,
+    of as many sign-outs sent at once."""
     from aiohttp.test_utils import TestClient, TestServer
 
     async def go():
-        async with TestClient(TestServer(web.app)) as client:
-            resp = await client.post("/api/logout", headers={"X-DownStream": "1"}, cookies={web.SESSION_COOKIE: cookie})
-            return resp.status, await resp.text(), resp.cookies[web.SESSION_COOKIE]["max-age"]
+        async with TestClient(TestServer(web.build_app(register_loops=False))) as client:
 
-    return asyncio.run(go())
+            async def one(cookie):
+                sent = {web.SESSION_COOKIE: cookie} if cookie else {}
+                body = {"endpoint": endpoint} if endpoint else None
+                resp = await client.post("/api/logout", json=body, headers={"X-DownStream": "1"}, cookies=sent)
+                return resp.status, await resp.text(), resp.cookies[web.SESSION_COOKIE]["max-age"]
+
+            return await asyncio.gather(*map(one, cookies))
+
+    answers = asyncio.run(go())
+    return answers if len(cookies) > 1 else answers[0]
 
 
 def test_logout_saves_the_revocation_and_clears_the_cookie(tmp_path, monkeypatch):
@@ -5669,6 +5677,189 @@ def test_logout_says_so_when_the_revocation_cannot_be_saved(tmp_path, monkeypatc
     assert "this browser" in body and "until it expires" in body and "Sign Out Other Devices" in body
     assert not web.LOGGED_OUT_FILE.exists()
     assert "Logout: could not save the sign-out: [Errno 28] No space left on device" in capsys.readouterr().out
+
+
+def signed_in_web(tmp_path, monkeypatch):
+    """The app with a password, and the cookie of one open session."""
+    web = reloaded_web(tmp_path, monkeypatch)
+    auth = {"password": web.hash_password("made-up-password"), "secret": "made-up-secret"}
+    web.write_config({**web.read_config(), "auth": auth})
+    return web, web.session_value(web.read_auth())
+
+
+def refused_everywhere(web, cookie):
+    """Whether the page must sign in with this cookie, and every route that needs a sign-in answers 401 to it."""
+    from aiohttp.test_utils import TestClient, TestServer
+
+    app = web.build_app(register_loops=False)  # an app runs in one event loop only: a new one, on the same state
+    routes = {(r.method, re.sub(r"{[^}]+}", "1", r.resource.canonical)) for r in app.router.routes() if r.resource}
+    closed = [r for r in routes if not web._is_open_path(r[1]) and r[1] != web.sonarr_events.PATH]
+
+    async def go():
+        async with TestClient(TestServer(app), cookies={web.SESSION_COOKIE: cookie}) as client:
+            if (await (await client.get("/api/session")).json())["logged_in"]:
+                return False
+            answers = [(await client.request(*r, headers={"X-DownStream": "1"})).status for r in closed]
+            assert answers.count(401) > 100
+            return set(answers) <= {401, 404}  # 404: an {action} that isn't one, or the dashboard, off without its key
+
+    return asyncio.run(go())
+
+
+def break_revoked_list(web, monkeypatch, how):
+    file = web.LOGGED_OUT_FILE
+    if how == "a folder in its place":  # a real read error, also for root
+        return file.mkdir()
+    if how != "no permission":
+        return file.write_text(how)
+    file.write_text('{"another-session": 9999999999}')
+    real_read = type(file).read_text
+
+    def denied(path, *args, **kwargs):
+        if path == file:
+            raise PermissionError(13, "Permission denied")
+        return real_read(path, *args, **kwargs)
+
+    monkeypatch.setattr(type(file), "read_text", denied)
+
+
+@pytest.mark.parametrize("how", ["", "{", "[]", "null", "a folder in its place", "no permission"])
+def test_logout_is_not_a_success_while_the_revoked_list_cannot_be_read(tmp_path, monkeypatch, capsys, how):
+    # #267: nobody is trusted then, which logout took for "already signed out"; a copy worked again with the list
+    web, cookie = signed_in_web(tmp_path, monkeypatch)
+    for device in ("this", "other"):
+        web.sonarr_sync.PUSH.add({"endpoint": f"https://push.example/{device}", "keys": {"p256dh": "k", "auth": "a"}})
+    break_revoked_list(web, monkeypatch, how)
+    before = None if web.LOGGED_OUT_FILE.is_dir() else web.LOGGED_OUT_FILE.read_bytes()
+
+    status, body, max_age = logout_with(web, cookie, endpoint="https://push.example/this")
+
+    assert (status, body, max_age) == (503, web.LOGOUT_NOT_SAVED, "0")
+    assert [s["endpoint"] for s in web.sonarr_sync.PUSH.subscriptions()] == ["https://push.example/other"]
+    assert "Logout: could not save the sign-out: " in capsys.readouterr().out
+    assert refused_everywhere(web, cookie)
+    assert before is None or web.LOGGED_OUT_FILE.read_bytes() == before  # left as it was
+
+
+def test_logout_is_not_a_success_when_the_revoked_list_holds_no_times(tmp_path, monkeypatch):
+    web, cookie = signed_in_web(tmp_path, monkeypatch)
+    web.LOGGED_OUT_FILE.write_text('{"another-session": "soon"}')
+
+    assert logout_with(web, cookie) == (503, web.LOGOUT_NOT_SAVED, "0")
+    assert web.LOGGED_OUT_FILE.read_text() == '{"another-session": "soon"}'
+
+
+@pytest.mark.parametrize("revoked_list, status", [("{}", 200), ("{", 503)])
+@pytest.mark.parametrize("devices", ["[{}]", "[1]"])
+def test_logout_still_answers_when_the_list_of_devices_is_damaged(tmp_path, monkeypatch, devices, revoked_list, status):
+    web, cookie = signed_in_web(tmp_path, monkeypatch)
+    web.LOGGED_OUT_FILE.write_text(revoked_list)
+    web.sonarr_sync.PUSH.subs_file.write_text(devices)
+
+    answer = logout_with(web, cookie, endpoint="https://push.example/this")
+
+    assert (answer[0], answer[2]) == (status, "0")
+    assert web.sonarr_sync.PUSH.subs_file.read_text() == devices
+    assert refused_everywhere(web, cookie)
+
+
+def test_logout_is_not_a_success_on_a_read_only_disk(tmp_path, monkeypatch):
+    web, cookie = signed_in_web(tmp_path, monkeypatch)
+    web.LOGGED_OUT_FILE.write_text("{}")
+
+    def read_only(path, *_args, **_kwargs):
+        raise OSError(30, "Read-only file system")
+
+    monkeypatch.setattr(web, "write_atomic", read_only)
+
+    assert logout_with(web, cookie) == (503, web.LOGOUT_NOT_SAVED, "0")
+    assert web.LOGGED_OUT_FILE.read_text() == "{}"
+
+
+def test_signing_in_after_a_logout_that_was_not_kept_ends_every_copy(tmp_path, monkeypatch):
+    from aiohttp.test_utils import TestClient, TestServer
+
+    web, cookie = signed_in_web(tmp_path, monkeypatch)
+    web.LOGGED_OUT_FILE.write_text("{")
+    assert logout_with(web, cookie)[0] == 503
+
+    async def sign_in():
+        async with TestClient(TestServer(web.build_app(register_loops=False))) as client:
+            body = {"password": "made-up-password"}
+            return (await client.post("/api/login", json=body, headers={"X-DownStream": "1"})).status
+
+    assert asyncio.run(sign_in()) == 200
+    web = reloaded_web(tmp_path, monkeypatch)  # a restart
+    assert refused_everywhere(web, cookie)
+
+
+def test_logout_is_kept_when_the_revoked_list_can_be_read_again_in_time(tmp_path, monkeypatch):
+    web, cookie = signed_in_web(tmp_path, monkeypatch)
+    with monkeypatch.context() as patch:
+        patch.setattr(web, "revoked_sessions", lambda _coord=None: None)  # unreadable at the check, not at the save
+        status, body, _ = logout_with(web, cookie)
+
+    assert (status, json.loads(body)) == (200, {"logged_in": False})
+    assert refused_everywhere(web, cookie)
+
+
+@pytest.mark.parametrize("kept", ["{}", None])
+def test_two_logouts_at_once_stay_signed_out_after_a_restart(tmp_path, monkeypatch, kept):
+    web, first = signed_in_web(tmp_path, monkeypatch)
+    second = web.session_value(web.read_auth())
+    if kept is not None:  # otherwise the list is missing, as before the first sign-out
+        web.LOGGED_OUT_FILE.write_text(kept)
+
+    assert [answer[0] for answer in logout_with(web, first, second)] == [200, 200]
+    web = reloaded_web(tmp_path, monkeypatch)  # a restart
+    assert refused_everywhere(web, first) and refused_everywhere(web, second)
+
+
+def test_two_logouts_at_once_with_an_unreadable_list_both_say_so(tmp_path, monkeypatch):
+    web, first = signed_in_web(tmp_path, monkeypatch)
+    web.LOGGED_OUT_FILE.write_text("{")
+
+    answers = logout_with(web, first, web.session_value(web.read_auth()))
+
+    assert answers == [(503, web.LOGOUT_NOT_SAVED, "0")] * 2
+    assert web.LOGGED_OUT_FILE.read_text() == "{"
+
+
+@pytest.mark.parametrize("revoked_list", ["{}", "{"])
+@pytest.mark.parametrize("cookie_is", ["missing", "tampered", "expired", "another server's"])
+def test_logout_without_a_valid_session_answers_200_and_changes_nothing(tmp_path, monkeypatch, cookie_is, revoked_list):
+    web, valid = signed_in_web(tmp_path, monkeypatch)
+    web.sonarr_sync.PUSH.add({"endpoint": "https://push.example/owner", "keys": {"p256dh": "k", "auth": "a"}})
+    web.LOGGED_OUT_FILE.write_text(revoked_list)
+    expires, _, rest = valid.partition(".")
+    cookie = {
+        "missing": None,
+        "tampered": f"{int(expires) + 1}.{rest}",
+        "another server's": web.session_value({"secret": "another-secret"}),
+    }.get(cookie_is)
+    if cookie_is == "expired":
+        with monkeypatch.context() as patch:
+            patch.setattr(web, "SESSION_DAYS", -1)
+            cookie = web.session_value(web.read_auth())
+
+    status, body, max_age = logout_with(web, cookie, endpoint="https://push.example/owner")
+
+    assert (status, json.loads(body), max_age) == (200, {"logged_in": False}, "0")
+    assert len(web.sonarr_sync.PUSH.subscriptions()) == 1  # no stranger turns the owner's notifications off
+    assert web.LOGGED_OUT_FILE.read_text() == revoked_list
+
+
+def test_logout_of_a_session_already_signed_out_answers_200(tmp_path, monkeypatch):
+    web, cookie = signed_in_web(tmp_path, monkeypatch)
+    logout_with(web, cookie)
+    before = web.LOGGED_OUT_FILE.read_bytes()
+    web.sonarr_sync.PUSH.add({"endpoint": "https://push.example/owner", "keys": {"p256dh": "k", "auth": "a"}})
+
+    status, body, max_age = logout_with(web, cookie, endpoint="https://push.example/owner")
+
+    assert (status, json.loads(body), max_age) == (200, {"logged_in": False}, "0")
+    assert web.LOGGED_OUT_FILE.read_bytes() == before
+    assert len(web.sonarr_sync.PUSH.subscriptions()) == 1  # a copy of it can't turn the owner's notifications off
 
 
 def test_a_session_cookie_with_a_non_ascii_digit_is_refused_not_a_500(tmp_path, monkeypatch):
