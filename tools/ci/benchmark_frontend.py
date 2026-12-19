@@ -409,7 +409,6 @@ def provenance():
 
 
 def final_provenance():
-    """Bound Git and all fingerprint reads together, after collection has stopped."""
     deadline = time.monotonic() + FINAL_CHECK_SECONDS
     child = subprocess.Popen(
         [
