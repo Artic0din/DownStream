@@ -37,7 +37,7 @@ The 14 idle cases check that fresh replies still take effect.
 
 Worker calls finish inside the probe callback. This assumes serialized store updates and a successful disk write.
 The check excludes events inside a write, multiple children, additional retries, pending submissions, crashes, and the live engine.
-It checks persisted jobs only. It makes no claim about the records returned to the caller.
+For every trace, the checker also compares the records returned by `reconcile_startup` with a fresh load.
 
 ## Keep the check current
 
