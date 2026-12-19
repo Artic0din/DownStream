@@ -600,7 +600,9 @@ def open_from_search(page: Page, kind: str) -> int:
     title, key, _, _ = TITLES[kind]
     page.get_by_role("button", name="Search everything").click()
     dialog = page.get_by_role("dialog", name="Search everything")
-    dialog.get_by_role("searchbox").fill("Harbor")
+    search = dialog.get_by_role("searchbox")
+    expect(search).to_be_focused()  # WebKit can lose what is typed before this
+    search.fill("Harbor")
     top = click_scrolled_to(dialog.locator(f'[data-gs-item="{kind}:{key}"]'), ".gs-body")
     expect(page.get_by_role("main").get_by_role("heading", name=title, exact=True)).to_be_visible()
     expect(dialog).to_have_count(0)
