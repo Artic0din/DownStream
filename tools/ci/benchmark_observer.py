@@ -104,18 +104,20 @@ class _Sample:
     def failures(self, requests: list[Request]) -> int:
         return sum(r in self.errors or r.failure is not None for r in requests)
 
-    def worker_counts(self, start: float = 0, end: float = float("inf")) -> dict:
+    def worker_counts(self, window: tuple[float, float] | None) -> dict:
         workers = [
             request
             for request in self.worker_request_has_unique_client.keys() - self.requests
-            if _in_window(request.timing["startTime"], start, end)
+            if window is None or _in_window(request.timing["startTime"], *window)
         ]
-        if not all(self.worker_request_has_unique_client[r] for r in workers):
-            return {"worker_requests": None, "failed_worker_requests": None}
-        return {"worker_requests": len(workers), "failed_worker_requests": self.failures(workers)}
+        attributable = all(self.worker_request_has_unique_client[r] for r in workers)
+        counts = {"failed_worker_requests": self.failures(workers) if attributable else None}
+        if window is not None:
+            counts["worker_requests"] = len(workers) if attributable else None
+        return counts
 
     def interrupted(self) -> dict:
-        return {**self.connectivity(), **self.worker_counts(), "failed_requests": self.failures(self.requests)}
+        return {**self.connectivity(), **self.worker_counts(None), "failed_requests": self.failures(self.requests)}
 
     def request(self, request: Request) -> None:
         self.requests.append(request)
@@ -164,7 +166,7 @@ class _Sample:
                 seen.add(key)
         resources = Counter(name.partition("#")[0] for name in resource_names or ())
         return {
-            **self.worker_counts(start, end),
+            **self.worker_counts((start, end)),
             "requests": len(included),
             "completed_requests": completed.total(),
             "matched_entries": (resources & completed).total() if resource_names is not None else None,

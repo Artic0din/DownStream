@@ -78,7 +78,9 @@ Check `online_start`, `online_end`, `offline_events` and `online_events` togethe
 
 Full navigations use a temporary blank page in the same browser context to observe connection changes while one document replaces another. The runner brings the measured page to the front before navigation and closes the blank page at the end of the attempt. In-page actions use the measured document alone. Use an explicit `browser.new_context()` when calling the observer directly.
 
-The CLI and scorecard count failures in excluded visits separately. `excluded_failed_requests` and `excluded_failed_worker_requests` count observed page and worker failures. `excluded_request_counts_missing` and `excluded_worker_request_counts_missing` count visits without the corresponding failure evidence. On an interrupted visit, including one that reconnects and finishes, the failure count covers the entire observation. It can include requests before the trigger that fall outside the timed request count. Pending requests can still fail after observation stops.
+The CLI and scorecard count failures in excluded visits separately. `excluded_failed_requests` and `excluded_failed_worker_requests` count observed page and worker failures. `excluded_request_counts_missing` and `excluded_worker_request_counts_missing` count visits without the corresponding failure evidence.
+
+If a visit reconnects and finishes, `requests` and `worker_requests` count only starts in the measured window. A visit without a completed window omits both counts. In either case, failure counts cover the entire observation, including failures before the trigger or after the measured frame. Pending requests can still fail after observation stops.
 
 Keep outage and recovery probes separate. The comparator excludes disconnected attempts, connection changes and older browser samples without connection evidence. Collect both sides with the same observer.
 
