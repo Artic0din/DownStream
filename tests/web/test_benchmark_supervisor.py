@@ -246,8 +246,11 @@ fault = os.environ["FAULT"]
 if fault == "single-git":
     os.killpg = os.kill
     if (case / "collected").exists():
-        # Make the verifier lose the race if the runner kills it at the same deadline.
-        sys.addaudithook(lambda event, args: time.sleep(0.2) if event == "os.kill" else None)
+        def delay_verifier_kill(event, args):
+            if event == "os.kill":
+                time.sleep(0.2)
+
+        sys.addaudithook(delay_verifier_kill)
 
 def collect(args, folder, report):
     report["cells"]["cold/movies"] = {"samples": [json.loads(os.environ["SAMPLE"])]}

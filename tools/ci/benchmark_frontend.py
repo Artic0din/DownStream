@@ -411,7 +411,7 @@ def checkout_output(child, deadline):
     return data
 
 
-def provenance(*, deadline=None):
+def git_provenance(deadline=None):
     def git(*args):
         if deadline is not None and time.monotonic() >= deadline:
             raise TimeoutError
@@ -424,19 +424,23 @@ def provenance(*, deadline=None):
                 child.kill()
                 raise
 
-    checkout = {
+    return {
         "build": git("log", "-1", "--format=%H", "--", "downstream", "frontend"),
         "harness": git("rev-parse", "HEAD"),
         "dirty": bool(git("status", "--porcelain", "--untracked-files=normal")),
     }
-    if deadline is None:
-        return checkout | file_provenance()
 
-    # Only the detached verifier may exit mid-read, and only once Git has been reaped.
+
+def provenance():
+    return git_provenance() | file_provenance()
+
+
+def _run_verifier(deadline):
+    checkout = git_provenance(deadline)
     watchdog = threading.Timer(deadline - time.monotonic(), os._exit, (1,))
     watchdog.start()
     try:
-        return checkout | file_provenance()
+        print(json.dumps(checkout | file_provenance()))
     finally:
         watchdog.cancel()
 
@@ -447,8 +451,7 @@ def final_provenance():
         [
             sys.executable,
             "-c",
-            "import json, sys; from tools.ci.benchmark_frontend import provenance; "
-            "print(json.dumps(provenance(deadline=float(sys.argv[1]))))",
+            "import sys; from tools.ci.benchmark_frontend import _run_verifier; _run_verifier(float(sys.argv[1]))",
             str(deadline),
         ],
         cwd=ROOT,
