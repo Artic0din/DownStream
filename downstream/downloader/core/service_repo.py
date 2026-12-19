@@ -382,13 +382,21 @@ def surviving_untracked_services(dest: Path, staged: Path) -> list[Path]:
     # list the tracked files, not the untracked ones: git reports an untracked nested repo without its files
     try:
         listed = _run_git(
-            [str(binaries.Git), "-C", str(dest), "ls-files", "-z", "--", ":(glob)*/__init__.py"], check=True
+            [str(binaries.Git), "-C", str(dest), "ls-files", "-z", "--", ":(glob,icase)*/__init__.py"], check=True
         )
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
         log.warning("could not list the untracked services at %s, validating without them: %s", dest, stderr_text(e))
         return []
-    tracked = set(os.fsdecode(listed.stdout).split("\0"))
-    return [init for init in inits if init.relative_to(dest).as_posix() not in tracked]
+    # compare files, not names: a disk can ignore letter case or normalise accents, and so name a tracked file its own way
+    paths = [dest / name for name in os.fsdecode(listed.stdout).split("\0") if name]
+    tracked = {_file_id(path) for path in paths if os.path.lexists(path)}
+    return [init for init in inits if _file_id(init) not in tracked]
+
+
+def _file_id(path: Path) -> tuple[int, ...]:
+    """Identify a file whatever its name. The folder counts too, as a hard link in another folder is another service."""
+    folder, file = path.parent.lstat(), path.lstat()
+    return folder.st_dev, folder.st_ino, file.st_dev, file.st_ino
 
 
 class StagedServiceRepos:

@@ -487,8 +487,11 @@ def _extract_aliases_from_source(
     return None
 
 
-def _live_aliases_if_unchanged_reload(tag: str, path: Path) -> tuple[str, ...] | None:
-    """Return live ``ALIASES[tag]`` when ``tag`` is loaded from ``path`` and its repo HEAD is unchanged."""
+def _live_aliases_if_unchanged_reload(tag: str, path: Path, promoted: Path) -> tuple[str, ...] | None:
+    """Return live ``ALIASES[tag]`` when ``tag`` is loaded from ``path`` at the HEAD of ``promoted``.
+
+    ``promoted`` is the clone whose commit the repo of ``path`` will be at after the reload: usually that repo itself.
+    """
     with RELOAD_LOCK:
         if tag not in MODULES or tag not in ALIASES:
             return None
@@ -500,31 +503,37 @@ def _live_aliases_if_unchanged_reload(tag: str, path: Path) -> tuple[str, ...] |
         loaded_commit = LOADED_COMMITS.get(tag)
         live_aliases: tuple[str, ...] = tuple(ALIASES[tag])
     if loaded_commit:
-        source = path.parent.parent
-        if (source / ".git").exists():
-            cur_head = head(source)
+        if (path.parent.parent / ".git").exists():
+            cur_head = head(promoted)
             if cur_head and cur_head != loaded_commit:
                 return None
     return live_aliases
 
 
-def _candidate_service_aliases(path: Path) -> tuple[str, ...]:
-    tag = path.parent.stem
-    live = _live_aliases_if_unchanged_reload(tag, path)
+def _candidate_service_aliases(path: Path, staged: Mapping[str, Path]) -> tuple[str, ...]:
+    tag, source = path.parent.stem, path.parent.parent
+    promoted = staged.get(source.name, source)
+    live = _live_aliases_if_unchanged_reload(tag, path, promoted)
     if live is not None and not _edited_in_place({tag: path}):
         return live
     extracted = _extract_aliases_from_source(path, tag)
     if isinstance(extracted, tuple):
         return extracted
     # Source that proves no aliases (dynamic, compiled or broken) may fail to re-import and keep the old module live.
+    if promoted != source:
+        return tuple(ALIASES.get(tag, ()))
     return live or ()
 
 
 class CandidateServiceMetadata:
-    """Read-only Service tag/alias view discovered from candidate ``directories.services`` paths."""
+    """Read-only Service tag/alias view discovered from candidate ``directories.services`` paths.
 
-    def __init__(self, paths: Iterable[Path]) -> None:
+    ``staged`` maps a clone dir name to the staged clone whose commit that clone moves to.
+    """
+
+    def __init__(self, paths: Iterable[Path], *, staged: Mapping[str, Path] | None = None) -> None:
         self._paths: tuple[Path, ...] = tuple(paths)
+        self._staged = staged or {}
         self._aliases_cache: dict[str, tuple[str, ...]] = {}
 
     @classmethod
@@ -535,7 +544,7 @@ class CandidateServiceMetadata:
         if service_entries is None:
             return cls(())
         data_dir = getattr(directories, "data", None)
-        return cls(discover_candidate_service_paths(service_entries, data_dir=data_dir, staged=staged))
+        return cls(discover_candidate_service_paths(service_entries, data_dir=data_dir, staged=staged), staged=staged)
 
     @classmethod
     def for_server_accounts(
@@ -575,7 +584,7 @@ class CandidateServiceMetadata:
             tag = path.parent.stem
             aliases = self._aliases_cache.get(tag)
             if aliases is None:
-                aliases = _candidate_service_aliases(path)
+                aliases = _candidate_service_aliases(path, self._staged)
                 self._aliases_cache[tag] = aliases
             if any(value_lower == alias.lower() for alias in aliases):
                 return tag
