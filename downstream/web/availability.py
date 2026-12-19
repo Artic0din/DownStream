@@ -168,10 +168,10 @@ def _lacks_samples(
     if row.get("status") != "found" or row.get("probe_failed") or not isinstance(seasons, Mapping):
         return False
     return not _turned_off(ladder, show, tag) and any(
-        isinstance(season, Mapping)
+        _SEASON_NUMBER.fullmatch(key)
+        and isinstance(season, Mapping)
         and isinstance(season.get("quality"), Mapping)
         and "sample_parts" not in season["quality"]
-        and not season.get("quality_stale")
         and _season_estimate(_season_ladder(ladder, show, config, key), show, config, key, tag, ())
         for key, season in seasons.items()
     )

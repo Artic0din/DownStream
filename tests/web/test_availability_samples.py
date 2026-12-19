@@ -29,10 +29,10 @@ BELOW_THE_SERIES = {
 NO_PROFILE = {
     "legacy": {"settings": {"quality_ladder": "Legacy"}, **BELOW_THE_SERIES["services"]},
     "off": {"series": {"ladder": "off"}},
-}
-OFF_UNDER_A_PROFILE = {
-    "settings": {"quality_ladder": HDR},
-    "series": {"ladder": "off", "sources": [{"service": "AAAA", "title": PAGES["AAAA"]}]},
+    "off under a default profile": {
+        "settings": {"quality_ladder": HDR},
+        "series": {"ladder": "off", "sources": [{"service": "AAAA", "title": PAGES["AAAA"]}]},
+    },
 }
 PRIVATE = ("https:", "example", "PRIVATE")
 
@@ -173,6 +173,23 @@ async def test_a_failed_check_for_samples_waits_for_the_normal_retry(tmp_path: P
     assert {row["service"]: row["seasons"]["1"]["quality"] for row in series.saved()["services"]} == before
 
 
+async def test_malformed_cached_seasons_do_not_stop_the_check_for_samples(tmp_path: Path) -> None:
+    series = Series(tmp_path, BELOW_THE_SERIES["sources"])
+    fresh = await series.view()
+    series.forget_samples()
+    entry = series.saved()
+    for row in entry["services"]:
+        row["seasons"] = {
+            "\N{SUPERSCRIPT TWO}": row["seasons"]["1"],
+            "2": "junk",
+            "3": {"quality": 5},
+            **row["seasons"],
+        }
+    web._write_availability_entry(series.coord, "403", entry)
+
+    assert (await series.view())["winners"] == fresh["winners"]
+
+
 async def test_a_service_that_lists_no_tracks_is_not_checked_on_every_view(tmp_path: Path) -> None:
     series = Series(tmp_path, BELOW_THE_SERIES["sources"])
     series.engine.catalogue.tracks[("AAAA", PAGES["AAAA"])] = {"episodes": []}
@@ -205,7 +222,7 @@ async def test_a_series_without_a_profile_keeps_its_winners_and_schedule(tmp_pat
 
 
 async def test_an_off_series_is_not_won_by_the_default_profile(tmp_path: Path) -> None:
-    winner = (await Series(tmp_path, OFF_UNDER_A_PROFILE).view())["winners"]["1"]
+    winner = (await Series(tmp_path, NO_PROFILE["off under a default profile"]).view())["winners"]["1"]
     assert (winner["service"], winner["alternatives"], "estimate" in winner) == ("AAAA", [], False)
 
 
