@@ -65,6 +65,12 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
 
 
 @pytest.fixture(scope="session")
+def browser_context_args(browser_context_args: dict) -> dict:
+    # Once a service worker claims the page, WebKit bypasses page.route and its fake replies.
+    return {**browser_context_args, "service_workers": "block"}
+
+
+@pytest.fixture(scope="session")
 def launch_browser(launch_browser, browser_name: str) -> Callable[..., Browser]:
     def launch(**kwargs) -> Browser:
         try:
