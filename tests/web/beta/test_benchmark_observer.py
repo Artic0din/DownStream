@@ -137,7 +137,6 @@ def test_incomplete_attempt_retains_link_and_progress_then_rearms(tab, site, off
     assert sample == {
         "outcome": "TimeoutError",
         "failed_requests": 0,
-        "worker_requests": 0,
         "failed_worker_requests": 0,
         "online_start": True,
         "online_end": not offline,
@@ -816,7 +815,7 @@ def test_worker_registration_and_warm_revisit(tab, site, hits, browser_name, tri
     assert warm["requests"] == warm["transfer_bytes"] == 0
 
 
-@pytest.mark.parametrize("finish", ["cancel", "timeout", "success"])
+@pytest.mark.parametrize("finish", ["cancel", "timeout", "success", "reconnect"])
 def test_worker_error_before_trigger_is_retained_only_on_interruption(tab, hits, browser_name, finish):
     observer.arm(tab, READY, "click")
     assert not register_worker(tab, fail=True)
@@ -828,16 +827,22 @@ def test_worker_error_before_trigger_is_retained_only_on_interruption(tab, hits,
             observer.finish(tab, timeout_ms=100)
         sample = error.value.evidence
     else:
+        if finish == "reconnect":
+            tab.context.set_offline(True)
+            tab.wait_for_function("!navigator.onLine")
+            tab.context.set_offline(False)
+            tab.wait_for_function("navigator.onLine")
         tab.evaluate("() => new Promise(requestAnimationFrame)")
         click(tab)
         sample = observer.finish(tab)
-        assert sample["transfer_bytes"] == 0
+        assert sample["requests"] == sample["worker_requests"] == 0
+        assert sample["offline_events"] == sample["online_events"] == int(finish == "reconnect")
+        if finish == "success":
+            assert sample["transfer_bytes"] == 0
+    if finish in ("cancel", "timeout"):
+        assert "requests" not in sample and "worker_requests" not in sample
     assert sample["failed_requests"] + sample["failed_worker_requests"] == int(finish != "success")
-    assert (
-        sample["worker_requests"]
-        == sample["failed_worker_requests"]
-        == int(browser_name == "chromium" and finish != "success")
-    )
+    assert sample["failed_worker_requests"] == int(browser_name == "chromium" and finish != "success")
     assert attempt(tab, lambda: click(tab))[1]["worker_requests"] == 0
 
 
