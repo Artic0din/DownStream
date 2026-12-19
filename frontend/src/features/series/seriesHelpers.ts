@@ -186,13 +186,17 @@ export function release(
       // Fall back to local browser wall-clock conversion.
     }
   }
-  const date = new Date(d.getFullYear(), d.getMonth(), d.getDate() + (own ? u.release_day ?? 0 : 0));
-  const tStr = own ? clock(hm(d)) : hm(d);
-  const [h = 0, m = 0] = tStr.split(':').map(Number);
+  // This clock may not be the server's. A broadcast's airing is on its own time already, so only its day moves.
+  const days = own ? u.release_day ?? 0 : 0;
+  const [h = 0, m = 0] = (u.release_time || (u.broadcast?.time ? hm(d) : '00:00')).split(':').map(Number);
+  const at =
+    u.release_time || days
+      ? new Date(d.getFullYear(), d.getMonth(), d.getDate() + days, h || 0, m || 0)
+      : d;
   return {
-    date,
-    time: tStr,
-    at: new Date(date.getFullYear(), date.getMonth(), date.getDate(), h || 0, m || 0),
+    date: new Date(at.getFullYear(), at.getMonth(), at.getDate()),
+    time: hm(at),
+    at,
   };
 }
 

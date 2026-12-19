@@ -1,7 +1,7 @@
 """Fixed Australia/Melbourne DST boundary checks for scheduling helpers."""
 
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -120,17 +120,18 @@ RELEASE_MOMENTS = json.loads((Path(__file__).parent / "fixtures/release_moments.
 @pytest.mark.parametrize("case", RELEASE_MOMENTS, ids=lambda case: case["name"])
 def test_release_slot_is_the_moment_the_series_page_shows(monkeypatch, case) -> None:
     monkeypatch.setattr(sync, "LOCAL", MELBOURNE)
-    aired = datetime.fromisoformat(case["airs"]).astimezone(timezone.utc)
+    utc = lambda at: at and at.astimezone(timezone.utc)
+    airs, dated = utc(datetime.fromisoformat(case["airs"])), case.get("dated", False)
+    sonarr = airs - timedelta(days=2, hours=6) if dated else airs  # what the schedule dates, Sonarr has on another day
     eps = [
-        {"id": n, "seriesId": 9, "seasonNumber": 1, "episodeNumber": n, "airDateUtc": aired.isoformat()} for n in (1, 2)
+        {"id": n, "seriesId": 9, "seasonNumber": 1, "episodeNumber": n, "airDateUtc": sonarr.isoformat()}
+        for n in (1, 2)
     ]
     monkeypatch.setattr(sync, "series_episodes", lambda *_: eps)
     ep = eps[case.get("episode", 1) - 1]
     # the page gets the schedule's own date for an episode it dates, else Sonarr's
-    assert sync.broadcast_dates(case["show"], eps).get(ep["id"], aired).astimezone(timezone.utc) == aired
-    slot = sync.release_slot(case["show"], ep)
-    out = case["out"] and datetime.fromisoformat(case["out"]).astimezone(timezone.utc)
-    assert (slot and slot.astimezone(timezone.utc)) == out
+    assert utc(sync.broadcast_dates(case["show"], eps).get(ep["id"])) == (airs if dated else None)
+    assert utc(sync.release_slot(case["show"], ep)) == (case["out"] and utc(datetime.fromisoformat(case["out"])))
 
 
 def test_a_release_time_is_suggested_on_the_series_zone_clock(monkeypatch) -> None:
