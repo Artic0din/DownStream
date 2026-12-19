@@ -1312,6 +1312,34 @@ def test_a_release_zone_this_browser_cannot_read_is_shown_on_local_time(downstre
     expect(page.get_by_role("link", name=re.compile("^Harbor Lights"))).to_contain_text("Tomorrow 06:00")
 
 
+@MELBOURNE
+@pytest.mark.parametrize("days", [1, -1])
+def test_a_broadcast_out_on_another_day_shows_one_moment_on_every_screen(downstream, tmp_path, page, days):
+    out = NOW.astimezone(MEL).date() + timedelta(days=2)
+    config = configured(tmp_path)
+    config["settings"]["timezone"] = "Australia/Melbourne"
+    config["series"][900001].update(
+        release_day=days,
+        broadcast={"from": "S01E05", "start": (out - timedelta(days=days)).isoformat(), "time": "21:00"},
+    )
+    server = signed_in(downstream, tmp_path, page, config)
+    page.clock.set_fixed_time(NOW)
+    calendar = page.request.get(f"{server.url}/api/calendar?start={out - timedelta(days=2)}&days=7").json()
+    moment = datetime(out.year, out.month, out.day, 21, tzinfo=MEL)
+    assert [e["release"] for e in calendar if e["sxxeyy"] == "S01E05"] == [moment.isoformat()]  # the server's own
+    page.goto(f"{server.url}/#/")
+    expect(page.locator("[data-home-hero]")).to_contain_text(f"Upcoming · {out:%a} 21:00")
+    page.goto(f"{server.url}/#/series")
+    expect(page.locator('.lib-tile[data-item-key="900001"]')).to_contain_text(f"{out:%a} 21:00")
+    dated = re.compile(rf"{out:%a} {out.day} \w+( {out.year})? · 21:00")
+    page.goto(f"{server.url}/#/series/900001")
+    expect(page.locator('[data-episode-row="1005"]')).to_contain_text(dated)
+    page.goto(f"{server.url}/#/series/900001/episodes")
+    expect(page.locator('[data-ep="1005"] .ep-pill')).to_have_text(dated)
+    page.goto(f"{server.url}/#/series/900001/episodes/1005")
+    expect(page.locator(".detail-pill")).to_have_text(dated)
+
+
 def test_series_settings_actions_stay_in_reach_through_the_last_override(downstream, tmp_path, screen):
     title = "HarborLights" * 6
     changed(screen, "state", airing(None, title=title))
