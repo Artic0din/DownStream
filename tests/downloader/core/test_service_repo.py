@@ -1342,6 +1342,10 @@ def test_the_history_fetch_has_the_network_timeout(upstream, caplog, monkeypatch
         "https://bob:hun@ter2@git.invalid/o/svc.git",
         "https://git.invalid/o/svc.git?private_token=hunter2",
         "https://git.invalid/o/svc.git?k=hunter2",
+        # an @ or a quote in the query, which the clone folder's name keeps
+        "https://git.invalid/o/svc.git?mail=u@d.test&k=hunter2",
+        "https://git.invalid/o/svc.git?k=a@hunter2",
+        'https://git.invalid/o/svc.git?k=a"hunter2',
     ],
 )
 @pytest.mark.parametrize("fails", [False, True])

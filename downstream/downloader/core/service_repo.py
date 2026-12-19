@@ -304,7 +304,8 @@ def stage_service_repo(
 
 def _fast_forwards(url: str, branch: str | None, staged: Path, sha: str, dest: Path, live_head: str) -> bool:
     """Whether ``sha`` descends from ``live_head``. Logs why not, without Git's own text: it can hold the URL's secrets."""
-    name = no_credentials(dest.name)
+    # from the URL, as dest.name starts at the last @, even one inside a query; a quote or < ends what is redacted
+    name = re.split(r"[\s\"<>\\?#&]", slug(no_credentials(url)), maxsplit=1)[0]
     try:
         if _descends(url, branch, staged, sha, dest, live_head):
             return True
