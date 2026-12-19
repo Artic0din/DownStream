@@ -6,6 +6,12 @@ Every change worth knowing, newest first. The format follows
 
 ## [Unreleased]
 
+## [2.0.1] - 2026-12-19
+
+### Fixed
+
+- Fixed a startup issue that counted cancelled episodes as resumed and could miss replacement downloads. (#583)
+
 ## [2.0.0] - 2026-12-19
 
 DownStream is now one app in one container, with a rebuilt web interface, movies through Radarr and a library that
