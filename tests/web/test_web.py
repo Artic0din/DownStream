@@ -1950,7 +1950,7 @@ def test_service_lists_are_refreshed_weekly_one_series_at_a_time(tmp_path, monke
     monkeypatch.setattr(
         web,
         "season_qualities",
-        lambda show, serie, found, before, outcomes: befores.update({serie["id"]: before}) or {},
+        lambda show, serie, found, before, **_: befores.update({serie["id"]: before}) or {},
     )
     elsewhere = []
     monkeypatch.setattr(

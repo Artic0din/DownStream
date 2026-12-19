@@ -84,6 +84,7 @@ from downstream.web.files import (
 from downstream.downloader.core.api.errors import EngineError
 from downstream.downloader.core.cdm.inventory import list_routable_device_names, scan_local_devices
 from downstream.downloader.core.engine import Engine, ReloadResult, RemoteWorkerEngine, probe_worker
+from downstream.downloader.core.placement import claim_name
 from downstream.downloader.core.remote_protocol import APIErrorCode
 from downstream.web import (
     sync as sonarr_sync,
@@ -4425,8 +4426,15 @@ async def series_tracks(request):
         now = datetime.now(timezone.utc)
         seasons_out: dict[str, dict] = {}
         for season in requested_seasons:
+            season_eps = [e for e in eps_list if e.get("seasonNumber") == season]
+            ids = {str(e["id"]) for e in season_eps}
+
+            def lacks_season(src: Mapping) -> bool:
+                listed = cached_sources.get(_source_key(src, unique_tags))
+                return bool(listed) and not _listing_failed(listed) and ids.isdisjoint(listed.get("available") or ())
+
             page, owner_src = tracks.resolve_season_page(
-                show, ordered, season, target_service, cached_qualities, configured_tags
+                show, sorted(ordered, key=lacks_season), season, target_service, cached_qualities, configured_tags
             )
             if page is None:
                 seasons_out[str(season)] = {
@@ -4465,7 +4473,6 @@ async def series_tracks(request):
             elif cached_hit is not None and (cached_hit.get("service") == svc_tag or page.get("page_of") == season):
                 svc_available = cached_available
 
-            season_eps = [e for e in eps_list if e.get("seasonNumber") == season]
             ep = tracks.pick_representative_episode(season_eps, episode_ids_by_season.get(season), svc_available, now)
             if ep is None:
                 err_msg = (
@@ -10390,6 +10397,13 @@ def _probe_single_source(
     return found
 
 
+def _source_key(src: Mapping, unique_tags: frozenset[str]) -> str:
+    """The name a source has in its series' listing."""
+    return sources.source_key(
+        src["service"], src["title"], unique_services=unique_tags, catalog=sources.listing_key(src)[1]
+    )
+
+
 def _build_per_source_probe_entry(src: Mapping, part: Mapping) -> dict:
     return {
         "service": src["service"],
@@ -10988,7 +11002,7 @@ def keep_service_list(
     qualities_patch: dict | None = None,
     qualities_started: int = 0,
     advance_checked: bool = True,
-    qualities_stamps: Mapping[str, str] | None = None,
+    qualities_stamps: Mapping | None = None,
 ) -> str | None:
     """The listing, each season's best quality there (season_qualities) and the seasons found on other services
     (seasons_elsewhere): a listing without them keeps the last ones for the same service and URL, and the qualities
@@ -11001,10 +11015,11 @@ def keep_service_list(
     try:
         _ensure_service_lists_migrated(db, store, legacy_path)
         stamps = _saved_quality_stamps(tvdb, show, cfg)
+        if stamps is None:  # can't be read now: as they were when the new qualities were asked
+            stamps = qualities_stamps
     except OSError as error:
         print(f"Could not update {SERVICE_LISTS_STORE}: {type(error).__name__}", flush=True)
         return None
-    asked_with = stamps if qualities_stamps is None else qualities_stamps
     if qualities_patch is not None:
         try:
             with db.write() as conn:
@@ -11014,6 +11029,8 @@ def keep_service_list(
                     return None
                 now = datetime.now(timezone.utc).isoformat()
                 kept = _kept_qualities(was, stamps)
+                stamps = kept.get("qualities_stamps") or {}
+                asked_with = stamps if qualities_stamps is None else qualities_stamps
                 merged_q = dict(kept.get("qualities") or {})
                 q_at = dict(kept.get("qualities_at") or {})
                 now_ns = time.time_ns()
@@ -11039,7 +11056,6 @@ def keep_service_list(
                     "qualities": merged_q,
                     **({"qualities_checked": now} if advance_checked and asked_with == stamps else {}),
                     **({"qualities_at": q_at} if q_at else {}),
-                    **({"qualities_stamps": stamps} if stamps else {}),
                 }
                 db.upsert_cache_entries_in(conn, store, {key: updated}, updated_at=_service_list_updated_at(updated))
                 return updated.get("checked")
@@ -11079,8 +11095,9 @@ def keep_service_list(
             kept = {
                 **{k: was[k] for k in ("elsewhere", "elsewhere_checked", "elsewhere_started") if k in was},
                 **_kept_qualities(was, stamps),
-                **({"qualities_stamps": stamps} if stamps else {}),
             }
+            stamps = kept.get("qualities_stamps") or {}
+            asked_with = stamps if qualities_stamps is None else qualities_stamps
             if qualities is not None:
                 merged_q = dict(kept.get("qualities") or {})
                 q_at = dict(kept.get("qualities_at") or {})
@@ -11196,7 +11213,7 @@ def _update_multi_service_list_source(
                 entry["number_conflicts"] = sorted(merged["number_conflicts"])
             else:
                 entry.pop("number_conflicts", None)
-            _drop_unlisted_qualities(entry, found, was)
+            _drop_unlisted_qualities(entry, {**entry, "_seasons": found.get("_seasons")}, was)
             db.upsert_cache_entries_in(conn, store, {key: entry}, updated_at=_service_list_updated_at(entry))
     except OSError as error:
         print(f"Could not update {SERVICE_LISTS_STORE}: {type(error).__name__}", flush=True)
@@ -11321,38 +11338,55 @@ def same_listing(hit: dict | None, show: dict, config: Mapping | None = None) ->
     )
 
 
-QUALITY_FIELDS = ("qualities", "qualities_checked", "qualities_at", "qualities_stamps")
+QUALITY_FIELDS = ("qualities", "qualities_checked", "qualities_at", "qualities_left", "qualities_stamps")
 _quality_stamp_lock = threading.Lock()
 _quality_stamp_keys: dict[Path, bytes] = {}
 
 
 def _quality_stamp_key(coord: JobCoordinator) -> bytes:
-    """This install's secret for quality_stamps, apart from state.db: a copy of the database can't be guessed at."""
+    """This install's secret for quality_stamps, apart from state.db: a copy of the database can't be guessed at.
+    The first process to write one decides it: the file's counts, this process's own only while there is none."""
     path = coord.data_path("quality_stamps.key")
     with _quality_stamp_lock:
-        if path not in _quality_stamp_keys:
-            key = b""
-            try:
-                key = path.read_bytes() if path.exists() else b""
-                if len(key) < 32:
-                    key = secrets.token_bytes(32)
-                    write_atomic(path, key, PRIVATE)
-            except OSError as error:  # one for this run: the qualities are asked once more after a restart
+        known = _quality_stamp_keys.get(path)
+        key = known or secrets.token_bytes(32)
+        try:
+            if not path.exists():
+                mine = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
+                try:
+                    write_atomic(mine, key, PRIVATE)
+                    claim_name(mine, path)
+                finally:
+                    mine.unlink(missing_ok=True)
+            if len(saved := path.read_bytes()) < 32:  # cut short: no key
+                write_atomic(path, saved := key, PRIVATE)
+            key = saved
+        except OSError as error:  # the qualities are asked once more after a restart
+            if not known:
                 print(f"Could not keep {path.name}: {type(error).__name__}", flush=True)
-            _quality_stamp_keys[path] = key or secrets.token_bytes(32)
-        return _quality_stamp_keys[path]
+        _quality_stamp_keys[path] = key
+        return key
 
 
-def quality_stamps(show: Mapping, config: Mapping) -> dict[str, str]:
-    """The options each source's tracks are listed with, as a keyed hash: {"NF": its main page, "NF/2": season 2's own
-    page}, "" where none is set, {} when none is anywhere. Keyed, as a proxy's password could be guessed from a plain
-    hash. Nothing is asked of a worker: one's own downstream.yaml is not in it."""
-    coord = sonarr_sync.current_coordinator()
-    multi = sonarr_sync.is_multi_source(show)
+def _download_settings() -> Mapping | None:
+    """downstream.yaml's dl: section, None when it can't be read."""
     try:
-        dl = coord.engine.system.config().dl
+        dl = sonarr_sync.current_coordinator().engine.system.config().dl
     except (EngineError, requests.RequestException, ValueError):
-        dl = {}
+        return None
+    return dl if isinstance(dl, Mapping) else {}
+
+
+def quality_stamps(
+    show: Mapping, config: Mapping, settings: Callable[[], Mapping | None] = _download_settings
+) -> dict[str, dict[str, str]] | None:
+    """The options each source's tracks are listed with, as a keyed hash: {"NF": {"": its main page, "2": season 2's
+    own page}}, the source as the listing names it ("" for a series' only one), "" where none is set, {} when none is
+    anywhere. Keyed, as a proxy's password could be guessed from a plain hash. Nothing is asked of a worker: one's own
+    downstream.yaml is not in it. None when downstream.yaml's settings can't be read: that is no change."""
+    multi = sonarr_sync.is_multi_source(show)
+    if (dl := settings()) is None:
+        return None
 
     def asked(page: Mapping) -> dict:
         service = page["service"]
@@ -11370,53 +11404,69 @@ def quality_stamps(show: Mapping, config: Mapping) -> dict[str, str]:
         chosen |= {"worker": worker, "service": {k: v for k, v in own.items() if v not in (None, False, "")}}
         return {k: v for k, v in chosen.items() if v}
 
-    pages: dict[str, list] = {}
-    for src in sources.ordered_sources(show, config) if multi else [sources.materialize_single_source(show)]:
-        if not (tag := src.get("service")):
-            continue
-        pages.setdefault(tag, []).append(asked(src))
-        for season in src.get("season_pages") or {}:
-            if str(season).isdigit():
-                pages.setdefault(f"{tag}/{season}", []).append(asked(sonarr_sync.season_page(src, int(season))))
-    if not any(any(page) for page in pages.values()):
+    ordered = sources.ordered_sources(show, config) if multi else [sources.materialize_single_source(show)]
+    unique = sources.unique_service_tags(ordered)
+    pages = {
+        _source_key(src, unique) if multi else "": {"": asked(src)}
+        | {
+            str(season): asked(sonarr_sync.season_page(src, int(season)))
+            for season in src.get("season_pages") or {}
+            if str(season).isdigit()
+        }
+        for src in ordered
+        if src.get("service")
+    }
+    if not any(page for own in pages.values() for page in own.values()):
         return {}
-    key = _quality_stamp_key(coord)
+    key = _quality_stamp_key(sonarr_sync.current_coordinator())
     text = lambda page: json.dumps(json.loads(json.dumps(_plain_json(page), default=str)), sort_keys=True)
-    stamp = lambda page: hmac.new(key, text(page).encode(), "sha256").hexdigest() if any(page) else ""
-    return {k: stamp(page) for k, page in pages.items()}
+    stamp = lambda page: hmac.new(key, text(page).encode(), "sha256").hexdigest() if page else ""
+    return {source: {season: stamp(page) for season, page in own.items()} for source, own in pages.items()}
 
 
-def _saved_quality_stamps(tvdb: int | str, show: Mapping, config: Mapping) -> dict[str, str]:
+def _saved_quality_stamps(
+    tvdb: int | str, show: Mapping, config: Mapping, settings: Callable[[], Mapping | None] = _download_settings
+) -> dict[str, dict[str, str]] | None:
     """quality_stamps of the series as it is saved: the page may ask with one it loaded before a change."""
     saved = (series_by_id(config).get("series") or {}).get(int(tvdb))
-    return quality_stamps(saved or show, config)
+    return quality_stamps(saved or show, config, settings)
 
 
-def _same_track_options(season: str, found: Mapping | None, then: Mapping[str, str], now: Mapping[str, str]) -> bool:
+def _same_track_options(season: str, found: Mapping | None, then: Mapping, now: Mapping) -> bool:
     """Whether the sources that list a season are asked for its tracks with the same options in both quality_stamps."""
-    tags = (found or {}).get("listed_on") or {k.partition("/")[0] for k in (*then, *now)}
-    of = lambda stamps, tag: stamps.get(f"{tag}/{season}", stamps.get(tag, ""))
-    return all(of(then, tag) == of(now, tag) for tag in tags)
+    of = lambda stamps, source: (own := stamps.get(source) or {}).get(season, own.get("", ""))
+    listed_on = (found or {}).get("listed_on") or {*then, *now}
+    return all(of(then, source) == of(now, source) for source in listed_on)
 
 
-def _kept_qualities(hit: Mapping, stamps: Mapping[str, str]) -> dict:
-    """The quality fields of a kept listing that hold for the options now; a row from before the stamps had none."""
+def _kept_qualities(hit: Mapping, stamps: Mapping | None) -> dict:
+    """The quality fields of a kept listing that hold for the options now, with their stamps. None: the options can't
+    be read now, which is no change. A row from before the stamps had none."""
     then = hit.get("qualities_stamps") or {}
-    kept = {k: hit[k] for k in ("qualities", "qualities_checked", "qualities_at") if k in hit}
-    if then != stamps:
+    now = then if stamps is None else stamps
+    kept = {k: hit[k] for k in QUALITY_FIELDS if k in hit}
+    if then != now:
         kept.pop("qualities_checked", None)
+        kept["qualities_stamps"] = now
         if saved := kept.get("qualities"):
-            kept["qualities"] = {k: v for k, v in saved.items() if _same_track_options(k, v, then, stamps)}
+            kept["qualities"] = {k: v for k, v in saved.items() if _same_track_options(k, v, then, now)}
     return kept
 
 
-def current_service_list(tvdb: int, hit: dict | None, show: dict, config: Mapping | None = None) -> dict | None:
+def current_service_list(
+    tvdb: int,
+    hit: dict | None,
+    show: dict,
+    config: Mapping | None = None,
+    settings: Callable[[], Mapping | None] = _download_settings,
+) -> dict | None:
     """The kept listing when it is the series' one now (same_listing), with only the qualities that still hold."""
     cfg = config if config is not None else _read_config_raw()
     if not hit or not same_listing(hit, show, config=cfg):
         return None
-    listing = {k: v for k, v in hit.items() if k not in QUALITY_FIELDS}
-    return {**listing, **_kept_qualities(hit, _saved_quality_stamps(tvdb, show, cfg))}
+    kept = _kept_qualities(hit, _saved_quality_stamps(tvdb, show, cfg, settings))
+    kept.pop("qualities_stamps", None)
+    return {k: v for k, v in hit.items() if k not in QUALITY_FIELDS} | kept
 
 
 def _listing_failed(found: Mapping) -> bool:
@@ -11427,15 +11477,39 @@ def _listing_failed(found: Mapping) -> bool:
 
 
 def _drop_unlisted_qualities(entry: dict, found: Mapping, was: Mapping) -> None:
-    """A season the new listing no longer has loses its quality; one asked for before that does not bring it back."""
-    seasons = found.get("_seasons")
-    if not seasons or _listing_failed(found) or _listing_failed(entry):
+    """A season that a source of the new listing no longer has loses its quality, and one asked for before that does
+    not bring it back. Once it is listed, by another source or again later, the next hourly pass asks for it."""
+    if not (seasons := found.get("_seasons")):  # Sonarr has no episode to tell a season by
         return
-    listed_in = lambda available: {str(seasons[str(i)]) for i in available or () if str(i) in seasons}
-    kept = entry.get("qualities") or {}
-    if gone := (listed_in(was.get("available")) | set(kept)) - listed_in(entry["available"]):
+    listed = lambda listing: {  # by source, without those that didn't answer
+        source: {str(n) for i in part.get("available") or () if (n := seasons.get(str(i)))}
+        for source, part in (listing.get("sources") or {"": listing}).items()
+        if not _listing_failed(part)
+    }
+    before, now, kept = listed(was), listed(found), entry.get("qualities") or {}
+    anywhere = set().union(*now.values())
+    gone = set() if _listing_failed(found) else set(kept) - anywhere
+    for source, has in now.items():
+        gone |= (before.get(source, set()) | {k for k, v in kept.items() if source in v.get("listed_on", ())}) - has
+    if gone:
         entry["qualities"] = {k: v for k, v in kept.items() if k not in gone}
         entry["qualities_at"] = {**(entry.get("qualities_at") or {}), **dict.fromkeys(gone, time.time_ns())}
+    left = gone.union(entry.pop("qualities_left", ()))
+    if left & anywhere:
+        entry.pop("qualities_checked", None)
+    if left - anywhere:
+        entry["qualities_left"] = sorted(left - anywhere)
+
+
+def _seasons_to_ask(found: Mapping, missed: set[str], hit: Mapping, week_ago: float) -> set[int]:
+    """While the sources `missed` don't answer: the seasons without a quality, and those asked of none of them over a
+    week ago. The others keep theirs, as a source that is down may have the best copy."""
+    seasons, saved, asked_at = found.get("_seasons") or {}, hit.get("qualities") or {}, hit.get("qualities_at") or {}
+    old = {
+        k for k, v in saved.items() if asked_at.get(k, 0) < week_ago and missed.isdisjoint(v.get("listed_on") or missed)
+    }
+    listed = {n for i in found["available"] if (n := seasons.get(str(i)))}
+    return {n for n in listed if str(n) not in saved or str(n) in old}
 
 
 async def service_list(request):
@@ -11499,22 +11573,20 @@ def _season_qualities_multi(
     out: dict[str, dict] = {
         k: v for k, v in (before or {}).items() if seasons is not None and k.isdigit() and int(k) not in seasons
     }
-    if seasons is None and _listing_failed(found):  # the others may be on a source that didn't answer
-        out = {k: v for k, v in (before or {}).items() if k.isdigit() and int(k) not in all_seasons}
     asked, failed = 0, 0
     gap = SERVICE_LIST_PAUSE if pause is None else pause
     for season in sorted(all_seasons):
         series_ladder = sonarr_sync.series_ladder_of(show, config, season)
         season_candidates: list[dict] = []
         listed_on: list[str] = []
-        only_remote = True
+        only_remote = not _listing_failed(found)  # a source that didn't answer may have it too
         for src in ordered:
             tag = src["service"]
             pair = (tag, str(src["title"]))
             entry = per_source_latest.get(pair)
             if not entry or season not in entry[2]:
                 continue
-            listed_on.append(tag)
+            listed_on.append(_source_key(src, unique_tags))
             src_obj, src_available, latest = entry
             e = latest[season]
             page = sonarr_sync.season_page(src_obj, season)
@@ -11746,8 +11818,9 @@ def refresh_service_lists(now: datetime) -> int:
     watched = [tvdb for tvdb in sorted(library) if ready(series.get(tvdb))]
     # a sync's listing before each download keeps "checked" new: the qualities have their own
     due, rematch = [], []
+    settings = functools.cache(_download_settings)  # one read for every series looked at
     for tvdb in watched:
-        hit = current_service_list(tvdb, lists.get(str(tvdb)), series[tvdb], cfg_full) or {}
+        hit = current_service_list(tvdb, lists.get(str(tvdb)), series[tvdb], cfg_full, settings) or {}
         if not (fresh(hit, "checked") and fresh(hit, "qualities_checked") and fresh(hit, "elsewhere_checked")):
             due.append(tvdb)
         elif hit.get("matching") != SERVICE_LIST_MATCHING:
@@ -11775,14 +11848,22 @@ def refresh_service_lists(now: datetime) -> int:
             else:  # a season's page failed: the last whole listing stays
                 keep_service_list(tvdb, show, found)  # kept first: a failure asking the qualities keeps the listing
                 # its qualities only for the same service, URL, numbering and options
-                hit = current_service_list(tvdb, lists.get(str(tvdb)), show, cfg_now) or {}
-                if not fresh(hit, "qualities_checked"):
+                hit = current_service_list(tvdb, _read_service_list_entry(tvdb, coord), show, cfg_now) or {}
+                stamps = None if fresh(hit, "qualities_checked") else quality_stamps(show, _read_config_raw())
+                if stamps is not None:
+                    missed = {source for source, part in (found.get("sources") or {}).items() if _listing_failed(part)}
+                    week_ago = (now - SERVICE_LIST_EVERY).timestamp() * 1e9
                     outcomes: dict[str, str] = {}
-                    stamps = quality_stamps(show, _read_config_raw())
                     qualities_started = time.time_ns()
-                    qualities = season_qualities(show, serie, found, hit.get("qualities"), outcomes=outcomes)
-                    gone = {season: None for season, outcome in outcomes.items() if outcome == "remote"}
-                    if qualities is not None:
+                    qualities = season_qualities(
+                        show,
+                        serie,
+                        found,
+                        hit.get("qualities"),
+                        seasons=_seasons_to_ask(found, missed, hit, week_ago) if missed else None,
+                        outcomes=outcomes,
+                    )
+                    if qualities is not None and not missed:
                         keep_service_list(
                             tvdb,
                             show,
@@ -11791,12 +11872,12 @@ def refresh_service_lists(now: datetime) -> int:
                             qualities_started=qualities_started,
                             qualities_stamps=stamps,
                         )
-                    elif gone:  # every other season failed: they are asked again next hour
-                        keep_service_list(
+                    elif answered := {k: (qualities or {}).get(k) for k, v in outcomes.items() if v != "failed"}:
+                        keep_service_list(  # not a whole pass: the rest is asked again next hour
                             tvdb,
                             show,
                             found,
-                            qualities_patch=gone,
+                            qualities_patch=answered,
                             qualities_started=qualities_started,
                             advance_checked=False,
                             qualities_stamps=stamps,
@@ -12213,7 +12294,9 @@ async def probe_qualities(request):
                     else:
                         merged[k] = v
                 # a first look at every season counts as a whole pass; one at a few leaves the others due
-                whole = full_refresh or (not prev_checked and {int(k) for k in patch} >= listed_seasons)
+                whole = not _listing_failed(found) and (
+                    full_refresh or (not prev_checked and {int(k) for k in patch} >= listed_seasons)
+                )
                 if whole:
                     qualities_checked = datetime.now(timezone.utc).isoformat()
                 if persistable and tvdb:

@@ -40,6 +40,7 @@ class Install:
         self.folder = folder
         self.now = datetime.now(timezone.utc)
         self.height = 1080
+        self.heights: dict[str, int] = {}  # a service's own
         self.asked: list[str] = []  # "STAN S01E01", one for each season asked for its tracks
         self.down: set[str] = set()  # the same, or a service: its tracks or its listing fail
         self.after_answer = None  # run once, between a service's answer and its use
@@ -47,7 +48,7 @@ class Install:
         self.fake.on_call("catalogue.list_tracks", self._tracks)
         self.fake.on_call("catalogue.list_titles", self._titles)
         sync.set_engine(self.fake)
-        self.listed = {"STAN": [1, 2], "NF": [1, 2]}
+        self.listed = {"STAN": [1, 2], "NF": [1, 2]}  # a service's, or one of its pages'
         episodes = [
             {"id": i, "seasonNumber": s, "episodeNumber": 1, "title": f"Episode {s}"} for s, i in EPISODES.items()
         ]
@@ -73,7 +74,12 @@ class Install:
         self.asked.append(asked)
         if {service, asked} & self.down:
             raise EngineError(APIErrorCode.SERVICE_ERROR, "timed out")
-        video = {"height": self.height, "codec": "HEVC", "range": "SDR", "bitrate": 5_000_000}
+        video = {
+            "height": self.heights.get(service, self.height),
+            "codec": "HEVC",
+            "range": "SDR",
+            "bitrate": 5_000_000,
+        }
         return TrackList(raw={"episodes": [{"video": [video], "audio": [{"codec_display": "AAC", "channels": "2.0"}]}]})
 
     def _titles(self, service, title_id, **_):
@@ -81,8 +87,9 @@ class Install:
 
         if f"{service} listing" in self.down:
             raise EngineError(APIErrorCode.SERVICE_ERROR, "timed out")
+        seasons = self.listed.get(title_id, self.listed[service])
         return TitlesResult(
-            titles=[{"type": "episode", "season": s, "number": 1, "name": f"Episode {s}"} for s in self.listed[service]]
+            titles=[{"type": "episode", "season": s, "number": 1, "name": f"Episode {s}"} for s in seasons]
         )
 
     def save(self, change):
@@ -131,6 +138,14 @@ class Install:
         assert listing["available"], "the listing was dropped too"
         return {s: q["video"].split("p ")[0] for s, q in (listing.get("qualities") or {}).items()}
 
+    def winners(self):
+        return {s: f"{q['service']} {q['video'].split('p ')[0]}" for s, q in (self.get()["qualities"] or {}).items()}
+
+    def choose_tracks(self, season):
+        """The service Choose Tracks opens a season with."""
+        answer = self._call(self.web.series_tracks, {"seasons": [season]}, {"tvdb": str(TVDB)})
+        return answer["seasons"][str(season)]["service"]
+
     def get(self):
         return self._call(self.web.service_list, match_info={"tvdb": str(TVDB)})
 
@@ -151,6 +166,9 @@ class Install:
 
     def _call(self, handler, body=None, match_info=None):
         class Request:
+            headers: dict = {}
+            query: dict = {}
+
             async def json(self):
                 return body
 
@@ -231,6 +249,41 @@ def test_only_the_seasons_a_change_touches_lose_their_quality(install):
     assert app.seasons() == {"1": "1080", "2": "1080"}
 
 
+def test_a_season_follows_the_options_of_every_source_that_lists_it(install):
+    """Two pages on one service: the first has season 2 on a page of its own, the second in its own listing."""
+    page = {"url": "nf-show", "service": "NF", "season": 2}
+    first = {"service": "STAN", "title": "stan-a", "season_pages": {2: page}}
+    app = install({"sources": [first, {"service": "STAN", "title": "stan-b"}]})
+    app.listed = {"STAN": [1, 2], "NF": [2], "stan-a": [1]}
+    app.hourly_pass()
+    both = {"1": "1080", "2": "1080"}
+    for number, options in enumerate(({"--profile": "second"}, {"--profile": "third"}, {})):
+        app.save(lambda config: config["series"][TVDB]["sources"][1].update(options=options))
+        assert app.seasons() == {}, options
+        app.hourly_pass(number)
+        assert app.seasons() == both
+    app.save(lambda config: config["service_defaults"].update({"NF": {"options": {"--profile": "second"}}}))
+    assert app.seasons() == {"1": "1080"}
+
+
+def test_a_season_page_on_the_series_own_service_follows_its_options(install):
+    app = install({**SINGLE, "season_pages": {2: {"url": "stan-two", "season": 2}}})
+    for number, values in enumerate(({"--profile": "second"}, {"--profile": "third"}, {})):
+        app.hourly_pass(number)
+        assert app.seasons() == {"1": "1080", "2": "1080"}
+        app.options("series", values)
+        assert app.seasons() == {}, values
+
+
+def test_choose_tracks_opens_the_priority_service_once_the_winners_options_changed(install):
+    app = install(MULTI)
+    app.heights = {"STAN": 720, "NF": 2160}
+    app.hourly_pass()
+    assert app.choose_tracks(1) == "NF"
+    app.save(lambda config: config["service_defaults"].update({"NF": {"options": {"--profile": "second"}}}))
+    assert app.choose_tracks(1) == "STAN"
+
+
 def test_a_service_moved_to_a_worker_drops_its_qualities_without_asking_the_worker(install, monkeypatch):
     app = install(SINGLE)
     app.hourly_pass()
@@ -261,6 +314,56 @@ def test_a_downloader_that_gives_no_settings_stops_neither_the_page_nor_the_pass
     assert app.hourly_pass(1) == []
 
 
+def refuse_settings(app, monkeypatch):
+    def refuse(*_, **__):
+        raise EngineError(APIErrorCode.SERVICE_ERROR, "no settings")
+
+    monkeypatch.setattr(app.fake.system, "config", refuse)
+
+
+@pytest.mark.parametrize("show", [SINGLE, MULTI], ids=["single", "multi"])
+def test_settings_that_cannot_be_read_are_not_a_change(install, monkeypatch, show):
+    app = install(show)
+    app.options("downstream.yaml", {"profile": "second"})
+    app.hourly_pass()
+    before, heights = app.row(), {"1": "1080", "2": "1080"}
+    with monkeypatch.context() as patch:
+        refuse_settings(app, patch)
+        assert app.seasons() == heights
+        app.sync_lists()
+        assert app.hourly_pass(1) == []
+        assert app.hourly_pass(24 * 8) == []  # due, and what it would ask with isn't known
+        assert app.seasons() == heights
+    assert {k: v for k, v in app.row().items() if k.startswith("qualities")} == {
+        k: v for k, v in before.items() if k.startswith("qualities")
+    }
+    assert app.hourly_pass(1) == []
+    assert app.hourly_pass(24 * 8)
+    app.options("downstream.yaml", {})
+    assert app.seasons() == {}
+
+
+def test_an_answer_is_saved_though_the_settings_cannot_be_read_by_then(install, monkeypatch):
+    app = install(SINGLE)
+    app.options("downstream.yaml", {"profile": "second"})
+    app.sync_lists()
+    with monkeypatch.context() as patch:
+        app.after_answer = lambda: refuse_settings(app, patch)
+        app.ask_page(seasons=[1])
+    assert app.seasons() == {"1": "1080"}
+
+
+def test_a_pass_reads_the_settings_once_to_look_at_every_series(install, monkeypatch):
+    app = install(SINGLE)
+    shows = {tvdb: {"id": tvdb + 1, "tvdbId": tvdb, "title": "Show"} for tvdb in range(TVDB, TVDB + 5)}
+    monkeypatch.setattr(app.sync, "sonarr_series", lambda ids=None: shows)
+    app.save(lambda config: config["series"].update({tvdb: dict(SINGLE) for tvdb in shows}))
+    app.hourly_pass()
+    app.fake.calls.clear()
+    assert app.hourly_pass(1) == []
+    assert [call[0] for call in app.fake.calls] == ["system.config"]
+
+
 def test_the_options_of_a_fallback_service_do_not_count(install):
     app = install({**SINGLE, "fallback": {"service": "NF", "title": "nf-show"}})
     app.hourly_pass()
@@ -280,11 +383,11 @@ def test_no_option_value_reaches_the_database_the_browser_or_the_log(install, sh
         app.options("series", values)
         app.options("series' own for the service", service_values)
         app.hourly_pass()
-        app.ask_page(refresh=True)
+        answers = [app.ask_page(refresh=True), app.get(), app.check_episodes()]
         rows.append(app.row())
         files = b"".join(p.read_bytes() for p in app.folder.glob("state.db*"))
         out = capsys.readouterr()
-        seen = files.decode("latin-1") + json.dumps([app.get(), app.check_episodes()]) + out.out + out.err
+        seen = files.decode("latin-1") + json.dumps(answers) + out.out + out.err
         secrets = [PROXY, "hunter2", "viewer:hunter2", "kitchen", "tok-5f1c"]
         for secret in secrets:
             assert secret not in seen
@@ -293,11 +396,12 @@ def test_no_option_value_reaches_the_database_the_browser_or_the_log(install, sh
         key = (app.folder / "quality_stamps.key").read_bytes()
         assert (app.folder / "quality_stamps.key").stat().st_mode & 0o077 == 0
         assert key not in files and key.hex() not in seen
-        assert "qualities_stamps" not in app.get()
-        assert not {"qualities_stamps", "_seasons"} & app.check_episodes().keys()
+        assert all(answer["qualities"] for answer in answers)
+        assert "qualities_stamps" not in seen.removeprefix(files.decode("latin-1")) and "_seasons" not in seen
     # The same options, another install: another stamp. One worked out from the options alone could be guessed at.
     assert rows[0]["qualities_stamps"].keys() == rows[1]["qualities_stamps"].keys()
-    assert not set(rows[0]["qualities_stamps"].values()) & set(rows[1]["qualities_stamps"].values())
+    one, two = ({h for pages in row["qualities_stamps"].values() for h in pages.values()} for row in rows)
+    assert one and two and not one & two
 
 
 def test_a_full_disk_does_not_have_every_quality_asked_each_hour(install, monkeypatch):
@@ -306,12 +410,44 @@ def test_a_full_disk_does_not_have_every_quality_asked_each_hour(install, monkey
     real = app.web.write_atomic
 
     def full(path, *args, **kwargs):
-        if path.name == "quality_stamps.key":
+        if "quality_stamps.key" in path.name:
             raise OSError("disk full")
         return real(path, *args, **kwargs)
 
     monkeypatch.setattr(app.web, "write_atomic", full)
     assert app.hourly_pass()
+    assert app.seasons() == {"1": "1080", "2": "1080"}
+    assert app.hourly_pass(1) == []
+
+
+def test_two_processes_that_start_at_once_share_the_first_ones_key(install, monkeypatch):
+    app = install(SINGLE)
+    app.options("series", {"--proxy": PROXY})
+    key, first = app.folder / "quality_stamps.key", b"1" * 32
+    real, modes = app.web.write_atomic, []
+
+    def write(path, *args, **kwargs):
+        if "quality_stamps.key" in path.name and not modes:
+            real(key, first, 0o600)  # the other process, between this one's look for a key and its own
+        real(path, *args, **kwargs)
+        modes.append(path.stat().st_mode & 0o777)
+
+    monkeypatch.setattr(app.web, "write_atomic", write)
+    assert app.hourly_pass()
+    assert modes == [0o600]
+    assert key.read_bytes() == first and key.stat().st_mode & 0o777 == 0o600
+    assert list(app.folder.glob("*quality_stamps*")) == [key]
+    assert not list(app.folder.glob(".quality_stamps*"))
+    app.web._quality_stamp_keys.clear()  # the other process, which read its own back
+    assert app.seasons() == {"1": "1080", "2": "1080"}
+    assert app.hourly_pass(1) == []
+
+
+def test_a_process_that_could_not_save_its_key_takes_the_one_another_saved(install):
+    app = install(SINGLE)
+    app.options("series", {"--proxy": PROXY})
+    app.hourly_pass()
+    app.web._quality_stamp_keys[app.folder / "quality_stamps.key"] = b"2" * 32
     assert app.seasons() == {"1": "1080", "2": "1080"}
     assert app.hourly_pass(1) == []
 
@@ -330,6 +466,70 @@ def test_a_season_that_leaves_the_listing_loses_its_quality_and_is_asked_again_w
     app.ask_page()
     assert {a.split()[1] for a in app.asked} == {"S02E01"}
     assert app.seasons() == {"1": "1080", "2": "2160"}
+
+
+@pytest.mark.parametrize("show", [SINGLE, MULTI], ids=["single", "multi"])
+@pytest.mark.parametrize("weeks_away", [0, 1])
+def test_a_season_that_returns_is_asked_the_next_hour(install, show, weeks_away):
+    app = install(show)
+    app.hourly_pass()
+    app.listed = {"STAN": [1], "NF": [1]}
+    app.sync_lists()
+    assert app.hourly_pass(1) == []  # nothing to ask: the others keep their week
+    if weeks_away:
+        assert {a.split()[1] for a in app.hourly_pass(24 * 8)} == {"S01E01"}
+    app.listed = {"STAN": [1, 2], "NF": [1, 2]}
+    app.height = 2160
+    app.sync_lists()
+    assert {a.split()[1] for a in app.hourly_pass(2)} == {"S01E01", "S02E01"}
+    assert app.seasons() == {"1": "2160", "2": "2160"}
+    assert app.hourly_pass(3) == []
+
+
+def test_a_listing_made_without_sonarrs_episodes_says_nothing_of_a_season(install, monkeypatch):
+    app = install(SINGLE)
+    app.hourly_pass()
+    with monkeypatch.context() as patch:
+        patch.setattr(app.sync, "sonarr_get", lambda path, **q: [] if path == "episode" else {})  # one just added again
+        app.sync_lists()
+    assert app.get()["qualities"].keys() == {"1", "2"}
+    app.listed["STAN"] = [1]
+    app.sync_lists()
+    assert app.seasons() == {"1": "1080"}
+
+
+@pytest.mark.parametrize("saved_by", ["this version", "an older one"])
+@pytest.mark.parametrize("listing", ["of the series", "of that source"])
+@pytest.mark.parametrize(("number", "other", "left"), [(0, "NF", "NF 720"), (1, "STAN", "STAN 2160")])
+def test_a_season_that_leaves_one_of_its_sources_is_asked_again(install, number, other, left, listing, saved_by):
+    app = install(MULTI)
+    app.heights = {"STAN": 2160, "NF": 720}
+    app.hourly_pass()
+    assert app.winners() == {"1": "STAN 2160", "2": "STAN 2160"}
+    if saved_by == "an older one":
+        row = {k: v for k, v in app.row().items() if k != "qualities_stamps"}
+        row["qualities"] = {s: {k: v for k, v in q.items() if k != "listed_on"} for s, q in row["qualities"].items()}
+        app.web._write_service_list_entry(TVDB, row)
+    source = MULTI["sources"][number]
+    app.listed[source["service"]] = [1]
+    app.sync_lists(dict(source) if listing == "of that source" else None)
+    assert app.winners() == {"1": "STAN 2160"}
+    assert app.choose_tracks(2) == other
+    assert app.hourly_pass(1) == sorted(["STAN S01E01", "NF S01E01", f"{other} S02E01"])
+    assert app.winners() == {"1": "STAN 2160", "2": left}
+    assert app.hourly_pass(2) == []
+
+
+def test_a_season_that_leaves_a_source_while_it_was_down_is_asked_again(install):
+    app = install(MULTI)
+    app.heights = {"STAN": 2160, "NF": 720}
+    app.hourly_pass()
+    app.down = {"STAN listing"}
+    app.sync_lists()
+    assert app.winners() == {"1": "STAN 2160", "2": "STAN 2160"}
+    app.down, app.listed["STAN"] = set(), [1]
+    app.sync_lists()
+    assert app.winners() == {"1": "STAN 2160"}
 
 
 def test_a_season_that_leaves_its_only_source_loses_its_quality(install):
@@ -379,6 +579,59 @@ def test_a_listing_with_a_failed_part_clears_nothing(install):
     assert app.seasons() == {"1": "1080", "2": "1080"}
     app.hourly_pass(24 * 8)  # a whole pass, with one source missing
     assert app.seasons() == {"1": "1080", "2": "1080"}
+
+
+def test_a_pass_with_a_source_down_keeps_its_qualities_and_is_tried_again_the_next_hour(install):
+    app = install(MULTI)
+    app.heights = {"STAN": 720, "NF": 2160}
+    app.hourly_pass()
+    best, checked, week = {"1": "NF 2160", "2": "NF 2160"}, app.row()["qualities_checked"], 24 * 8
+    app.down = {"NF listing"}
+    for hour in range(2):
+        assert app.hourly_pass(week + hour) == []
+        assert app.winners() == best and app.row()["qualities_checked"] == checked
+    app.down, app.heights["NF"] = set(), 1080
+    assert app.hourly_pass(week + 2) == ["NF S01E01", "NF S02E01", "STAN S01E01", "STAN S02E01"]
+    assert app.winners() == {"1": "NF 1080", "2": "NF 1080"}
+    assert app.hourly_pass(3) == []
+
+
+def test_a_source_that_stays_down_leaves_the_others_their_week(install):
+    app = install(MULTI)
+    app.heights = {"STAN": 720, "NF": 2160}
+    app.down = {"NF listing"}
+    both = ["STAN S01E01", "STAN S02E01"]
+    assert app.hourly_pass() == both
+    assert app.winners() == {"1": "STAN 720", "2": "STAN 720"}
+    assert app.hourly_pass(1) == []  # its listing is asked again, the seasons already found are not
+    app.heights["STAN"] = 1080
+    assert app.hourly_pass(24 * 8) == both
+    assert app.winners() == {"1": "STAN 1080", "2": "STAN 1080"}
+    app.down = set()
+    assert app.hourly_pass(2) == ["NF S01E01", "NF S02E01", *both]
+    assert app.winners() == {"1": "NF 2160", "2": "NF 2160"}
+
+
+def test_the_pages_first_look_with_a_source_down_is_not_a_whole_pass(install):
+    app = install(MULTI)
+    app.heights = {"STAN": 720, "NF": 2160}
+    app.down = {"NF listing"}
+    app.sync_lists()
+    assert app.ask_page()["qualities"].keys() == {"1", "2"}
+    app.down = set()
+    assert app.hourly_pass(1) == ["NF S01E01", "NF S02E01", "STAN S01E01", "STAN S02E01"]
+
+
+def test_the_page_does_not_clear_the_quality_of_a_source_that_is_down(install, monkeypatch):
+    app = install(MULTI)
+    app.heights = {"STAN": 720, "NF": 2160}
+    app.hourly_pass()
+    app.down = {"NF listing"}
+    app.sync_lists()
+    real = app.sync.download_request
+    monkeypatch.setattr(app.sync, "download_request", lambda *a, **k: {**real(*a, **k), "remote": True})
+    app.ask_page(seasons=[1], refresh=True)  # the only source that answers is remote: no track to list
+    assert app.winners() == {"1": "NF 2160", "2": "NF 2160"}
 
 
 def test_a_listing_with_a_failed_season_page_clears_nothing(install):
@@ -506,6 +759,23 @@ def test_a_late_answer_leaves_the_newer_one_alone(install):
     app.ask_page(refresh=True)
     assert app.seasons() == {"1": "2160", "2": "2160"}
     assert app.hourly_pass(2) == []
+
+
+def test_a_pass_that_cannot_ask_a_season_keeps_what_the_page_saved_meanwhile(install, monkeypatch):
+    app = install(SINGLE)
+    app.hourly_pass()
+    listing = app.web.probe_series
+
+    def page_first(*args, **kwargs):
+        monkeypatch.setattr(app.web, "probe_series", listing)
+        app.height = 2160
+        app.ask_page(seasons=[2], refresh=True)
+        app.down = {"STAN S02E01"}
+        return listing(*args, **kwargs)
+
+    monkeypatch.setattr(app.web, "probe_series", page_first)
+    app.hourly_pass(24 * 8)
+    assert app.seasons() == {"1": "2160", "2": "2160"}
 
 
 def test_a_page_loaded_before_a_change_saves_nothing_over_the_new_qualities(install):
