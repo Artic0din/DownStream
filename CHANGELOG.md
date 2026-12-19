@@ -6,6 +6,13 @@ Every change worth knowing, newest first. The format follows
 
 ## [Unreleased]
 
+## [2.0.6] - 2026-12-19
+
+### Fixed
+
+- Fixed Safari losing your place when you closed a confirmation. Focus now returns to the button that opened it. (#637)
+- Fixed movie downloads that failed when the quality ladder tried a codec the service didn't have: DownStream now downloads the best listed version instead, as it already did for series. (#638)
+
 ## [2.0.5] - 2026-12-19
 
 ### Fixed
