@@ -213,7 +213,6 @@ async def create_session_payload(
     session_id = pending.session_id
     session_cache_dir = f"_sessions/{request_cache.api_key_namespace(policy)}/{uuid.uuid4()}/{normalized_service}"
     session_cache_tag = None if server_login else session_cache_dir
-    session_cache_root = Path(config.directories.cache)  # a config reload can move the live root before cleanup
     if server_account:
         region = data.get("proxy_region") or data.get("client_region")
         if region is not None and not (isinstance(region, str) and re.fullmatch(r"[A-Za-z]{2}", region)):
@@ -270,7 +269,6 @@ async def create_session_payload(
             creator_ip=pending.creator_ip,
             server_account=(profile or "default") if server_account else None,
             cache_tag=session_cache_tag,
-            cache_root=session_cache_root,
             policy=policy,
             licensing=licensing,
             client_auth=not server_login
@@ -292,7 +290,7 @@ async def create_session_payload(
             except (Exception, SystemExit):
                 pass
         if entry is None or entry.cache_tag != session_cache_tag:
-            await SessionStore.remove_cache_dirs([(session_cache_tag, session_cache_root)])
+            await SessionStore.remove_cache_dirs([(session_cache_tag, pending.cache_roots)])
         raise
 
     if store.peek(session_id) is not session:
@@ -332,7 +330,7 @@ async def create_session_payload(
         finally:
             session.channel.send(status_message(session))
             if store.peek(session_id) is not session:
-                SessionStore.cleanup_cache_dir(session_cache_tag, cache_root=session_cache_root)
+                SessionStore.cleanup_cache_dir(session_cache_tag, cache_roots=session.cache_roots)
 
     session.login = asyncio.create_task(run_auth())
     store.track_login(session.login)
