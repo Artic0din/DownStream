@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import shutil
 import subprocess
 import sys
@@ -310,7 +311,13 @@ def upstream(tmp_path):
     data = tmp_path / "data"
     base = data / "services_repos"
     return SimpleNamespace(
-        spec=spec, repo=repo, data=data, base=base, dest=base / service_repo.parse_spec(spec)[2], commit=commit
+        spec=spec,
+        repo=repo,
+        data=data,
+        base=base,
+        dest=base / service_repo.parse_spec(spec)[2],
+        commit=commit,
+        git=run,
     )
 
 
@@ -465,8 +472,8 @@ def test_staged_reload_back_to_the_loaded_commit_checks_the_running_aliases(upst
     handmade.init.write_text("class HANDMADE:\n    ALIASES = ('v2',)\n")
 
     with pytest.raises(EngineError, match="server_accounts.v2"):
-        handmade.reload("v2")
-    assert handmade.reload("v1") == ()
+        handmade.reload("v2", force=True)  # without force a clone never goes back to an older commit
+    assert handmade.reload("v1", force=True) == ()
     assert services.ALIASES["HANDMADE"] == ("v1",)
 
 
@@ -1003,3 +1010,424 @@ def test_stage_skips_a_spec_whose_clone_dir_name_is_not_a_plain_name(upstream):
     staging.stage(["https://..", "https://."], data_dir=upstream.data)
     assert staging.repos == []
     assert service_repo.head(upstream.dest)  # the repos base and its clones are untouched
+
+
+REFUSED, UNCHECKED = "does not descend", "could not check"
+
+
+def git_out(repo: Path, *args: str) -> str:
+    return subprocess.run(
+        [str(service_repo.binaries.Git), "-C", str(repo), *args], check=True, capture_output=True, text=True
+    ).stdout
+
+
+def clone_state(dest: Path) -> tuple[str, ...]:
+    """Everything a check could leave behind in the live clone: HEAD, refs, shallow boundary, fetch results, objects."""
+    files = (dest / ".git" / name for name in ("HEAD", "shallow", "FETCH_HEAD"))
+    return (
+        git_out(dest, "for-each-ref"),
+        git_out(dest, "count-objects", "-v"),
+        *(f.read_text() if f.exists() else "" for f in files),
+    )
+
+
+def warnings_in(caplog) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.name == "services" and r.levelname == "WARNING"]
+
+
+def set_git_config(monkeypatch, key: str, value: str) -> None:
+    for name, text in (("COUNT", "1"), ("KEY_0", key), ("VALUE_0", value)):
+        monkeypatch.setenv(f"GIT_CONFIG_{name}", text)
+
+
+def finish_reload(staging) -> None:
+    staging.promote()
+    staging.commit()
+    staging.cleanup()
+
+
+def assert_live_copy_stays(up, staging, before: tuple[str, ...], old: str) -> None:
+    """The reload validates and keeps the live copy, nothing of the other one is left, and the next check waits."""
+    dest = up.dest
+    [pinned] = staging.repos
+    assert (pinned.path, pinned.sha) == (dest, old)
+    assert staging.overrides == {}  # validation reads the live copy
+    assert list(staging.root.iterdir()) == []
+    assert clone_state(dest) == before
+    assert not service_repo.stamp_for(dest).exists()
+    finish_reload(staging)
+    assert service_repo.head(dest) == old
+    assert (dest / "EXAMPLE" / "__init__.py").read_text() == "X = 'live'\n"
+    assert clone_state(dest) == before
+    assert service_repo.is_dirty(dest) is False
+    assert staging_dirs(up) == []
+    assert not service_repo.is_stale(service_repo.stamp_for(dest), service_repo.DEFAULT_TTL)
+
+
+def rewrite_unrelated(up) -> None:
+    up.git("checkout", "-q", "--orphan", "new")
+    up.commit("X = 'rewritten'\n")
+    up.git("branch", "-M", "new", "main")
+
+
+def rewrite_last_commit(up) -> None:
+    (up.repo / "EXAMPLE" / "__init__.py").write_text("X = 'rewritten'\n")
+    up.git("commit", "-q", "--amend", "-am", "amended")
+    up.commit("X = 'rewritten again'\n")
+
+
+def rewrite_and_forget_the_live_commit(up) -> None:
+    rewrite_last_commit(up)
+    up.git("reflog", "expire", "--expire=now", "--all")
+    up.git("gc", "-q", "--prune=now")
+
+
+def go_back(up) -> None:
+    up.git("reset", "-q", "--hard", "@~")
+
+
+REWRITES = [rewrite_unrelated, rewrite_last_commit, rewrite_and_forget_the_live_commit, go_back]
+
+
+@pytest.mark.parametrize("rewrite", REWRITES)
+def test_rewritten_upstream_keeps_the_live_copy(upstream, caplog, rewrite):
+    """#244: without force, a reload refuses an upstream commit that does not descend from the live one."""
+    old = upstream.commit("X = 'live'\n")
+    dest = live_clone(upstream)
+    rewrite(upstream)
+    if rewrite is rewrite_and_forget_the_live_commit:
+        with pytest.raises(subprocess.CalledProcessError):
+            git_out(upstream.repo, "cat-file", "-e", old)
+    before = clone_state(dest)
+
+    staging = service_repo.StagedServiceRepos()
+    staging.stage([upstream.spec], data_dir=upstream.data)
+    [warning] = warnings_in(caplog)
+    assert REFUSED in warning and dest.name in warning and "services_repo_force" in warning
+    assert_live_copy_stays(upstream, staging, before, old)
+
+    caplog.clear()
+    staging.stage([upstream.spec], data_dir=upstream.data)
+    assert staging.repos == [] and warnings_in(caplog) == []  # the stamp keeps the next reload off the network
+
+
+@pytest.mark.parametrize("rewrite", REWRITES)
+def test_force_still_moves_to_a_rewritten_upstream(upstream, caplog, rewrite):
+    upstream.commit("X = 'live'\n")
+    dest = live_clone(upstream)
+    rewrite(upstream)
+    new = service_repo.head(upstream.repo)
+    staging = service_repo.StagedServiceRepos()
+    staging.stage([upstream.spec], data_dir=upstream.data, force=True)
+    assert staging.overrides == {dest.name: staging.repos[0].path}
+    finish_reload(staging)
+    assert service_repo.head(dest) == new
+    assert warnings_in(caplog) == []
+
+
+def test_a_local_commit_on_a_detached_head_is_not_dropped(upstream, caplog):
+    """A detached HEAD has no upstream branch, so the dirty check cannot see a commit made on it."""
+    dest = live_clone(upstream)
+    git_out(dest, "checkout", "-q", "--detach")
+    (dest / "EXAMPLE" / "__init__.py").write_text("X = 'live'\n")
+    git_out(dest, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-qam", "mine")
+    mine = service_repo.head(dest)
+    upstream.commit("X = 2\n")
+    before = clone_state(dest)
+
+    staging = service_repo.StagedServiceRepos()
+    staging.stage([upstream.spec], data_dir=upstream.data)
+    [warning] = warnings_in(caplog)
+    assert REFUSED in warning
+    assert_live_copy_stays(upstream, staging, before, mine)
+
+
+def test_local_edits_are_kept_when_upstream_is_rewritten(upstream, caplog):
+    dest = live_clone(upstream)
+    (dest / "EXAMPLE" / "__init__.py").write_text("X = 'mine'\n")
+    rewrite_unrelated(upstream)
+    before = clone_state(dest)
+    staging = service_repo.StagedServiceRepos()
+    staging.stage([upstream.spec], data_dir=upstream.data)
+    assert staging.repos == [] and staging_dirs(upstream) == []
+    assert clone_state(dest) == before
+    assert (dest / "EXAMPLE" / "__init__.py").read_text() == "X = 'mine'\n"
+    assert warnings_in(caplog) == []
+
+
+def add_many(up) -> None:
+    """300 commits at once, more than any depth a check would guess."""
+    stream = "".join(
+        f"commit refs/heads/main\ncommitter t <t@t> {1_700_000_000 + n} +0000\ndata 1\n{n % 10}\n"
+        + ("from refs/heads/main^0\n" if n == 0 else "")
+        + f"M 644 inline COUNT\ndata {len(str(n))}\n{n}\n"
+        for n in range(300)
+    )
+    subprocess.run(
+        [str(service_repo.binaries.Git), "fast-import", "--quiet"], cwd=up.repo, input=stream.encode(), check=True
+    )
+    up.git("reset", "-q", "--hard")
+
+
+def merge_the_live_commit(up) -> None:
+    """The live commit is only the second parent of a merge, beside a longer first-parent line."""
+    up.git("checkout", "-q", "-b", "long", "@~")
+    up.commit("1\n", "A")
+    up.commit("2\n", "A")
+    up.git("merge", "-q", "--no-edit", "main")
+    up.git("branch", "-M", "long", "main")
+    up.commit("3\n", "A")
+
+
+def tag_like_the_branch(up) -> None:
+    up.git("tag", "main", "@~")
+    up.commit("1\n", "A")
+
+
+def detach_live_head(up) -> None:
+    git_out(up.dest, "checkout", "-q", "--detach")
+    add_many(up)
+
+
+@pytest.mark.parametrize("protocol", ["0", "2"])
+@pytest.mark.parametrize("advance", [add_many, merge_the_live_commit, tag_like_the_branch, detach_live_head])
+def test_upstream_ahead_of_the_live_commit_is_adopted(upstream, caplog, monkeypatch, advance, protocol):
+    """Shallow history never hides that upstream moved forward, also when it moves again during the check.
+
+    With protocol 0 a server refuses to send a commit asked for by its hash, unless a branch is at it.
+    """
+    set_git_config(monkeypatch, "protocol.version", protocol)
+    upstream.commit("X = 'live'\n")
+    dest = live_clone(upstream)
+    advance(upstream)
+    new = service_repo.head(upstream.repo)
+    real_clone = service_repo.shallow_clone
+
+    def clone_then_upstream_moves(*args) -> None:
+        real_clone(*args)
+        upstream.commit("later\n", "LATER")
+
+    monkeypatch.setattr(service_repo, "shallow_clone", clone_then_upstream_moves)
+    staging = service_repo.StagedServiceRepos()
+    staging.stage([upstream.spec], data_dir=upstream.data)
+    [staged] = staging.repos
+    assert staged.sha == new and staging.overrides == {dest.name: staged.path}
+    assert list(staging.root.iterdir()) == [staged.path]
+    assert git_out(staged.path, "rev-list", "--count", "--all") == "1\n"  # neither clone got the history
+    finish_reload(staging)
+    assert service_repo.head(dest) == new
+    assert git_out(dest, "rev-list", "--count", "HEAD") == "1\n"
+    assert not service_repo.is_stale(service_repo.stamp_for(dest), service_repo.DEFAULT_TTL)
+    assert warnings_in(caplog) == []
+
+
+@pytest.mark.parametrize("annotate", [[], ["-a", "-m", "v1"]], ids=["lightweight", "annotated"])
+def test_a_spec_pinned_to_a_tag_follows_the_tag_forward_only(upstream, caplog, monkeypatch, annotate):
+    url = "https://git.invalid/o/svc.git"
+    set_git_config(monkeypatch, f"url.{upstream.spec}.insteadOf", url)
+    dest = upstream.base / service_repo.parse_spec(f"{url}@v1")[2]
+
+    def move_tag(text: str, *checkout: str) -> str:
+        """Tag a new commit on a branch that the default one, checked out again afterwards, does not contain."""
+        upstream.git("checkout", "-q", *checkout)
+        commit = upstream.commit(text)
+        upstream.git("tag", "-f", *annotate, "v1")
+        upstream.git("checkout", "-q", "main")
+        return commit
+
+    def reload() -> str:
+        service_repo.stamp_for(dest).unlink(missing_ok=True)
+        staging = service_repo.StagedServiceRepos()
+        staging.stage([f"{url}@v1"], data_dir=upstream.data)
+        assert staging.repos
+        finish_reload(staging)
+        return service_repo.head(dest)
+
+    old = move_tag("X = 'live'\n", "-b", "release")
+    service_repo.shallow_clone(url, "v1", dest)
+    assert reload() == old  # the tag did not move
+    new = move_tag("X = 2\n", "release")
+    assert reload() == new
+    assert warnings_in(caplog) == []
+    move_tag("X = 'rewritten'\n", "--orphan", "other")
+    assert reload() == new
+    [warning] = warnings_in(caplog)
+    assert REFUSED in warning
+
+
+def test_unchanged_upstream_is_not_checked(upstream, caplog, monkeypatch):
+    dest = live_clone(upstream)
+    old = service_repo.head(dest)
+    real_git, commands = service_repo._run_git, []
+
+    def record(args, **kwargs):
+        commands.append(args)
+        return real_git(args, **kwargs)
+
+    staging = service_repo.StagedServiceRepos()
+    with monkeypatch.context() as patched:
+        patched.setattr(service_repo, "_run_git", record)
+        staging.stage([upstream.spec], data_dir=upstream.data)
+    assert commands and not any("fetch" in args for args in commands)
+    assert staging.overrides == {}
+    finish_reload(staging)
+    assert service_repo.head(dest) == old
+    assert not service_repo.is_stale(service_repo.stamp_for(dest), service_repo.DEFAULT_TTL)
+    assert warnings_in(caplog) == []
+
+
+def drop_the_network(up) -> None:
+    up.repo.rename(up.repo.with_name("gone"))
+
+
+def break_part_way(up) -> None:
+    """The server still has its newest commit, and fails while it sends the older ones."""
+    blob = git_out(up.repo, "rev-parse", "@~:BETWEEN").strip()
+    (up.repo / ".git" / "objects" / blob[:2] / blob[2:]).unlink()
+
+
+def cut_the_history(up) -> None:
+    """The upstream is itself a shallow clone, so it cannot show what came before."""
+    full = up.repo.with_name("full")
+    up.repo.rename(full)
+    git_out(full, "clone", "-q", "--depth", "1", f"file://{full}", str(up.repo))
+
+
+@pytest.mark.parametrize("fault", [drop_the_network, break_part_way, cut_the_history, rewrite_unrelated])
+def test_a_check_that_cannot_finish_keeps_the_live_copy(upstream, caplog, monkeypatch, fault):
+    """The upstream moved forward, but the history that proves it cannot be read. That is not a rewrite."""
+    old = upstream.commit("X = 'live'\n")
+    dest = live_clone(upstream)
+    upstream.commit("1\n", "BETWEEN")
+    upstream.commit("X = 2\n")
+    real_clone = service_repo.shallow_clone
+    monkeypatch.setattr(service_repo, "shallow_clone", lambda *args: (real_clone(*args), fault(upstream)))
+    before = clone_state(dest)
+
+    staging = service_repo.StagedServiceRepos()
+    staging.stage([upstream.spec], data_dir=upstream.data)
+    [warning] = warnings_in(caplog)
+    assert UNCHECKED in warning and dest.name in warning
+    assert REFUSED not in warning and "services_repo_force" not in warning
+    assert_live_copy_stays(upstream, staging, before, old)
+
+
+def test_the_history_fetch_has_the_network_timeout(upstream, caplog, monkeypatch):
+    old = upstream.commit("X = 'live'\n")
+    dest = live_clone(upstream)
+    upstream.commit("X = 2\n")
+    before = clone_state(dest)
+    real_run, timeouts = subprocess.run, []
+
+    def run(args, **kwargs):
+        timeouts.append(kwargs["timeout"])
+        if "fetch" in args:
+            assert kwargs["timeout"] == service_repo.GIT_NETWORK_TIMEOUT
+            raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+        return real_run(args, **kwargs)
+
+    staging = service_repo.StagedServiceRepos()
+    with monkeypatch.context() as patched:
+        patched.setattr(service_repo.subprocess, "run", run)
+        staging.stage([upstream.spec], data_dir=upstream.data)
+    assert set(timeouts) == {service_repo.GIT_LOCAL_TIMEOUT, service_repo.GIT_NETWORK_TIMEOUT}
+    [warning] = warnings_in(caplog)
+    assert UNCHECKED in warning and "timed out after 120.0s" in warning and REFUSED not in warning
+    assert_live_copy_stays(upstream, staging, before, old)
+
+
+def test_a_check_with_no_room_for_the_history_keeps_the_live_copy(upstream, caplog, monkeypatch):
+    old = upstream.commit("X = 'live'\n")
+    dest = live_clone(upstream)
+    upstream.commit("X = 2\n")
+    before = clone_state(dest)
+
+    def full(*args, **kwargs):
+        raise OSError(errno.ENOSPC, "No space left on device", str(dest))
+
+    monkeypatch.setattr(service_repo.tempfile, "TemporaryDirectory", full)
+    staging = service_repo.StagedServiceRepos()
+    staging.stage([upstream.spec], data_dir=upstream.data)
+    [warning] = warnings_in(caplog)
+    assert UNCHECKED in warning and str(dest) not in warning
+    assert_live_copy_stays(upstream, staging, before, old)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://bob:hunter2@git.invalid/o/svc.git",
+        "https://bob:hun@ter2@git.invalid/o/svc.git",
+        "https://git.invalid/o/svc.git?private_token=hunter2",
+        "https://git.invalid/o/svc.git?k=hunter2",
+        # an @ or a quote in the query, which the clone folder's name keeps
+        "https://git.invalid/o/svc.git?mail=u@d.test&k=hunter2",
+        "https://git.invalid/o/svc.git?k=a@hunter2",
+        'https://git.invalid/o/svc.git?k=a"hunter2',
+    ],
+)
+@pytest.mark.parametrize("fails", [False, True])
+def test_the_new_warnings_hide_the_credentials_of_the_url(upstream, caplog, monkeypatch, url, fails):
+    set_git_config(monkeypatch, f"url.{upstream.spec}.insteadOf", url)
+    spec = f"{url}@main"
+    dest = upstream.base / service_repo.parse_spec(spec)[2]
+    service_repo.shallow_clone(url, "main", dest)
+    old = service_repo.head(dest)
+    rewrite_unrelated(upstream)
+    real_git = service_repo._run_git
+
+    def git_fails_with_the_url(args, **kwargs):
+        if fails and "fetch" in args:
+            raise subprocess.CalledProcessError(128, args, stderr=f"fatal: unable to access '{url}/'".encode())
+        return real_git(args, **kwargs)
+
+    monkeypatch.setattr(service_repo, "_run_git", git_fails_with_the_url)
+    staging = service_repo.StagedServiceRepos()
+    staging.stage([spec], data_dir=upstream.data)
+    finish_reload(staging)
+    assert service_repo.head(dest) == old
+    [warning] = warnings_in(caplog)
+    assert (UNCHECKED if fails else REFUSED) in warning and "git.invalid__o__svc" in warning
+    assert not any(secret in caplog.text for secret in ("hunter2", "ter2", "bob"))
+
+
+def test_promotion_uses_the_checked_commit_whatever_moves_after_staging(upstream):
+    dest = live_clone(upstream)
+    checked = upstream.commit("X = 2\n")
+    staging = service_repo.StagedServiceRepos()
+    staging.stage([upstream.spec], data_dir=upstream.data)
+    [staged] = staging.repos
+    rewrite_unrelated(upstream)
+    (staged.path / "EXAMPLE" / "__init__.py").write_text("X = 'swapped'\n")
+    git_out(
+        staged.path, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-qam", "x"
+    )
+    assert service_repo.head(staged.path) != checked
+    finish_reload(staging)
+    assert service_repo.head(dest) == checked
+    assert (dest / "EXAMPLE" / "__init__.py").read_text() == "X = 2\n"
+
+
+def test_reload_never_checks_or_imports_a_rewritten_upstream(upstream, handmade, caplog, tmp_path):
+    from downstream.downloader.core import services
+    from downstream.downloader.core.engine import EngineError
+
+    old = service_repo.head(upstream.dest)
+    imported = tmp_path / "imported"
+    upstream.git("checkout", "-q", "--orphan", "new")
+    (upstream.repo / "ROGUE").mkdir()
+    upstream.commit(
+        f"open({str(imported)!r}, 'w').close()\nclass ROGUE:\n    ALIASES = ('rogue',)\n", "ROGUE/__init__.py"
+    )
+    upstream.git("branch", "-M", "new", "main")
+
+    # only the rejected commit has this alias: had the check read it, the message would name credentials.ROGUE
+    with pytest.raises(EngineError, match=r"credentials\.rogue"):
+        handmade.reload("rogue")
+    assert not service_repo.stamp_for(upstream.dest).exists()
+    assert handmade.reload("v1") == ()
+    assert service_repo.head(upstream.dest) == old
+    assert "ROGUE" not in services.MODULES and not imported.exists()
+    assert [REFUSED in w for w in warnings_in(caplog)] == [True, True]
+    assert not service_repo.is_stale(service_repo.stamp_for(upstream.dest), service_repo.DEFAULT_TTL)
+    assert not list(upstream.dest.parent.glob(f"{service_repo.STAGING_PREFIX}*"))
