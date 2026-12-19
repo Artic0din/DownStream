@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from downstream.downloader.core.engine import EngineError, SyncEngine
-from downstream.web import cookies, sources
+from downstream.web import cookies, sources, sync
 
 
 def display_name(
@@ -244,8 +244,7 @@ def eligible_services(
         if not searchable and not is_extra and not is_worker:
             continue
 
-        auth_entry = auth_map.get(tag)
-        auth_mapping = auth_entry if isinstance(auth_entry, Mapping) else {}
+        auth_mapping = sync.probe_authentication(tag, auth_map, config)
         needs_action = auth_mapping.get("needs_user_action") is True
 
         eligible = (
