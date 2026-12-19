@@ -236,7 +236,9 @@ def test_a_stream_refused_once_the_session_ended_goes_to_sign_in(downstream, tmp
 
 
 @pytest.mark.parametrize("late", [False, True], ids=["normal", "late-replies"])
-def test_session_boundary_clears_held_refresh_downloads_and_setup_drafts(downstream, tmp_path, page: Page, late):
+def test_session_boundary_clears_held_refresh_downloads_and_setup_drafts(
+    downstream, tmp_path, page: Page, playwright, late
+):
     seed_downloads(tmp_path)
     config = configured(tmp_path)
     config["series"][900002] = {"managed": True}
@@ -388,12 +390,15 @@ def test_session_boundary_clears_held_refresh_downloads_and_setup_drafts(downstr
         page.route(re.compile(r"/api/(?:busy|state)\?late$"), lambda route: held_late.append(route))
         page.evaluate("() => { void fetch('/api/busy?late'); void fetch('/api/state?late') }")
         _until_route(page, lambda: len(held_late) == 2)
-    with page.expect_response("**/api/logout") as logout:
-        page.get_by_role("alertdialog", name="Sign out of this browser?").get_by_role(
-            "button", name="Sign out", exact=True
-        ).click()
-    assert logout.value.ok  # a 401 can also show the sign-in screen while the session is still live
+    old_session = playwright.request.new_context(storage_state=page.context.storage_state(), extra_http_headers=HEADERS)
+    assert old_session.get(f"{server.url}/api/session").json()["logged_in"]
+    page.get_by_role("alertdialog", name="Sign out of this browser?").get_by_role(
+        "button", name="Sign out", exact=True
+    ).click()
     expect(page.get_by_label("Password")).to_be_visible()
+    # Ask the server: any 401 shows the sign-in screen, and the page then drops its own logout request.
+    assert not old_session.get(f"{server.url}/api/session").json()["logged_in"]
+    old_session.dispose()
     for route in held_late:
         name, handle = ("busy", handle_busy) if "/api/busy" in route.request.url else ("state", handle_state)
         with page.expect_response(f"**/api/{name}?late") as reply:
