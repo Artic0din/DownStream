@@ -6,6 +6,14 @@ Every change worth knowing, newest first. The format follows
 
 ## [Unreleased]
 
+## [2.0.4] - 2026-12-19
+
+### Fixed
+
+- Fixed Amazon and Stan episodes being marked as unavailable when the service didn't offer the video codec or range in your quality settings. (#600)
+- Corrected the release day and time shown for a series that has a broadcast schedule and a release day but no release time. (#605)
+- Fixed sign-out reporting success when DownStream couldn't record it. The sign-in page now says so and points to Sign Out Other Devices. (#609)
+
 ## [2.0.3] - 2026-12-19
 
 ### Fixed
