@@ -152,10 +152,14 @@ def test_large_library_defers_distant_posters_and_restores_position(
     expect(last).to_be_in_viewport()
     assert server.url + "/services/ATVP.png?poster=359" in requested
     # Earlier rows can still shrink after the last poster loads. Wait for this
-    # visit's poster requests before scrolling to the bottom.
+    # visit's poster requests before scrolling to the bottom. Chromium can reuse
+    # an unfinished request without reporting it, so wait for posters in view too.
     page.locator(".lib-open img").evaluate_all(
         """(images, urls) => Promise.all(images
-            .filter(img => urls.includes(img.src))
+            .filter(img => {
+                const box = img.getBoundingClientRect();
+                return urls.includes(img.src) || (box.bottom > 0 && box.top < innerHeight);
+            })
             .map(img => img.decode()))""",
         list(requested),
     )
