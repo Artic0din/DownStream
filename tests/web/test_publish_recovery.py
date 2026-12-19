@@ -272,6 +272,17 @@ def test_a_numbered_orphan_is_cleared_and_the_persons_own_file_is_kept(make, mon
     world.assert_nothing_left()
 
 
+def test_a_numbered_orphan_of_another_item_is_cleared_too(make, monkeypatch):
+    world = make()
+    put(world.out, {"movie.mkv": "mine"})
+    fail_rollback(world, monkeypatch, "keep_both")
+
+    assert world.run(world.admit("keep_both", title="other")) == "completed"
+
+    assert world.contents() == {"movie.mkv": "mine", **downloaded(2, numbered=" (1)")}
+    world.assert_nothing_left(undelivered=1)  # the marker of the item that failed
+
+
 def test_replace_after_a_failed_rollback_ends_with_the_new_files(make, monkeypatch):
     world = make()
     put(world.out, OLD)
@@ -781,6 +792,27 @@ def test_a_download_reported_from_an_unmarked_record_is_never_undone(make):
     assert world.child().state == "completed"
     assert world.contents() == {**downloaded(1), "movie.mkv": "mine"}
     world.assert_nothing_left()
+
+
+def test_an_item_retried_while_its_record_is_read_keeps_its_new_attempts_marker(make, monkeypatch):
+    world = make()
+    kill_at(world, "refuse", "move-3")
+    world.boot()
+    store, batch = world.sync.job_store(), world.sync.job_store().load()[0].id
+    settle = world.sync._settle_publish_journal
+
+    def retried_meanwhile(*args, **kwargs):
+        if world.child(batch).attempt_job_id:
+            store.stop_child(batch, world.child(batch).id)
+            store.retry_item(batch, world.child(batch).id)
+        return settle(*args, **kwargs)
+
+    monkeypatch.setattr(world.sync, "_settle_publish_journal", retried_meanwhile)
+
+    assert world.run(batch) in jobs.ACTIVE_CHILD_STATES
+
+    assert world.card("stale") and world.contents() == downloaded(1)
+    assert list((world.downloads / ".downstream-staging").glob(".unpublished-*"))
 
 
 @pytest.mark.parametrize("point", ["move-2", "cleaned"])

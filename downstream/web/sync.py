@@ -10015,6 +10015,7 @@ def _finish_published(run: EpisodeRun, child: jobs.JobChild, staging: Path, entr
     with contextlib.suppress(OSError):
         # Marks it done if the kill came first: once reported as downloaded, nothing may take it for a part publish.
         _settle_publish_journal(staging, run.coordinator)
+    run.verify_ownership()  # the marker may belong to a retry by now
     _delivered(run.coordinator, child)
     run.finish("downloaded")
 

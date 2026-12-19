@@ -405,6 +405,26 @@ def test_a_finished_run_does_not_wait_for_another_publish_to_the_folder(env):
     assert not sync._publish_journal_path(stage, sync.COORDINATOR).exists() and not stage.exists()
 
 
+def test_the_record_stays_while_an_original_set_aside_cannot_be_deleted(env, monkeypatch):
+    sync, run, stage, out = env
+    journal, real_unlink = sync._publish_journal_path(stage, sync.COORDINATOR), Path.unlink
+
+    def unlink(self, missing_ok=False):
+        if self.name.startswith(".downstream-backup-"):
+            raise OSError(errno.EIO, "Input/output error")
+        return real_unlink(self, missing_ok=missing_ok)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", unlink)
+        _publish(sync, run, stage, out)
+        run.finish("downloaded")
+    assert journal.is_file() and len(list(out.glob(".downstream-backup-*"))) == 2
+
+    sync.settle_publish_journals(sync.COORDINATOR)  # the next start
+
+    assert not journal.exists() and _contents(out) == {name: f"new {name}" for name in FILES}
+
+
 def test_another_file_of_the_same_size_and_time_is_never_taken_for_the_publish(env, monkeypatch):
     sync, run, stage, out = env
     real_move = sync._move_with_exdev_fallback
