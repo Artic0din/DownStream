@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { HttpError } from '../../api/index';
+import { HttpError, type LiveRunCard } from '../../api/index';
 import { useAppRuntime, useAppState, useCounts } from '../../app/index';
-import type { InboxPayload, UiConfigPayload } from '../../query/index';
+import { type InboxPayload, type UiConfigPayload } from '../../query/index';
 import {
   EmptyState,
   FailedScreen,
@@ -136,6 +136,9 @@ export function LanguagesScreen() {
   const [prefer, setPrefer] = useState('');
   const [isSet, setIsSet] = useState(true);
   const [selected, setSelected] = useState<Set<number>>(() => new Set());
+  // Listed episodes not offered: queued here, or going on when this last read the downloads.
+  // Only this screen's own reads change it, as the app's shared queue can keep a run that has ended.
+  const [taken, setTaken] = useState<ReadonlySet<unknown>>(() => new Set());
   const [askedMap, setAskedMap] = useState<Record<number, AskedState>>({});
   const [loadError, setLoadError] = useState<string | null>(null);
   const [pollError, setPollError] = useState('');
@@ -145,12 +148,14 @@ export function LanguagesScreen() {
   const [reviewPending, setReviewPending] = useState<ProfileReviewPending | null>(null);
   const [pendingFocus, setPendingFocus] = useState<{ sel: string; seq: number } | null>(null);
 
+  const busyRef = useRef(false);
   const mountedRef = useRef(true);
   const isMounted = useCallback(() => mountedRef.current, []);
   const pollTimerRef = useRef<number | null>(null);
   const loadsRef = useRef(0);
   const focusSeqRef = useRef(0);
   const dataRef = useRef<LanguagesPayload | null>(null);
+  const takenRef = useRef(taken);
   const headingRef = useRef<HTMLHeadingElement | null>(null);
   const calloutRef = useRef<HTMLDivElement | null>(null);
 
@@ -167,6 +172,24 @@ export function LanguagesScreen() {
         pollTimerRef.current = null;
       }
     };
+  }, []);
+
+  // One action at a time: the ref refuses a click before the busy redraw, the state one before the redraw after it.
+  const begin = useCallback(
+    (key: string) => {
+      if (busyRef.current || busyBtn !== null) {
+        return false;
+      }
+      busyRef.current = true;
+      setBusyBtn(key);
+      return true;
+    },
+    [busyBtn],
+  );
+  // Only for the action whose begin() said yes.
+  const end = useCallback(() => {
+    busyRef.current = false;
+    setBusyBtn(null);
   }, []);
 
   const focusSelector = useCallback((selector: string) => {
@@ -187,6 +210,24 @@ export function LanguagesScreen() {
     }
   }, [pendingFocus]);
 
+  const take = useCallback((episodes: ReadonlySet<unknown>) => {
+    takenRef.current = episodes;
+    setTaken(episodes);
+    setSelected((prev) => new Set([...prev].filter((id) => !episodes.has(id))));
+  }, []);
+
+  // The episodes queued or downloading now, or null when the server refuses or doesn't answer: the list still shows.
+  const readGoing = useCallback(async (): Promise<unknown[] | null> => {
+    try {
+      const runs = await runtime.http.request<LiveRunCard[]>('/api/runs?live=1', {
+        signal: AbortSignal.timeout(5000),
+      });
+      return runs.map((run) => run['episodeId']);
+    } catch {
+      return null;
+    }
+  }, [runtime.http]);
+
   const loadRef = useRef<(at?: string, forceWasRunning?: boolean) => Promise<void>>(
     async () => {},
   );
@@ -198,6 +239,7 @@ export function LanguagesScreen() {
         pollTimerRef.current = null;
       }
       const mine = ++loadsRef.current;
+      const before = takenRef.current;
       const wasRunning = forceWasRunning || Boolean(dataRef.current?.scan.running);
       const stopHadFocus =
         document.activeElement instanceof HTMLElement &&
@@ -205,8 +247,14 @@ export function LanguagesScreen() {
 
       try {
         const got = await runtime.http.request<LanguagesPayload>('/api/languages');
+        const finished = wasRunning && !got.scan.running;
+        const going = finished && mine === loadsRef.current ? await readGoing() : null;
         if (!mountedRef.current || mine !== loadsRef.current) {
           return;
+        }
+        if (going) {
+          // What a new check still lists is offered, unless it is going on now or was queued while this loaded.
+          take(new Set([...going, ...[...takenRef.current].filter((id) => !before.has(id))]));
         }
         setPollError('');
         dataRef.current = got;
@@ -222,13 +270,16 @@ export function LanguagesScreen() {
           pollTimerRef.current = window.setTimeout(() => {
             void loadRef.current();
           }, 1000);
-        } else if (wasRunning) {
+        } else if (finished) {
+          const free = got.items.filter((item) => !takenRef.current.has(item.episodeId)).length;
           say(
             got.stopped
               ? 'Check stopped'
               : got.scan.errors && got.items.length === 0
                 ? 'Not every series could be checked'
-                : `${plural(got.items.length, 'episode')} without their audio`,
+                : free === 0 && got.items.length > 0
+                  ? `${plural(got.items.length, 'episode')} queued`
+                  : `${plural(free, 'episode')} without their audio`,
           );
         }
       } catch (caught: unknown) {
@@ -247,21 +298,22 @@ export function LanguagesScreen() {
         }
       }
     },
-    [focusSelector, runtime.http],
+    [focusSelector, readGoing, runtime.http, take],
   );
 
   useEffect(() => {
     loadRef.current = load;
   }, [load]);
 
-  // Initial load of /api/languages, /api/inbox, /api/ui/config.
+  // Initial load of /api/languages, /api/inbox, /api/ui/config and the current downloads.
   const fetchInitial = useCallback(() => {
     void Promise.all([
       runtime.http.request<LanguagesPayload>('/api/languages'),
       runtime.http.request<InboxPayload>('/api/inbox'),
       runtime.http.request<UiConfigPayload>('/api/ui/config'),
+      readGoing(),
     ]).then(
-      ([found, inbox, uiCfg]) => {
+      ([found, inbox, uiCfg, going]) => {
         if (!isMounted()) {
           return;
         }
@@ -273,6 +325,7 @@ export function LanguagesScreen() {
           found.items.length === 0 && !found.checked && !found.scan.running;
         setQuestions(extractQuestions(inbox));
         setPrefer(prefVal);
+        take(new Set(going));
         dataRef.current = found;
         setData(found);
         setIsSet(!isNever || hasAnyAudioSetting(cfg));
@@ -289,7 +342,7 @@ export function LanguagesScreen() {
         setLoadError(caught instanceof Error ? caught.message : String(caught));
       },
     );
-  }, [isMounted, runtime.http]);
+  }, [isMounted, readGoing, runtime.http, take]);
 
   const initialLoad = useCallback(() => {
     setLoadError(null);
@@ -300,6 +353,11 @@ export function LanguagesScreen() {
   useEffect(() => {
     fetchInitial();
   }, [fetchInitial]);
+
+  const offered = useMemo(
+    () => (data?.items ?? []).filter((item) => !taken.has(item.episodeId)),
+    [data, taken],
+  );
 
   const seriesList = useMemo(() => asSeriesArt(appState?.series), [appState?.series]);
 
@@ -328,10 +386,9 @@ export function LanguagesScreen() {
   );
 
   const handleCheck = useCallback(async () => {
-    if (busyBtn !== null) {
+    if (!begin('check')) {
       return;
     }
-    setBusyBtn('check');
     try {
       await runtime.http.request('/api/languages/check', { method: 'POST', body: {} });
       if (!mountedRef.current) {
@@ -351,16 +408,15 @@ export function LanguagesScreen() {
       say(message);
     } finally {
       if (mountedRef.current) {
-        setBusyBtn(null);
+        end();
       }
     }
-  }, [busyBtn, load, runtime.http]);
+  }, [begin, end, load, runtime.http]);
 
   const handleStop = useCallback(async () => {
-    if (busyBtn !== null) {
+    if (!begin('stop')) {
       return;
     }
-    setBusyBtn('stop');
     try {
       await runtime.http.request('/api/languages/stop', { method: 'POST', body: {} });
       if (!mountedRef.current) {
@@ -377,18 +433,15 @@ export function LanguagesScreen() {
       say(message);
     } finally {
       if (mountedRef.current) {
-        setBusyBtn(null);
+        end();
       }
     }
-  }, [busyBtn, load, runtime.http]);
+  }, [begin, end, load, runtime.http]);
 
   const handleGo = useCallback(
     async (kind: 'accepted' | 'preferred') => {
-      if (!data || busyBtn !== null) {
-        return;
-      }
-      const picked = data.items.filter((i) => i.lacks === kind && selected.has(i.episodeId));
-      if (picked.length === 0) {
+      const picked = offered.filter((i) => i.lacks === kind && selected.has(i.episodeId));
+      if (picked.length === 0 || !begin(`go:${kind}`)) {
         return;
       }
       const episodeIds = picked.map((i) => i.episodeId);
@@ -399,33 +452,27 @@ export function LanguagesScreen() {
         }
       }
 
-      if (kind !== 'preferred') {
-        const confirmed = await confirm({
-          title: `Replace ${plural(picked.length, 'Episode')}?`,
-          action: 'Replace',
-          text: `Replaces the file on disk of ${picked.map((i) => `${i.series} ${i.sxxeyy}`).join(', ')}.`,
-        });
-        if (!confirmed || !mountedRef.current) {
-          return;
-        }
-      }
-
-      let groups: DownloadPreviewBody[] = [{ episodeIds, replace: true, episodeFileIds }];
-      if (kind !== 'preferred' && hasProfileLadder) {
-        try {
-          groups = await reviewDownload(groups[0] as DownloadPreviewBody);
-        } catch (caught: unknown) {
-          say(caught instanceof Error ? caught.message : String(caught));
-          return;
-        }
-        if (groups.length === 0 || !mountedRef.current) {
-          return;
-        }
-      }
-
-      const key = `go:${kind}`;
-      setBusyBtn(key);
+      const queued = new Set<number>();
       try {
+        if (kind !== 'preferred') {
+          const confirmed = await confirm({
+            title: `Replace ${plural(picked.length, 'Episode')}?`,
+            action: 'Replace',
+            text: `Replaces the file on disk of ${picked.map((i) => `${i.series} ${i.sxxeyy}`).join(', ')}.`,
+          });
+          if (!confirmed || !mountedRef.current) {
+            return;
+          }
+        }
+
+        let groups: DownloadPreviewBody[] = [{ episodeIds, replace: true, episodeFileIds }];
+        if (kind !== 'preferred' && hasProfileLadder) {
+          groups = await reviewDownload(groups[0] as DownloadPreviewBody);
+          if (groups.length === 0) {
+            return;
+          }
+        }
+
         if (kind === 'preferred') {
           await runtime.http.request('/api/languages/wait', {
             method: 'POST',
@@ -433,38 +480,43 @@ export function LanguagesScreen() {
           });
         } else {
           for (const group of groups) {
+            if (!mountedRef.current) {
+              return;
+            }
             await runtime.http.request('/api/ui/download', {
               method: 'POST',
               body: group,
             });
+            for (const id of group.episodeIds) {
+              queued.add(Number(id));
+            }
           }
         }
         if (!mountedRef.current) {
           return;
         }
         setGoError(null);
-        const idSet = new Set(episodeIds);
-        setSelected((prev) => {
-          const next = new Set(prev);
-          for (const id of idSet) {
-            next.delete(id);
-          }
-          return next;
-        });
-        setData((prev) => {
-          if (!prev) {
-            return prev;
-          }
-          const nextItems =
-            kind === 'preferred'
-              ? prev.items.map((item) =>
-                  idSet.has(item.episodeId) ? { ...item, waiting: true } : item,
-                )
-              : prev.items.filter((item) => !idSet.has(item.episodeId));
-          const updated = { ...prev, items: nextItems };
-          dataRef.current = updated;
-          return updated;
-        });
+        if (kind === 'preferred') {
+          const idSet = new Set(episodeIds);
+          setSelected((prev) => {
+            const next = new Set(prev);
+            for (const id of idSet) {
+              next.delete(id);
+            }
+            return next;
+          });
+          setData((prev) => {
+            if (!prev) {
+              return prev;
+            }
+            const nextItems = prev.items.map((item) =>
+              idSet.has(item.episodeId) ? { ...item, waiting: true } : item,
+            );
+            const updated = { ...prev, items: nextItems };
+            dataRef.current = updated;
+            return updated;
+          });
+        }
         focusSelector('h1');
         say(
           kind === 'preferred'
@@ -483,24 +535,26 @@ export function LanguagesScreen() {
         queueMicrotask(() => {
           calloutRef.current?.focus();
         });
-        say(message);
+        say(queued.size > 0 ? `${plural(queued.size, 'episode')} queued. ${message}` : message);
       } finally {
         if (mountedRef.current) {
-          setBusyBtn(null);
+          if (queued.size > 0) {
+            take(new Set([...takenRef.current, ...queued]));
+          }
+          end();
         }
       }
     },
-    [busyBtn, confirm, data, focusSelector, hasProfileLadder, reviewDownload, runtime.http, selected],
+    [begin, confirm, end, focusSelector, hasProfileLadder, offered, reviewDownload, runtime.http, selected, take],
   );
 
   const handleAnswer = useCallback(
     async (item: AudioQuestionItem, choice: 'add' | 'whole') => {
       const episode = item.action.episode;
       const key = `aq:${String(episode)}:${choice}`;
-      if (busyBtn !== null) {
+      if (!begin(key)) {
         return;
       }
-      setBusyBtn(key);
       let caughtErr: unknown = null;
       try {
         await runtime.http.request(`/api/audio-upgrade/${String(episode)}`, {
@@ -514,7 +568,7 @@ export function LanguagesScreen() {
       if (!isMounted()) {
         return;
       }
-      setBusyBtn(null);
+      end();
       void askCounts();
 
       if (caughtErr) {
@@ -562,7 +616,7 @@ export function LanguagesScreen() {
         );
       }
     },
-    [askCounts, busyBtn, focusSelector, isMounted, runtime.http],
+    [askCounts, begin, end, focusSelector, isMounted, runtime.http],
   );
 
   const backNav = (
@@ -756,7 +810,7 @@ export function LanguagesScreen() {
   };
 
   const renderPart = (kind: 'accepted' | 'preferred') => {
-    const items = data.items.filter((i) => i.lacks === kind);
+    const items = offered.filter((i) => i.lacks === kind);
     if (items.length === 0) {
       return null;
     }
@@ -1011,28 +1065,30 @@ export function LanguagesScreen() {
               {data.stopped ? 'Stopped' : 'Checked'} {when(data.checked)}
             </p>
           ) : null}
-          {goError ? (
-            <div ref={calloutRef} className="group callout" role="alert" tabIndex={-1}>
-              <div className="banner">
-                <Glyph tone="bad" large icon="x" />
-                <div>
-                  <div className="t">{goError.title}</div>
-                  <div className="s">{goError.text}</div>
-                </div>
-                <span />
-              </div>
-            </div>
-          ) : null}
         </>
       )}
+      {goError ? (
+        <div ref={calloutRef} className="group callout" role="alert" tabIndex={-1}>
+          <div className="banner">
+            <Glyph tone="bad" large icon="x" />
+            <div>
+              <div className="t">{goError.title}</div>
+              <div className="s">{goError.text}</div>
+            </div>
+            <span />
+          </div>
+        </div>
+      ) : null}
 
       {questions.map(renderQuestion)}
 
-      {data.items.length > 0 ? (
+      {offered.length > 0 ? (
         <>
           {renderPart('accepted')}
           {renderPart('preferred')}
         </>
+      ) : data.items.length > 0 ? (
+        <EmptyState icon="clock" title={`${plural(data.items.length, 'Episode')} Queued`} />
       ) : data.scan.running ? null : !data.checked ? (
         <EmptyState
           icon="lang"
