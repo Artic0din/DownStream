@@ -383,6 +383,7 @@ OLD = "class FOO:\n    ALIASES = ('old',)\n"
         pytest.param(
             OLD + "    d = {}\n    if d == {}:\n        d[(ALIASES := ('new',))]: int\n", None, id="typed_item"
         ),
+        pytest.param(OLD + "    if True:\n        x: (ALIASES := ('new',))\n", None, id="walrus_in_a_type"),
         # other ways to rebind or change them in the class body, and a name the aliases use
         pytest.param(OLD + "    for ALIASES in [('new',)]:\n        pass\n", None, id="for_target_in_class_body"),
         pytest.param(OLD + "    X = (ALIASES := ('new',))\n", None, id="walrus_in_class_body"),
@@ -606,6 +607,32 @@ def test_reload_keeps_the_bytecode_behind_a_link_out_of_the_service(service_dir:
     assert services.reload_services(["FOO"]) == []
     assert services.MODULES["FOO"].VERSION == 5
     assert compiled.is_file()
+
+
+@pytest.mark.parametrize("linked", ["services", "services/FOO"])
+def test_reload_keeps_the_bytecode_behind_a_link_below_the_relocated_cache(
+    service_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, linked: str
+):
+    (tmp_path / "cache").mkdir()
+    (tmp_path / "prefix").symlink_to("cache")  # the prefix itself may be a link, as /tmp is on macOS
+    monkeypatch.setattr(sys, "pycache_prefix", str(tmp_path / "prefix"))
+    helper = service_dir / "FOO" / "sub" / "unused.py"  # not imported, so the reload doesn't write its bytecode again
+    helper.parent.mkdir()
+    helper.write_text("")
+    compiled = bytecode_of(helper)
+    compiled.parent.mkdir(parents=True)
+    compiled.write_bytes(b"its own")
+    assert services.reload_services(["FOO"]) == []
+    assert not compiled.exists()
+
+    folder = compiled.parents[1] if linked == "services/FOO" else compiled.parents[2]
+    shutil.rmtree(folder)
+    (tmp_path / "elsewhere").mkdir()
+    folder.symlink_to(tmp_path / "elsewhere")
+    compiled.parent.mkdir(parents=True)
+    compiled.write_bytes(b"another service's")
+    assert services.reload_services(["FOO"]) == []
+    assert compiled.read_bytes() == b"another service's"
 
 
 @pytest.mark.parametrize("prefix", [None, "cache"])

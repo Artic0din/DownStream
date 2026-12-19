@@ -227,7 +227,8 @@ def _assigned_names_in_stmt(stmt: ast.stmt) -> set[str]:
             case ast.FunctionDef(name=name) | ast.AsyncFunctionDef(name=name) | ast.ClassDef(name=name):
                 names.add(name)
                 continue
-            case ast.AnnAssign(target=ast.Name(), value=None):  # only a type
+            case ast.AnnAssign(target=ast.Name(), value=None):  # binds nothing, but Python can run the type
+                stack.append(node.annotation)
                 continue
             case (
                 ast.Name(id=name, ctx=ast.Store() | ast.Del())
@@ -791,13 +792,14 @@ def _drop_bytecode(init: Path) -> None:
 
     It deletes file by file, because a relocated cache can hold other services' bytecode or lie beside the source.
     A folder linked into the service's isn't its own, and other services may use it, so its bytecode stays. The same
-    goes for a linked bytecode folder.
+    goes for a linked bytecode folder, or a linked one it lies in below ``sys.pycache_prefix``.
     """
     source = init.resolve()  # the path import_module_by_path() imports, and so names the bytecode after
+    root = Path(source.anchor if sys.pycache_prefix is None else sys.pycache_prefix)
     for path in source.parent.rglob("*.py") if source.name == "__init__.py" else (source,):
         with suppress(OSError, NotImplementedError):  # NotImplementedError: this Python keeps no bytecode
             compiled = Path(importlib.util.cache_from_source(path))
-            if not compiled.parent.is_symlink():
+            if compiled.parent.resolve() == root.resolve() / compiled.parent.relative_to(root):
                 compiled.unlink()
 
 
