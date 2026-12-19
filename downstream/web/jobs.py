@@ -606,6 +606,7 @@ class JobChild:
     attempt_generation: int = 0
     attempt_service: str | None = None
     attempt_title: str | None = None
+    listed_fallback_started: bool = False  # its unlisted ladder step is over: it downloads the listed one
 
     def __post_init__(self) -> None:
         _strip_fields(
@@ -653,6 +654,8 @@ class JobChild:
             record.pop("attempt_service")
         if self.attempt_title is None:
             record.pop("attempt_title")
+        if not self.listed_fallback_started:
+            record.pop("listed_fallback_started")
         if self.submission is not None:
             record["submission"] = asdict(self.submission) | {"started_at": self.submission.started_at.isoformat()}
         return record
@@ -676,6 +679,7 @@ class JobChild:
             _expect(child.get("attempt_generation", 0), int),
             _optional(child.get("attempt_service"), str),
             _optional(child.get("attempt_title"), str),
+            _expect(child.get("listed_fallback_started", False), bool),
         )
 
 
@@ -1453,12 +1457,16 @@ def _require_attempt_match(
         raise AttemptConflict("Stale worker result: attempt generation mismatch")
 
 
-def _reconcile_child(child: JobChild, result: AttemptStatus | AttemptObservation) -> JobChild:
+def _reconcile_child(
+    child: JobChild, result: AttemptStatus | AttemptObservation, request: NormalizedJobRequest
+) -> JobChild:
     observed = result if isinstance(result, AttemptObservation) else AttemptObservation(result)
     if observed.attempt_id and observed.attempt_id not in child.attempt_history:
         child = replace(child, attempt_history=(*child.attempt_history, observed.attempt_id))
     status = observed.status
-    if status in ("queued", "downloading", "completed"):
+    # a failed first ladder step is followed to its error, which says whether the listed step comes next
+    undecided = status == "failed" and "listed_fallback" in request.effective_options
+    if status in ("queued", "downloading", "completed") or (undecided and not child.listed_fallback_started):
         return replace(
             child,
             state="queued" if status == "queued" else "downloading",
@@ -2552,6 +2560,9 @@ class JobStore:
 
         return self._change_child(job_id, item_id, clear)
 
+    def start_listed_fallback(self, job_id: str, item_id: str) -> DownstreamJob:
+        return self._change_child(job_id, item_id, lambda child, _: replace(child, listed_fallback_started=True))
+
     def mark_child_downloading(
         self, job_id: str, child_or_item_id: str, *, now: datetime | None = None
     ) -> DownstreamJob:
@@ -2794,7 +2805,7 @@ class JobStore:
                 raise AttemptConflict("Attempt changed")
             if identifier:
                 _check_attempt_owner(child, identifier, document)
-            return _reconcile_child(child, status)
+            return _reconcile_child(child, status, next(job.request for job in document.jobs if job.id == job_id))
 
         return self._change_child(job_id, child_or_item_id, reconcile)
 
@@ -2830,7 +2841,7 @@ class JobStore:
                             if observed.attempt_id in child.attempt_history:
                                 continue
                             claims[observed.attempt_id] += 1
-                        updated = _reconcile_child(child, observed)
+                        updated = _reconcile_child(child, observed, job.request)
                         if updated != child:
                             changes[job.id, child.id] = child, updated
         if not changes:
@@ -3096,6 +3107,7 @@ def _retry_job(
             coverage_owner=False,
             attempt_service=None,
             attempt_title=None,
+            listed_fallback_started=False,
         )
         if child in selected
         else child

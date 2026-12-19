@@ -4327,8 +4327,11 @@ def follow_job(
                 line = new
         time.sleep(poll)
     _release_work_claim(work)
+    params = job.get("parameters")
     if run:
         _record_reported_job(run, job)
+        if isinstance(params, dict) and isinstance(params.get("output_dir"), str) and params["output_dir"]:
+            run.card["reported_output_dir"] = params["output_dir"]
     if status != "completed":
         if isinstance(run, EpisodeRun):
             run.ended_attempt = job_id
@@ -4353,7 +4356,6 @@ def follow_job(
     skipped_files = [str(p) for p in (job.get("skipped_files") or []) if isinstance(p, str) and p]
     already_present = _valid_already_present(job.get("already_present"))
     skipped_titles = [entry for entry in (job.get("skipped_titles") or []) if isinstance(entry, dict) and entry]
-    params = job.get("parameters")
     if run:
         if skipped_files:
             run.card["skipped_files"] = skipped_files
@@ -4371,8 +4373,6 @@ def follow_job(
             run.card["effective_no_mux"] = True
         else:
             run.card.pop("effective_no_mux", None)
-        if isinstance(params, dict) and isinstance(params.get("output_dir"), str) and params["output_dir"]:
-            run.card["reported_output_dir"] = params["output_dir"]
     if run and (made := codec_in(" ".join(Path(f).name for f in files))):  # the codec it came in, over the one asked
         run.card["tracks"] = [
             {
@@ -9305,6 +9305,17 @@ def resume_durable_attempt(
                 run.save()
                 return "submit"
             run.finish("stopped")
+        elif _take_listed_fallback(
+            run,
+            error,
+            _local_path_from_worker(
+                effective_backend,
+                str(run.card.get("reported_output_dir") or ""),
+                coord,
+                job_id=current_child.attempt_job_id,
+            ),
+        ):
+            return "submit"
         else:
             cause = no_credentials(error.cause)
             run.say(no_credentials(error))
@@ -10120,6 +10131,30 @@ def _publish_staged_direct_outputs(
     return "downloaded", [str(dst) for _, _, dst in planned]
 
 
+def _take_listed_fallback(run: EpisodeRun, error: JobFailed | EngineError, folder: Path | None) -> bool:
+    """Whether a direct job goes on to its ladder's listed step, its first one lacking on the service (as ask() does for
+    an episode). `folder`: where that step wrote, None when not known. Saved with the job, so it is taken only once."""
+    store, batch = run.coordinator.job_store(), str(run.card["batch"])
+    job, child = store.get_job(batch), run.durable_child()
+    if (
+        job is None
+        or not job.request.effective_options.get("listed_fallback")
+        or child is None
+        or child.listed_fallback_started
+        or not missing_video_codec(error)
+        or getattr(error, "status", "") == "cancelled"
+        or _has_unconfirmed_attempt(run)
+        or folder is None
+        or any(path.suffix.lower() in DIRECT_NO_MUX_VIDEO for path in folder.rglob("*"))
+    ):
+        return False
+    # let go first: killed in between, both steps are tried again rather than neither
+    _clear_ended_attempt(run)
+    store.start_listed_fallback(batch, child.id)
+    run.say("Unlisted codec unavailable, trying the listed ladder step")
+    return True
+
+
 def _submit_direct(
     run: EpisodeRun,
     request: jobs.NormalizedJobRequest,
@@ -10134,6 +10169,8 @@ def _submit_direct(
         raise JobFailed(problem)
     effective = request.runtime_options()
     dl, own = effective["options"], effective["service_options"]
+    if (run.durable_child() or child).listed_fallback_started:
+        dl = effective["listed_fallback"]
     assert isinstance(dl, dict) and isinstance(own, dict) and request.service
     coord = run.coordinator
     backend_name, active_engine = resolve_worker(request.service, coordinator=coord)
@@ -10152,30 +10189,40 @@ def _submit_direct(
     _validate_staging_dir(staging, coord)
     remote = seen_by_worker(backend_name, staging, coord)
     run.card["staging_dir"] = str(staging)
-    payload = {options.name_of(k): v for k, v in dl.items()}
-    payload.update(
-        service=request.service,
-        title_id=request.title_id,
-        output_dir=remote,
-        service_params={options.name_of(k): v for k, v in own.items()},
-    )
-    if child.request.selector:
-        payload["wanted"] = [child.request.selector]
+    is_remote_worker = not coord.is_builtin_backend(backend_name)
     marker = _unpublished_marker(coord, child)
-    if marker.exists():
-        payload["force"] = True  # an undelivered attempt's completion receipt would skip this download
-    run.card["command"] = options.command_line(payload)
-    run.save()
-    try:
+    undelivered = marker.exists()
+
+    def download(dl: dict) -> list[str]:
+        payload = {options.name_of(k): v for k, v in dl.items()}
+        payload.update(
+            service=request.service,
+            title_id=request.title_id,
+            output_dir=remote,
+            service_params={options.name_of(k): v for k, v in own.items()},
+        )
+        if child.request.selector:
+            payload["wanted"] = [child.request.selector]
+        if undelivered:
+            payload["force"] = True  # an undelivered attempt's completion receipt would skip this download
+        run.card["command"] = options.command_line(payload)
+        run.save()
         try:
             marker.touch()
         except OSError as exc:
             run.failure_stage = "storage"
             raise JobFailed(f"Could not prepare the download: {no_credentials(exc)}") from exc
-        is_remote_worker = not coord.is_builtin_backend(backend_name)
-        files = (
-            run_job_retrying(payload, run, backend=backend_name) if is_remote_worker else run_job_retrying(payload, run)
-        )
+        if is_remote_worker:
+            return run_job_retrying(payload, run, backend=backend_name)
+        return run_job_retrying(payload, run)
+
+    try:
+        try:
+            files = download(dl)
+        except (JobFailed, EngineError) as error:
+            if not _take_listed_fallback(run, error, staging):
+                raise
+            files = download(effective["listed_fallback"])
         effective_no_mux = no_mux or bool(run.card.get("effective_no_mux"))
         active_job_id = str(run.card.get("job_id") or "")
         if files and (_staging_has_files(staging) or is_remote_worker):
