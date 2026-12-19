@@ -31,7 +31,7 @@ from downstream.downloader.core.authentication import (
 from lxml.etree import Element, SubElement
 from pywidevine.pssh import PSSH
 from downstream.downloader.core.cdm.detect import cdm_type_stub
-from downstream.downloader.core.service import Service, TrackRequest
+from downstream.downloader.core.service import FiltersRejected, Service, TrackRequest
 from downstream.downloader.core.services import load_service
 from downstream.downloader.core.titles import Movie, Movies, Series
 from downstream.downloader.core.drm import Widevine
@@ -2719,6 +2719,19 @@ def test_successful_catalogue_authentication_rejection_retries_through_cookies(t
     assert catalogue_calls[0][2]["params"] == {"jwToken": paired}
     assert catalogue_calls[1][2]["params"] is None
     assert instance._auth.snapshot.paired is False
+
+
+@pytest.mark.parametrize(
+    ("codec", "range_", "reason"),
+    [(None, Video.Range.HDR10, "SDR video only"), (Video.Codec.AV1, Video.Range.SDR, "AVC or HEVC")],
+)
+def test_an_unsupported_codec_or_range_is_refused_before_any_request(
+    codec: Video.Codec | None, range_: Video.Range, reason: str
+) -> None:
+    instance = service("7777", [])
+    with pytest.raises(FiltersRejected, match=reason):
+        instance._get_tracks_variant(Movie("7777", STAN, "Example", data={}), codec, range_)
+    assert instance.session.calls == []
 
 
 def test_cookie_fallback_restarts_every_requested_variant(monkeypatch: Any) -> None:

@@ -21,6 +21,7 @@ from beta_harness import (
     PASSWORD,
     saved_listing_leaves,
     SONARR_KEY,
+    activate,
     assert_accessible,
     configured,
     leaves,
@@ -60,7 +61,7 @@ def test_a_sheet_takes_focus_holds_the_page_and_gives_it_back(downstream, tmp_pa
     screen.goto(f"{server.url}/#/series/900001")
     edit = screen.get_by_role("button", name="Series Settings")
     expect(edit).to_be_visible()
-    edit.click()
+    activate(edit)
     dialog = screen.get_by_role("dialog")
     expect(dialog).to_be_visible()
     settled(dialog)
@@ -70,7 +71,7 @@ def test_a_sheet_takes_focus_holds_the_page_and_gives_it_back(downstream, tmp_pa
     screen.keyboard.press("Escape")
     expect(dialog).to_be_hidden()
     expect(edit).to_be_focused()
-    edit.click()
+    activate(edit)
     expect(dialog).to_be_visible()
     dialog.get_by_role("button", name="Cancel").click()
     expect(dialog).to_be_hidden()
@@ -89,7 +90,7 @@ def test_a_confirmation_resolves_both_ways_and_closes_on_route_leave(downstream,
     screen.goto(f"{server.url}/#/downloads")
     ask = screen.get_by_role("button", name="Clear History")
     expect(ask).to_be_visible()
-    ask.click()
+    activate(ask)
     question = screen.get_by_role("alertdialog", name="Clear Download History?")
     expect(question).to_be_visible()
     expect(question.get_by_role("button", name="Cancel")).to_be_focused()  # the harmless choice first
@@ -98,7 +99,7 @@ def test_a_confirmation_resolves_both_ways_and_closes_on_route_leave(downstream,
     question.get_by_role("button", name="Cancel").click()
     expect(question).to_be_hidden()
     expect(ask).to_be_focused()
-    ask.click()
+    activate(ask)
     expect(question).to_be_visible()
     screen.keyboard.press("Escape")
     expect(question).to_be_hidden()

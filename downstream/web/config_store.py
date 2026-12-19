@@ -11,6 +11,7 @@ import copy
 import logging
 import math
 import os
+import re
 import threading
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
@@ -129,6 +130,22 @@ SETTINGS_FROM_ENV: dict[str, str] = {
 }
 
 ConfigStamp = tuple[str, tuple[int, int, int]] | tuple[()]
+
+
+def series_by_id(config: Mapping[str, Any]) -> Mapping[str, Any]:
+    """``config`` with its series keyed by number, for looking one up: a hand-edited '71663' is the same series as 71663.
+
+    When the file holds both, the plain one counts wherever each stands: a save moves the quoted ones to the end.
+    Never save or back up the result: those need every key as the file has it.
+    """
+    series = config.get("series")
+    if not isinstance(series, Mapping) or not any(isinstance(key, str) for key in series):
+        return config
+    by_id: dict[Any, Any] = {}
+    for key in sorted(series, key=lambda k: len(k) if isinstance(k, str) else 0):  # 89, then '89', then '0089'
+        quoted = isinstance(key, str) and re.fullmatch(r"[0-9]{1,10}", key)
+        by_id.setdefault(int(key) if quoted else key, series[key])
+    return {**config, "series": by_id}
 
 
 def _freeze_value(value: Any, *, _active: set[int] | None = None, strict: bool = False) -> Any:

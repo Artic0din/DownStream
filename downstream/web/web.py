@@ -88,7 +88,7 @@ from downstream.downloader.core.remote_protocol import APIErrorCode
 from downstream.web import (
     sync as sonarr_sync,
 )  # the schedule shows the very downloads the sync will ask for
-from downstream.web.config_store import ConfigCorruptError, ConfigStore, _freeze_value
+from downstream.web.config_store import ConfigCorruptError, ConfigStore, _freeze_value, series_by_id
 from downstream.web.coordinator import DEFAULT_ASKED_AT_ONCE, AudioPass, JobCoordinator, RunSummary, StartReservation
 
 HERE = Path(__file__).parent
@@ -450,7 +450,8 @@ def read_auth(coordinator: JobCoordinator | None = None) -> dict:
 
 def read_config(coordinator: JobCoordinator | None = None) -> dict:
     """The whole config, secrets included: only for the server's own use. Parsed again only when the
-    file changed (every request reads it), a copy each time: callers change what they get."""
+    file changed (every request reads it), a copy each time: callers change what they get. Series keep the ids
+    the file has, as a save needs them: series_by_id looks one up."""
     return sonarr_sync.current_coordinator(coordinator).config_store.read_normalized(ladders_fn=sonarr_sync.ladders)
 
 
@@ -1272,7 +1273,7 @@ def _service_names(entries):
 def _tv_catalogue(coord):
     with sonarr_sync.on_coordinator(coord):
         series = sonarr_series()
-        config = _read_config_readonly(coord)
+        config = series_by_id(_read_config_readonly(coord))
         try:
             scheduled = broadcast_next(config, datetime.now(timezone.utc), coord)
             schedule = {"schedule": {str(k): v for k, v in scheduled.items()}}
@@ -3769,7 +3770,7 @@ async def series_availability(request):
 
     snapshot_started = time.time_ns()
     with sonarr_sync.on_coordinator(coord):
-        config = await asyncio.to_thread(_read_config_readonly)
+        config = series_by_id(await asyncio.to_thread(_read_config_readonly))
     show = (config.get("series") or {}).get(tvdb) or {}
 
     def _lookup_serie() -> dict | None:
@@ -4160,7 +4161,7 @@ _LIBRARY_SERVICES_IMPL = _library_services
 async def _run_recheck(coord: JobCoordinator, library: str, policy: recheck.Policy, run: recheck.Run):
     with sonarr_sync.on_coordinator(coord):
         snapshot_started = time.time_ns()
-        config = await asyncio.to_thread(read_config)
+        config = series_by_id(await asyncio.to_thread(read_config))
         available, context = await _library_services(coord, library, config)
         selected = [tag for tag in available if not policy.services or tag in policy.services]
         if not selected:
@@ -4240,7 +4241,7 @@ async def _discover_due(coord: JobCoordinator, serie: dict, show: dict):
 async def _refresh_managed(coord: JobCoordinator):
     """Refresh managed series independently of optional whole-library checks."""
     with sonarr_sync.on_coordinator(coord):
-        config = await asyncio.to_thread(_read_config_readonly)
+        config = series_by_id(await asyncio.to_thread(_read_config_readonly))
         managed = {int(k): v for k, v in config["series"].items() if sources.managed(v)}
         if not managed or not _library_connected("tv", await asyncio.to_thread(coord.settings)):
             return
@@ -4375,7 +4376,7 @@ async def series_tracks(request):
                 raise web.HTTPBadRequest(text='"episodeIds" must map season numbers to positive episode ids')
 
     with sonarr_sync.on_coordinator(coord):
-        config = await asyncio.to_thread(read_config)
+        config = series_by_id(await asyncio.to_thread(read_config))
     if tvdb not in (config.get("series") or {}):
         raise web.HTTPNotFound(text=f"Series {tvdb} is not managed by DownStream")
     show = await asyncio.to_thread(sonarr_sync.selection_for_series, config["series"][tvdb], tvdb, coord)
@@ -4724,7 +4725,7 @@ def calendar_episodes(
 
 def due_releases(now: datetime) -> list[int]:
     """Episodes that reached their release time and are still missing in Sonarr."""
-    config = read_config()
+    config = series_by_id(read_config())
     timed = [s for s in config["series"].values() if sonarr_sync.release_time(s)]
     if not timed:
         return []  # no series has a release time: no need to ask Sonarr every 30 s
@@ -4793,7 +4794,7 @@ def precheck(now: datetime) -> list[str]:
     """A few hours before an episode's first try (its release time, else the sync after it airs), its series is
     listed on its service, nothing downloaded: a login refused, no CDM, a series the service no longer lists
     are told then, while there is time to fix them, once per episode. The titles of what was told."""
-    config = read_config()
+    config = series_by_id(read_config())
     if not (config["notifications"].get("events") or {}).get("precheck", True):
         return []
     series = config["series"]
@@ -4873,7 +4874,7 @@ UPGRADE_EVERY = timedelta(hours=20)  # about once a day, whatever the hour the l
 def check_upgrades(now: datetime) -> list[str]:
     """Each episode waiting for its preferred audio, once a day: listed on its service, nothing downloaded. There now,
     it is got again in place of Sonarr's file; past upgrade_days, the file it has stays, told once. The ones got again."""
-    config = read_config()
+    config = series_by_id(read_config())
     days = timedelta(days=float(sonarr_sync.SETTINGS.get("upgrade_days") or 30))
     started, dropped, checked = [], [], []
     authentication_observations: list[tuple[str, str, str, str]] = []
@@ -8262,7 +8263,7 @@ async def join_job(
     except (*sonarr_sync.SONARR_ERRORS, IndexError):
         return False
     with sonarr_sync.on_coordinator(active):
-        show = read_config()["series"].get(ep["series"]["tvdbId"]) or {}
+        show = series_by_id(read_config())["series"].get(ep["series"]["tvdbId"]) or {}
         return bool(show.get("service")) and sonarr_sync.add_to_job(batch, ep, show, replace, first)
 
 
@@ -8604,7 +8605,7 @@ def describe_episode(
 
 async def schedule(_):
     """When the next sync runs, and the late episodes it will retry."""
-    config = await asyncio.to_thread(_read_config_readonly)
+    config = series_by_id(await asyncio.to_thread(_read_config_readonly))
     now = datetime.now(timezone.utc)
 
     def wanted():
@@ -8646,7 +8647,7 @@ async def calendar(request):
     except ValueError:
         raise web.HTTPBadRequest(text="start must be a YYYY-MM-DD date and days a number")
     start = datetime.combine(first, datetime.min.time(), sonarr_sync.LOCAL)
-    config = await asyncio.to_thread(_read_config_readonly)
+    config = series_by_id(await asyncio.to_thread(_read_config_readonly))
     now = datetime.now(timezone.utc)
     try:
         plans = await asyncio.to_thread(sonarr_sync.broadcast_plans, config)
@@ -9389,7 +9390,7 @@ async def episodes(request):
     except sonarr.SONARR_ERRORS as e:
         raise web.HTTPBadGateway(text=sonarr_failure(e))
     combined = {}
-    config = await asyncio.to_thread(read_config, coord)
+    config = series_by_id(await asyncio.to_thread(read_config, coord))
     # a series with its own schedule: its episodes dated by it, as the Schedule and the sync date them
     scheduled = {t: s for t, s in (config.get("series") or {}).items() if s.get("service") and s.get("broadcast")}
     dates: dict[int, datetime] = {}
@@ -11191,7 +11192,7 @@ def title_matches(show: dict, ep: dict) -> dict:
     found = probe_series(show, ep["seriesId"], ep["series"]["title"])
     if not show.get("page_of"):  # the page's list holds Sonarr's episode ids
         tvdb = ep["series"]["tvdbId"]
-        cfg = _read_config_raw()
+        cfg = series_by_id(_read_config_raw())
         saved_show = (cfg.get("series") or {}).get(tvdb)
         if sonarr_sync.is_multi_source(saved_show) and not sonarr_sync.is_multi_source(show):
             _update_multi_service_list_source(tvdb, saved_show, show, found, cfg)
@@ -11310,7 +11311,7 @@ async def service_list(request):
     tvdb = _parse_positive_int_id(request.match_info["tvdb"], "series ID")
     hit = await asyncio.to_thread(_read_service_list_entry, tvdb, coord)
     with sonarr_sync.on_coordinator(coord):
-        cfg = _read_config_raw()
+        cfg = series_by_id(_read_config_raw())
     show = (cfg.get("series") or {}).get(tvdb) or {}
     return web.json_response(hit if same_listing(hit, show, config=cfg) else None)
 
@@ -11591,7 +11592,7 @@ def refresh_service_lists(now: datetime) -> int:
     ready = lambda show: bool(
         show and ((show.get("service") and show.get("title")) or sonarr_sync.is_multi_source(show))
     )
-    cfg_full = read_config()
+    cfg_full = series_by_id(read_config())
     coord = sonarr_sync.current_coordinator()
     series, lists = cfg_full["series"], _read_service_lists(coord)
     fresh = lambda hit, key: bool(hit.get(key)) and now - datetime.fromisoformat(hit[key]) < SERVICE_LIST_EVERY
@@ -11621,7 +11622,7 @@ def refresh_service_lists(now: datetime) -> int:
         due.extend((rematch[start:] + rematch[:start])[:limit])
     done = 0
     for tvdb in due:  # the whole library was looked at: its series without a service were passed over
-        cfg_now = read_config()
+        cfg_now = series_by_id(read_config())
         show = cfg_now["series"].get(tvdb)  # as it is now: one changed during a long pass is listed as changed
         if not ready(show):
             continue
@@ -11808,7 +11809,7 @@ async def probe(request):
     tvdb_id = _opt_tvdb(body.get("tvdbId"), "tvdbId")
     saved_tvdb_id = tvdb_id if tvdb_id is not None else _opt_tvdb(body.get("savedTvdbId"), "savedTvdbId")
     with sonarr_sync.on_coordinator(coord):
-        config = read_config()
+        config = series_by_id(read_config())
     real_series(show, config["series"].get(saved_tvdb_id) if saved_tvdb_id is not None else None)
 
     def _int_season_map(raw_map: object) -> dict[int, int]:
@@ -11902,7 +11903,7 @@ async def probe_qualities(request):
         tvdb if tvdb is not None else (_int_field(raw_saved, "savedTvdbId") if raw_saved not in (None, "") else None)
     )
     with sonarr_sync.on_coordinator(coord):
-        config = read_config()
+        config = series_by_id(read_config())
     if "show" in body and body["show"] is not None:
         if not isinstance(body["show"], dict):
             raise web.HTTPBadRequest(text="show must be a JSON object")
@@ -12098,7 +12099,9 @@ async def release_seen(request):
     seen = await asyncio.to_thread(read_json_cached, sonarr_sync.SEEN_FILE, {})
     zone = request.query.get("zone")  # one typed in its settings, not saved yet: the time on that clock
     show = (
-        {"release_zone": zone} if zone is not None else (await asyncio.to_thread(read_config))["series"].get(tvdb) or {}
+        {"release_zone": zone}
+        if zone is not None
+        else series_by_id(await asyncio.to_thread(read_config))["series"].get(tvdb) or {}
     )
     entries = [e for e in seen.values() if e.get("tvdbId") == tvdb]
     suggestion = sonarr_sync.suggest_release(entries, sonarr_sync.release_zone(show))
@@ -12110,7 +12113,7 @@ async def list_leftovers(request):
     coord = _coordinator(request)
     with sonarr_sync.on_coordinator(coord):
         items = await asyncio.to_thread(sonarr_sync.leftovers)
-        config = read_config()
+        config = series_by_id(read_config())
         cards = await asyncio.to_thread(run_cards)
     downloads = coord.downloads_dir()
     settings = coord.settings()
@@ -12504,7 +12507,7 @@ def cdm_refusal(
     which series they belong to only when a series' service lacks one."""
     active = sonarr_sync.current_coordinator(coordinator)
     with sonarr_sync.on_coordinator(active):
-        config = read_config()
+        config = series_by_id(read_config())
     shows: dict = {}
     for tvdb, raw_show in config["series"].items():
         if not sources.managed(raw_show):
@@ -14834,7 +14837,7 @@ async def upgrade_groups(_):
     """Settings › Quality, Release Groups: the release group each set-up series' downloads carry, grouped, and where it is set."""
 
     def found():
-        config = _read_config_readonly()
+        config = series_by_id(_read_config_readonly())
         defaults = sonarr_sync.release_group_defaults()
         out, none = {}, []
         for key, show in (config.get("series") or {}).items():
@@ -14885,7 +14888,7 @@ def file_languages(f: dict) -> tuple[list[str], list[str]]:
 def scan_languages() -> None:
     """Each set-up series' files, as Sonarr 5 reads their tracks: those with none of the accepted audio languages, or
     without the preferred one. One episode list and one file list per series; nothing downloaded."""
-    config, found = read_config(), []
+    config, found = series_by_id(read_config()), []
     language_scan.update(running=True, done=0, total=0, series="", errors=0)  # stop: cleared by languages_action
     try:
         shows = {int(k): v for k, v in (config.get("series") or {}).items() if v.get("service") and v.get("title")}
@@ -15011,7 +15014,7 @@ async def languages_wait(request):
     episode again) once their service has it."""
     body = await json_object(request)
     ids = {int(x) for x in body.get("episodeIds") or [] if re.fullmatch(r"\d{1,9}", str(x))}
-    config = read_config()
+    config = series_by_id(read_config())
     picked = [
         i
         for i in (await asyncio.to_thread(read_json, LANGUAGES_FILE, {})).get("items") or []
@@ -15260,7 +15263,7 @@ async def upgrades(request):
         if i.get("kind") != "movie" and ended.get((i["tvdbId"], i["sxxeyy"]), "") <= since(i)
     ]
     if any(i.get("decision") for i in items):
-        config = read_config()
+        config = series_by_id(read_config())
         items = [
             i
             for i in items
@@ -15531,7 +15534,7 @@ def diagnostic(run_id: str) -> str:
         raise FileNotFoundError(run_id)
     log = sonarr_sync.current_coordinator().runs_dir() / f"{run_id}.log"
     tail = log.read_text(encoding="utf8", errors="replace").splitlines()[-300:] if log.exists() else []
-    config = public_config(read_config())
+    config = public_config(series_by_id(read_config()))
     show = config["series"].get(card.get("tvdbId")) or config["series"].get(str(card.get("tvdbId"))) or {}
     # Diagnostics can go into public issues. Omit private addresses, folders, buckets and accounts.
     private = re.compile(
@@ -16660,14 +16663,22 @@ def proxy_user(request) -> str:
     )
 
 
-def logged_in(request, auth: dict) -> bool:
+def session_signature(request, auth: dict) -> str | None:
+    """The signature of the request's session when this server made it and it hasn't expired. It may be revoked."""
     session = read_session(request.cookies.get(SESSION_COOKIE, ""))
     secret = auth.get("secret")
     if not session or session[0] < time.time() or not isinstance(secret, str) or not secret:
-        return False
+        return None
     _, signed, signature = session
     expected = hmac.new(secret.encode(), signed.encode(), "sha256").hexdigest()
     if not hmac.compare_digest(signature.encode(), expected.encode()):
+        return None
+    return signature
+
+
+def logged_in(request, auth: dict) -> bool:
+    signature = session_signature(request, auth)
+    if signature is None:
         return False
     revoked = revoked_sessions(_coordinator(request))
     return revoked is not None and signature not in revoked  # a list it can't read: no session is trusted
@@ -16962,7 +16973,7 @@ def sonarr_codes_of_service(tvdb: int, codes: list[str]) -> tuple[dict[str, str]
     listing on the service first (an episode found there by its very title), else by its numbering read backwards.
     ({service code: Sonarr code}, the codes no Sonarr episode answers to, or more than one)."""
     coord = sonarr_sync.current_coordinator()
-    show = read_config()["series"].get(tvdb) or {}
+    show = series_by_id(read_config())["series"].get(tvdb) or {}
     client = sonarr_sync._sonarr_client(coord)
     target = sonarr_sync.sonarr_target(coordinator=coord)
     series = client.series_lookup(target, tvdb_id=tvdb)
@@ -17072,7 +17083,7 @@ async def v1_start_download(request):
     names = [str(x).upper() for x in body.get("episodes") or []] if isinstance(body.get("episodes"), list) else []
     if type(tvdb) is int and names and all(re.fullmatch(r"S\d+E\d+", x) for x in names):
         with sonarr_sync.on_coordinator(coord):
-            cfg = read_config()
+            cfg = series_by_id(read_config())
             if not (cfg["series"].get(tvdb) or {}).get("service"):
                 raise web.HTTPNotFound(
                     text=f"DownStream downloads no series with TVDB id {tvdb}: set it up on its page first"
@@ -17082,7 +17093,7 @@ async def v1_start_download(request):
                 if by_service:
                     found, missing = await asyncio.to_thread(sonarr_codes_of_service, tvdb, names)
                     if missing:
-                        svc = (read_config()["series"].get(tvdb) or {}).get("service") or "the service"
+                        svc = (series_by_id(read_config())["series"].get(tvdb) or {}).get("service") or "the service"
                         raise web.HTTPNotFound(
                             text=f"No episode of Sonarr is {svc}'s {', '.join(missing)} for this series"
                         )
@@ -17508,11 +17519,13 @@ async def logout(request):
     with sonarr_sync.on_coordinator(coord):
         auth = read_auth()
     saved = True
-    if logged_in(request, auth):
+    signature = session_signature(request, auth)
+    # Not logged_in, which says no to a list it can't read too: the save then fails, and the answer says so
+    if signature and signature not in (revoked_sessions(coord) or {}):
         try:
             await asyncio.to_thread(forget_session, request.cookies[SESSION_COOKIE], coord)
-        except OSError as e:  # the cookie still goes from this browser, but the answer says the sign-out wasn't kept
-            saved = False
+        except (OSError, TypeError) as e:  # TypeError: a damaged list, whose times aren't numbers
+            saved = False  # the cookie still goes from this browser, but the answer says the sign-out wasn't kept
             print(f"Logout: could not save the sign-out: {no_credentials(e)}", flush=True)
         if getattr(request, "can_read_body", False):
             raw = await request.read()
@@ -17526,7 +17539,7 @@ async def logout(request):
                     push = coord.push()
                     try:
                         await asyncio.to_thread(push.unsubscribe, endpoint)
-                    except OSError as e:
+                    except (OSError, KeyError, TypeError) as e:  # the last two: a damaged entry in the list
                         print(f"Push: could not drop device on logout: {no_credentials(e)}", flush=True)
     response = web.json_response({"logged_in": False}) if saved else web.Response(status=503, text=LOGOUT_NOT_SAVED)
     response.del_cookie(SESSION_COOKIE, path="/")

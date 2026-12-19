@@ -20,6 +20,7 @@ from beta_harness import (
     configured,
     rich,
     series,
+    tab_key,
     with_radarr,
 )
 
@@ -467,7 +468,7 @@ def test_tab_from_the_last_episode_picked_goes_to_download(downstream, tmp_path,
     screen.goto(f"{server.url}/#/series/900001/episodes")
     screen.get_by_role("checkbox").last.focus()
     screen.keyboard.press("Space")
-    screen.keyboard.press("Tab")
+    screen.keyboard.press(tab_key(screen))
     bar = screen.get_by_role("toolbar", name="Selection")
     get = bar.get_by_role("button", name="Download")
     expect(get).to_be_focused()
