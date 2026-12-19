@@ -6,6 +6,13 @@ Every change worth knowing, newest first. The format follows
 
 ## [Unreleased]
 
+## [2.0.7] - 2026-12-19
+
+### Fixed
+
+- Going back from a series opened in Search everything returned to the search, with the same results, scroll position and selected title. (#631)
+- Fixed the Movies screens showing an old status when a refresh failed, or when an import finished while DownStream was restarting. (#632)
+
 ## [2.0.6] - 2026-12-19
 
 ### Fixed
