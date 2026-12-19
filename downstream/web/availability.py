@@ -1127,6 +1127,7 @@ _QUALITY = {
 }
 _SEASON = {
     "episodes": _number,
+    "episode_titles": [lambda value: isinstance(value, str)],
     "quality_stale": _flag,
     "access": lambda value: isinstance(value, Mapping) and all(map(_text, value.values())),
     "quality": lambda value: value is None or _well_formed(value, _QUALITY),

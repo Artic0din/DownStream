@@ -60,6 +60,7 @@ def _season(number: int) -> dict[str, Any]:
     code = f"S{number:02d}E03"
     return {
         "episodes": 3,
+        "episode_titles": ["One", "Two", "Three"],
         "access": {code: "eligible"},
         "sample_episode": code,
         "quality_stale": False,
