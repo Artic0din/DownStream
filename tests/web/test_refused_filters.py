@@ -241,6 +241,17 @@ def test_a_batch_refused_for_its_filters_has_one_code_on_every_route(
     assert (error.code, error.http_status) == ("FILTERS_REJECTED", 400)
     assert error.details["refused_episodes"] == ["S1E01", "S1E02"]
     assert error.details["unavailable_episodes"] == []
+    assert error.message.startswith(
+        f"{adapter.tag} refused the codec or range for S1E01, S1E02. Ask again without vcodec and range_."
+    )
+
+
+def test_one_refused_episode_names_the_reason_and_what_to_do(route: SimpleNamespace, adapter: type[StandIn]) -> None:
+    reason = {"AMZN": "Amazon playback currently supports AVC", "STAN": "Stan web playback currently supports SDR"}
+    assert (
+        "The streaming service refused the codec or range. Ask again without vcodec and range_, "
+        f"or choose a codec and range it offers: {reason[adapter.tag]} video only"
+    ) in refusal(route, ["S01E01"], adapter).message
 
 
 def test_a_batch_without_manifests_is_asked_for_once(route: SimpleNamespace, adapter: type[StandIn]) -> None:

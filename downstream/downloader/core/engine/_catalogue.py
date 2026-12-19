@@ -408,7 +408,7 @@ class EmbeddedCatalogue:
                             if refused_episodes:  # whether the service has these is not known yet
                                 raise EngineError(
                                     APIErrorCode.FILTERS_REJECTED,
-                                    f"The service refused the codec or range for {', '.join(refused_episodes)}. "
+                                    f"{normalized_service} refused the codec or range for {', '.join(refused_episodes)}. "
                                     "Ask again without vcodec and range_.",
                                     details={
                                         "service": normalized_service,

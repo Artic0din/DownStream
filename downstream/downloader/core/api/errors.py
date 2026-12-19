@@ -176,7 +176,11 @@ CATEGORIES: dict[APIErrorCode, tuple[str, str]] = {
     APIErrorCode.DRM_ERROR: ("DRM error", "drm_failure"),
     APIErrorCode.SERVICE_UNAVAILABLE: ("Service temporarily unavailable", "service_unavailable"),
     APIErrorCode.INVALID_INPUT: ("Invalid input", "validation_failed"),
-    APIErrorCode.FILTERS_REJECTED: ("The service refused the codec or range", "filters_rejected"),
+    APIErrorCode.FILTERS_REJECTED: (
+        "The streaming service refused the codec or range. "
+        "Ask again without vcodec and range_, or choose a codec and range it offers",
+        "filters_rejected",
+    ),
     APIErrorCode.INTERNAL_ERROR: ("An unexpected error occurred", ""),
 }
 """The message prefix and ``details.reason`` of each code that ``categorize_exception`` gives."""
