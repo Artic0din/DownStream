@@ -11404,6 +11404,118 @@ def test_upgrades_never_says_a_check_ended_without_what_it_found(tmp_path, monke
     assert listed()["scan"]["running"]  # one started while the list was read: the page keeps reading
 
 
+@pytest.mark.parametrize(
+    "keys",
+    [(123,), ("123",), (123, "123"), ("123", 123)],
+    ids=["plain", "quoted", "both, quoted last", "both, plain last"],
+)
+def test_upgrades_lists_a_series_whether_or_not_its_id_is_quoted(tmp_path, monkeypatch, keys):
+    # #406: the scan reads '123' as 123, so a find was compared with no series at all and hidden as out of date
+    import yaml
+
+    web = reloaded_web(tmp_path, monkeypatch)
+    show = {"service": "NF", "title": "example", "ladder": "1080p Balanced"}
+    series = {key: {**show, "ladder": "4K HDR"} for key in keys}
+    series[123 if 123 in keys else "123"] = show  # both in the file: the plain one counts
+    config = {**web.stream_profiles.templates(), "series": series}
+    path = tmp_path / "config.yaml"
+    save = lambda: web.write_atomic(path, yaml.safe_dump(config, sort_keys=False))
+    save()
+    written, stamp = path.read_bytes(), web.file_stamp(path)
+    scanned = {int(k): v for k, v in web.sonarr_sync.read_file()["series"].items()}  # as the scan reads them
+    find = {
+        "tvdbId": 123,
+        "episodeId": 1,
+        "sxxeyy": "S01E01",
+        "episodeFileId": 70,
+        "decision": {"score": 900},
+        "profile_stamp": web.profile_fingerprint(scanned[123], config),
+    }
+    assert find["profile_stamp"]
+    web.write_atomic(web.UPGRADES_FILE, json.dumps({"items": [find], "scanned": [123]}))
+    files = {1: 70}
+    monkeypatch.setattr(web, "files_now", lambda _: files)
+    listed = lambda **query: json.loads(asyncio.run(web.upgrades(SimpleNamespace(query=query))).text)
+
+    expected = [{**find, "running": False}]
+    assert listed()["items"] == expected
+    assert listed(tvdb="123") == {"items": expected, "scanned": True}
+    assert listed(tvdb="456") == {"items": [], "scanned": False}
+
+    files[1] = 71  # another file in Sonarr now
+    assert listed()["items"] == []
+    files.clear()  # or none
+    assert listed()["items"] == []
+    files[1] = 70
+    assert listed()["items"] == expected
+    assert (path.read_bytes(), web.file_stamp(path)) == (written, stamp)  # reading never writes the file
+
+    config["scoring_rules"][0]["points"] += 1
+    save()
+    assert listed()["items"] == []
+    config["scoring_rules"][0]["points"] -= 1
+    save()
+    assert listed()["items"] == expected
+    show["ladder"] = "4K HDR"
+    save()
+    assert listed()["items"] == []
+
+
+def test_a_series_is_found_by_number_when_its_id_is_quoted(tmp_path, monkeypatch):
+    web = reloaded_web(tmp_path, monkeypatch)
+    page = "https://nf/x"
+    (tmp_path / "config.yaml").write_text(
+        f"series:\n  '123': {{service: NF, title: '{page}'}}\n  '0089': {{}}\n  other: {{}}\nmovies: {{'603': {{}}}}\n"
+    )
+    show = {"service": "NF", "title": page}
+    config = web.sonarr_sync.read_file()
+    assert config == {"series": {123: show, 89: {}, "other": {}}, "movies": {"603": {}}}  # series only
+
+    web.keep_service_list(123, show, {"available": {}, "titles": [], "count": 0})
+    kept = json.loads(asyncio.run(web.service_list(SimpleNamespace(match_info={"tvdb": "123"}))).text)
+    assert (kept["service"], kept["title"]) == ("NF", page)
+
+
+def test_saves_backups_and_restores_keep_series_ids_as_the_file_has_them(tmp_path, monkeypatch):
+    # looking a series up by number must never reach the file: an entry would be dropped, or written over another
+    import yaml
+
+    web = reloaded_web(tmp_path, monkeypatch)
+
+    async def no_reauth(request, password):
+        return None
+
+    monkeypatch.setattr(web, "reauth", no_reauth)
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        "series:\n"
+        "  '123': {service: NF, title: quoted}\n"
+        "  123: &show {service: NF, title: plain}\n"
+        "  '0089': {service: NF, title: zeros}\n"
+        "  '456': *show\n"
+    )
+    series = yaml.safe_load(path.read_text())["series"]
+    assert list(series) == ["123", 123, "0089", "456"]
+    used = lambda: {key: show["title"] for key, show in web.sonarr_sync.read_file()["series"].items()}
+    assert used() == {123: "plain", 89: "zeros", 456: "plain"}
+
+    def request(**body):
+        async def sent():
+            return body
+
+        return SimpleNamespace(json=sent)
+
+    asyncio.run(web.hide_series(request(tvdbId=7, hidden=True)))
+    assert yaml.safe_load(path.read_text())["series"] == series
+    assert used() == {123: "plain", 89: "zeros", 456: "plain"}  # whatever order the save left them in
+    assert yaml.safe_load(json.loads(asyncio.run(web.backup(request())).text)["text"])["series"] == series
+
+    asyncio.run(web.restore(request(text="series: {'123': {service: NF, title: restored}}")))
+    assert yaml.safe_load((tmp_path / "config-before-restore.yaml").read_text())["series"] == series
+    restored = yaml.safe_load(path.read_text())["series"]
+    assert list(restored) == [123] and restored[123]["title"] == "restored"
+
+
 def test_an_upgrade_find_is_left_out_once_sonarr_has_another_file_for_its_episode(tmp_path, monkeypatch):
     # #524: a find was for the file it was checked against. A file Sonarr imported by itself since makes it moot, and
     # Replace would download over that new file
