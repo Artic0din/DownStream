@@ -259,11 +259,25 @@ def test_session_boundary_clears_held_refresh_downloads_and_setup_drafts(downstr
     held_state = []
     held_session2 = []
 
+    def record_logout(response):
+        if response.url == f"{server.url}/api/logout" and response.ok:
+            phase["stage"] = "signed_out"
+
+    def fetch_session_response(route):
+        resp = route.fetch()
+        if resp.status == 401 and phase["stage"] == "signed_out":
+            route.fulfill(response=resp)
+            return None
+        assert resp.ok, f"{route.request.url} returned {resp.status} during {phase['stage']}"
+        return resp
+
     def handle_state(route):
         if phase["stage"] == "hold_state":
             held_state.append(route)
             return
-        resp = route.fetch()
+        resp = fetch_session_response(route)
+        if resp is None:
+            return
         body = resp.json()
         if phase["stage"] == "needs_signin":
             body["authentication"] = {
@@ -276,7 +290,9 @@ def test_session_boundary_clears_held_refresh_downloads_and_setup_drafts(downstr
         if phase["stage"] == "session2_delayed":
             held_session2.append(route)
             return
-        resp = route.fetch()
+        resp = fetch_session_response(route)
+        if resp is None:
+            return
         body = resp.json()
         if phase["stage"] in {"session1", "needs_signin", "hold_state"}:
             body["approvals"] = [
@@ -294,6 +310,7 @@ def test_session_boundary_clears_held_refresh_downloads_and_setup_drafts(downstr
             return
         route.continue_()
 
+    page.on("response", record_logout)
     page.route(re.compile(r"/api/state$"), handle_state)
     page.route(re.compile(r"/api/busy$"), handle_busy)
     page.route(re.compile(r"/api/(?:runs|leftovers)(\?.*)?$"), handle_runs_or_leftovers)
@@ -360,7 +377,9 @@ def test_session_boundary_clears_held_refresh_downloads_and_setup_drafts(downstr
     page.goto(f"{server.url}/#/series")
     expect(page.get_by_role("button", name="Sort & filter (1)")).to_be_visible()
     _until_route(page, lambda: len(held_state) >= 1)
-    stale_answer = held_state[0].fetch().json()
+    stale_response = fetch_session_response(held_state[0])
+    assert stale_response is not None
+    stale_answer = stale_response.json()
     page.goto(f"{server.url}/#/settings/account")
     expect(page.get_by_role("button", name="Sign Out", exact=True)).to_be_visible()
     page.get_by_role("button", name="Sign Out", exact=True).click()
