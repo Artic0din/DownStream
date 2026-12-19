@@ -1431,6 +1431,7 @@ def tab_key(page: Page) -> str:
 
 
 def assert_accessible(page: Page) -> None:
+    page.wait_for_function(SETTLED)  # text still fading in has too little contrast
     results = Axe().run(page)
     assert results.violations_count == 0, results.generate_report()
 
