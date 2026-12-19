@@ -303,6 +303,14 @@ export function NavigationProvider({ scrollRef, children }: NavigationProviderPr
         setStoredLibraryTab('series');
         writeStoredLibraryTab('series');
       }
+      // A saved search lasts until its title is left, or it would reopen when the title is opened another way.
+      if (!isDetailRoute(nextPath)) {
+        for (const [routeKey, anchor] of anchorsRef.current) {
+          if (anchor.fromGlobalSearch) {
+            anchorsRef.current.delete(routeKey);
+          }
+        }
+      }
     });
   }, [router]);
 
