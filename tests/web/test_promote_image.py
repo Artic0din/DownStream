@@ -164,15 +164,23 @@ def test_persistent_failure_or_wrong_digest_fails_after_three_attempts(publish, 
 )
 def test_a_stalled_registry_call_is_stopped(tmp_path, monkeypatch, tag, stalled, message, calls):
     docker = tmp_path / "docker"
-    docker.write_text(f'#!/bin/bash\necho "$*" >> {tmp_path}/calls\ncase "$*" in *{stalled}*) exec sleep 30 ;; esac\n')
+    docker.write_text(f'#!/bin/bash\ncase "$*" in *{stalled}*) exec sleep 30 ;; esac\n')
     docker.chmod(0o755)
     monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
     monkeypatch.setenv("CI_MODE", "tag" if tag else "main")
     monkeypatch.setenv("CIRCLE_TAG", tag)
     monkeypatch.setenv("CIRCLE_SHA1", "a" * 40)
-    monkeypatch.setattr(promote_image, "TIMEOUT", 0.3)
+    limits = []
+    run = subprocess.run
+
+    def run_with_short_stall(command, *, timeout, **options):
+        # Only the stalled call gets a short limit, so a busy machine cannot time out the others.
+        limits.append(timeout)
+        return run(command, timeout=0.3 if any(stalled in part for part in command) else 30, **options)
+
+    monkeypatch.setattr(subprocess, "run", run_with_short_stall)
     started = time.monotonic()
     with pytest.raises(SystemExit, match=message):
         promote_image.promote(IMAGE, DIGEST)
     assert time.monotonic() - started < 15
-    assert len((tmp_path / "calls").read_text().splitlines()) == calls
+    assert limits == [promote_image.TIMEOUT] * calls
