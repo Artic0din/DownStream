@@ -9,6 +9,7 @@ import json
 import multiprocessing
 import os
 import platform
+import signal
 import subprocess
 import sys
 import tempfile
@@ -27,6 +28,7 @@ from tools.ci import benchmark_observer as observer  # noqa: E402
 from tools.ci.benchmark_journeys import journey_table  # noqa: E402
 from tools.ci.benchmark_scorecard import connection_failure, summarize  # noqa: E402
 
+FINAL_CHECK_SECONDS = 5
 PROFILES = {
     "desktop": {"viewport": {"width": 1280, "height": 800}, "device_scale_factor": 1},
     "mobile": {
@@ -406,6 +408,39 @@ def provenance():
     }
 
 
+def final_provenance():
+    """Bound Git and all fingerprint reads together, after collection has stopped."""
+    deadline = time.monotonic() + FINAL_CHECK_SECONDS
+    child = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import json; from tools.ci.benchmark_frontend import provenance; print(json.dumps(provenance()))",
+        ],
+        cwd=ROOT,
+        start_new_session=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        data, _ = child.communicate(timeout=deadline - time.monotonic())
+        if child.returncode:
+            raise subprocess.CalledProcessError(child.returncode, child.args)
+        return json.loads(data)
+    except BaseException:
+        # Git can outlive a crashed verifier. Its process group still has the verifier's PID.
+        with suppress(ProcessLookupError):
+            if os.name == "posix":
+                os.killpg(child.pid, signal.SIGKILL)
+            else:
+                child.kill()
+        with suppress(subprocess.TimeoutExpired):
+            child.wait(timeout=1)
+        raise
+    finally:
+        child.stdout.close()
+
+
 def host_load():
     return os.getloadavg() if hasattr(os, "getloadavg") else None
 
@@ -459,8 +494,8 @@ def main():
                 report["conditions"]["instrumentation"] = identity["instrumentation"]
             checkout_error = "checkout-unverified"
             try:
-                with suppress(OSError, subprocess.SubprocessError, UnicodeError):
-                    checkout_error = "checkout-changed" if identity != provenance() else None
+                with suppress(OSError, subprocess.SubprocessError, UnicodeError, json.JSONDecodeError):
+                    checkout_error = "checkout-changed" if identity != final_provenance() else None
             finally:
                 if checkout_error:
                     report["checkout_error" if "aborted" in report else "aborted"] = checkout_error
