@@ -267,7 +267,7 @@ def test_session_boundary_clears_held_refresh_downloads_and_setup_drafts(
         return resp
 
     def handle_state(route):
-        if phase["stage"] == "hold_state":
+        if phase["stage"] in {"hold_state", "session2_state"}:
             held_state.append(route)
             return
         resp = fetch_session_response(route)
@@ -282,7 +282,7 @@ def test_session_boundary_clears_held_refresh_downloads_and_setup_drafts(
         route.fulfill(response=resp, json=body)
 
     def handle_busy(route):
-        if phase["stage"] == "session2_delayed":
+        if phase["stage"] in {"session2_state", "session2_delayed"}:
             held_session2.append(route)
             return
         resp = fetch_session_response(route)
@@ -300,7 +300,7 @@ def test_session_boundary_clears_held_refresh_downloads_and_setup_drafts(
         route.fulfill(response=resp, json=body)
 
     def handle_runs_or_leftovers(route):
-        if phase["stage"] == "session2_delayed":
+        if phase["stage"] in {"session2_state", "session2_delayed"}:
             held_session2.append(route)
             return
         route.continue_()
@@ -320,7 +320,7 @@ def test_session_boundary_clears_held_refresh_downloads_and_setup_drafts(
                 body=f"data: {json.dumps([old_live_card])}\n\n",
                 content_type="text/event-stream",
             )
-            if phase["stage"] != "session2_delayed"
+            if phase["stage"] not in {"session2_state", "session2_delayed"}
             else route.fulfill(body="data: []\n\n", content_type="text/event-stream")
         ),
     )
@@ -386,6 +386,7 @@ def test_session_boundary_clears_held_refresh_downloads_and_setup_drafts(
     stale_response = fetch_session_response(held_state[0])
     assert stale_response is not None
     stale_answer = stale_response.json()
+    stale_answer["series"][0]["title"] = "Previous Session Series"  # only the old answer has it
     page.goto(f"{server.url}/#/settings/account")
     expect(page.get_by_role("button", name="Sign Out", exact=True)).to_be_visible()
     page.get_by_role("button", name="Sign Out", exact=True).click()
@@ -421,13 +422,19 @@ def test_session_boundary_clears_held_refresh_downloads_and_setup_drafts(
         except Exception:
             pass
 
-    # 5. Sign in to Session 2 with Downloads reads delayed: zero previous-session rows, approvals, or drafts.
-    phase["stage"] = "session2_delayed"
+    # 5. Sign in to Session 2 with its reads delayed: zero previous-session series, rows, approvals, or drafts.
+    phase["stage"] = "session2_state"
     page.get_by_label("Password").fill(PASSWORD)
     page.get_by_role("button", name="Sign in", exact=True).click()
     expect(page.get_by_role("navigation").first).to_be_visible()
     page.evaluate("location.hash = '#/series'")
     expect(page.get_by_role("heading", name="Library", exact=True)).to_be_visible()
+    _until_route(page, lambda: held_state)
+    expect(on_screen(page, "Previous Session Series")).to_have_count(0)
+    phase["stage"] = "session2_delayed"
+    while held_state:
+        handle_state(held_state.pop(0))
+    expect(on_screen(page, "Harbor Lights").first).to_be_visible()
     expect(page.get_by_role("button", name="Sort & filter", exact=True)).to_be_visible()
     expect(page.get_by_role("button", name="List view")).to_have_attribute("aria-pressed", "false")
 
