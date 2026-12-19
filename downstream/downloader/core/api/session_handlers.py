@@ -8,6 +8,7 @@ import logging
 import re
 import time
 import uuid
+from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
@@ -156,8 +157,7 @@ def client_session_auth(session: Any) -> tuple[dict[str, str], list[dict[str, An
     svc_session = session.service_instance.session
     headers = dict(svc_session.headers) if hasattr(svc_session, "headers") and svc_session.headers else {}
     if not client_owns_login(session):
-        headers = {k: v for k, v in headers.items() if not service_catalogue.CONFIG_SECRET_KEY_RE.search(str(k))}
-        return headers, []
+        return withhold_auth(session, headers, [])
     cookies: list[dict[str, Any]] = []
     jar = svc_session.scoped_cookies() if isinstance(svc_session, RnetSession) else getattr(svc_session, "cookies", [])
     for cookie in jar:
@@ -171,7 +171,16 @@ def client_session_auth(session: Any) -> tuple[dict[str, str], list[dict[str, An
                     "secure": bool(getattr(cookie, "secure", False)),
                 }
             )
-    return headers, cookies
+    return withhold_auth(session, headers, cookies)  # the service can take the server's device during the read
+
+
+def withhold_auth(
+    session: SessionEntry, headers: dict[str, str], cookies: list[dict[str, Any]]
+) -> tuple[dict[str, str], list[dict[str, Any]]]:
+    """``headers`` and ``cookies`` already read from the service session, without the login when it is not the client's."""
+    if client_owns_login(session):
+        return headers, cookies
+    return {k: v for k, v in headers.items() if not service_catalogue.CONFIG_SECRET_KEY_RE.search(str(k))}, []
 
 
 def scrub_track_data(data: dict[str, Any] | None, session: Any) -> dict[str, Any] | None:
@@ -179,6 +188,17 @@ def scrub_track_data(data: dict[str, Any] | None, session: Any) -> dict[str, Any
     if not data or client_owns_login(session):
         return data
     return service_catalogue.scrub_secret_keys(data) or None
+
+
+async def login_reply(session: SessionEntry, build: Callable[[], web.Response]) -> web.Response:
+    """The reply that ``build`` makes on a worker thread, with the client's login in it when the client owns that.
+
+    ``build`` runs again when the service took the server's device meanwhile, as the first reply can hold a login. That
+    happens once in a session, so the second reply is in lent mode throughout.
+    """
+    owned = client_owns_login(session)
+    reply = await asyncio.to_thread(build)
+    return reply if client_owns_login(session) == owned else await asyncio.to_thread(build)
 
 
 async def create_session_payload(
@@ -271,6 +291,7 @@ async def create_session_payload(
             cache_tag=session_cache_tag,
             policy=policy,
             licensing=licensing,
+            lending=purpose.lending,
             client_auth=not server_login
             and (cookies is not None or credential is not None or bool(cache_data and session_cache_tag)),
             auth_only=auth_only,
@@ -301,7 +322,7 @@ async def create_session_payload(
             status=AuthStatus.FAILED,
             **({"auth_only": True} if auth_only else {}),
             server_account=server_account,
-            **licensing.created_fields(),
+            **session.licensing.created_fields(),
         )
 
     def _authenticate_and_cleanup() -> None:
@@ -341,7 +362,7 @@ async def create_session_payload(
         status=AuthStatus.AUTHENTICATING,
         **({"auth_only": True} if auth_only else {}),
         server_account=server_account,
-        **licensing.created_fields(),
+        **session.licensing.created_fields(),
     )
 
 
@@ -480,9 +501,6 @@ async def session_tracks_handler(data: TracksRequest, session_id: str, policy: K
         server_cdm_type = candidates[0] if candidates else "playready"
 
         session_fields = TracksReply(
-            session_headers=session_headers,
-            session_cookies=cookie_values(session_cookies),
-            session_cookie_jar=session_cookies,
             server_cdm_type=server_cdm_type,
             sample_decrypt_tracks=[
                 str(t.id) for t in [*tracks.videos, *tracks.audio] if service_instance.decrypts_samples(t)
@@ -493,15 +511,21 @@ async def session_tracks_handler(data: TracksRequest, session_id: str, policy: K
         if kind:
             session_fields["cdm_client"] = kind
 
-        reply = await asyncio.to_thread(
-            serialize_tracks_reply,
-            title,
-            tracks,
-            session.chapters_by_title.get(str(title_id), []),
-            service_instance,
-            lambda d: scrub_track_data(d, session),
-        )
-        return web.json_response({**reply, **snapshot, **session_fields})
+        def tracks_reply() -> web.Response:
+            headers, cookies = withhold_auth(session, session_headers, session_cookies)
+            reply = serialize_tracks_reply(
+                title,
+                tracks,
+                session.chapters_by_title.get(str(title_id), []),
+                service_instance,
+                lambda d: scrub_track_data(d, session),
+            )
+            login_fields = TracksReply(
+                session_headers=headers, session_cookies=cookie_values(cookies), session_cookie_jar=cookies
+            )
+            return web.json_response({**reply, **snapshot, **session_fields, **login_fields})
+
+        return await login_reply(session, tracks_reply)
     except APIError:
         raise
     except (Exception, SystemExit) as e:
@@ -538,7 +562,6 @@ async def session_segments_handler(
         raise APIError(APIErrorCode.INVALID_INPUT, "track_ids must be an array of strings")
 
     try:
-        result: dict[str, Any] = {}
         tracks = {}
         for track_id in track_ids:
             track = session.tracks.get(track_id)
@@ -552,22 +575,26 @@ async def session_segments_handler(
 
         async with session.work():
             urls = await asyncio.to_thread(lambda: {track_id: served_url(t) for track_id, t in tracks.items()})
-            headers, cookies = client_session_auth(session)
+            session_headers, session_cookies = client_session_auth(session)
 
-        for track_id, track in tracks.items():
-            descriptor_name = track.descriptor.name if hasattr(track.descriptor, "name") else str(track.descriptor)
-            track_info: dict[str, Any] = {
-                "descriptor": descriptor_name,
-                "url": urls[track_id],
-                "drm": serialize_drm(track.drm) if hasattr(track, "drm") and track.drm else None,
-                "headers": headers,
-                "cookies": cookie_values(cookies),
-                "cookie_jar": cookies,
-                "data": scrub_track_data(serialize_track_data(track), session) or {},
-            }
-            result[track_id] = track_info
+        def segments_reply() -> web.Response:
+            headers, cookies = withhold_auth(session, session_headers, session_cookies)
+            result: dict[str, Any] = {}
+            for track_id, track in tracks.items():
+                descriptor_name = track.descriptor.name if hasattr(track.descriptor, "name") else str(track.descriptor)
+                track_info: dict[str, Any] = {
+                    "descriptor": descriptor_name,
+                    "url": urls[track_id],
+                    "drm": serialize_drm(track.drm) if hasattr(track, "drm") and track.drm else None,
+                    "headers": headers,
+                    "cookies": cookie_values(cookies),
+                    "cookie_jar": cookies,
+                    "data": scrub_track_data(serialize_track_data(track), session) or {},
+                }
+                result[track_id] = track_info
+            return web.json_response({"tracks": result})
 
-        return web.json_response({"tracks": result})
+        return await login_reply(session, segments_reply)
     except APIError:
         raise
     except (Exception, SystemExit) as e:
