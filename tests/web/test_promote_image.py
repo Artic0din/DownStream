@@ -2,6 +2,7 @@
 
 import os
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -153,16 +154,25 @@ def test_persistent_failure_or_wrong_digest_fails_after_three_attempts(publish, 
     assert f"{IMAGE}:{target}" in proc.stderr
 
 
-@pytest.mark.parametrize(("tag", "stalls"), [("", 1), ("v2.0.0", 3)])
-def test_a_stalled_registry_call_is_stopped(tmp_path, monkeypatch, tag, stalls):
+@pytest.mark.parametrize(
+    ("tag", "stalled", "message", "calls"),
+    [
+        ("", "inspect", "did not answer", 1),
+        ("v2.0.0", "create", "Failed to verify", 3),
+        ("v2.0.0", "Manifest.Digest", "Failed to verify", 6),
+    ],
+)
+def test_a_stalled_registry_call_is_stopped(tmp_path, monkeypatch, tag, stalled, message, calls):
     docker = tmp_path / "docker"
-    docker.write_text(f'#!/bin/bash\necho "$*" >> {tmp_path}/calls\nexec sleep 30\n')
+    docker.write_text(f'#!/bin/bash\necho "$*" >> {tmp_path}/calls\ncase "$*" in *{stalled}*) exec sleep 30 ;; esac\n')
     docker.chmod(0o755)
     monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
     monkeypatch.setenv("CI_MODE", "tag" if tag else "main")
     monkeypatch.setenv("CIRCLE_TAG", tag)
     monkeypatch.setenv("CIRCLE_SHA1", "a" * 40)
     monkeypatch.setattr(promote_image, "TIMEOUT", 0.3)
-    with pytest.raises(SystemExit, match=IMAGE):
+    started = time.monotonic()
+    with pytest.raises(SystemExit, match=message):
         promote_image.promote(IMAGE, DIGEST)
-    assert len((tmp_path / "calls").read_text().splitlines()) == stalls
+    assert time.monotonic() - started < 15
+    assert len((tmp_path / "calls").read_text().splitlines()) == calls
