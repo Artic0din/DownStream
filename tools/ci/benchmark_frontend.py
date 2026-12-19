@@ -473,6 +473,7 @@ def main():
         print(name, json.dumps(summary))
         failed |= bool(
             summary["failed_requests"]
+            or (not api and any(row.get("failed_worker_requests") for row in cell["samples"]))
             or summary["failed"]
             or (not api and summary["overflow_px"] != 0)
             or summary["attempts"] != args.runs

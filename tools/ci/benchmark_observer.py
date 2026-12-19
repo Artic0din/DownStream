@@ -11,6 +11,7 @@ display. A budget inside this interval is inconclusive. settled_ms uses the same
 convention after finite document animations stop. Perpetual effects are excluded.
 
 requests counts Playwright page requests, including cache hits and open streams.
+worker_requests counts worker-owned starts absent from the measured page.
 Resource Timing covers completed HTTP(S) entries and the navigation, where present.
 Its transferSize includes browser-estimated headers. Partial coverage is reported
 separately. No URLs, DOM data, absolute times or response bodies leave this API.
@@ -23,6 +24,7 @@ from contextlib import ExitStack, suppress
 from dataclasses import dataclass, field
 from itertools import count
 from pathlib import Path
+from urllib.parse import urlsplit
 from weakref import WeakKeyDictionary, ref
 
 from playwright.sync_api import Error as BrowserError
@@ -48,10 +50,16 @@ class ObservationTimeout(TimeoutError):
         self.evidence = evidence
 
 
+def _in_window(stamp: float, start: float, end: float) -> bool:
+    # Include unavailable starts and the rounding margin on both clocks.
+    return stamp <= 0 or start - 1 <= stamp <= end + 1
+
+
 @dataclass
 class _Sample:
     cleanup: ExitStack = field(init=False)
     requests: list[Request] = field(default_factory=list)
+    worker_request_has_unique_client: dict[Request, bool] = field(default_factory=dict)
     errors: set[Request] = field(default_factory=set)
     finished: set[Request] = field(default_factory=set)
     streams: set[Request] = field(default_factory=set)
@@ -96,8 +104,20 @@ class _Sample:
     def failures(self, requests: list[Request]) -> int:
         return sum(r in self.errors or r.failure is not None for r in requests)
 
+    def worker_counts(self, window: tuple[float, float] | None) -> dict:
+        workers = [
+            request
+            for request in self.worker_request_has_unique_client.keys() - self.requests
+            if window is None or _in_window(request.timing["startTime"], *window)
+        ]
+        attributable = all(self.worker_request_has_unique_client[r] for r in workers)
+        counts = {"failed_worker_requests": self.failures(workers) if attributable else None}
+        if window is not None:
+            counts["worker_requests"] = len(workers) if attributable else None
+        return counts
+
     def interrupted(self) -> dict:
-        return {**self.connectivity(), "failed_requests": self.failures(self.requests)}
+        return {**self.connectivity(), **self.worker_counts(None), "failed_requests": self.failures(self.requests)}
 
     def request(self, request: Request) -> None:
         self.requests.append(request)
@@ -120,11 +140,10 @@ class _Sample:
         boundary = untimed = 0
         for request in self.requests:
             stamp = request.timing["startTime"]
-            if stamp <= 0:
-                # Pending/failed requests can lack timing. Keep them visible, flagged as uncertain.
-                untimed += 1
-            elif stamp < start - 1 or stamp > end + 1:
+            if not _in_window(stamp, start, end):
                 continue
+            if stamp <= 0:
+                untimed += 1
             elif not start <= stamp <= end:
                 boundary += 1
             included.append(request)
@@ -147,6 +166,7 @@ class _Sample:
                 seen.add(key)
         resources = Counter(name.partition("#")[0] for name in resource_names or ())
         return {
+            **self.worker_counts((start, end)),
             "requests": len(included),
             "completed_requests": completed.total(),
             "matched_entries": (resources & completed).total() if resource_names is not None else None,
@@ -185,14 +205,31 @@ def arm(page: Page, ready_js: str, trigger: str) -> None:
         raise RuntimeError("Finish the previous observation first")
 
     sample = _Sample()
+
+    def worker_request(request: Request) -> None:
+        worker = request.service_worker
+        if worker is None:
+            return
+        origin = urlsplit(worker.url)[:2]
+        if urlsplit(page.url)[:2] == origin:
+            # A worker has no frame.
+            clients = [tab for tab in page.context.pages if urlsplit(tab.url)[:2] == origin]
+            sample.worker_request_has_unique_client[request] = clients == [page]
+
+    def worker_response(response: Response) -> None:
+        if response.request in sample.worker_request_has_unique_client:
+            sample.response(response)
+
     with ExitStack() as stack:
-        for event, listener in (
-            ("request", sample.request),
-            ("response", sample.response),
-            ("requestfinished", sample.request_finished),
+        for target, event, listener in (
+            (page, "request", sample.request),
+            (page, "response", sample.response),
+            (page, "requestfinished", sample.request_finished),
+            (page.context, "request", worker_request),
+            (page.context, "response", worker_response),
         ):
-            page.on(event, listener)
-            stack.callback(page.remove_listener, event, listener)
+            target.on(event, listener)
+            stack.callback(target.remove_listener, event, listener)
 
         _samples[page] = ref(sample)
         stack.callback(_samples.pop, page, None)
@@ -245,9 +282,9 @@ def finish(page: Page, timeout_ms: int = 10000) -> dict:
             sample.observe_link(result.pop("link"))
             network = sample.network(result.pop("start"), result.pop("end"), result.pop("resource_names"))
         observed = result | network | sample.connectivity()
-        observed["transfer_bytes"] = transfer_total(observed)
         if connection_failure(observed):
-            observed["failed_requests"] = sample.failures(sample.requests)
+            observed.update(sample.interrupted())
+        observed["transfer_bytes"] = transfer_total(observed)
         return observed
     except PlaywrightTimeoutError:
         raise ObservationTimeout(_cancel(page, sample)) from None

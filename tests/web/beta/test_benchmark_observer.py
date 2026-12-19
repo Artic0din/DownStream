@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -23,8 +24,8 @@ def hits():
     return []
 
 
-@pytest.fixture
-def site(hits):
+@contextmanager
+def serve_site(hits):
     async def index(request):
         return web.Response(
             text=DOCUMENT,
@@ -34,6 +35,13 @@ def site(hits):
 
     async def asset(request):
         hits.append(request.path)
+        if request.path == "/sw.js":
+            return web.Response(
+                text="self.addEventListener('install', () => {});",
+                status=503 if "fail" in request.query else 200,
+                content_type="application/javascript",
+                headers={"Cache-Control": "no-store"},
+            )
         if request.path == "/broken":
             broken = web.StreamResponse(headers={"Content-Length": "100"})
             await broken.prepare(request)
@@ -64,6 +72,12 @@ def site(hits):
         yield url
     finally:
         stop()
+
+
+@pytest.fixture
+def site(hits):
+    with serve_site(hits) as url:
+        yield url
 
 
 @pytest.fixture
@@ -123,6 +137,7 @@ def test_incomplete_attempt_retains_link_and_progress_then_rearms(tab, site, off
     assert sample == {
         "outcome": "TimeoutError",
         "failed_requests": 0,
+        "failed_worker_requests": 0,
         "online_start": True,
         "online_end": not offline,
         "offline_events": int(offline),
@@ -757,3 +772,106 @@ def test_missing_or_unrelated_resource_evidence_cannot_establish_a_total(tab, un
         assert sample["resource_entries"] == 1 and sample["matched_entries"] == 0
         assert sample["known_transfer_bytes"] > 0
         assert "unrelated" not in json.dumps(sample)
+
+
+def register_worker(page, fail=False):
+    return page.evaluate(
+        """script => navigator.serviceWorker.register(script, { updateViaCache: 'none' })
+            .then(() => true, () => false)""",
+        "/sw.js?private" + ("&fail" if fail else ""),
+    )
+
+
+@pytest.mark.parametrize("trigger", ["click", "navigation"])
+@pytest.mark.parametrize("fail", [False, True])
+def test_worker_registration_and_warm_revisit(tab, site, hits, browser_name, trigger, fail):
+    context_starts, page_starts = [], []
+    tab.context.on("request", lambda request: context_starts.append(request))
+    tab.on("request", lambda request: page_starts.append(request))
+    if trigger == "navigation":
+        observer.arm(tab, "() => window.done === true", trigger)
+        tab.goto(site)
+    else:
+        start_network_probe(tab)
+    assert register_worker(tab, fail) == (not fail)
+    tab.evaluate("window.done = true")
+    sample = observer.finish(tab)
+
+    assert hits == ["/sw.js"]
+    assert tab.context.pages == [tab]
+    assert len(context_starts) == 1 + int(trigger == "navigation")
+    assert sample["requests"] == len(page_starts)
+    assert (sample["transfer_bytes"] is None) == (browser_name == "chromium")
+    assert sample["requests"] + sample["worker_requests"] == len(context_starts)
+    assert sample["failed_requests"] + sample["failed_worker_requests"] == int(fail)
+    assert sample["worker_requests"] == int(browser_name == "chromium")
+    assert sample["failed_worker_requests"] == int(fail and browser_name == "chromium")
+    assert sample["matched_entries"] == sample["completed_requests"] == sample["requests"]
+    assert site not in json.dumps(sample) and "private" not in json.dumps(sample)
+
+    accepted, warm = attempt(tab, lambda: click(tab))
+    assert accepted and hits == ["/sw.js"]
+    assert warm["worker_requests"] == warm["failed_worker_requests"] == 0
+    assert warm["requests"] == warm["transfer_bytes"] == 0
+
+
+@pytest.mark.parametrize("finish", ["cancel", "timeout", "success", "reconnect"])
+def test_worker_error_before_trigger_is_retained_only_on_interruption(tab, hits, browser_name, finish):
+    observer.arm(tab, READY, "click")
+    assert not register_worker(tab, fail=True)
+    assert hits == ["/sw.js"]
+    if finish == "cancel":
+        sample = observer.cancel(tab)
+    elif finish == "timeout":
+        with pytest.raises(observer.ObservationTimeout) as error:
+            observer.finish(tab, timeout_ms=100)
+        sample = error.value.evidence
+    else:
+        if finish == "reconnect":
+            tab.context.set_offline(True)
+            tab.wait_for_function("!navigator.onLine")
+            tab.context.set_offline(False)
+            tab.wait_for_function("navigator.onLine")
+        tab.evaluate("() => new Promise(requestAnimationFrame)")
+        click(tab)
+        sample = observer.finish(tab)
+        assert sample["requests"] == sample["worker_requests"] == 0
+        assert sample["offline_events"] == sample["online_events"] == int(finish == "reconnect")
+        if finish == "success":
+            assert sample["transfer_bytes"] == 0
+    if finish in ("cancel", "timeout"):
+        assert "requests" not in sample and "worker_requests" not in sample
+    assert sample["failed_requests"] + sample["failed_worker_requests"] == int(finish != "success")
+    assert sample["failed_worker_requests"] == int(browser_name == "chromium" and finish != "success")
+    assert attempt(tab, lambda: click(tab))[1]["worker_requests"] == 0
+
+
+def test_page_fetch_of_worker_script_and_other_tabs_are_not_worker_traffic(tab, hits):
+    with serve_site(hits) as other_site, tab.context.new_page() as other:
+        other.goto(other_site)
+        assert other.evaluate("location.origin") != tab.evaluate("location.origin")
+        tab.bring_to_front()
+        start_network_probe(tab)
+        assert not register_worker(other, fail=True)
+        assert other.evaluate("fetch('/failed').then(r => r.status)") == 503
+        assert tab.evaluate("fetch('/sw.js').then(r => r.text())")
+        tab.evaluate("window.done = true")
+        sample = observer.finish(tab)
+    assert hits == ["/sw.js", "/failed", "/sw.js"]
+    assert sample["worker_requests"] == sample["failed_worker_requests"] == 0
+    assert sample["requests"] == 1 and sample["failed_requests"] == 0
+    assert sample["transfer_bytes"] > 0
+
+
+def test_shared_origin_cannot_attribute_a_frameless_worker_to_one_tab(tab, site, hits, browser_name):
+    with tab.context.new_page() as other:
+        other.goto(site)
+        tab.bring_to_front()
+        start_network_probe(tab)
+        assert not register_worker(other, fail=True)
+        tab.evaluate("window.done = true")
+        sample = observer.finish(tab)
+    assert hits == ["/sw.js"]
+    assert sample["requests"] == sample["failed_requests"] == 0
+    expected = None if browser_name == "chromium" else 0
+    assert sample["worker_requests"] == sample["failed_worker_requests"] == sample["transfer_bytes"] == expected
