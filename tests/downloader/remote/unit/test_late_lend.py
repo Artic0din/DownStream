@@ -230,6 +230,18 @@ async def test_a_lend_during_the_launch_still_starts_the_session_in_lent_mode(ho
     await assert_lent(entry)
 
 
+async def test_a_service_that_keeps_the_borrowed_device_at_launch_starts_in_lent_mode(hooks: dict) -> None:
+    def keep(service: Any) -> None:
+        service.ctx.obj.cdm = lend(service)
+
+    hooks["init"] = keep
+
+    entry, created = await create()
+
+    assert created["server_device"] is True
+    await assert_lent(entry)
+
+
 @pytest.mark.parametrize("borrow", [lend, follow_and_lend], ids=["original-stand-in", "followed-stand-in"])
 @pytest.mark.parametrize("step", ["authenticate", "get_tracks"])
 async def test_a_lend_after_the_launch_turns_the_session_to_lent_mode(
@@ -487,6 +499,19 @@ async def test_a_lend_while_the_service_makes_a_relayed_licence_refuses_it(hooks
     await assert_lent(entry)
 
 
+async def test_a_lent_session_asks_the_service_for_no_relayed_licence(hooks: dict) -> None:
+    entry, _ = await create()
+    await tracks(entry)
+    lend(entry.service_instance)
+    asked: list[Any] = []
+    hooks["get_widevine_license"] = asked.append
+
+    with pytest.raises(APIError):
+        await relay(entry)
+
+    assert asked == []
+
+
 async def test_a_session_that_ends_returns_no_cache_file_written_before_or_after_the_lend() -> None:
     entry, _ = await create()
     service = entry.service_instance
@@ -587,3 +612,28 @@ async def test_the_device_of_a_lent_session_no_longer_follows_the_client(hooks: 
     service_launch.follow_served_client(service)
 
     assert service.ctx.obj.cdm is DEVICE
+
+
+async def test_a_lend_while_the_client_loads_another_kind_keeps_the_borrowed_device(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entry, _ = await create()
+    service = entry.service_instance
+    stand_in = service.ctx.obj.cdm
+
+    def lend_then_answer(self: InputBridge, call: dict) -> dict:
+        def borrow() -> None:
+            service.ctx.obj.cdm = stand_in.lend_server_device()
+
+        worker = threading.Thread(target=borrow)
+        worker.start()
+        worker.join(WAIT)
+        return {"cdm_type": "widevine"}
+
+    monkeypatch.setattr(InputBridge, "request_cdm", lend_then_answer)
+    service.cdm_client = "tv"
+
+    service_launch.follow_served_client(service)
+
+    assert service.ctx.obj.cdm is DEVICE
+    await assert_lent(entry)

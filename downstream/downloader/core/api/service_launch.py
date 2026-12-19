@@ -327,15 +327,16 @@ def client_device_cdm(
     )
 
 
-def relayed_follow(bridge: InputBridge, server_device: Callable[[], Any]) -> Callable[[Any], None]:
+def relayed_follow(bridge: InputBridge, server_device: Callable[[], Any], lending: Lending) -> Callable[[Any], None]:
     """The ``follow_client`` of a client-device session: the client loads its own device for the kind the service
-    reports, and the service gets a stand-in for that device. A client that cannot is asked once per kind."""
+    reports, and the service gets a stand-in for that device. A client that cannot is asked once per kind. On the
+    server's device the service follows no kind, as after a lend during the launch."""
     asked: str | None = None
 
     def follow(served: Any) -> None:
         nonlocal asked
         kind = reported_client(served)
-        if kind == asked:
+        if kind == asked or lending.lent:
             return
         asked = kind
         try:
@@ -343,7 +344,9 @@ def relayed_follow(bridge: InputBridge, server_device: Callable[[], Any]) -> Cal
         except (RuntimeError, TimeoutError) as e:
             log.warning(f"The client kept its device for client {kind}: {e}")
             return
-        served.ctx.obj.cdm = client_device_cdm(facts, bridge, server_device)
+        with lending.lock:  # the service can take the server's device while the client answers
+            if not lending.lent:
+                served.ctx.obj.cdm = client_device_cdm(facts, bridge, server_device)
 
     return follow
 
@@ -553,14 +556,7 @@ def launch_served(
             licensing = session.licensing.lent()
         elif served is not None and session.licensing.client_device and not plugins.get(data.get("cdm_type")):
             # set after the launch: the client answers a relayed call only once its session exists
-            follow_relayed = relayed_follow(session.input_bridge, lend_server_device)
-
-            def follow_until_lent(served: Any) -> None:
-                """On the server's device the service follows no client kind, as after a lend during the launch."""
-                if not session.lending.lent:
-                    follow_relayed(served)
-
-            served.follow_client = follow_until_lent
+            served.follow_client = relayed_follow(session.input_bridge, lend_server_device, session.lending)
 
     if account:
         account_tag = f"_accounts/{service}/{account}"
