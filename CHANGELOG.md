@@ -6,6 +6,13 @@ Every change worth knowing, newest first. The format follows
 
 ## [Unreleased]
 
+## [2.0.2] - 2026-12-19
+
+### Fixed
+
+- A Downloader settings save that failed no longer added a duplicate to the version history or removed its oldest version. (#594)
+- Fixed missing upgrade suggestions for series with a quoted TVDB ID in the configuration file. The sync, Schedule and service listings now find these series too, so automatic downloads can start for them. (#586)
+
 ## [2.0.1] - 2026-12-19
 
 ### Fixed
