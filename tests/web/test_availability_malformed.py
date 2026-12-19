@@ -179,6 +179,23 @@ def test_every_malformed_season_field_leaves_out_only_that_season(mode: str) -> 
 
 
 @pytest.mark.parametrize("mode", LADDERS)
+def test_a_missing_value_keeps_its_season(mode: str) -> None:
+    """The probe writes null for what a service doesn't report, such as a bitrate, or a step when no rung matches."""
+    for path, valid in _paths(_rows()[0]):
+        if (
+            path == ("service",)
+            or "episode_titles" in path
+            or (isinstance(valid, (dict, list)) and path[-1] != "matched_track")
+        ):
+            continue
+        rows = _rows()
+        _set(rows[0], path, None)
+        _, view = _results(rows, mode)
+        kept = {row["service"]: list(row["seasons"]) for row in view["services"]}
+        assert kept == {"AMZN": ["1", "2"], "NF": ["1", "2"]}, path
+
+
+@pytest.mark.parametrize("mode", LADDERS)
 def test_every_malformed_service_field_leaves_out_only_that_service(mode: str) -> None:
     expected = _results(_rows()[1:], mode)
     for path, valid in _paths({k: v for k, v in _rows()[0].items() if k != "seasons"}):
