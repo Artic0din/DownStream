@@ -141,6 +141,7 @@ class StartReservation:
             if self._coordinator._active_reservations.get(self.batch) is self:
                 self._coordinator._active_reservations.pop(self.batch, None)
                 self._coordinator.reserved_starts.discard(self.batch)
+                self._coordinator.release_slot(self.batch, keep_place=True)  # handed over by an audio pass
 
     def __enter__(self) -> StartReservation:
         return self
@@ -369,6 +370,7 @@ class JobCoordinator:
         self.batch_jobs: dict[str, list[dict[str, Any]]] = {}
         self.reserved_starts: set[str] = set()
         self._active_reservations: dict[str, StartReservation] = {}
+        self._chains: dict[str, dict[str, Any]] = {}
         self.paused_jobs: set[str] = set()
         self._pause_all_active: bool = False
         self.job_options: dict[str, dict[str, Any]] = {}
@@ -1213,9 +1215,36 @@ class JobCoordinator:
         with self.jobs_lock, self.capacity_lock:
             self._adopt_reservation_locked(batch)
             self.reserved_starts.discard(batch)
-            if batch not in self.running_jobs or extra is None:
+            if extra is None or self.running_jobs.get(batch) in (None, self._chains.get(batch)):
                 self.running_jobs[batch] = worker
             self.batch_jobs.setdefault(batch, []).append(worker)
+
+    def open_chain(self, batch: str) -> None:
+        """Keep ``batch``'s slot between groups that run one after another (caller holds ``jobs_lock``).
+
+        A group that ends with no other worker left leaves the slot to the chain, which then counts as a worker.
+        The slot is released once the caller has called ``close_chain`` and every worker started meanwhile has ended.
+        """
+        with self.capacity_lock:
+            chain = self._chains.setdefault(batch, {"episodes": [], "stubs": {}, "closed": True, "holders": 0})
+            chain["holders"] += 1
+
+    def close_chain(self, batch: str, reservation: StartReservation | None = None) -> None:
+        """End one hold on ``batch``'s chain: its launcher's, or a group's with the ``reservation`` it started on."""
+        with self.jobs_lock, self.capacity_lock:
+            chain = self._chains[batch]
+            if reservation is not None and self._matches_reservation_locked(batch, reservation):
+                self._adopt_reservation_locked(batch)  # the group ended before it registered
+                self.reserved_starts.discard(batch)
+                self.running_jobs[batch] = chain
+                self.batch_jobs[batch] = [chain]
+            chain["holders"] -= 1
+            if chain["holders"]:
+                return
+            del self._chains[batch]
+            if not any(worker is chain for worker in self.batch_jobs.get(batch, ())):
+                return
+        self.unregister_batch_worker(batch, chain)
 
     def start_sync_worker(
         self,
@@ -1228,6 +1257,7 @@ class JobCoordinator:
     ) -> threading.Thread | None:
         """Launch a sync worker thread, adopting any matching start reservation and releasing it on failure or exit."""
         worker_reservation: StartReservation | None = None
+        chained = False
         if batch:
             with self.capacity_lock:
                 if reservation is not None:
@@ -1239,20 +1269,27 @@ class JobCoordinator:
                         return None
                     if batch in self.reserved_starts:
                         worker_reservation = self._claim_reservation_locked(batch)
+                if chain := self._chains.get(batch):
+                    chain["holders"] += 1
+                    chained = True
+
+        def release() -> None:
+            if batch and chained:
+                self.close_chain(batch, worker_reservation)
+            elif worker_reservation is not None:
+                worker_reservation.release()
 
         def run() -> None:
             try:
                 target()
             finally:
-                if worker_reservation is not None:
-                    worker_reservation.release()
+                release()
 
         try:
             thread = threading.Thread(target=run, daemon=True)
             thread.start()
         except Exception:
-            if worker_reservation is not None:
-                worker_reservation.release()
+            release()
             raise
         self.track_sync_thread(thread, whole_sync=whole_sync)
         return thread
@@ -1308,6 +1345,8 @@ class JobCoordinator:
                 self.unqueued.discard((batch, key))
         with self.jobs_lock:
             others = [j for j in self.batch_jobs.pop(batch, []) if j is not worker] if batch else []
+            if batch and not others and (chain := self._chains.get(batch)):
+                others = [chain]
             last = not others
             if batch and others:
                 self.batch_jobs[batch] = others
@@ -1350,6 +1389,8 @@ class JobCoordinator:
         """Release an AudioPass (caller holds ``jobs_lock``); returns the handoff StartReservation when claimed."""
         self.audio_passes.pop(batch, None)
         others = [job for job in self.batch_jobs.pop(batch, []) if job is not audio.marker]
+        if not others and (chain := self._chains.get(batch)):
+            others = [chain]
         if others:
             self.batch_jobs[batch] = others
         reservation: StartReservation | None = None
@@ -1360,7 +1401,7 @@ class JobCoordinator:
                 self.running_jobs.pop(batch, None)
                 if handoff:
                     reservation = self._claim_reservation_locked(batch)
-        if not others and batch in self.job_order:
+        if not others and reservation is None and batch in self.job_order:
             self.release_slot(batch, keep_place=True)
         return reservation
 
