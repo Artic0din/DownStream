@@ -330,8 +330,9 @@ def _descends(url: str, branch: str | None, staged: Path, sha: str, dest: Path, 
     """Look for ``live_head`` in the history of ``sha``, and raise when that history can't be read to its end.
 
     Both clones hold one commit, so a throwaway copy of the live one fetches the history. The server sends it only
-    down to ``live_head``, or all of it when that isn't there. A partial clone (``--filter``) would make that cheaper,
-    but there each commit the server lacks starts a nested fetch, without end.
+    down to ``live_head``. It sends all of it when ``live_head`` isn't there, or when a merge brought in a branch
+    from before it. A partial clone (``--filter``) would make that cheaper, but there each commit the server lacks
+    starts a nested fetch, without end.
     """
     git = str(binaries.Git)
     named = _run_git([git, "-C", str(staged), "rev-parse", "--symbolic-full-name", "HEAD"], check=True)

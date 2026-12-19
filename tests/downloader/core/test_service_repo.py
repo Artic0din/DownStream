@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import shutil
 import subprocess
 import sys
@@ -1332,6 +1333,23 @@ def test_the_history_fetch_has_the_network_timeout(upstream, caplog, monkeypatch
     assert set(timeouts) == {service_repo.GIT_LOCAL_TIMEOUT, service_repo.GIT_NETWORK_TIMEOUT}
     [warning] = warnings_in(caplog)
     assert UNCHECKED in warning and "timed out after 120.0s" in warning and REFUSED not in warning
+    assert_live_copy_stays(upstream, staging, before, old)
+
+
+def test_a_check_with_no_room_for_the_history_keeps_the_live_copy(upstream, caplog, monkeypatch):
+    old = upstream.commit("X = 'live'\n")
+    dest = live_clone(upstream)
+    upstream.commit("X = 2\n")
+    before = clone_state(dest)
+
+    def full(*args, **kwargs):
+        raise OSError(errno.ENOSPC, "No space left on device", str(dest))
+
+    monkeypatch.setattr(service_repo.tempfile, "TemporaryDirectory", full)
+    staging = service_repo.StagedServiceRepos()
+    staging.stage([upstream.spec], data_dir=upstream.data)
+    [warning] = warnings_in(caplog)
+    assert UNCHECKED in warning and str(dest) not in warning
     assert_live_copy_stays(upstream, staging, before, old)
 
 
