@@ -52,6 +52,7 @@ from downstream.downloader.core.engine.types import (
     TrackList,
 )
 from downstream.downloader.core.remote_protocol import APIErrorCode, AuthStatus
+from downstream.downloader.core.tracks.priority import section_lists
 from downstream.downloader.core.utils.redact import redact_secrets
 
 _PATH_SPLIT_RE = re.compile(r"[\\/]+")
@@ -612,6 +613,8 @@ class _RemoteSystem:
             services=list(cfg.get("services") or []),
             remote_services=list(cfg.get("remote_services") or []),
             directories=dict(cfg["directories"]) if isinstance(cfg.get("directories"), Mapping) else None,
+            video=section_lists(cfg.get("video"), "video"),
+            audio=section_lists(cfg.get("audio"), "audio"),
         )
 
     async def env_check(self, *, policy: KeyPolicy | None = None) -> list[DependencyCheck]:

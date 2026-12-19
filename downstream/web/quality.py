@@ -273,6 +273,14 @@ def parts_satisfy_hybrid(parts: Sequence[Mapping[str, Any]], *, generate_dv: boo
     return False
 
 
+def requested_heights(req: Mapping[str, object]) -> list[int]:
+    """The heights ``quality`` asks for, in order, without the entries that are not a height."""
+    raw = req.get("quality")
+    items = raw if isinstance(raw, (list, tuple, set, frozenset)) else [raw]
+    texts = [str(item).strip().rstrip("pP") for item in items]
+    return [int(text) for text in texts if text.isdigit() and int(text) > 0]
+
+
 def filter_parts_for_request(
     parts: Sequence[Mapping[str, Any]],
     req: Mapping[str, object] | None,
@@ -282,14 +290,7 @@ def filter_parts_for_request(
     if not req:
         return raw_parts
 
-    raw_q = req.get("quality")
-    allowed_q: set[int] = set()
-    if raw_q is not None:
-        q_items = raw_q if isinstance(raw_q, (list, tuple, set, frozenset)) else [raw_q]
-        for item in q_items:
-            text = str(item).strip().rstrip("pP")
-            if text.isdigit() and int(text) > 0:
-                allowed_q.add(int(text))
+    allowed_q = set(requested_heights(req))
 
     raw_vc = req.get("vcodec")
     allowed_vc: set[str] = set()

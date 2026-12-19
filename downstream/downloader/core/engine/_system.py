@@ -38,6 +38,7 @@ from downstream.downloader.core.engine.types import (
 )
 from downstream.downloader.core.remote_protocol import APIErrorCode
 from downstream.downloader.core.server_runtime import ConfigReloadOutcome, is_active_config_path
+from downstream.downloader.core.tracks.priority import section_lists
 from downstream.downloader.core.services import Services
 from downstream.downloader.core.utils.redact import redact_secrets
 
@@ -149,6 +150,8 @@ class EmbeddedSystem:
                 services=service_tags,
                 remote_services=list(cfg.remote_services or {}),
                 directories=directories,
+                video=service_catalogue.redact_config(section_lists(cfg.video, "video")),
+                audio=service_catalogue.redact_config(section_lists(cfg.audio, "audio")),
             )
 
         return await self._runtime.run("server_config", _op, policy=policy)
