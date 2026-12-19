@@ -18,6 +18,7 @@ from downstream.downloader.core.api.errors import (
     handle_api_exception,
 )
 from downstream.downloader.core.remote_protocol import APIErrorCode, coded
+from downstream.downloader.core.service import FiltersRejected
 from downstream.downloader.core.session import MaxRetriesError
 
 pytestmark = pytest.mark.unit
@@ -35,6 +36,7 @@ def test_api_error_default_http_status_per_code() -> None:
         APIErrorCode.INVALID_SERVICE: 400,
         APIErrorCode.INVALID_PROXY: 400,
         APIErrorCode.INVALID_PARAMETERS: 400,
+        APIErrorCode.FILTERS_REJECTED: 400,
         APIErrorCode.AUTH_FAILED: 401,
         APIErrorCode.FORBIDDEN: 403,
         APIErrorCode.CLIENT_OUTDATED: 426,
@@ -121,6 +123,7 @@ def test_build_error_response_debug_mode_includes_traceback() -> None:
         (Exception("DRM license fetch failed"), APIErrorCode.DRM_ERROR),
         (Exception("503 service unavailable"), APIErrorCode.SERVICE_UNAVAILABLE),
         (ValueError("malformed body"), APIErrorCode.INVALID_INPUT),
+        (FiltersRejected("SDR only"), APIErrorCode.FILTERS_REJECTED),
         (RuntimeError("totally novel failure xyz"), APIErrorCode.INTERNAL_ERROR),
     ],
 )
@@ -187,6 +190,7 @@ def test_a_body_that_ended_early_is_a_retryable_network_error(make: Callable[[],
         (Exception("DRM license fetch failed"), 422, "DRM_ERROR", False),
         (Exception("503 service unavailable"), 424, "SERVICE_UNAVAILABLE", True),
         (ValueError("malformed body"), 400, "INVALID_INPUT", False),
+        (FiltersRejected("SDR only"), 400, "FILTERS_REJECTED", False),
         (RuntimeError("totally novel failure xyz"), 422, "INTERNAL_ERROR", False),
     ],
 )

@@ -71,6 +71,7 @@ class EngineError(Exception):
             APIErrorCode.INVALID_SERVICE: 400,
             APIErrorCode.INVALID_PROXY: 400,
             APIErrorCode.INVALID_PARAMETERS: 400,
+            APIErrorCode.FILTERS_REJECTED: 400,
             APIErrorCode.AUTH_FAILED: 401,
             APIErrorCode.FORBIDDEN: 403,
             APIErrorCode.CLIENT_OUTDATED: 426,
@@ -175,6 +176,7 @@ CATEGORIES: dict[APIErrorCode, tuple[str, str]] = {
     APIErrorCode.DRM_ERROR: ("DRM error", "drm_failure"),
     APIErrorCode.SERVICE_UNAVAILABLE: ("Service temporarily unavailable", "service_unavailable"),
     APIErrorCode.INVALID_INPUT: ("Invalid input", "validation_failed"),
+    APIErrorCode.FILTERS_REJECTED: ("The service refused the codec or range", "filters_rejected"),
     APIErrorCode.INTERNAL_ERROR: ("An unexpected error occurred", ""),
 }
 """The message prefix and ``details.reason`` of each code that ``categorize_exception`` gives."""
@@ -278,6 +280,12 @@ def categorize_exception(
     if isinstance(exc, RNET_ERRORS):
         return categorized(code, failure_reason(exc), context)
     return categorized(code, str(root if code == APIErrorCode.INVALID_PROXY else exc), context)
+
+
+def filters_rejected(exc: BaseException) -> bool:
+    """Whether the service refused the requested codec or range, here or on a ``remote_services`` server."""
+    error = categorize_exception(exc)
+    return APIErrorCode.FILTERS_REJECTED in (error.code, error.details.get("remote_code"))
 
 
 def handle_api_exception(

@@ -6923,7 +6923,7 @@ NOT_LISTED = re.compile(
 )  # the episode is not on the service (yet)
 
 
-_FILTER_REJECTION_CODES = (APIErrorCode.INVALID_PARAMETERS, APIErrorCode.INVALID_INPUT)
+_FILTER_REJECTION_CODES = (APIErrorCode.INVALID_PARAMETERS, APIErrorCode.FILTERS_REJECTED)
 _FILTER_REJECTION_CODE_VALUES = frozenset(code.value for code in _FILTER_REJECTION_CODES)
 
 
@@ -6946,7 +6946,7 @@ def list_tracks(
 ) -> list[dict]:
     """The episode's tracks on the Service, nothing downloaded: one entry per part ([] when the Service has no such
     episode). For a quality ladder, the ranges and codecs of its steps are asked for: a Service lists only those; if an
-    adapter refuses those filters with INVALID_PARAMETERS or INVALID_INPUT, retry once unfiltered."""
+    adapter refuses those filters with INVALID_PARAMETERS or FILTERS_REJECTED, retry once unfiltered."""
     eng = engine or current_coordinator().engine
     keep = {
         "profile",

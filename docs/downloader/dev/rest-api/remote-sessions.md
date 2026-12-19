@@ -571,6 +571,7 @@ The remote session fields (`TracksReply`):
 | --- | --- | --- |
 | `200` | - | Tracks returned. |
 | `400` | `INVALID_INPUT` | No `title_id`, a `title_id` that is not in the title list, the login is not complete, or an `auth_only` session. |
+| `400` | `FILTERS_REJECTED` | The service refused the `vcodec` or `range_` of the session create. |
 | `404` | `SESSION_NOT_FOUND` | No such remote session. |
 | `422` | `DRM_ERROR` | A track of the title needs a DRM plugin that the client did not list in `plugins`, or the client sent no `plugins`. |
 

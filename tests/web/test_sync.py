@@ -14462,9 +14462,7 @@ def test_combined_explicit_replace_not_skipped_by_imported_meanwhile(tmp_path, m
     assert len(calls) == 1
 
 
-def test_list_tracks_falls_back_unfiltered_on_adapter_invalid_input_and_propagates_persistent_errors(
-    tmp_path, monkeypatch
-):
+def test_list_tracks_falls_back_unfiltered_on_refused_filters_and_propagates_other_errors(tmp_path, monkeypatch):
     sync = load(tmp_path, monkeypatch)
     sdr_listing = {"episodes": [{"video": [{"height": 1080, "codec": "AVC", "range": "SDR"}]}]}
     req = {"service": "AMZN", "title_id": "0FQ3FRT54P5UTYEE2JNMN6KOEA", "wanted": ["S01E01"], "profile": "default"}
@@ -14474,13 +14472,9 @@ def test_list_tracks_falls_back_unfiltered_on_adapter_invalid_input_and_propagat
         opts = dict(options or {})
         seen.append(opts)
         if opts.get("vcodec") and opts["vcodec"] != ["AVC"]:
-            raise EngineError(
-                APIErrorCode.INVALID_INPUT, "Invalid input: Amazon playback currently supports AVC video only"
-            )
+            raise EngineError(APIErrorCode.FILTERS_REJECTED, "Amazon playback currently supports AVC video only")
         if opts.get("range_") and opts["range_"] != ["SDR"]:
-            raise EngineError(
-                APIErrorCode.INVALID_INPUT, "Invalid input: Amazon playback currently supports SDR video only"
-            )
+            raise EngineError(APIErrorCode.FILTERS_REJECTED, "Amazon playback currently supports SDR video only")
         return TrackList(raw=sdr_listing)
 
     fake = FakeEngine(services=SERVICES, config=EngineConfig(dl={}, cdm={}))
@@ -14519,7 +14513,7 @@ def test_list_tracks_falls_back_unfiltered_on_adapter_invalid_input_and_propagat
     assert sync.list_tracks({"service": "AMZN"}, {}, req, quality.EVERY_TRACK, engine) == sdr_listing["episodes"]
     assert len(seen) == 2 and "range_" not in seen[1]
 
-    # Persistent non-filter INVALID_INPUT propagates after one unfiltered retry
+    # INVALID_INPUT, as for a title with no manifest, is no refusal: it propagates without a retry
     seen.clear()
 
     def bad_title(service, title_id, *, wanted=None, options=None, remote=None, policy=None):
@@ -14529,13 +14523,25 @@ def test_list_tracks_falls_back_unfiltered_on_adapter_invalid_input_and_propagat
     fake.on_call("catalogue.list_tracks", bad_title)
     with pytest.raises(EngineError, match="bad title id") as caught:
         sync.list_tracks({"service": "AMZN"}, {}, req, quality.EVERY_TRACK, engine)
-    assert caught.value.code is APIErrorCode.INVALID_INPUT and len(seen) == 2
+    assert caught.value.code is APIErrorCode.INVALID_INPUT and len(seen) == 1
 
-    # Unfiltered call does not retry INVALID_INPUT
+    # An unfiltered call is never retried, whatever the code
     seen.clear()
-    with pytest.raises(EngineError, match="bad title id"):
+
+    def always_refused(service, title_id, *, wanted=None, options=None, remote=None, policy=None):
+        seen.append(dict(options or {}))
+        raise EngineError(APIErrorCode.FILTERS_REJECTED, "refused anyway")
+
+    fake.on_call("catalogue.list_tracks", always_refused)
+    with pytest.raises(EngineError, match="refused anyway"):
         sync.list_tracks({"service": "AMZN"}, {}, req, None, engine)
     assert len(seen) == 1
+
+    # A refusal that outlives the filters propagates after the one retry
+    seen.clear()
+    with pytest.raises(EngineError, match="refused anyway"):
+        sync.list_tracks({"service": "AMZN"}, {}, req, quality.EVERY_TRACK, engine)
+    assert len(seen) == 2
 
     # Non-filter error codes (e.g. AUTH_FAILED or plain SERVICE_ERROR) do not retry even with a ladder
     seen.clear()
@@ -14549,21 +14555,21 @@ def test_list_tracks_falls_back_unfiltered_on_adapter_invalid_input_and_propagat
         sync.list_tracks({"service": "AMZN"}, {}, req, quality.EVERY_TRACK, engine)
     assert len(seen) == 1
 
-    # remote_services relays wrap remote INVALID_INPUT/INVALID_PARAMETERS as SERVICE_ERROR with details.remote_code
+    # remote_services relays wrap a remote refusal as SERVICE_ERROR with details.remote_code
     seen.clear()
 
-    def relay_invalid_input(service, title_id, *, wanted=None, options=None, remote=None, policy=None):
+    def relay_refusal(service, title_id, *, wanted=None, options=None, remote=None, policy=None):
         opts = dict(options or {})
         seen.append(opts)
         if "range_" in opts:
             raise EngineError(
                 APIErrorCode.SERVICE_ERROR,
-                "Server error [INVALID_INPUT]: Amazon playback currently supports SDR video only",
-                details={"service": "AMZN", "remote_code": "INVALID_INPUT"},
+                "Server error [FILTERS_REJECTED]: Amazon playback currently supports SDR video only",
+                details={"service": "AMZN", "remote_code": "FILTERS_REJECTED"},
             )
         return TrackList(raw=sdr_listing)
 
-    fake.on_call("catalogue.list_tracks", relay_invalid_input)
+    fake.on_call("catalogue.list_tracks", relay_refusal)
     assert sync.list_tracks({"service": "AMZN"}, {}, req, quality.EVERY_TRACK, engine) == sdr_listing["episodes"]
     assert len(seen) == 2 and "range_" not in seen[1]
 
