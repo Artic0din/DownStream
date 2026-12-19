@@ -242,22 +242,14 @@ export function LanguagesScreen() {
         const got = await runtime.http.request<LanguagesPayload>('/api/languages');
         const finished = wasRunning && !got.scan.running;
         let runs: LiveRunCard[] | null = null;
-        if (finished) {
-          const late = new AbortController();
-          const giveUp = window.setTimeout(() => {
-            // Ended, not left behind: answered later, it would replace a newer queue.
-            late.abort();
-            void runtime.queryClient.cancelQueries({ queryKey: queryKeys.runs.live });
-          }, 5000);
+        if (finished && mine === loadsRef.current) {
           try {
-            // A read already on its way can be older than a download just queued, so start another.
-            await runtime.queryClient.cancelQueries({ queryKey: queryKeys.runs.live });
-            const read = await runtime.queryClient.query(runsLiveQueryOptions(runtime.http));
-            runs = late.signal.aborted ? null : read; // ended, it gives back what was cached
+            // Read for this check alone: the app refreshes the shared queue by itself, and its answer can be older.
+            runs = await runtime.http.request<LiveRunCard[]>('/api/runs?live=1', {
+              signal: AbortSignal.timeout(5000),
+            });
           } catch {
             // Refused or unanswered, the check still counts. What was queued before it stays hidden until the next one.
-          } finally {
-            window.clearTimeout(giveUp);
           }
         }
         if (!mountedRef.current || mine !== loadsRef.current) {
@@ -265,7 +257,10 @@ export function LanguagesScreen() {
         }
         if (runs) {
           // What a new check still lists is offered, unless it is going on now or was queued while this loaded.
-          sentRef.current = new Set([...sentRef.current].filter((id) => !before.has(id)));
+          const still = new Set(episodesOf(runs));
+          sentRef.current = new Set(
+            [...sentRef.current].filter((id) => !before.has(id) || still.has(id)),
+          );
           setSent(sentRef.current);
         }
         setPollError('');
@@ -284,7 +279,7 @@ export function LanguagesScreen() {
           }, 1000);
         } else if (finished) {
           const busy = new Set([
-            ...episodesOf(runs ?? runtime.queryClient.getQueryData(queryKeys.runs.live) ?? []),
+            ...episodesOf(runtime.queryClient.getQueryData(queryKeys.runs.live) ?? []),
             ...sentRef.current,
           ]);
           const free = got.items.filter((item) => !busy.has(item.episodeId)).length;
