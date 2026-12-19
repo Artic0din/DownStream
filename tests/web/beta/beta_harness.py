@@ -1432,3 +1432,12 @@ def wait_until(check: Callable[[], object], timeout: float = 5.0) -> None:
         if time.monotonic() > end:
             raise AssertionError(f"still not true after {timeout} s")
         time.sleep(0.05)
+
+
+def _until_route(page: Page, check: Callable[[], bool], timeout_ms: int = 5_000) -> None:
+    """Pump Playwright's event loop while waiting on an intercepted route."""
+    for _ in range(timeout_ms // 50):
+        if check():
+            return
+        page.wait_for_timeout(50)
+    raise AssertionError(f"route condition still not true after {timeout_ms} ms")
