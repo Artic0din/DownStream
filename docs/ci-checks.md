@@ -33,8 +33,9 @@ It also builds and checks the wheel, on a pull request only when the wheel chang
 
 - **CircleCI:** the `downstream-ghcr` context holds `GHCR_TOKEN`, and only `docker-publish` reads it.
   CircleCI can refuse a context to a push from a bot, so the release pushes with a deploy key.
-- **GitHub ruleset `main`:** exists but is off, so GitHub doesn't enforce a check before a merge.
-  If you turn it on, let deploy keys bypass it. Otherwise it blocks the release commit.
+- **GitHub ruleset `main`:** changes need a pull request with every review thread resolved, and nobody can delete or force-push `main`.
+  It doesn't require any check to pass before a merge.
+  Deploy keys bypass it. Otherwise it would block the release commit.
 - **GitHub environment `release`:** holds `RELEASE_DEPLOY_KEY`, and only `main` can use it.
 
 ## Rename a job
