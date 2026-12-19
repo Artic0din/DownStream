@@ -876,7 +876,10 @@ def _dump_config_preserving_comments(path: Path, config: dict) -> str:
 
             from ruamel.yaml import YAML
 
-            def _safe_key(k):
+            def _safe_key(k, target=None):
+                # Reinserting an existing quoted ID would move it past its numeric twin.
+                if target is not None and target is existing.get("series") and k in target:
+                    return k
                 return _yaml11_safe_str(k) if isinstance(k, str) else k
 
             def _safe_val(val):
@@ -909,7 +912,7 @@ def _dump_config_preserving_comments(path: Path, config: dict) -> str:
                 }
 
                 def _set_key(target: dict, key, value) -> None:
-                    safe_k = _safe_key(key)
+                    safe_k = _safe_key(key, target)
                     if key in target and safe_k is not key:
                         del target[key]
                     target[safe_k] = value
@@ -923,7 +926,7 @@ def _dump_config_preserving_comments(path: Path, config: dict) -> str:
                         if isinstance(val, dict) and isinstance(sub, dict) and id(sub) not in seen_maps:
                             seen_maps.add(id(sub))
                             _merge_mapping(sub, val)
-                            safe_k = _safe_key(key)
+                            safe_k = _safe_key(key, target)
                             if safe_k is not key:
                                 existing_sub = target.pop(key)
                                 target[safe_k] = existing_sub
@@ -949,11 +952,11 @@ def _dump_config_preserving_comments(path: Path, config: dict) -> str:
     return yaml.safe_dump(config, allow_unicode=True, sort_keys=False)
 
 
-def write_config(config: dict, coordinator: JobCoordinator | None = None) -> None:
+def write_config(config: dict, coordinator: JobCoordinator | None = None, *, restore: bool = False) -> None:
     clear_unwritable_cache()
     # the session secret, the password hash and the API keys: its owner only, whatever it was before
     sonarr_sync.current_coordinator(coordinator).config_store.write(
-        config, writer=write_atomic, serializer=_dump_config_preserving_comments
+        config, preserve_series_keys=not restore, writer=write_atomic, serializer=_dump_config_preserving_comments
     )
 
 
@@ -6960,7 +6963,8 @@ async def restore(request):
                 {
                     **{k: merged[k] for k in BACKUP_KEYS if merged.get(k) is not None},
                     "auth": current["auth"],
-                }
+                },
+                restore=True,
             )
 
     with sonarr_sync.on_coordinator(coord):
@@ -11169,7 +11173,7 @@ def title_matches(show: dict, ep: dict) -> dict:
     found = probe_series(show, ep["seriesId"], ep["series"]["title"])
     if not show.get("page_of"):  # the page's list holds Sonarr's episode ids
         tvdb = ep["series"]["tvdbId"]
-        cfg = _read_config_raw()
+        cfg = _read_config_readonly()
         saved_show = (cfg.get("series") or {}).get(tvdb)
         if sonarr_sync.is_multi_source(saved_show) and not sonarr_sync.is_multi_source(show):
             _update_multi_service_list_source(tvdb, saved_show, show, found, cfg)
@@ -11288,7 +11292,7 @@ async def service_list(request):
     tvdb = _parse_positive_int_id(request.match_info["tvdb"], "series ID")
     hit = await asyncio.to_thread(_read_service_list_entry, tvdb, coord)
     with sonarr_sync.on_coordinator(coord):
-        cfg = _read_config_raw()
+        cfg = _read_config_readonly()
     show = (cfg.get("series") or {}).get(tvdb) or {}
     return web.json_response(hit if same_listing(hit, show, config=cfg) else None)
 
@@ -17422,7 +17426,7 @@ async def setup_restore(request):
                 "secret": secrets.token_hex(32),
                 "changed": datetime.now(timezone.utc).isoformat(),
             }
-            write_config({**{k: data[k] for k in BACKUP_KEYS if data.get(k) is not None}, "auth": auth})
+            write_config({**{k: data[k] for k in BACKUP_KEYS if data.get(k) is not None}, "auth": auth}, restore=True)
         news_installed()
         return auth, coord.config_store.load_settings(read_config())
 

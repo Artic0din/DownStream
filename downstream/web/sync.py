@@ -413,7 +413,7 @@ def async_engine(coordinator: JobCoordinator | None = None) -> Engine:
 
 
 def read_file(coordinator: JobCoordinator | None = None) -> dict:
-    return current_coordinator(coordinator).config_store.read_copy()
+    return current_coordinator(coordinator).config_store.read_for_sync()
 
 
 def load_settings(config: dict | None = None, *, coordinator: JobCoordinator | None = None) -> dict:

@@ -15263,7 +15263,7 @@ def test_password_key_language_and_restore_writes_read_and_write_the_config_unde
     monkeypatch.setattr(
         web,
         "write_config",
-        lambda config: events.append(("write", web.CONFIG_LOCK.locked())) or real_write(config),
+        lambda config, **kwargs: events.append(("write", web.CONFIG_LOCK.locked())) or real_write(config, **kwargs),
     )
 
     def request(body, action=""):
