@@ -355,6 +355,19 @@ OLD = "class FOO:\n    ALIASES = ('old',)\n"
             "class FOO:\n    ALIASES = ('old',)\n    ALIASES, X = ('new',), 1\n", None, id="unpacked_in_class_body"
         ),
         pytest.param("N = ('old',)\nN, X = ('new',), 1\nclass FOO:\n    ALIASES = N\n", None, id="unpacked_name"),
+        # other ways to rebind or change them in the class body, and a name the aliases use
+        pytest.param(OLD + "    for ALIASES in [('new',)]:\n        pass\n", None, id="for_target_in_class_body"),
+        pytest.param(OLD + "    X = (ALIASES := ('new',))\n", None, id="walrus_in_class_body"),
+        pytest.param(OLD + "    match ('new',):\n        case ALIASES:\n            pass\n", None, id="match_capture"),
+        pytest.param(OLD + "    @property\n    def ALIASES(self):\n        return ('new',)\n", None, id="property"),
+        pytest.param("class FOO:\n    ALIASES = ['old']\n    ALIASES.append('new')\n", None, id="append_in_class_body"),
+        pytest.param("class FOO:\n    ALIASES = ['old']\n    ALIASES[0] = 'new'\n", None, id="item_in_class_body"),
+        pytest.param("class FOO:\n    ALIASES = ['old']\n    del ALIASES[0]\n", None, id="del_item_in_class_body"),
+        pytest.param(
+            "N = ('old',)\nfor N in [('new',)]:\n    pass\nclass FOO:\n    ALIASES = N\n", None, id="for_target_name"
+        ),
+        pytest.param("N = ['old']\nN.append('new')\nclass FOO:\n    ALIASES = N\n", None, id="name_append"),
+        pytest.param("N = ['old']\nN[0] = 'new'\nclass FOO:\n    ALIASES = N\n", None, id="name_item"),
         # a second class in the file
         pytest.param(OLD + "class BAR:\n    ALIASES = ('bar',)\nBAR.ALIASES = ('new',)\n", ("old",), id="second_class"),
         pytest.param(
@@ -383,7 +396,8 @@ OLD = "class FOO:\n    ALIASES = ('old',)\n"
         ),
         # reading the aliases doesn't change them
         pytest.param(
-            OLD + "    def names(self):\n        return self.ALIASES[0], getattr(self, 'ALIASES', ())\n",
+            OLD
+            + "    def names(self):\n        return self.ALIASES.index('old'), self.ALIASES[0], getattr(self, 'ALIASES', ())\n",
             ("old",),
             id="only_read",
         ),
@@ -540,3 +554,22 @@ def test_reload_keeps_the_bytecode_behind_a_link_out_of_the_service(service_dir:
     assert services.reload_services(["FOO"]) == []
     assert services.MODULES["FOO"].VERSION == 5
     assert compiled.is_file()
+
+
+@pytest.mark.parametrize("prefix", [None, "cache"])
+def test_reload_rereads_the_helpers_of_a_service_linked_to_a_folder_with_another_name(
+    service_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prefix: str | None
+):
+    monkeypatch.setattr(sys, "pycache_prefix", prefix and str(tmp_path / prefix))
+    monkeypatch.setattr(sys, "dont_write_bytecode", False)
+    target, stamp = tmp_path / "checkout", int(time.time())
+    target.mkdir()
+    shutil.rmtree(service_dir / "FOO")
+    (service_dir / "FOO").symlink_to(target)
+    for version in (1, 2):  # the same size and modification time
+        (target / "__init__.py").write_text("from .helper import V\nclass FOO:\n    VERSION = V\n")
+        (target / "helper.py").write_text(f"V = {version}\n")
+        os.utime(target / "helper.py", (stamp, stamp))
+        assert services.reload_services(["FOO"]) == []
+        assert services.MODULES["FOO"].VERSION == version
+    assert "downstream.services.checkout" not in sys.modules

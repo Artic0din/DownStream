@@ -178,6 +178,7 @@ def _resolve_relative_module_file(source_file: Path, package_root: Path, level: 
 
 
 def _collect_binding(stmt: ast.stmt, env: dict[str, Any]) -> None:
+    """Record the strings ``stmt`` assigns in ``env``, and forget every other name it may change."""
     targets: list[ast.expr] = []
     value: ast.expr | None = None
     if isinstance(stmt, ast.Assign):
@@ -186,24 +187,15 @@ def _collect_binding(stmt: ast.stmt, env: dict[str, Any]) -> None:
     elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
         targets = [stmt.target]
         value = stmt.value
-    elif isinstance(stmt, ast.AugAssign):
-        if isinstance(stmt.target, ast.Name):
-            env.pop(stmt.target.id, None)
-        return
-    if value is None:
-        return
-    evaluated: Any = _eval_static_strings(value, env)
-    if evaluated is None:
-        evaluated = _eval_static_str(value, env)
-    for target in targets:
-        if isinstance(target, ast.Name):
-            if evaluated is None:
-                env.pop(target.id, None)
-            else:
-                env[target.id] = evaluated
-        else:
-            for name in _bound_target_names(target):
-                env.pop(name, None)
+    evaluated: Any = None
+    if value is not None:
+        evaluated = _eval_static_strings(value, env)
+        if evaluated is None:
+            evaluated = _eval_static_str(value, env)
+    for name in _assigned_names_in_stmt(stmt):
+        env.pop(name, None)
+    if evaluated is not None:
+        env.update((target.id, evaluated) for target in targets if isinstance(target, ast.Name))
 
 
 def _bound_target_names(node: ast.AST) -> set[str]:
@@ -218,36 +210,35 @@ def _bound_target_names(node: ast.AST) -> set[str]:
     return names
 
 
+# The methods that change a list or a set.
+_IN_PLACE = frozenset("add append clear discard extend insert pop remove reverse sort update".split())
+
+
 def _assigned_names_in_stmt(stmt: ast.stmt) -> set[str]:
-    """Collect names bound or deleted inside a compound statement outside nested scopes."""
+    """Collect names ``stmt`` binds, deletes or changes in place, outside nested scopes."""
     names: set[str] = set()
-    stack: list[ast.AST] = list(ast.iter_child_nodes(stmt))
+    stack: list[ast.AST] = [stmt]
     while stack:
         node = stack.pop()
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            if getattr(node, "name", None):
-                names.add(node.name)
-            continue
-        if isinstance(node, ast.Assign):
-            for target in node.targets:
-                names.update(_bound_target_names(target))
-        elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
-            names.update(_bound_target_names(node.target))
-        elif isinstance(node, ast.Delete):
-            for target in node.targets:
-                names.update(_bound_target_names(target))
-        elif isinstance(node, (ast.Import, ast.ImportFrom)):
-            for alias in node.names:
-                if alias.name != "*":
-                    names.add(alias.asname or alias.name.split(".", 1)[0])
-        elif isinstance(node, (ast.For, ast.AsyncFor)):
-            names.update(_bound_target_names(node.target))
-        elif isinstance(node, ast.ExceptHandler) and node.name:
-            names.add(node.name)
-        elif isinstance(node, ast.withitem) and node.optional_vars is not None:
-            names.update(_bound_target_names(node.optional_vars))
-        elif isinstance(node, ast.NamedExpr):
-            names.update(_bound_target_names(node.target))
+        match node:
+            case ast.FunctionDef(name=name) | ast.AsyncFunctionDef(name=name) | ast.ClassDef(name=name):
+                names.add(name)
+                continue
+            case ast.AnnAssign(value=None):  # only a type
+                continue
+            case (
+                ast.Name(id=name, ctx=ast.Store() | ast.Del())
+                | ast.Subscript(value=ast.Name(id=name), ctx=ast.Store() | ast.Del())
+                | ast.ExceptHandler(name=str(name))
+                | ast.MatchAs(name=str(name))
+                | ast.MatchStar(name=str(name))
+                | ast.MatchMapping(rest=str(name))
+            ):
+                names.add(name)
+            case ast.Attribute(value=ast.Name(id=name), attr=method) if method in _IN_PLACE:
+                names.add(name)
+            case ast.alias(name=module, asname=asname):
+                names.add(asname or module.split(".", 1)[0])
         stack.extend(ast.iter_child_nodes(node))
     return names
 
@@ -259,10 +250,9 @@ def _may_change_aliases(node: ast.AST) -> bool:
         match child:
             case ast.Attribute(attr="ALIASES", ctx=ast.Store() | ast.Del()):
                 return True
-            case (
-                ast.Attribute(value=ast.Attribute(attr="ALIASES"))  # a list's append()
-                | ast.Subscript(value=ast.Attribute(attr="ALIASES"), ctx=ast.Store() | ast.Del())
-            ):
+            case ast.Subscript(value=ast.Attribute(attr="ALIASES"), ctx=ast.Store() | ast.Del()):
+                return True
+            case ast.Attribute(value=ast.Attribute(attr="ALIASES"), attr=method) if method in _IN_PLACE:
                 return True
             case ast.Call(func=ast.Name(id="getattr" | "hasattr"), args=args):
                 reads.update(args)
@@ -287,7 +277,8 @@ def _extract_aliases_from_source(
     ``ALIASES`` or the class definition is dynamic/compiled/unprovable.
 
     After the class, only a module-level ``Class.ALIASES = ...`` is read. Any other code in the file that may change
-    ``ALIASES`` gives ``None``. A change made by another file isn't seen.
+    ``ALIASES`` gives ``None``. A change made by another file, by ``exec()`` or through a second name for the same
+    list isn't seen.
     """
     pkg_root = path.parent if package_root is None else package_root
     try:
@@ -438,14 +429,6 @@ def _extract_aliases_from_source(
                 else:
                     class_env["ALIASES"] = result
                 continue
-            if isinstance(stmt, ast.Delete):
-                deleted = {name for t in stmt.targets for name in _bound_target_names(t)}
-                for name in deleted:
-                    class_env.pop(name, None)
-                if "ALIASES" in deleted:
-                    assigned = True
-                    result = None
-                continue
             if isinstance(stmt, ast.Assign) and any(
                 isinstance(t, ast.Name) and t.id == "ALIASES" for t in stmt.targets
             ):
@@ -459,20 +442,9 @@ def _extract_aliases_from_source(
             ):
                 assigned = True
                 result = _eval_static_strings(stmt.value, class_env)
-            elif isinstance(stmt, ast.Assign) and any("ALIASES" in _bound_target_names(t) for t in stmt.targets):
+            elif "ALIASES" in _assigned_names_in_stmt(stmt):
                 assigned = True
                 result = None
-            elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                class_env.pop(stmt.name, None)
-                continue
-            elif not isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
-                written = _assigned_names_in_stmt(stmt)
-                for name in written:
-                    class_env.pop(name, None)
-                if "ALIASES" in written:
-                    assigned = True
-                    result = None
-                continue
             _collect_binding(stmt, class_env)
         if assigned:
             return result
@@ -811,6 +783,7 @@ def _drop_bytecode(init: Path) -> None:
     """Delete the bytecode Python would reuse for the service at ``init``, wherever ``sys.pycache_prefix`` keeps it.
 
     It deletes file by file, because a relocated cache can hold other services' bytecode or lie beside the source.
+    A folder linked into the service's isn't its own, and other services may use it, so its bytecode stays.
     """
     source = init.resolve()  # the path import_module_by_path() imports, and so names the bytecode after
     for path in source.parent.rglob("*.py") if source.name == "__init__.py" else (source,):
