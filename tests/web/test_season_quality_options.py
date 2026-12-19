@@ -14,6 +14,7 @@ import pytest
 from downstream.downloader.core.api.errors import EngineError
 from downstream.downloader.core.engine import EngineConfig, FakeEngine, TrackList
 from downstream.downloader.core.remote_protocol import APIErrorCode
+from tests.web.test_stream_profiles import config_for
 
 TVDB = 7
 SERIE = {"id": 8, "tvdbId": TVDB, "title": "Show"}
@@ -353,6 +354,26 @@ def test_an_answer_is_saved_though_the_settings_cannot_be_read_by_then(install, 
     assert app.seasons() == {"1": "1080"}
 
 
+@pytest.mark.parametrize("show", [SINGLE, MULTI], ids=["single", "multi"])
+def test_an_answer_asked_while_the_settings_cannot_be_read_is_not_saved(install, monkeypatch, show):
+    """Nothing tells which options it was asked with, and they may have changed by the time it comes."""
+    app = install(show)
+    app.options("downstream.yaml", {"profile": "first"})
+    app.sync_lists()
+    with monkeypatch.context() as patch:
+        real = app.sync.download_request
+
+        def request_once_they_can_be_read(*args, **kwargs):
+            patch.undo()
+            return real(*args, **kwargs)
+
+        refuse_settings(app, patch)
+        patch.setattr(app.sync, "download_request", request_once_they_can_be_read)
+        app.after_answer = lambda: app.options("downstream.yaml", {"profile": "second"})
+        assert app.ask_page()["qualities"].keys() == {"1", "2"}
+    assert app.seasons() == {}
+
+
 def test_a_pass_reads_the_settings_once_to_look_at_every_series(install, monkeypatch):
     app = install(SINGLE)
     shows = {tvdb: {"id": tvdb + 1, "tvdbId": tvdb, "title": "Show"} for tvdb in range(TVDB, TVDB + 5)}
@@ -581,35 +602,78 @@ def test_a_listing_with_a_failed_part_clears_nothing(install):
     assert app.seasons() == {"1": "1080", "2": "1080"}
 
 
-def test_a_pass_with_a_source_down_keeps_its_qualities_and_is_tried_again_the_next_hour(install):
+BOTH_SOURCES = ["NF S01E01", "NF S02E01", "STAN S01E01", "STAN S02E01"]
+
+
+def test_a_source_that_is_down_keeps_its_qualities_until_it_answers(install):
     app = install(MULTI)
     app.heights = {"STAN": 720, "NF": 2160}
     app.hourly_pass()
-    best, checked, week = {"1": "NF 2160", "2": "NF 2160"}, app.row()["qualities_checked"], 24 * 8
     app.down = {"NF listing"}
-    for hour in range(2):
-        assert app.hourly_pass(week + hour) == []
-        assert app.winners() == best and app.row()["qualities_checked"] == checked
+    assert app.hourly_pass(24 * 8) == []  # Stan's own answer can't show that Netflix's copy is gone
+    assert app.winners() == {"1": "NF 2160", "2": "NF 2160"}
+    assert app.hourly_pass(1) == []
     app.down, app.heights["NF"] = set(), 1080
-    assert app.hourly_pass(week + 2) == ["NF S01E01", "NF S02E01", "STAN S01E01", "STAN S02E01"]
+    app.sync_lists()
+    assert app.hourly_pass(1) == BOTH_SOURCES
     assert app.winners() == {"1": "NF 1080", "2": "NF 1080"}
-    assert app.hourly_pass(3) == []
+    assert app.hourly_pass(2) == []
 
 
 def test_a_source_that_stays_down_leaves_the_others_their_week(install):
     app = install(MULTI)
     app.heights = {"STAN": 720, "NF": 2160}
     app.down = {"NF listing"}
-    both = ["STAN S01E01", "STAN S02E01"]
-    assert app.hourly_pass() == both
+    assert app.hourly_pass() == BOTH_SOURCES[2:]
     assert app.winners() == {"1": "STAN 720", "2": "STAN 720"}
-    assert app.hourly_pass(1) == []  # its listing is asked again, the seasons already found are not
+    listings = len(app.fake.calls)
+    assert app.hourly_pass(1) == []
+    assert not [call for call in app.fake.calls[listings:] if "list_titles" in str(call)]
     app.heights["STAN"] = 1080
-    assert app.hourly_pass(24 * 8) == both
+    assert app.hourly_pass(24 * 8) == BOTH_SOURCES[2:]
     assert app.winners() == {"1": "STAN 1080", "2": "STAN 1080"}
     app.down = set()
-    assert app.hourly_pass(2) == ["NF S01E01", "NF S02E01", *both]
+    app.sync_lists(dict(MULTI["sources"][1]))
+    assert app.hourly_pass(2) == BOTH_SOURCES
     assert app.winners() == {"1": "NF 2160", "2": "NF 2160"}
+
+
+def test_a_season_no_profile_allows_is_not_asked_each_hour_while_another_source_is_down(install):
+    app = install(MULTI)
+    app.save(lambda config: config.update({k: v for k, v in config_for("4K HDR").items() if k != "series"}))
+    app.save(lambda config: config["series"][TVDB].update(ladder="4K HDR"))
+    app.down = {"NF listing"}
+    assert app.hourly_pass() == BOTH_SOURCES[2:]
+    assert app.hourly_pass(1) == app.hourly_pass(2) == []
+
+
+@pytest.mark.parametrize("listing", ["of the series", "of that source"])
+def test_a_season_that_leaves_a_source_keeps_the_better_copy_of_one_that_is_down(install, listing):
+    app = install(MULTI)
+    app.heights = {"STAN": 720, "NF": 2160}
+    app.hourly_pass()
+    app.down = {"NF listing"}
+    app.sync_lists()
+    app.listed["STAN"] = [1]
+    app.sync_lists(dict(MULTI["sources"][0]) if listing == "of that source" else None)
+    assert app.winners() == {"1": "NF 2160", "2": "NF 2160"}
+    app.down = set()
+    app.sync_lists()
+    assert app.hourly_pass(1) == ["NF S01E01", "NF S02E01", "STAN S01E01"]
+    assert app.winners() == {"1": "NF 2160", "2": "NF 2160"}
+
+
+def test_a_season_that_leaves_its_best_source_loses_its_quality_though_another_is_down(install):
+    app = install(MULTI)
+    app.heights = {"STAN": 2160, "NF": 720}
+    app.hourly_pass()
+    app.down, app.listed["STAN"] = {"NF listing"}, [1]
+    app.sync_lists()
+    assert app.winners() == {"1": "STAN 2160"}
+    app.down = set()
+    app.sync_lists()
+    assert app.hourly_pass(1) == ["NF S01E01", "NF S02E01", "STAN S01E01"]
+    assert app.winners() == {"1": "STAN 2160", "2": "NF 720"}
 
 
 def test_the_pages_first_look_with_a_source_down_is_not_a_whole_pass(install):

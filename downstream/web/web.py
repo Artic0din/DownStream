@@ -11476,9 +11476,15 @@ def _listing_failed(found: Mapping) -> bool:
     return any(part.get("error") for part in (*parts, *pages))
 
 
+def _services_down(found: Mapping) -> set[str]:
+    """The services of a series' sources that didn't answer. A quality found on one holds until it answers again."""
+    return {part["service"] for part in (found.get("sources") or {}).values() if _listing_failed(part)}
+
+
 def _drop_unlisted_qualities(entry: dict, found: Mapping, was: Mapping) -> None:
     """A season that a source of the new listing no longer has loses its quality, and one asked for before that does
-    not bring it back. Once it is listed, by another source or again later, the next hourly pass asks for it."""
+    not bring it back. Once it is listed, by another source or again later, the next hourly pass asks for it. A source
+    that answers again after it was down has every season asked."""
     if not (seasons := found.get("_seasons")):  # Sonarr has no episode to tell a season by
         return
     listed = lambda listing: {  # by source, without those that didn't answer
@@ -11491,25 +11497,25 @@ def _drop_unlisted_qualities(entry: dict, found: Mapping, was: Mapping) -> None:
     gone = set() if _listing_failed(found) else set(kept) - anywhere
     for source, has in now.items():
         gone |= (before.get(source, set()) | {k for k, v in kept.items() if source in v.get("listed_on", ())}) - has
+    down = _services_down(found)
+    gone -= {k for k, v in kept.items() if v.get("service") in down}
     if gone:
         entry["qualities"] = {k: v for k, v in kept.items() if k not in gone}
         entry["qualities_at"] = {**(entry.get("qualities_at") or {}), **dict.fromkeys(gone, time.time_ns())}
     left = gone.union(entry.pop("qualities_left", ()))
-    if left & anywhere:
+    if left & anywhere or now.keys() - before.keys():
         entry.pop("qualities_checked", None)
     if left - anywhere:
         entry["qualities_left"] = sorted(left - anywhere)
 
 
-def _seasons_to_ask(found: Mapping, missed: set[str], hit: Mapping, week_ago: float) -> set[int]:
-    """While the sources `missed` don't answer: the seasons without a quality, and those asked of none of them over a
-    week ago. The others keep theirs, as a source that is down may have the best copy."""
-    seasons, saved, asked_at = found.get("_seasons") or {}, hit.get("qualities") or {}, hit.get("qualities_at") or {}
-    old = {
-        k for k, v in saved.items() if asked_at.get(k, 0) < week_ago and missed.isdisjoint(v.get("listed_on") or missed)
-    }
+def _seasons_to_ask(found: Mapping, hit: Mapping) -> set[int] | None:
+    """The listed seasons without those whose best copy is on a service that is down. None: every season."""
+    if not (down := _services_down(found)):
+        return None
+    seasons, saved = found.get("_seasons") or {}, hit.get("qualities") or {}
     listed = {n for i in found["available"] if (n := seasons.get(str(i)))}
-    return {n for n in listed if str(n) not in saved or str(n) in old}
+    return {n for n in listed if (saved.get(str(n)) or {}).get("service") not in down}
 
 
 async def service_list(request):
@@ -11851,8 +11857,6 @@ def refresh_service_lists(now: datetime) -> int:
                 hit = current_service_list(tvdb, _read_service_list_entry(tvdb, coord), show, cfg_now) or {}
                 stamps = None if fresh(hit, "qualities_checked") else quality_stamps(show, _read_config_raw())
                 if stamps is not None:
-                    missed = {source for source, part in (found.get("sources") or {}).items() if _listing_failed(part)}
-                    week_ago = (now - SERVICE_LIST_EVERY).timestamp() * 1e9
                     outcomes: dict[str, str] = {}
                     qualities_started = time.time_ns()
                     qualities = season_qualities(
@@ -11860,10 +11864,10 @@ def refresh_service_lists(now: datetime) -> int:
                         serie,
                         found,
                         hit.get("qualities"),
-                        seasons=_seasons_to_ask(found, missed, hit, week_ago) if missed else None,
+                        seasons=_seasons_to_ask(found, hit),
                         outcomes=outcomes,
                     )
-                    if qualities is not None and not missed:
+                    if qualities is not None:
                         keep_service_list(
                             tvdb,
                             show,
@@ -11872,7 +11876,7 @@ def refresh_service_lists(now: datetime) -> int:
                             qualities_started=qualities_started,
                             qualities_stamps=stamps,
                         )
-                    elif answered := {k: (qualities or {}).get(k) for k, v in outcomes.items() if v != "failed"}:
+                    elif answered := {k: None for k, v in outcomes.items() if v == "remote"}:
                         keep_service_list(  # not a whole pass: the rest is asked again next hour
                             tvdb,
                             show,
@@ -12249,6 +12253,7 @@ async def probe_qualities(request):
         qualities_checked = prev_checked
         if to_probe:
             stamps = quality_stamps(show, _read_config_raw())
+            persistable = persistable and stamps is not None  # else nothing tells which options the answer is for
             qualities_started = time.time_ns()
             outcomes: dict[str, str] = {}
             partial: dict[str, dict] = {}
