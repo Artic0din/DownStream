@@ -1155,12 +1155,19 @@ def another_tab_saves(page: Page, server, **changed) -> None:
 
 
 def open_place(page: Page, name: str) -> None:
-    """Another place in Settings, by way of its index: nothing is asked within Settings."""
+    """Another place in Settings, by way of its index, once the page has read the settings for it.
+
+    A place seen before is drawn at once and read again behind it, and that answer must not land while a test types."""
     main = page.get_by_role("main")
     if page.evaluate("location.hash") != "#/settings":
         main.get_by_role("link", name="Settings", exact=True).click()
-    main.get_by_role("link", name=re.compile(rf"^{name}\b")).click()
+    link = main.get_by_role("link", name=re.compile(rf"^{name}\b"))
+    expect(link).to_be_visible()
+    with page.expect_request(lambda r: r.url.endswith("/api/ui/config") and r.method == "GET") as read:
+        link.click()
+    read.value.response().finished()
     expect(page.get_by_role("heading", name=name, exact=True)).to_be_visible()
+    page.evaluate(TAKEN_IN)
 
 
 def leave_settings(page: Page) -> None:
