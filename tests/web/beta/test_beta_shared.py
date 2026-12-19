@@ -7,6 +7,7 @@ Pure helper and client-boundary unit tests live in Vitest (frontend/src/**/*.tes
 import json
 import re
 
+import pytest
 from playwright.sync_api import Page, expect
 
 from beta_harness import (
@@ -234,7 +235,8 @@ def test_a_stream_refused_once_the_session_ended_goes_to_sign_in(downstream, tmp
     expect(screen.get_by_role("heading", name=re.compile(r"^(Sign in|Session expired)$"))).to_be_visible()
 
 
-def test_session_boundary_clears_held_refresh_downloads_and_setup_drafts(downstream, tmp_path, page: Page):
+@pytest.mark.parametrize("late_busy", [False, True], ids=["normal", "late-busy"])
+def test_session_boundary_clears_held_refresh_downloads_and_setup_drafts(downstream, tmp_path, page: Page, late_busy):
     seed_downloads(tmp_path)
     config = configured(tmp_path)
     config["series"][900002] = {"managed": True}
@@ -362,10 +364,20 @@ def test_session_boundary_clears_held_refresh_downloads_and_setup_drafts(downstr
     page.goto(f"{server.url}/#/settings/account")
     expect(page.get_by_role("button", name="Sign Out", exact=True)).to_be_visible()
     page.get_by_role("button", name="Sign Out", exact=True).click()
+    if late_busy:
+        held_busy = []
+        page.route("**/api/busy?late", lambda route: held_busy.append(route))
+        page.evaluate("() => { void fetch('/api/busy?late') }")
+        _until_route(page, lambda: len(held_busy) == 1)
     page.get_by_role("alertdialog", name="Sign out of this browser?").get_by_role(
         "button", name="Sign out", exact=True
     ).click()
     expect(page.get_by_label("Password")).to_be_visible()
+    if late_busy:
+        with page.expect_response("**/api/busy?late") as reply:
+            handle_busy(held_busy.pop())
+        assert reply.value.status == 401
+        assert reply.value.text() == "Sign in first"
 
     # Critical ordering: ds:* sessionStorage keys must be empty AFTER sign-out.
     remaining_ds_keys = page.evaluate("() => Object.keys(sessionStorage).filter(k => k.startsWith('ds:'))")
