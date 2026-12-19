@@ -1950,7 +1950,7 @@ def test_service_lists_are_refreshed_weekly_one_series_at_a_time(tmp_path, monke
     monkeypatch.setattr(
         web,
         "season_qualities",
-        lambda show, serie, found, before: befores.update({serie["id"]: before}) or {},
+        lambda show, serie, found, before, **_: befores.update({serie["id"]: before}) or {},
     )
     elsewhere = []
     monkeypatch.setattr(
@@ -4753,15 +4753,17 @@ def test_checking_a_series_asks_through_its_proxy_with_the_saved_credentials(tmp
                     json={"show": show, "seriesId": 0, "tvdbId": tvdb, "title": "Show"},
                     headers=page,
                 )
-                replies.append((r.status, await r.text()))
+                replies.append((r.status, await r.text(), len(fake.calls)))
             return replies
 
     checked, other_proxy, unsaved = asyncio.run(go())
     assert checked[0] == 200, checked[1]
     listed = [kw["options"] for _, kw in fake.recorded("catalogue.list_titles")]
     assert len(listed) == 1 and listed[0]["proxy"] == proxy  # once: the two refused below never reach Downloader
-    assert fake.calls[-1][0] == "catalogue.list_titles"  # nothing after it
-    for status, text in (other_proxy, unsaved):
+    # nothing asked after it: saving it only reads DownStream's own download settings, and the refused ones nothing
+    assert [call[0] for call in fake.calls if call[0] != "system.config"][-1] == "catalogue.list_titles"
+    assert other_proxy[2] == unsaved[2] == checked[2]
+    for status, text, _ in (other_proxy, unsaved):
         assert status == 400 and "Type the proxy's credentials of --proxy again" in text
 
 
@@ -22901,7 +22903,8 @@ def test_probe_qualities_validates_ints_merges_concurrently_and_clears_remote(tm
             b_remote = await r_remote.json()
             # Concurrent/patch merge adds season 2 without clobbering another season already saved under the lock.
             fail_s2[0] = False
-            web.keep_service_list(
+            await web._run_ui_sync(
+                web.keep_service_list,
                 7,
                 show,
                 {
@@ -22913,7 +22916,8 @@ def test_probe_qualities_validates_ints_merges_concurrently_and_clears_remote(tm
             r_s2 = await client.post("/api/probe/qualities", json={"tvdbId": 7, "seasons": [2]}, headers=h)
             # Older per-season write timestamp must not overwrite a newer season quality.
             older_t = 1
-            web.keep_service_list(
+            await web._run_ui_sync(
+                web.keep_service_list,
                 7,
                 show,
                 {"available": {}, "titles": []},

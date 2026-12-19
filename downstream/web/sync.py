@@ -6936,6 +6936,10 @@ def _is_filter_rejection(error: EngineError) -> bool:
     return False
 
 
+# The download options that also decide which tracks a service lists.
+TRACK_OPTIONS = frozenset({"profile", "proxy", "no_proxy", "cdm_type", "remote", "server"})
+
+
 def list_tracks(
     show: dict,
     config: dict,
@@ -6949,16 +6953,7 @@ def list_tracks(
     episode). For a quality ladder, the ranges and codecs of its steps are asked for: a Service lists only those; if an
     adapter refuses those filters with INVALID_PARAMETERS or FILTERS_REJECTED, retry once unfiltered."""
     eng = engine or current_coordinator().engine
-    keep = {
-        "profile",
-        "proxy",
-        "no_proxy",
-        "cdm_type",
-        "remote",
-        "server",
-        "service_params",
-    }
-    base = {k: v for k, v in request.items() if k in keep}
+    base = {k: v for k, v in request.items() if k in TRACK_OPTIONS or k == "service_params"}
     asked = dict(base)
     if ladder:
         ranges = {step.get("range") or "" for step in ladder["steps"]}
