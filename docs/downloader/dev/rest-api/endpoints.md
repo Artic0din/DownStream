@@ -825,6 +825,8 @@ Return a read-only, redacted view of the effective server configuration, suitabl
     {
       "config": {
         "dl": { "...": "redacted default dl parameters" },
+        "video": { "codec_priority": ["AVC", "HEVC"] },
+        "audio": { "channel_priority": ["5.1", "2.0"] },
         "serve": {
           "max_concurrent_downloads": 2,
           "job_retention_hours": 24,

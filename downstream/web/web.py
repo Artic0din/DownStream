@@ -4551,6 +4551,7 @@ async def series_tracks(request):
                     }
                     continue
                 parts = sonarr_sync.list_tracks(page, config, req, EVERY_TRACK, **dl_kwargs)
+                req = tracks.with_global_priorities(req, worker_engine.system.config())
             except (
                 EngineError,
                 ValueError,

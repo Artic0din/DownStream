@@ -149,6 +149,8 @@ class EmbeddedSystem:
                 services=service_tags,
                 remote_services=list(cfg.remote_services or {}),
                 directories=directories,
+                video=service_catalogue.redact_config(cfg.video),
+                audio=service_catalogue.redact_config(cfg.audio),
             )
 
         return await self._runtime.run("server_config", _op, policy=policy)

@@ -10,6 +10,13 @@ from typing import Any
 
 import langcodes
 
+from downstream.downloader.core.dl_options import DEFAULT_DOWNLOAD_PARAMS
+from downstream.downloader.core.engine import EngineConfig
+from downstream.downloader.core.tracks.priority import PRIORITY_CONFIG
+from downstream.downloader.core.tracks.tracks import Tracks, select_videos
+from downstream.downloader.core.tracks.video import Video
+from downstream.downloader.core.utilities import inherited_exclusions, matched_language_tags, resolve_sort_langs
+from downstream.downloader.core.wire import deserialize_audio, deserialize_video
 from downstream.web import profiles, quality, sources
 from downstream.web import sync as sonarr_sync
 
@@ -469,11 +476,97 @@ def _match_climbed_video_id(
     return None
 
 
+def with_global_priorities(request: Mapping[str, Any], downloader: EngineConfig) -> dict[str, Any]:
+    """The request with each priority list it leaves unset taken from the downloader's configuration, as dl does."""
+    filled = dict(request)
+    for name, (section, key, _) in PRIORITY_CONFIG.items():
+        if filled.get(name) is None:
+            filled[name] = getattr(downloader, section).get(key)
+    return filled
+
+
+def _priority_list(request: Mapping[str, Any], name: str) -> list[str]:
+    """A priority list of the request. An unreadable one counts as unset here, and the download reports it."""
+    try:
+        return PRIORITY_CONFIG[name][2](request.get(name))
+    except ValueError:
+        return []
+
+
+def _preferred_video_id(
+    raw_video: Mapping[str, Mapping[str, Any]],
+    request: Mapping[str, Any],
+    range_priority: Sequence[str],
+    codec_priority: Sequence[str] | None,
+) -> str | None:
+    """The first video the downloader keeps of these listed tracks, which are keyed by picker ID.
+
+    The quality comes after the language, and ``best_available`` gives up only the quality, both as in ``select``.
+    """
+    listed = Tracks()
+    listed.videos = [deserialize_video({**raw, "id": track_id}) for track_id, raw in raw_video.items()]
+    if not request.get("vcodec"):  # the downloader takes LCEVC only when it is named
+        listed.select_video(lambda v: v.codec != Video.Codec.LCEVC)
+    exact = bool(request.get("exact_lang"))
+    original = next((v.language for v in listed.videos if v.is_original_lang), None)
+    v_inc, v_excl = _partition_exclusions(_normalize_tokens(request.get("v_lang")))
+    l_inc, l_excl = _partition_exclusions(_normalize_tokens(request.get("lang")))
+    wanted = v_inc or l_inc or ["orig"]
+    languages = resolve_sort_langs(wanted, original, exact=exact)
+    dropped = matched_language_tags(
+        resolve_sort_langs(inherited_exclusions(v_inc, v_excl, l_excl), original, exact=exact),
+        [v.language for v in listed.videos],
+        exact,
+        every_variant=True,
+    )
+    listed.videos = [v for v in listed.videos if str(v.language) not in dropped]
+    listed.sort_videos(languages, exact)
+    every_language = bool({"all", "best"} & set(wanted))
+    if languages and not every_language:  # empty when no listed video is marked as the original language
+        listed.videos = Tracks.by_language(listed.videos, languages, exact_match=exact)
+    qualities = quality.requested_heights(request)
+    if qualities:
+        in_any_quality = listed.videos
+        listed.by_resolutions(qualities)
+        if not listed.videos and request.get("best_available"):
+            listed.videos, qualities = in_any_quality, []
+    picked = select_videos(
+        listed.videos,
+        qualities,
+        (),
+        (),
+        None if every_language else languages,
+        exact,
+        bool(request.get("worst")),
+        range_priority,
+        codec_priority,
+    )
+    return picked[0].id if picked else None
+
+
+def _prefer_audio(
+    audio: Sequence[Mapping[str, Any]],
+    raw_audio: Mapping[str, Mapping[str, Any]],
+    request: Mapping[str, Any],
+) -> Sequence[Mapping[str, Any]]:
+    """The audio in the downloader's order when the request has an audio priority list, else as it is."""
+    codec_priority = _priority_list(request, "acodec_priority")
+    channel_priority = _priority_list(request, "audio_quality_priority")
+    if not codec_priority and not channel_priority:
+        return audio
+    listed = Tracks()
+    listed.audio = [deserialize_audio({**raw, "id": track_id}) for track_id, raw in raw_audio.items()]
+    listed.sort_audio(codec_priority=codec_priority, channel_priority=channel_priority)
+    by_id = {item["id"]: item for item in audio}
+    return [by_id[track.id] for track in listed.audio]
+
+
 def _default_video_id(
     video: Sequence[Mapping[str, Any]],
     ladder: Mapping[str, Any] | None,
     request: Mapping[str, Any],
     parts: Sequence[Mapping[str, Any]],
+    raw_video: Mapping[str, Mapping[str, Any]],
 ) -> tuple[str | None, str, int | None]:
     if request.get("no_video"):
         return None, "", None
@@ -500,19 +593,32 @@ def _default_video_id(
                 )
                 return matched_id, video_range, cap
         return None, "", None
+    raw_r = request.get("range") if request.get("range") is not None else request.get("range_")
+    # As in the downloader, a list ranks only what the request leaves open, and a generated DV base is never open.
+    range_priority = [] if raw_r or request.get("generate_dv") else _priority_list(request, "range_priority")
+    codec_priority = None if request.get("vcodec") else _priority_list(request, "vcodec_priority")
+    by_priority = bool(range_priority or codec_priority)
+    if by_priority and not range_priority and not raw_r:
+        raw_r = DEFAULT_DOWNLOAD_PARAMS["range"]
+        request = {**request, "range": raw_r}
     if raw_parts:
+        want_hybrid = quality.is_hybrid_range(raw_r)
+        gen_dv = bool(request.get("generate_dv"))
         filtered = quality.filter_parts_for_request(raw_parts, request)
+        hybrid_ok = want_hybrid and quality.parts_satisfy_hybrid(filtered, generate_dv=gen_dv)
+        rank = by_priority and not hybrid_ok
+        if rank:
+            filtered = quality.filter_parts_for_request(raw_parts, {**request, "quality": None})
         matched_ids = {
             mid
             for part in filtered
             for raw_v in (part.get("video") or ())
             if isinstance(raw_v, Mapping) and (mid := _match_climbed_video_id(raw_v, video)) is not None
         }
+        if rank:
+            candidates = {track_id: raw for track_id, raw in raw_video.items() if track_id in matched_ids}
+            return _preferred_video_id(candidates, request, range_priority, codec_priority), "", None
         if matched_ids:
-            raw_r = request.get("range") if request.get("range") is not None else request.get("range_")
-            want_hybrid = quality.is_hybrid_range(raw_r)
-            gen_dv = bool(request.get("generate_dv"))
-            hybrid_ok = want_hybrid and quality.parts_satisfy_hybrid(filtered, generate_dv=gen_dv)
             req_max_kbps: int | None = None
             raw_vbr = request.get("vbitrate_range")
             if isinstance(raw_vbr, str) and "-" in raw_vbr:
@@ -817,8 +923,13 @@ def compute_default_selection(
     config: Mapping[str, Any] | None,
     request: Mapping[str, Any] | None,
     parts: Sequence[Mapping[str, Any]] | None,
+    raw_video: Mapping[str, Mapping[str, Any]],
+    raw_audio: Mapping[str, Mapping[str, Any]],
 ) -> dict[str, Any]:
-    """Compute default track selections reflecting what DownStream downloads for this show and request."""
+    """Compute default track selections reflecting what DownStream downloads for this show and request.
+
+    ``raw_video`` and ``raw_audio`` hold each track as the downloader listed it, by picker ID.
+    """
     req = request if isinstance(request, Mapping) else {}
     raw_parts = [p for p in (parts or ()) if isinstance(p, Mapping)]
     ladder = (
@@ -856,7 +967,9 @@ def compute_default_selection(
             "chapters": bool(chapters) and not req.get("no_chapters") and not chapters_only_blocked,
             "estimate": decision.public(),
         }
-    default_video, video_range, video_max_kbps = _default_video_id(video, ladder, req, raw_parts)
+    default_video, video_range, video_max_kbps = _default_video_id(video, ladder, req, raw_parts, raw_video)
+    if not ladder:
+        audio = _prefer_audio(audio, raw_audio, req)
     defaults: dict[str, Any] = {
         "video": default_video,
         "audio": _default_audio_ids(audio, ladder, req, raw_parts),
@@ -884,6 +997,7 @@ def build_season_tracks(
     seen_video: set[str] = set()
     seen_video_sig: dict[str, tuple[Any, ...]] = {}
     video_pairs: list[tuple[dict[str, Any], int, int]] = []
+    raw_video: dict[str, Mapping[str, Any]] = {}
     v_idx = 0
     for part in raw_parts:
         for raw in part.get("video") or ():
@@ -901,6 +1015,7 @@ def build_season_tracks(
             v_idx += 1
             if not tid:
                 continue
+            raw_video[tid] = raw
             item = _normalize_video_track(raw, tid, runtime_minutes)
             sort_height = quality.eq_height(raw) or item["height"]
             sort_bitrate = _bitrate_bps(raw)
@@ -911,6 +1026,7 @@ def build_season_tracks(
     seen_audio: set[str] = set()
     seen_audio_sig: dict[str, tuple[Any, ...]] = {}
     audio: list[dict[str, Any]] = []
+    raw_audio: dict[str, Mapping[str, Any]] = {}
     a_idx = 0
     for part in raw_parts:
         for raw in part.get("audio") or ():
@@ -929,6 +1045,7 @@ def build_season_tracks(
             a_idx += 1
             if not tid:
                 continue
+            raw_audio[tid] = raw
             audio.append(_normalize_audio_track(raw, tid, runtime_minutes))
     audio.sort(
         key=lambda item: (
@@ -974,7 +1091,9 @@ def build_season_tracks(
                 }
             )
 
-    defaults = compute_default_selection(video, audio, subtitles, chapters, show, config, request, raw_parts)
+    defaults = compute_default_selection(
+        video, audio, subtitles, chapters, show, config, request, raw_parts, raw_video, raw_audio
+    )
     return {
         "video": video,
         "audio": audio,

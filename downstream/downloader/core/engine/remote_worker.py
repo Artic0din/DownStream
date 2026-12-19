@@ -612,6 +612,8 @@ class _RemoteSystem:
             services=list(cfg.get("services") or []),
             remote_services=list(cfg.get("remote_services") or []),
             directories=dict(cfg["directories"]) if isinstance(cfg.get("directories"), Mapping) else None,
+            video=dict(cfg.get("video") or {}),
+            audio=dict(cfg.get("audio") or {}),
         )
 
     async def env_check(self, *, policy: KeyPolicy | None = None) -> list[DependencyCheck]:

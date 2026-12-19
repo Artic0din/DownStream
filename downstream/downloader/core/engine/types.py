@@ -343,10 +343,14 @@ class EngineConfig:
     services: list[str] = field(default_factory=list)
     remote_services: list[str] = field(default_factory=list)
     directories: dict[str, str] | None = None
+    video: dict[str, Any] = field(default_factory=dict)
+    audio: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self, *, include_cdm: bool = False) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "dl": self.dl,
+            "video": self.video,
+            "audio": self.audio,
             "serve": self.serve,
             "services": self.services,
             "remote_services": self.remote_services,

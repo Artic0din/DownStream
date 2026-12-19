@@ -1487,6 +1487,12 @@ paths:
                       dl:
                         type: object
                         description: Default dl parameters from config (secret-looking keys masked)
+                      video:
+                        type: object
+                        description: The config's `video` section, with its AUTO priority lists
+                      audio:
+                        type: object
+                        description: The config's `audio` section, with its priority lists
                       serve:
                         type: object
                         properties:
