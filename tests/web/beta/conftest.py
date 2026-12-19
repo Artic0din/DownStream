@@ -128,15 +128,15 @@ async def _hold_automatic_sync() -> None:
         await asyncio.sleep(3600)
 
 
-def serve(app: aioweb.Application) -> tuple[str, Callable[[], None]]:
-    """The app on 127.0.0.1 and a free port, in its own thread and event loop (Playwright's sync API owns this one)."""
+def serve(app: aioweb.Application, port: int = 0) -> tuple[str, Callable[[], None]]:
+    """The app on 127.0.0.1 and that port (0: a free one), in its own thread and event loop (Playwright's sync API owns this one)."""
     loop = asyncio.new_event_loop()
     # the page outlives its server (offline_page, autouse, takes it first): its live stream is cut, not awaited a minute
     runner = aioweb.AppRunner(app, shutdown_timeout=0.1)
 
     async def up() -> int:
         await runner.setup()
-        await aioweb.TCPSite(runner, "127.0.0.1", 0).start()
+        await aioweb.TCPSite(runner, "127.0.0.1", port).start()
         return runner.addresses[0][1]
 
     thread = threading.Thread(target=loop.run_forever, daemon=True)
@@ -170,7 +170,8 @@ def serve(app: aioweb.Application) -> tuple[str, Callable[[], None]]:
 def downstream(tmp_path, monkeypatch, request):
     """start(config) runs the server: config None is a new install, else it is written as config.yaml (the password
     is set to harness.PASSWORD). backup puts that config in backups/, as an automatic backup. sweep False leaves the
-    hourly sync unstarted, so a missing episode already inside its window is not downloaded while the test watches."""
+    hourly sync unstarted, so a missing episode already inside its window is not downloaded while the test watches.
+    replaces stops that server and starts this one at its address."""
     servers, stops = [], []
 
     def start(
@@ -179,7 +180,13 @@ def downstream(tmp_path, monkeypatch, request):
         backup: dict | None = None,
         env: dict[str, str] | None = None,
         sweep: bool = True,
+        replaces: Server | None = None,
     ) -> Server:
+        port = 0
+        if replaces:
+            stops.pop(servers.index(replaces))()
+            servers.remove(replaces)
+            port = int(replaces.url.rsplit(":", 1)[1])
         monkeypatch.setenv("DOWNSTREAM_DATA", str(tmp_path))  # read at import: the reload below takes it
         monkeypatch.setenv("SETUP_TOKEN", harness.SETUP_CODE)
         for name in SETTINGS_ENV:
@@ -209,7 +216,7 @@ def downstream(tmp_path, monkeypatch, request):
                 "changed": harness.NOW.isoformat(),
             }
             web.write_config({**config, "auth": auth})
-        url, stop = serve(web.app)
+        url, stop = serve(web.app, port)
         stops.append(stop)
         servers.append(Server(url, tmp_path, web, sonarr, downloader))
         return servers[-1]

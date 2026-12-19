@@ -152,8 +152,9 @@ export function MovieDetailScreen({ tmdb }: MovieDetailScreenProps) {
   const previewDialogRef = useRef<HTMLDialogElement | null>(null);
   const mountedRef = useRef(true);
   const askedRef = useRef(0);
+  const shownRef = useRef(0); // the newest refresh that succeeded: only then is an older answer stale
   const seenEndedRef = useRef<number | null>(null);
-  const lastEndedRef = useRef(0);
+  const lastEndedRef = useRef<number | null>(null);
   const formDirtyRef = useRef(formDirty);
   useEffect(() => {
     formDirtyRef.current = formDirty;
@@ -208,11 +209,13 @@ export function MovieDetailScreen({ tmdb }: MovieDetailScreenProps) {
     (initialKeepDraft: boolean, refresh = false) => {
       const run = (keepDraft: boolean) => {
         const now = ++askedRef.current;
+        const shown = shownRef.current;
         void runtime.http.request<MoviesPayload>(refresh ? '/api/movies?refresh=1' : '/api/movies').then(
           (raw) => {
-            if (!mountedRef.current || now !== askedRef.current) {
+            if (!mountedRef.current || now <= shownRef.current) {
               return;
             }
+            shownRef.current = now;
             runtime.queryClient.setQueryData(queryKeys.movies, raw);
             const data = asMoviesPayload(raw);
             if (!data) {
@@ -242,13 +245,15 @@ export function MovieDetailScreen({ tmdb }: MovieDetailScreenProps) {
               setLadderValue(found.setup?.ladder ?? '');
               setFormDirty(false);
             }
-            if (isFirst && lastEndedRef.current > endedVal) {
+            // any difference, not only a higher count: a restarted server can count from lower down
+            if (isFirst && lastEndedRef.current !== null && lastEndedRef.current !== endedVal) {
               seenEndedRef.current = lastEndedRef.current;
               run(true);
             }
           },
           (caught: unknown) => {
-            if (!mountedRef.current || now !== askedRef.current) {
+            // an answer shown since this was asked stands, though it only says the movie is gone
+            if (!mountedRef.current || now !== askedRef.current || shown !== shownRef.current) {
               return;
             }
             setLoadError(caught instanceof Error ? caught : new Error(String(caught)));
@@ -263,15 +268,16 @@ export function MovieDetailScreen({ tmdb }: MovieDetailScreenProps) {
   useEffect(() => {
     mountedRef.current = true;
     seenEndedRef.current = null;
-    lastEndedRef.current = 0;
+    lastEndedRef.current = null;
     loadMovie(Boolean(initialMovie));
 
     let lastIds: string | null = null;
     const stopLive = runtime.live.subscribe((cards, queue) => {
       const nowIds = movieRunIds(cards, tmdb);
       const nextEnded = endedMarker(queue);
+      // no answer yet, and none may come if the server restarted: the stream's own last count is compared
+      const more = nextEnded !== (seenEndedRef.current ?? lastEndedRef.current ?? nextEnded);
       lastEndedRef.current = nextEnded;
-      const more = nextEnded !== (seenEndedRef.current ?? nextEnded);
       if (more || (lastIds !== null && nowIds !== lastIds)) {
         if (more) {
           seenEndedRef.current = nextEnded;

@@ -129,8 +129,13 @@ export function SeriesOverviewView({
 }: SeriesOverviewViewProps) {
   const runtime = useAppRuntime();
   const { svc, refetch } = useAppState();
-  const { setActiveTitleLabel, goBackTo, saveReturnAnchor, consumeReturnAnchor } =
-    useNavigation();
+  const {
+    setActiveTitleLabel,
+    goBackTo,
+    saveReturnAnchor,
+    peekReturnAnchor,
+    consumeReturnAnchor,
+  } = useNavigation();
   const navigate = useNavigate();
   const { ask, reviewSheet } = useDownloadAsk();
   const allLiveCards = useLiveMergedRuns();
@@ -428,25 +433,29 @@ export function SeriesOverviewView({
       return;
     }
     didRestoreAnchorRef.current = true;
-    const anchor = consumeReturnAnchor(`/series/${String(series.tvdbId)}`);
-    if (!anchor) {
+    const routeKey = `/series/${String(series.tvdbId)}`;
+    const anchor = peekReturnAnchor(routeKey);
+    // Without an episode, it is a saved search, which goBackTo needs.
+    if (!anchor?.focusSelector) {
       return;
+    }
+    consumeReturnAnchor(routeKey);
+    if (anchor.fromGlobalSearch) {
+      saveReturnAnchor(routeKey, { scrollTop: 0, fromGlobalSearch: anchor.fromGlobalSearch });
     }
     const container = document.querySelector<HTMLElement>('.scroll');
     if (container) {
       container.scrollTop = anchor.scrollTop;
     }
-    if (anchor.focusSelector) {
-      const target = rootRef.current?.querySelector<HTMLElement>(anchor.focusSelector);
-      if (target) {
-        queueMicrotask(() => {
-          if (target.isConnected) {
-            target.focus({ preventScroll: true });
-          }
-        });
-      }
+    const target = rootRef.current?.querySelector<HTMLElement>(anchor.focusSelector);
+    if (target) {
+      queueMicrotask(() => {
+        if (target.isConnected) {
+          target.focus({ preventScroll: true });
+        }
+      });
     }
-  }, [episodes, consumeReturnAnchor, series.tvdbId]);
+  }, [episodes, saveReturnAnchor, peekReturnAnchor, consumeReturnAnchor, series.tvdbId]);
 
   const bySeason = useMemo(() => {
     const map = new Map<number, SeriesEpisode[]>();
@@ -877,9 +886,12 @@ export function SeriesOverviewView({
   ) => {
     event.preventDefault();
     const scrollTop = document.querySelector<HTMLElement>('.scroll')?.scrollTop ?? 0;
-    saveReturnAnchor(`/series/${String(series.tvdbId)}`, {
+    const routeKey = `/series/${String(series.tvdbId)}`;
+    const fromGlobalSearch = peekReturnAnchor(routeKey)?.fromGlobalSearch;
+    saveReturnAnchor(routeKey, {
       scrollTop,
       focusSelector: `[data-ep-link="${String(ep.id)}"]`,
+      ...(fromGlobalSearch ? { fromGlobalSearch } : {}),
     });
     void navigate({
       to: '/series/$tvdb/episodes/$episodeId',

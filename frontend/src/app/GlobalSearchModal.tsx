@@ -239,6 +239,8 @@ function GlobalSearchDialog({ query, savedScrollTop }: GlobalSearchDialogProps) 
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const bodyRef = useRef<HTMLDivElement | null>(null);
+  // Read once: these change while the dialog is open, and reopening it would move focus back to the search box.
+  const [restored] = useState({ scrollTop: savedScrollTop, itemSelector: pendingSearchItemSelector });
 
   const [moviesRaw, setMoviesRaw] = useState<unknown>(() =>
     runtime.queryClient.getQueryData(queryKeys.movies),
@@ -254,10 +256,10 @@ function GlobalSearchDialog({ query, savedScrollTop }: GlobalSearchDialogProps) 
     }
     openDialog(dialog);
     if (bodyRef.current) {
-      bodyRef.current.scrollTop = savedScrollTop;
+      bodyRef.current.scrollTop = restored.scrollTop;
     }
-    if (pendingSearchItemSelector) {
-      const target = dialog.querySelector<HTMLElement>(pendingSearchItemSelector);
+    if (restored.itemSelector) {
+      const target = dialog.querySelector<HTMLElement>(restored.itemSelector);
       if (target) {
         target.focus({ preventScroll: true });
         clearPendingSearchItemSelector();
@@ -277,12 +279,14 @@ function GlobalSearchDialog({ query, savedScrollTop }: GlobalSearchDialogProps) 
       dialog.removeEventListener('cancel', onCancel);
       closeDialog(dialog);
     };
-  }, [
-    savedScrollTop,
-    pendingSearchItemSelector,
-    clearPendingSearchItemSelector,
-    closeGlobalSearch,
-  ]);
+  }, [restored, clearPendingSearchItemSelector, closeGlobalSearch]);
+
+  const search = (next: string) => {
+    if (bodyRef.current) {
+      bodyRef.current.scrollTop = 0;
+    }
+    updateGlobalSearch({ query: next, scrollTop: 0 });
+  };
 
   // Lazily fetch movies & calendar/missing episodes in the background on open.
   useEffect(() => {
@@ -546,7 +550,7 @@ function GlobalSearchDialog({ query, savedScrollTop }: GlobalSearchDialogProps) 
             placeholder="Movies, TV and episodes"
             value={query}
             onChange={(event) => {
-              updateGlobalSearch({ query: event.target.value, scrollTop: 0 });
+              search(event.target.value);
             }}
           />
           {query ? (
@@ -555,7 +559,7 @@ function GlobalSearchDialog({ query, savedScrollTop }: GlobalSearchDialogProps) 
               className="icon-btn gs-clear"
               aria-label="Clear search"
               onClick={() => {
-                updateGlobalSearch({ query: '', scrollTop: 0 });
+                search('');
                 inputRef.current?.focus();
               }}
             >
@@ -592,7 +596,7 @@ function GlobalSearchDialog({ query, savedScrollTop }: GlobalSearchDialogProps) 
                     type="button"
                     className="btn sm"
                     onClick={() => {
-                      updateGlobalSearch({ query: chip, scrollTop: 0 });
+                      search(chip);
                       inputRef.current?.focus();
                     }}
                   >
