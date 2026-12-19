@@ -951,7 +951,7 @@ class Restarts:
         before the page is back, else that read waits for sync()."""
         importlib.reload(movies)
         self.monkeypatch.setattr(catalogue, "STARTUP_DELAY", 3600)
-        self.server = self.downstream(sweep=False, replaces=self.server)
+        self.server = self.downstream(replaces=self.server)
         self.server.sonarr.radarr = [self.film, ON_DISK]
         self.server.web.movies.imports_ended += imports
         if synced:
