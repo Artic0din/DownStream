@@ -469,6 +469,77 @@ def test_staged_reload_back_to_the_loaded_commit_checks_the_running_aliases(upst
     assert services.ALIASES["HANDMADE"] == ("v1",)
 
 
+@pytest.fixture
+def running(upstream, monkeypatch):
+    """Pretend one service runs from a path, then ask which tag a staged reload gives an alias."""
+    from downstream.downloader.core import services
+
+    def resolve(alias: str, entries: list[str], loaded_from: Path, *, commit: str | None = None) -> str:
+        tag = loaded_from.parent.name
+        monkeypatch.setattr(services, "SERVICES", [loaded_from])
+        monkeypatch.setattr(services, "MODULES", {tag: object()})
+        monkeypatch.setattr(services, "ALIASES", {tag: ("running",)})
+        monkeypatch.setattr(services, "LOADED_COMMITS", {tag: commit} if commit else {})
+        directories = SimpleNamespace(services=entries, data=upstream.data)
+        staging = service_repo.StagedServiceRepos()
+        staging.stage(entries, data_dir=upstream.data)
+        try:
+            assert staging.overrides
+            metadata = services.CandidateServiceMetadata.from_directories(directories, staged=staging.overrides)
+            return metadata.get_tag(alias)
+        finally:
+            staging.cleanup()
+
+    return resolve
+
+
+def test_staged_reload_does_not_mix_up_another_repo_with_the_same_folder_name(upstream, running, tmp_path):
+    live_clone(upstream)
+    mine = tmp_path / "mine" / upstream.dest.name  # a clone made by hand, listed by its path
+    subprocess.run([str(service_repo.binaries.Git), "clone", "-q", str(upstream.repo), str(mine)], check=True)
+    init = mine / "EXAMPLE" / "__init__.py"
+    init.write_text("class EXAMPLE:\n    ALIASES = ('edited',)\n")  # its commit stays, so a reload keeps what runs
+    upstream.commit("X = 2\n")
+    entries, commit = [str(mine), upstream.spec], service_repo.head(mine)
+
+    assert running("running", entries, init, commit=commit) == "EXAMPLE"
+    assert running("edited", entries, init, commit=commit) == "edited"
+
+
+def test_staged_reload_does_not_give_an_added_service_the_aliases_of_the_one_it_replaces(upstream, running, tmp_path):
+    added = live_clone(upstream) / "HANDMADE" / "__init__.py"
+    replaced = tmp_path / "local" / "HANDMADE" / "__init__.py"
+    for init in (added, replaced):
+        init.parent.mkdir(parents=True)
+        init.write_text("class HANDMADE:\n    ALIASES = tuple(name for name in ['computed'])\n")
+    upstream.commit("X = 2\n")
+
+    assert running("running", [upstream.spec], replaced) == "running"
+    assert running("running", [upstream.spec], added) == "HANDMADE"  # it may fail to import, and so keep running
+
+
+def test_staged_discovery_leaves_out_a_service_removed_while_git_lists_the_files(upstream, monkeypatch):
+    from downstream.downloader.core import services
+
+    removed = live_clone(upstream) / "HANDMADE" / "__init__.py"
+    removed.parent.mkdir()
+    removed.touch()
+    upstream.commit("X = 2\n")
+    staging = service_repo.StagedServiceRepos()
+    staging.stage([upstream.spec], data_dir=upstream.data)
+    real_git = service_repo._run_git
+
+    def remove_then_list(args, **kwargs):
+        removed.unlink(missing_ok=True)
+        return real_git(args, **kwargs)
+
+    monkeypatch.setattr(service_repo, "_run_git", remove_then_list)
+    found = services.discover_candidate_service_paths([upstream.spec], data_dir=upstream.data, staged=staging.overrides)
+    staging.cleanup()
+
+    assert [path.parent.name for path in found] == ["EXAMPLE"]
+
+
 @pytest.mark.parametrize("force", [False, True])
 def test_staged_discovery_offers_the_services_promotion_keeps(upstream, tmp_path, force):
     from downstream.downloader.core import services

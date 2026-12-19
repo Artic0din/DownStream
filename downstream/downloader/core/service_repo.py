@@ -388,14 +388,19 @@ def surviving_untracked_services(dest: Path, staged: Path) -> list[Path]:
         log.warning("could not list the untracked services at %s, validating without them: %s", dest, stderr_text(e))
         return []
     # compare files, not names: a disk can ignore letter case or normalise accents, and so name a tracked file its own way
-    paths = [dest / name for name in os.fsdecode(listed.stdout).split("\0") if name]
-    tracked = {_file_id(path) for path in paths if os.path.lexists(path)}
-    return [init for init in inits if _file_id(init) not in tracked]
+    tracked = {_file_id(dest / name) for name in os.fsdecode(listed.stdout).split("\0") if name}
+    return [init for init in inits if (found := _file_id(init)) and found not in tracked]
 
 
-def _file_id(path: Path) -> tuple[int, ...]:
-    """Identify a file whatever its name. The folder counts too, as a hard link in another folder is another service."""
-    folder, file = path.parent.lstat(), path.lstat()
+def _file_id(path: Path) -> tuple[int, ...] | None:
+    """Identify a file whatever its name, or None when it is gone.
+
+    The folder counts too, as a hard link in another folder is another service.
+    """
+    try:
+        folder, file = path.parent.lstat(), path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
     return folder.st_dev, folder.st_ino, file.st_dev, file.st_ino
 
 
