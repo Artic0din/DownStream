@@ -344,6 +344,11 @@ def matched_language_tags(
     return {tag for token in tokens for tag in matching_languages(token, available, exact, every_variant=every_variant)}
 
 
+def every_subtitle(token: object) -> bool:
+    """Whether a subtitle language token asks for every language: all and best mean the same, in any letter case."""
+    return str(token).lower() in ("all", "best")
+
+
 def plain_subtitle_tags(tokens: Sequence[str], subtitles: Sequence[Any], exact: bool = False) -> set[str]:
     """
     The non-forced subtitle tags the -sl tokens select.

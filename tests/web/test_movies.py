@@ -754,6 +754,43 @@ def test_movie_languages_apply_to_every_title_alongside_its_own_options_and_ladd
     assert "--wanted" not in dl and "--service" not in dl and "--title-id" not in dl
 
 
+@pytest.mark.parametrize(
+    ("setting", "sent"),
+    [
+        ("all", ["all"]),
+        ("best", ["best"]),
+        ("Best", ["Best"]),
+        ("ALL", ["ALL"]),
+        ("best, -es", ["best", "-es"]),
+        ("BEST, fr", ["BEST"]),
+        ("fr", None),
+    ],
+)
+def test_a_movie_that_asks_for_best_subtitles_downloads_with_them(env, monkeypatch, setting, sent):
+    sync, movies, downloads, fake, _ = env
+    config = set_config(
+        sync,
+        settings={"movie_subtitles": setting},
+        quality_ladders=[{"name": "1080p", "steps": [{"codec": "AVC", "range": "SDR", "min": 1080, "max": 1080}]}],
+    )
+    listed = {
+        "video": [{"height": 1080, "codec": "AVC", "range": "SDR"}],
+        "subtitles": [{"language": "en"}, {"language": "es-419"}],
+    }
+    monkeypatch.setattr(sync, "list_tracks", lambda *a: [listed])
+    entry = {"ladder": "1080p"}
+    request = movies.movie_request(entry, MATRIX, "RTLP", "https://rtl/matrix", config, downloads, fake.sync())
+    dl = request.runtime_options()["options"]
+    assert (dl.get("--s-lang"), dl.get("--no-subs")) == (sent, None if sent else True)
+
+
+def test_movie_audio_languages_still_refuse_best_in_capitals(env):
+    _, movies, _, _, _ = env
+    assert movies.movie_languages({"movie_audio": "best"}, "audio") == ["best"]
+    with pytest.raises(ValueError, match="Movie audio languages"):
+        movies.movie_languages({"movie_audio": "BEST"}, "audio")
+
+
 def test_a_movie_download_inherits_downstream_yamls_dl_defaults_under_its_own(env):
     sync, movies, downloads, fake, _ = env
     fake.system.config_data = EngineConfig(

@@ -441,7 +441,7 @@ See the [exclusion rules](#excluding-languages) for `--exact-lang`.
 !!! tip "The `all` and `best` tokens"
     For audio, the tokens `all` and `best` bypass the usual one-track-per-language pick
     and instead select the best track for **each** language present. For subtitles, `all`
-    keeps every subtitle language.
+    and `best` both keep every subtitle language, in any letter case.
 
 ## Subtitles
 

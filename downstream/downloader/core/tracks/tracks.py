@@ -40,6 +40,7 @@ from downstream.downloader.core.tracks.track import (
 from downstream.downloader.core.tracks.video import HDR10_RANGES, HYBRID_BASE_RANGES, Video, same_frame_rate
 from downstream.downloader.core.utilities import (
     FPS,
+    every_subtitle,
     is_close_match,
     log_event,
     matching_languages,
@@ -628,7 +629,7 @@ class Tracks:
             by_lang()
             by_type()
         for language in reversed(by_language or []):
-            if str(language) in ("all", "best"):
+            if every_subtitle(language):
                 language = self._original_language(self.subtitles, exact_match)
             if not language:
                 continue
