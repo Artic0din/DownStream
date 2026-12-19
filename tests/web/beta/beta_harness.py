@@ -1409,6 +1409,9 @@ def save_config(page: Page, url: str, units: dict):
     return page.request.put(f"{url}/api/ui/config", data=body, headers=HEADERS)
 
 
+SETTLED = "() => document.getAnimations().every(a => a.effect.getTiming().iterations === Infinity)"
+
+
 def assert_accessible(page: Page) -> None:
     results = Axe().run(page)
     assert results.violations_count == 0, results.generate_report()
