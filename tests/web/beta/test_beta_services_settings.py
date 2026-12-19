@@ -1462,20 +1462,6 @@ def test_a_draft_seen_again_is_still_refused_over_another_tabs_change(downstream
     wait_until(lambda: saved(server, "late_warning_hours") == (37,))
 
 
-def test_a_draft_another_tab_saved_too_does_not_undo_its_next_change(downstream, tmp_path, page: Page):
-    server = visit(downstream, tmp_path, page, "settings/automation")
-    main = page.get_by_role("main")
-    main.get_by_label("Late Warning (hours)").fill("37")
-    main.get_by_role("link", name="Settings", exact=True).click()
-    another_tab_saves(page, server, late_warning_hours=37)
-    open_place(page, "Maintenance")
-    main.get_by_label("History Days").fill("45")
-    main.get_by_role("link", name="Settings", exact=True).click()
-    another_tab_saves(page, server, late_warning_hours=50)
-    assert save_on_leaving(page) == 200
-    assert saved(server, "late_warning_hours", "history_days") == (50, 45)
-
-
 def test_a_routing_choice_seen_again_is_still_refused_over_another_tabs_change(downstream, tmp_path, page: Page):
     config = configured(tmp_path)
     config["settings"]["workers"] = [
@@ -1765,7 +1751,8 @@ def test_an_edit_typed_over_the_same_value_from_another_tab_is_saved(downstream,
     assert saved(server, "late_warning_hours") == (40,)
 
 
-def test_a_draft_another_tab_saved_too_is_refused_over_its_next_change(downstream, tmp_path, page: Page):
+@pytest.mark.parametrize("read", [True, False], ids=["read", "not read"])
+def test_a_draft_another_tab_saved_too_is_refused_over_its_next_change(downstream, tmp_path, page: Page, read):
     server = visit(downstream, tmp_path, page, "settings/automation")
     main = page.get_by_role("main")
     main.get_by_label("Late Warning (hours)").fill("37")
@@ -1775,7 +1762,8 @@ def test_a_draft_another_tab_saved_too_is_refused_over_its_next_change(downstrea
     main.get_by_label("History Days").fill("45")
     main.get_by_role("link", name="Settings", exact=True).click()
     another_tab_saves(page, server, late_warning_hours=50)
-    open_place(page, "Maintenance")  # reads the 50
+    if read:
+        open_place(page, "Maintenance")
     assert save_on_leaving(page) == 409
     assert saved(server, "late_warning_hours", "history_days") == (50, 60)
 
