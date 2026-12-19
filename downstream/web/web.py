@@ -7183,8 +7183,8 @@ def yaml_problem(text: str) -> str | None:
     return None
 
 
-def keep_downloader_yaml(old: str) -> None:
-    """downstream.yaml as it was before a change, in the settings history."""
+def _archive_downloader_yaml(old: str) -> Path:
+    """Add a version to the settings history without removing any."""
     stamp_format = "%Y%m%d-%H%M%S-%f"
     stamp = datetime.now(timezone.utc).strftime(stamp_format)
     latest = max(
@@ -7193,17 +7193,38 @@ def keep_downloader_yaml(old: str) -> None:
     )
     if latest >= stamp:
         stamp = (datetime.strptime(latest, stamp_format) + timedelta(microseconds=1)).strftime(stamp_format)
-    write_atomic(CONFIG_HISTORY / f"{stamp}.yaml", old, PRIVATE)
+    archive = CONFIG_HISTORY / f"{stamp}.yaml"
+    write_atomic(archive, old, PRIVATE)
+    return archive
+
+
+def _prune_downloader_yaml() -> None:
     for extra in sorted(CONFIG_HISTORY.glob("*.yaml"), reverse=True)[CONFIG_KEEP:]:
         extra.unlink(missing_ok=True)
 
 
+def keep_downloader_yaml(old: str) -> None:
+    """downstream.yaml as it was before a change, in the settings history."""
+    _archive_downloader_yaml(old)
+    _prune_downloader_yaml()
+
+
 def _write_downloader_yaml_file(path: Path, old: str, new: str) -> tuple[Path, bool]:
-    """Keep the file as it was, then write the new one (non-destructively migrating legacy engine YAML)."""
+    """Keep the file as it was, then write the new one (non-destructively migrating legacy engine YAML).
+
+    Old versions go last, so a failed write leaves the history as it was and a crash loses no version."""
     write_path = _writable_downloader_yaml(path)
-    keep_downloader_yaml(old)
-    write_path.parent.mkdir(parents=True, exist_ok=True)
-    write_atomic(write_path, new)
+    archive = _archive_downloader_yaml(old)
+    try:
+        write_path.parent.mkdir(parents=True, exist_ok=True)
+        write_atomic(write_path, new)
+    except BaseException:
+        archive.unlink(missing_ok=True)
+        raise
+    try:
+        _prune_downloader_yaml()
+    except OSError as e:  # the new file is in place: the next save prunes again
+        print(f"Could not remove old versions of downstream.yaml: {no_credentials(e)}", flush=True)
     return write_path, bool(yaml_problem(old))  # saving over a broken file is how it gets fixed
 
 

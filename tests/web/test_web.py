@@ -1416,6 +1416,112 @@ def test_downloader_form_returns_values_matching_its_revision(tmp_path, monkeypa
     assert saved["base"] == web.fingerprint(f"tag: {saved['settings']['tag']}\n")
 
 
+@pytest.fixture(params=["settings", "apply"])
+def downloader_save(request, tmp_path, monkeypatch):
+    """Each route that saves downstream.yaml, with a config and a history of its own."""
+    from downstream.downloader.core.engine.types import ReloadResult
+    from downstream.web import web
+
+    conf = tmp_path / "config" / "downstream.yaml"
+    conf.parent.mkdir()
+    conf.write_text("tag: old\n")
+    history = tmp_path / "history"
+    monkeypatch.setattr(web, "CONFIG_HISTORY", history)
+    monkeypatch.setattr(web, "cdm_paths", lambda: (conf, None, None))
+    monkeypatch.setattr(web, "reauth", AsyncMock())
+    monkeypatch.setattr(web, "_engine", lambda _: FakeEngine())
+    monkeypatch.setattr(web, "_reload_config_async", AsyncMock(return_value=ReloadResult(applied=True)))
+
+    async def body():
+        edits = "settings" if request.param == "settings" else "fields"
+        return {"base": web.fingerprint(conf.read_text()), edits: {"tag": "new"}}
+
+    def save():
+        handler = web.downloader_settings if request.param == "settings" else web.downloader_yaml
+        post = SimpleNamespace(method="POST", match_info={"action": "apply"}, json=body)
+        return json.loads(asyncio.run(handler(post)).text)
+
+    def keep(count):
+        history.mkdir()
+        for n in range(count):
+            (history / f"20260101-000000-{n:06d}.yaml").write_text(f"tag: T{n}\n")
+
+    return SimpleNamespace(web=web, conf=conf, history=history, save=save, keep=keep)
+
+
+def _folder_contents(folder):
+    return {p.name: p.read_text() for p in folder.iterdir()}
+
+
+@pytest.mark.parametrize("kept", [3, 10])  # room for another version, and none
+def test_a_failed_downloader_save_leaves_the_config_and_its_history_unchanged(downloader_save, monkeypatch, kept):
+    import os
+    import stat
+
+    conf, history = downloader_save.conf, downloader_save.history
+    downloader_save.keep(kept)
+    before = _folder_contents(history)
+    at_write = {}
+    replace = os.replace
+
+    def disk_full(src, dst):
+        if Path(dst) == conf:
+            at_write.update(_folder_contents(history))
+            raise OSError(28, "No space left on device")
+        replace(src, dst)
+
+    with monkeypatch.context() as broken:
+        broken.setattr(os, "replace", disk_full)
+        with pytest.raises(OSError, match="No space left"):
+            downloader_save.save()
+    assert _folder_contents(conf.parent) == {"downstream.yaml": "tag: old\n"}
+    assert _folder_contents(history) == before
+    # A crash at that moment would have lost nothing: the old file was kept and no version was gone yet
+    assert sorted(at_write.values()) == sorted([*before.values(), "tag: old\n"])
+
+    answer = downloader_save.save()
+    assert answer["saved"] is True and conf.read_text() == "tag: new\n"
+    after = _folder_contents(history)
+    assert len(after) == min(kept + 1, downloader_save.web.CONFIG_KEEP)
+    (archived,) = after.keys() - before.keys()
+    assert after[archived] == "tag: old\n"
+    assert stat.S_IMODE((history / archived).stat().st_mode) == 0o600
+    assert before.keys() - after.keys() == ({min(before)} if kept == 10 else set())
+
+
+def test_a_config_folder_that_cannot_be_made_leaves_the_downloader_history_unchanged(downloader_save, monkeypatch):
+    conf, history = downloader_save.conf, downloader_save.history
+    downloader_save.keep(10)
+    before = _folder_contents(history)
+    blocked = conf.parent.parent / "blocked"
+    blocked.write_text("a file where the folder should go")
+    monkeypatch.setattr(downloader_save.web, "_writable_downloader_yaml", lambda _: blocked / "downstream.yaml")
+    with pytest.raises(OSError):
+        downloader_save.save()
+    assert conf.read_text() == "tag: old\n"
+    assert _folder_contents(history) == before
+
+
+def test_a_downloader_history_that_cannot_be_written_stops_the_save(downloader_save):
+    conf, history = downloader_save.conf, downloader_save.history
+    history.write_text("a file where the folder should go")
+    with pytest.raises(OSError):
+        downloader_save.save()
+    assert _folder_contents(conf.parent) == {"downstream.yaml": "tag: old\n"}
+    assert history.read_text() == "a file where the folder should go"
+
+
+def test_an_old_downloader_version_that_cannot_be_removed_does_not_fail_the_save(downloader_save):
+    conf, history = downloader_save.conf, downloader_save.history
+    downloader_save.keep(10)
+    odd = history / "20250101-000000-000000.yaml"
+    odd.mkdir()  # a folder, which unlink refuses
+    answer = downloader_save.save()
+    assert answer["saved"] is True and conf.read_text() == "tag: new\n"
+    kept = [p.read_text() for p in sorted(history.glob("*.yaml"), reverse=True) if p != odd]
+    assert kept == ["tag: old\n", *(f"tag: T{n}\n" for n in range(9, 0, -1))]
+
+
 def test_a_broken_downloader_yaml_is_left_intact_and_the_alerts_still_go(tmp_path, monkeypatch):
     import asyncio
     from datetime import datetime, timezone
