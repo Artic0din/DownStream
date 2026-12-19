@@ -265,6 +265,9 @@ def offline_page(request) -> list[Request]:
         page = request.getfixturevalue("page")
         page.set_default_timeout(5_000)
         page.route(ELSEWHERE, block)
+        # fill() sends no key press. WebKit then runs a waiting redraw between the edit and React's input handler, which
+        # puts the old text back. Any listener on the event before the edit lets that redraw finish first, as a key does.
+        page.context.add_init_script("addEventListener('beforeinput', () => {}, true)")
     return aborted
 
 
