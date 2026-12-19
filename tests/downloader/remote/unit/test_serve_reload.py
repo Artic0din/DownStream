@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import importlib
 import logging
+import zlib
+from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -13,12 +17,14 @@ from aiohttp import web
 
 from downstream.downloader.commands import serve as serve_cmd
 from downstream.downloader.core import config as config_module
+from downstream.downloader.core.api import service_launch, session_store
 from downstream.downloader.core.api.download_manager import DownloadQueueManager
 from downstream.downloader.core.api.events import bus
 from downstream.downloader.core.api.auth_policy import dashboard_authentication
 from downstream.downloader.core.api.routes import setup_routes
 from downstream.downloader.core.api.session_store import SessionStore
 from downstream.downloader.core.config import config
+from downstream.downloader.core.engine import EmbeddedEngine
 
 pytestmark = pytest.mark.unit
 
@@ -49,11 +55,14 @@ def running(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[web.Applic
     return app, path
 
 
-def _write(path: Path, **serve: object) -> None:
+def _write(path: Path, *, cache: Path | None = None, **serve: object) -> None:
+    directories = {"wvds": str(path.parent / "wvds"), "prds": str(path.parent / "prds")}
+    if cache is not None:
+        directories["cache"] = str(cache)
     path.write_text(
         yaml.safe_dump(
             {
-                "directories": {"wvds": str(path.parent / "wvds"), "prds": str(path.parent / "prds")},
+                "directories": directories,
                 "serve": {"api_secret": "api", **serve},
             }
         ),
@@ -157,6 +166,125 @@ async def test_a_reload_that_moves_the_cache_leaves_no_ended_session_cache_behin
 
     assert not (old / "_sessions").exists()
     assert not (new / "_sessions").exists()
+
+
+@pytest.fixture
+def move_cache(
+    running: tuple[web.Application, Path], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> Callable[[Path], None]:
+    app, path = running
+    monkeypatch.setattr(config.directories, "cache", tmp_path / "a")
+    monkeypatch.setattr(session_store, "session_store", SessionStore())
+
+    def move(root: Path) -> None:
+        _write(path, cache=root, users={"old": {"devices": ["dev"]}})
+        assert _reload(app)
+        assert config.directories.cache == root
+
+    return move
+
+
+def _cache_file(root: Path, tag: str, key: str, value: str) -> Path:
+    directory = root / tag
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"{key}.json"
+    path.write_text(value, encoding="utf8")
+    return path
+
+
+@pytest.mark.parametrize("last", ["c", "a"])
+async def test_delete_after_cache_moves_returns_the_latest_files_and_preserves_other_sessions(
+    move_cache: Callable[[Path], None], tmp_path: Path, last: str
+) -> None:
+    store = session_store.get_session_store()
+    tag, other = "_sessions/k/s/EXAMPLE", "_sessions/k/other/EXAMPLE"
+    a, b, final = tmp_path / "a", tmp_path / "b", tmp_path / last
+    await store.create("EXAMPLE", None, session_id="s", cache_tag=tag, client_auth=True)
+    _cache_file(a, tag, "tokens", "1")
+    _cache_file(a, tag, "profile", "2")
+    retired = _cache_file(a, other, "old", "3")
+    await asyncio.to_thread(move_cache, b)
+    await store.create("EXAMPLE", None, session_id="other", cache_tag=other, client_auth=True)
+    _cache_file(b, tag, "tokens", "4")
+    _cache_file(b, tag, "middle", "5")
+    await asyncio.to_thread(move_cache, final)
+    _cache_file(final, tag, "tokens", "6")
+    siblings = [_cache_file(root, other, "sibling", "7") for root in (b, final)]
+
+    auth = EmbeddedEngine().auth
+    cache = await auth.close_session("s")
+    assert {k: zlib.decompress(base64.b64decode(v)) for k, v in cache.items()} == {
+        "profile": b"2",
+        "middle": b"5",
+        "tokens": b"6",
+    }
+    for root in (a, b, final):
+        assert root.is_dir()
+        assert not (root / tag).exists()
+    assert all(path.read_text() == "7" for path in siblings)
+    assert retired.read_text() == "3"
+    other_cache = await auth.close_session("other")
+    if last == "c":
+        assert set(other_cache) == {"sibling"}
+        assert retired.read_text() == "3"
+    else:
+        assert set(other_cache) == {"sibling", "old"}
+        assert not retired.exists()
+
+
+@pytest.mark.parametrize("ending", ["delete", "expire", "shutdown", "busy"])
+async def test_cleanup_after_cache_moves(move_cache: Callable[[Path], None], tmp_path: Path, ending: str) -> None:
+    store = session_store.get_session_store()
+    tag = "_sessions/k/s/EXAMPLE"
+    entry = await store.create("EXAMPLE", None, cache_tag=tag)
+    a, b, c = tmp_path / "a", tmp_path / "b", tmp_path / "c"
+    _cache_file(a, tag, "tokens", "1")
+    await asyncio.to_thread(move_cache, b)
+    _cache_file(b, tag, "tokens", "2")
+    await asyncio.to_thread(move_cache, c)
+    _cache_file(c, tag, "tokens", "3")
+
+    if ending == "expire":
+        entry.idle_since -= store.ttl + 1
+        assert await store.cleanup_expired() == 1
+    elif ending == "shutdown":
+        await store.close()
+    elif ending == "busy":
+        async with entry.work():
+            assert await store.delete(entry.session_id)
+            _cache_file(b, tag, "late", "4")
+        await store.close()
+    else:
+        assert await store.delete(entry.session_id)
+    for root in (a, b, c):
+        assert root.is_dir()
+        assert not (root / "_sessions").exists()
+
+
+@pytest.mark.usefixtures("example_service")
+async def test_cache_moves_during_session_creation(
+    move_cache: Callable[[Path], None], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a, b, c = tmp_path / "a", tmp_path / "b", tmp_path / "c"
+
+    def launch(purpose: service_launch.SessionLaunch, *args: object) -> service_launch.Launched:
+        _cache_file(a, purpose.cache_dir, "initial", "1")
+        move_cache(b)
+        _cache_file(b, purpose.cache_dir, "middle", "2")
+        move_cache(c)
+        service = SimpleNamespace(log=LOG, authenticate=lambda *_: None, close=lambda: None)
+        return service_launch.Launched(service, None, None)
+
+    monkeypatch.setattr(service_launch, "launch_served", launch)
+    auth = EmbeddedEngine().auth
+    created = await auth.create_session("EXAMPLE", title_id="movie")
+    entry = session_store.get_session_store().peek(created.session_id)
+    assert entry is not None and entry.login is not None
+    await entry.login
+    cache = await auth.close_session(created.session_id)
+    assert set(cache) == {"initial", "middle"}
+    for root in (a, b, c):
+        assert not (root / "_sessions").exists()
 
 
 def test_reload_with_a_limit_changes_the_job_share_only(running: tuple[web.Application, Path]) -> None:
