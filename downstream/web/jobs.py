@@ -2561,7 +2561,11 @@ class JobStore:
         return self._change_child(job_id, item_id, clear)
 
     def start_listed_fallback(self, job_id: str, item_id: str) -> DownstreamJob:
-        return self._change_child(job_id, item_id, lambda child, _: replace(child, listed_fallback_started=True))
+        def started(child: JobChild, _: StoreDocument) -> JobChild:
+            # one stopped meanwhile is left as it is: submit_job() then refuses to start its download
+            return replace(child, listed_fallback_started=True) if child.state in ACTIVE_CHILD_STATES else child
+
+        return self._change_child(job_id, item_id, started)
 
     def mark_child_downloading(
         self, job_id: str, child_or_item_id: str, *, now: datetime | None = None

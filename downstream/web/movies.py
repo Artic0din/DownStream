@@ -1062,7 +1062,8 @@ def _improves_file(movie: Mapping, ladder: Mapping, step: int, track: Mapping) -
     file = movie_file_track(movie.get("movieFile") or {})
     had, offered = quality.video_track_rank_key(file)[:2], quality.video_track_rank_key(track)[:2]
     return (
-        0 < had[0]
+        bool(file["codec"])
+        and 0 < had[0]
         and had <= offered
         and quality.should_upgrade_candidate(current_step=quality.step_of(ladder, file), candidate_step=step)[0]
     )

@@ -204,10 +204,13 @@ def film(env: Any, monkeypatch: pytest.MonkeyPatch) -> Film:  # noqa: F811
 
 @pytest.mark.parametrize("answer", [REFUSED, NO_TRACK, failed("TRACK_NOT_FOUND", "No video")])
 def test_the_listed_step_is_downloaded_when_the_service_cant_supply_the_unlisted_one(film: Film, answer: dict) -> None:
+    film.ladder([{**HEVC, "range": "HDR10"}, {**AVC, "min": 720, "max": 720}])
     film.engine.answers["HEVC"] = answer
     film.admit()
     assert film.run() == "completed"
     assert film.engine.asked == ["HEVC", "AVC"]
+    wanted = [(job["parameters"]["quality"], job["parameters"]["range"]) for job in film.engine.jobs.values()]
+    assert wanted == [([1080], ["HDR10"]), ([720], ["SDR"])]
     assert film.files == [NAMES["AVC"]]
 
 
@@ -379,6 +382,22 @@ def test_a_stop_that_the_refusal_beat_still_ends_the_download(film: Film) -> Non
     assert film.engine.asked == ["HEVC"] and film.engine.jobs["00000001"]["status"] == "failed"
 
 
+@pytest.mark.parametrize("write", ["_clear_ended_attempt", "start_listed_fallback"])
+def test_a_stop_as_the_listed_step_is_taken_still_ends_the_download(film: Film, write: str) -> None:
+    owner = film.sync if write.startswith("_") else film.sync.job_store()
+    real = getattr(owner, write)
+
+    def stopped_first(*a: Any, **kw: Any) -> Any:
+        film.call(film.web.stop_job, batch=film.batch)
+        return real(*a, **kw)
+
+    film.admit()
+    film.monkeypatch.setattr(owner, write, stopped_first)
+    assert film.run() == "stopped"
+    assert film.engine.asked == ["HEVC"]
+    assert (film.card["outcome"], film.card["cause"]) == ("stopped", "Stopped before it started")
+
+
 @pytest.mark.parametrize("stop", [True, False], ids=["stopped", "resumed"])
 def test_a_job_paused_during_the_first_step_holds_the_second(film: Film, stop: bool) -> None:
     film.admit()
@@ -541,6 +560,17 @@ def test_a_restart_never_takes_the_listed_step_over_a_video_already_written(film
     assert film.engine.asked == ["HEVC"]
 
 
+def test_a_restart_that_cant_tell_where_the_first_step_wrote_takes_no_other(film: Film) -> None:
+    def forget(engine: Engine) -> None:
+        for job in engine.jobs.values():
+            del job["parameters"]["output_dir"]
+            job.update(REFUSED)
+
+    assert kill_and_restart(film, on_read="HEVC", change=forget) == "failed"
+    assert film.engine.asked == ["HEVC"]
+    assert film.card["cause"] == REFUSED["error_message"]
+
+
 def test_a_restart_tells_why_another_failure_ended_the_first_step(film: Film) -> None:
     film.engine.answers["HEVC"] = failed("DOWNLOAD_ERROR", "Widevine licence refused")
     assert kill_and_restart(film, on_read="HEVC", change=ended) == "failed"
@@ -578,7 +608,7 @@ def test_a_ladder_that_tries_nothing_unlisted_stores_no_listed_step(film: Film) 
 
 
 def on_disk(codec: str, resolution: str, **info: str) -> dict[str, Any]:
-    media = {"videoCodec": codec, "resolution": resolution, **info} if codec else None
+    media = {"videoCodec": codec, "resolution": resolution, **info} if resolution else None
     return {"hasFile": True, "movieFile": {"id": 5, "mediaInfo": media}}
 
 
@@ -591,8 +621,9 @@ def on_disk(codec: str, resolution: str, **info: str) -> dict[str, Any]:
         (on_disk("AVC", "1920x1080"), False),
         (on_disk("HEVC", "3840x2160", videoDynamicRangeType="DV HDR10"), False),
         (on_disk("", ""), False),
+        (on_disk("", "1920x1080"), False),
     ],
-    ids=["lower-step", "off-ladder-smaller", "first-step", "same-step", "off-ladder-better", "unknown"],
+    ids=["lower-step", "off-ladder-smaller", "first-step", "same-step", "off-ladder-better", "unknown", "no-codec"],
 )
 def test_a_listed_step_replaces_only_a_worse_file(film: Film, file: dict, falls_back: bool) -> None:
     film.admit(film.request(**file))
