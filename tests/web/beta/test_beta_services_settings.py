@@ -16,6 +16,7 @@ from beta_harness import (
     PASSWORD,
     RADARR_KEY,
     RADARR_URL,
+    SETTLED,
     SIGN_IN_PROMPT,
     SONARR_URL,
     assert_accessible,
@@ -990,6 +991,7 @@ def test_the_index_sums_up_each_place_and_keeps_what_was_typed(downstream, tmp_p
     wait_until(lambda: server.config()["settings"].get("late_warning_hours") == 37)
     main.get_by_role("link", name="Settings", exact=True).click()
     expect(place("Automation")).not_to_contain_text("Unsaved")
+    page.wait_for_function(SETTLED)
     assert_accessible(page)
 
 

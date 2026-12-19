@@ -11,6 +11,7 @@ from beta_harness import (
     FAILED_RUN,
     HEADERS,
     PASSWORD,
+    SETTLED,
     assert_accessible,
     configured,
     on_screen,
@@ -136,6 +137,7 @@ def test_no_downloads_and_nothing_waiting(downstream, tmp_path, screen):
     screen.goto(screen.url.replace("#/downloads", "#/downloads/waiting"))
     expect(screen.get_by_role("heading", name="Nothing Waiting")).to_be_visible()
     expect(screen.get_by_role("main").get_by_role("link", name="Downloads")).to_be_visible()  # back
+    screen.wait_for_function(SETTLED)
     assert_accessible(screen)
 
 
@@ -196,7 +198,8 @@ def test_downloads_show_their_progress_an_approval_and_why_a_job_paused(downstre
 def test_an_import_refused_shows_the_servers_words_on_its_row(downstream, tmp_path, screen):
     answer(screen, "leftovers/import", DOWNLOADING, status=409)
     downloads(downstream, tmp_path, screen, seed=True)
-    if screen.viewport_size["width"] == 390:
+    phone = screen.viewport_size["width"] == 390
+    if phone:
         screen.get_by_role("link", name=re.compile("Ready to Import")).click()
     waiting = screen.get_by_role("region", name="Ready to Import")
     waiting.get_by_role("button", name="Import Harbor Lights S01E02").click()
@@ -204,6 +207,8 @@ def test_an_import_refused_shows_the_servers_words_on_its_row(downstream, tmp_pa
     expect(waiting.get_by_role("button", name="Import Harbor Lights S01E02")).not_to_have_attribute(
         "aria-busy", "true"
     )  # can try again
+    if phone:
+        screen.wait_for_function(SETTLED)
     assert_accessible(screen)
 
 
@@ -1101,6 +1106,7 @@ def test_real_paginated_runs_filter_show_more_and_deep_link(downstream, tmp_path
     wide.goto(f"{server.url}/#/downloads/log/{old_id}")
     expect(wide.locator(f'[data-key="l:{old_id}"]')).to_be_visible()
     assert any(f"run_id={old_id}" in u for u in seen_urls)
+    wide.wait_for_function(SETTLED)
     assert_accessible(wide)
 
 
