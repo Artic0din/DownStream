@@ -169,6 +169,13 @@ class World:
             thread.join(30)
             assert not thread.is_alive()
 
+    def sweep(self) -> None:
+        """What a start does with the journals, when the queue it read a moment earlier is out of date by then."""
+        import downstream.web.web as web
+
+        self.sync.COORDINATOR.reconcile_startup = lambda _probe: []
+        importlib.reload(web).resume_queue()
+
     def card(self, outcome: str) -> dict:
         return next(c for c in self.sync.list_run_cards() if c.get("outcome") == outcome)
 
@@ -302,8 +309,9 @@ def test_replace_after_an_original_could_not_be_restored_leaves_no_stray_backup(
     world.assert_nothing_left()
 
 
+@pytest.mark.parametrize("restarted", [False, True])
 @pytest.mark.parametrize("policy", ["keep_both", "refuse", "replace"])
-def test_a_publish_that_could_not_be_marked_or_undone_is_replaced_by_the_retry(make, monkeypatch, policy):
+def test_a_publish_that_could_not_be_marked_or_undone_is_replaced_by_the_retry(make, monkeypatch, policy, restarted):
     """Every file was moved, then the data folder and the moves back both failed: the item failed, so its files go."""
     world = make()
     put(world.out, OLD if policy == "replace" else {})
@@ -314,6 +322,9 @@ def test_a_publish_that_could_not_be_marked_or_undone_is_replaced_by_the_retry(m
         fail_rollback(world, monkeypatch, policy, good=len(FILES))
     assert world.sync._flush_publish is flush
     assert downloaded(1).items() <= world.contents().items()
+    if restarted:
+        world.restart()
+        assert world.contents() == (OLD if policy == "replace" else {})  # what a failed download should leave
 
     assert world.retry() == "completed"
 
@@ -505,11 +516,10 @@ def test_another_title_publishes_to_the_folder_beside_a_live_part_publish(make, 
 def test_the_sweep_asks_who_is_live_now_not_when_the_queue_was_read(make, monkeypatch):
     """A download admitted while the queue is restored can publish before the sweep reaches its journal."""
     world = make()
-    stale: list = []
     live, journal = live_part_publish(world, monkeypatch, files={})
     before = world.contents()
 
-    world.sync.settle_publish_journals(stale, world.sync.COORDINATOR)
+    world.sweep()
 
     assert world.contents() == before and [p.read_bytes() for p in world.journals] == [journal]
     # Once ended, that attempt cannot start again, so the sweep can settle it at any later moment.
@@ -519,8 +529,33 @@ def test_the_sweep_asks_who_is_live_now_not_when_the_queue_was_read(make, monkey
     store.retry_item(live, world.child(live).id)
     with pytest.raises(jobs.AttemptConflict):
         store.start_child_attempt(live, world.child(live).id, attempt)
-    world.sync.settle_publish_journals(stale, world.sync.COORDINATOR)
+    world.sweep()
     assert world.contents() == {} and world.journals == []
+
+
+def test_the_sweep_leaves_a_journal_without_a_card_while_any_attempt_is_live(make, monkeypatch):
+    world = make()
+    live, journal = live_part_publish(world, monkeypatch, files={})
+    world.sync.delete_run_cards([world.journals[0].stem], remove_sidecars=False)
+    before = world.contents()
+
+    world.sweep()
+    assert world.contents() == before and [p.read_bytes() for p in world.journals] == [journal]
+
+    world.sync.job_store().stop_child(live, world.child(live).id)
+    world.sweep()
+    assert world.contents() == {} and world.journals == []
+
+
+def test_the_sweep_touches_nothing_while_the_job_store_cannot_be_read(make, monkeypatch):
+    world = make()
+    fail_rollback(world, monkeypatch, "keep_both")
+    before, journal = world.contents(), world.journals[0].read_bytes()
+    with monkeypatch.context() as patch:
+        patch.setattr(jobs.JobStore, "load", lambda *_: (_ for _ in ()).throw(jobs.JobStoreError("busy")))
+        world.sweep()  # and the start goes on
+
+    assert world.contents() == before and [p.read_bytes() for p in world.journals] == [journal]
 
 
 # ---- Other names for the same destination ----
@@ -550,6 +585,19 @@ def test_a_leftover_that_differs_only_in_case_is_cleared(make, monkeypatch):
 
     assert world.contents() == downloaded(2)
     world.assert_nothing_left()
+
+
+def test_every_spelling_of_a_name_a_live_attempt_claims_is_taken(make, monkeypatch):
+    world = make()
+    world.engine.files = ("MOVIE.mkv", "MOVIE.en.srt")
+    _, journal = live_part_publish(world, monkeypatch, files={})
+    before = world.contents()
+    world.engine.files = ("Movie.mkv", "movie.mkv")
+
+    assert world.run(world.admit("replace", title="other")) == "failed"
+
+    assert "Another download has not finished publishing Movie.mkv" in world.card("failed")["cause"]
+    assert world.contents() == before and [p.read_bytes() for p in world.journals] == [journal]
 
 
 def test_a_retry_that_names_its_files_otherwise_still_clears_the_leftover(make, monkeypatch):
@@ -814,7 +862,7 @@ def test_a_stopped_items_finished_publish_stays_when_it_is_downloaded_again(make
     assert world.retry() == "completed"
 
     assert world.contents() == {**downloaded(1), **downloaded(2, numbered=" (1)")}
-    world.sync.settle_publish_journals(world.sync.job_store().load())
+    world.sweep()
     world.assert_nothing_left()
     assert world.contents() == {**downloaded(1), **downloaded(2, numbered=" (1)")}
 

@@ -507,10 +507,10 @@ def restart(world: World) -> None:
             return observe(world, (child.attempt_job_id, child.attempt_backend or BUILTIN))
         return observe(world, unconfirmed.get((job.id, child.id)))
 
-    records = world.coord.reconcile_startup(probe)
+    world.coord.reconcile_startup(probe)
     journals = world.coord.runs_dir() / "publish-journals"
     left = len(list(journals.glob("*.json")))
-    sync.settle_publish_journals(records, world.coord)
+    sync.settle_publish_journals(world.coord)
     settled = left - len(list(journals.glob("*.json")))
     world.trace.append(f"restart lost={sorted(lost)}" + (f" settled={settled}" if settled else ""))
 

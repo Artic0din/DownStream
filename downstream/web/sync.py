@@ -9954,22 +9954,28 @@ def _publish_is_live(card: Mapping, coord: JobCoordinator) -> bool:
     return attempt is not None and card.get("job_id") in (None, "", attempt)
 
 
-def settle_publish_journals(records: Iterable[jobs.DownstreamJob], coordinator: JobCoordinator | None = None) -> None:
+def _publish_failed(card: Mapping | None) -> bool:
+    """Whether a journal's run reported a failure, so even a complete set of its files goes and the originals return.
+    A kill leaves no outcome: a complete set is then a finished download."""
+    return card is not None and card.get("outcome") not in (None, "", "downloaded")
+
+
+def settle_publish_journals(coordinator: JobCoordinator | None = None) -> None:
     """At startup, settle each interrupted publish whose attempt will not resume (a worker that forgot it, say), and
     drop the record of each finished one whose outcome is saved.
 
     A live attempt's resumed run settles its own journal when it publishes again.
     """
     coord = current_coordinator(coordinator)
-    live = any(child.attempt_job_id for job in records if job.state in jobs.ACTIVE_JOB_STATES for child in job.children)
     for journal in _publish_journals(coord):
         try:
             card = read_run_card(journal.stem, coordinator=coord, strict=True)
-            if live if card is None else _publish_is_live(card, coord):
+            # Without its run card, it may belong to any attempt still live.
+            if coord.live_attempts() if card is None else _publish_is_live(card, coord):
                 continue
         except OSError:
             continue
-        _discard_staging(_staging_root(coord) / journal.stem, coord, forget=True)
+        _discard_staging(_staging_root(coord) / journal.stem, coord, undo=_publish_failed(card), forget=True)
 
 
 def _published_attempt(child: jobs.JobChild, coord: JobCoordinator) -> tuple[Path, list[PublishEntry]] | None:
@@ -10039,7 +10045,7 @@ def _unsettled_publish(entries: list[PublishEntry]) -> JobFailed:
     )
 
 
-def _other_publishes(run: EpisodeRun, staging: Path, wanted: Mapping[str, Path], *, settle: bool) -> dict[Path, Path]:
+def _other_publishes(run: EpisodeRun, staging: Path, wanted: Sequence[Path], *, settle: bool) -> dict[Path, Path]:
     """Deal with the part-done publishes of other attempts, before this one picks its names in ``wanted``.
 
     With ``settle``, each one that a dead attempt left at those names, or an earlier attempt of this item anywhere, is
@@ -10048,6 +10054,7 @@ def _other_publishes(run: EpisodeRun, staging: Path, wanted: Mapping[str, Path],
     one to treat as taken.
     """
     coord, item = run.coordinator, run.card.get("childId")
+    names = {_name_key(dst) for dst in wanted}
     claimed: dict[Path, Path] = {}
     for journal in _publish_journals(coord):
         if journal.stem == staging.name:
@@ -10064,15 +10071,15 @@ def _other_publishes(run: EpisodeRun, staging: Path, wanted: Mapping[str, Path],
             continue  # it names no files that can be trusted: whatever is there is an ordinary collision
         if not entries or _publish_done(entries):
             continue
-        at_names = {_name_key(p) for _, src, dst, _ in entries for p in (dst, dst.with_name(src.name))} & wanted.keys()
+        at_names = {_name_key(p) for _, src, dst, _ in entries for p in (dst, dst.with_name(src.name))} & names
         if at_names and not same_item and card is not None and _publish_is_live(card, coord):
-            claimed.update((wanted[key], journal) for key in at_names & {_name_key(dst) for _, _, dst, _ in entries})
+            taken = {_name_key(dst) for _, _, dst, _ in entries}
+            claimed.update((dst, journal) for dst in wanted if _name_key(dst) in taken)
         elif at_names or same_item:
             # Without its run card, it may belong to any other attempt still live.
             unknown = card is None and any(live != item for live in coord.live_attempts())
             if settle and not unknown:
-                # A complete set goes only when its run reported a failure: after a kill it is a finished download.
-                _discard_staging(other, coord, undo=same_item and bool(card and card.get("outcome")), forget=True)
+                _discard_staging(other, coord, undo=_publish_failed(card), forget=True)
             elif not settle:
                 raise _unsettled_publish(entries)
         claimed.update((dst, journal) for _, _, dst, _ in entries)
@@ -10167,7 +10174,7 @@ def _publish_staged_direct_outputs(
     target_dir = jobs.direct_output_path(str(out), downloads_root)
     target_dir.mkdir(parents=True, exist_ok=True)
     target_resolved = target_dir.resolve()
-    wanted = {_name_key(dst): dst for dst in (target_resolved / rel_path for rel_path, *_ in staged_entries)}
+    wanted = [target_resolved / rel_path for rel_path, *_ in staged_entries]
     _other_publishes(run, staging_resolved, wanted, settle=True)
 
     lock_dirs = sorted(

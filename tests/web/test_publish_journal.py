@@ -555,7 +555,7 @@ def test_startup_preserves_staging_on_state_db_error_during_journal_owner_lookup
     monkeypatch.setattr(sync, "_move_with_exdev_fallback", real_move)
     monkeypatch.setattr(sync, "read_run_card", lambda *_a, **_k: (_ for _ in ()).throw(StateDBError("busy")))
 
-    sync.settle_publish_journals([], sync.COORDINATOR)
+    sync.settle_publish_journals(sync.COORDINATOR)
 
     assert sync._publish_journal_path(stage, sync.COORDINATOR).is_file()
     assert stage.is_dir()
@@ -574,15 +574,15 @@ def test_startup_missing_run_row_preserves_staging_only_when_live_attempts_exist
     sync.delete_run_cards([run.id], coordinator=sync.COORDINATOR, remove_sidecars=False)
     store = sync.job_store()
     store.start_child_attempt(run.card["batch"], run.card["childId"], "attempt-live", backend="")
-    live_records = store.load()
 
     # With a live attempt present, confirmed missing row preserves staging & journal.
-    sync.settle_publish_journals(live_records, sync.COORDINATOR)
+    sync.settle_publish_journals(sync.COORDINATOR)
     assert sync._publish_journal_path(stage, sync.COORDINATOR).is_file()
     assert stage.is_dir()
 
     # With no live attempts, confirmed missing row settles journal and restores backups.
-    sync.settle_publish_journals([], sync.COORDINATOR)
+    store.stop_child(run.card["batch"], run.card["childId"])
+    sync.settle_publish_journals(sync.COORDINATOR)
     assert not sync._publish_journal_path(stage, sync.COORDINATOR).exists()
     assert not stage.exists()
     assert _contents(out) == {"movie.en.srt": "old movie.en.srt", "movie.mkv": "old movie.mkv"}
