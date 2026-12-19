@@ -17,7 +17,7 @@ import threading
 import time
 import uuid
 from collections import Counter, deque
-from collections.abc import AsyncIterator, Iterable, Iterator, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -83,6 +83,38 @@ def session_not_found(session_id: str) -> APIError:
     )
 
 
+@dataclass(eq=False)
+class Lending:
+    """The lend of the server's device to the service of one remote session: the one thing that turns it to lent mode.
+
+    It is older than the session entry, as the service can take the device on any thread once it is built. An entry
+    made after the lend starts in lent mode.
+    """
+
+    lent: bool = False
+    entry: SessionEntry | None = field(default=None, repr=False)
+    lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+    def lend(self, take_identity: Callable[[], None]) -> None:
+        """Turn the session to lent mode, and only then give the service the server's identity; a second lend does neither."""
+        with self.lock:
+            if self.lent:
+                return
+            self.lent = True
+            self._turn_entry()
+            take_identity()
+
+    def attach(self, entry: SessionEntry) -> None:
+        """Take the entry of the session before any request can reach it."""
+        with self.lock:
+            self.entry = entry
+            self._turn_entry()
+
+    def _turn_entry(self) -> None:
+        if self.lent and self.entry is not None and not self.entry.licensing.server_device:
+            self.entry.licensing = self.entry.licensing.lent()
+
+
 @dataclass
 class SessionEntry:
     """A single authenticated remote session with a service."""
@@ -106,6 +138,7 @@ class SessionEntry:
     cache_roots: CacheRoots = field(default_factory=CacheRoots, repr=False, compare=False)
     server_account: str | None = None  # profile name when the server lent its own account
     licensing: LicensingMode = NO_DEVICE
+    lending: Lending | None = field(default=None, repr=False, compare=False)
     client_auth: bool = False  # the login is the client's: it succeeded without a server account
     auth_only: bool = False  # a sign-in-only session: it has no title, and refuses title and track lookups
     policy: KeyPolicy | None = field(default=None, repr=False)  # the API key policy the session was created with
@@ -133,6 +166,8 @@ class SessionEntry:
             self.input_bridge.channel = self.channel
         if self.log_buffer is not None:
             self.log_buffer.listener = self.channel.log
+        if self.lending is not None:
+            self.lending.attach(self)
 
     @property
     def auth_status(self) -> AuthStatus:
@@ -418,6 +453,7 @@ class SessionStore:
         cache_tag: str | None = None,
         policy: KeyPolicy | None = None,
         licensing: LicensingMode = NO_DEVICE,
+        lending: Lending | None = None,
         client_auth: bool = False,
         auth_only: bool = False,
         client: dict[str, Any] | None = None,
@@ -465,6 +501,7 @@ class SessionStore:
                 cache_roots=pending.cache_roots if pending is not None else CacheRoots(),
                 policy=policy,
                 licensing=licensing,
+                lending=lending,
                 client_auth=client_auth,
                 auth_only=auth_only,
                 client=client or {},

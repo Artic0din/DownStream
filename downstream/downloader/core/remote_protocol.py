@@ -210,10 +210,11 @@ class Licensor(StrEnum):
 
 @dataclass(frozen=True)
 class LicensingMode:
-    """Who licenses a remote session, its licence cap and its access to the server vault, fixed at session create.
+    """Who licenses a remote session, its licence cap and its access to the server vault.
 
-    Only a client-device session, lent or not, can read the server vault. On the wire it is the fields
-    ``server_cdm``, ``server_cdm_max_height``, ``server_vault`` and ``server_device``.
+    Session create fixes it, but a service that takes the server's device later turns client-device mode into
+    :meth:`lent` on the server. Only a client-device session, lent or not, can read the server vault. On the wire it
+    is the fields ``server_cdm``, ``server_cdm_max_height``, ``server_vault`` and ``server_device``.
     """
 
     licensor: Licensor

@@ -303,13 +303,20 @@ def license_response(data: LicenseRequest, session: Any, session_id: str, policy
                 pssh_b64 = None
 
         certificate = data.get("is_certificate") is True
-        if licensing.server_device and not certificate:
-            denied = server_keys.live_licence_refusal(session, track)
-            if denied:
-                raise denied
-        return handle_proxy_license(
-            service, title, track, challenge_b64, drm_type, certificate=certificate, pssh_b64=pssh_b64
-        )
+
+        def refuse_lent_device() -> None:
+            if session.licensing.server_device and not certificate:
+                denied = server_keys.live_licence_refusal(session, track)
+                if denied:
+                    raise denied
+
+        refuse_lent_device()
+        try:
+            return handle_proxy_license(
+                service, title, track, challenge_b64, drm_type, certificate=certificate, pssh_b64=pssh_b64
+            )
+        finally:
+            refuse_lent_device()  # the service can take the server's device while it makes the licence
     except APIError:
         raise
     except SystemExit:

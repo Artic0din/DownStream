@@ -140,7 +140,9 @@ its device loads only once the service picks its client kind. Above the licence 
 with `403 SERVER_CDM_CAPPED`. A request that sets one of the service's `SERVER_DEVICE_OPTIONS` keeps the
 server CDM. Without the server CDM, a create with a client device gets the client-device mode, and any other
 create gets the no-device mode. A service
-that calls `lend_server_device()` turns a client-device mode into the lent-device mode.
+that calls `lend_server_device()` turns a client-device mode into the lent-device mode. It can do so after
+the create response, while it signs in or lists tracks. From then on the server withholds what the lent-device
+mode withholds, and refuses the licence relay with `403 SERVER_CDM_CAPPED` and the reason `server_device`.
 
 The user's view of each mode is in [Who licenses the tracks](../../guide/remote-sessions.md#who-licenses-the-tracks).
 
@@ -309,8 +311,8 @@ credentials. The other four fields give the [licensing mode](#licensing-modes).
 
 When the login succeeds and the remote session uses no server account, the login belongs to the
 client: the client gets cookies, auth headers and the cache files back. A remote session on the
-server's device (lent-device mode) gives the client its cookies, but no auth headers and no cache
-files. A server-account remote session sends no cookies and no auth headers, drops secret-looking
+server's device (lent-device mode) sends no cookies, no auth headers and no cache files, and drops
+secret-looking keys from track data. A server-account remote session sends no cookies and no auth headers, drops secret-looking
 keys from track data, and keeps the cache on the server.
 
 | Status | Error code | Meaning |

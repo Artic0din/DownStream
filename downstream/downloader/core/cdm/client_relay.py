@@ -67,8 +67,9 @@ class ClientDeviceCdm:
         """
         if self.server_device is None:
             raise ValueError("This server has no device to lend")
+        device = self.server_device()
         self.lent = True
-        return self.server_device()
+        return device
 
     def open(self) -> bytes:
         session_id = uuid.uuid4().bytes

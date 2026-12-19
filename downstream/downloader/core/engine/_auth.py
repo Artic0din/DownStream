@@ -227,7 +227,8 @@ class EmbeddedAuth:
                 else {}
             )
             await store.delete(session_id)
-            return dict(cache_data)
+            # the service can take the server's device until here, and its files are the server's from then on
+            return dict(cache_data) if session_handlers.client_owns_login(session) else {}
 
         return await self._runtime.run("session_delete", _op, policy=policy, categorize_unknown=False)
 

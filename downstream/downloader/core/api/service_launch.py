@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any, Final, Literal, NamedTuple
 
 import click
@@ -23,6 +23,8 @@ from downstream.downloader.core.api.service_options import (
     LIST_HANDLER_TRANSPORT_KEYS,
     SESSION_TRANSPORT_KEYS,
 )
+from downstream.downloader.core.api.session_store import Lending
+from downstream.downloader.core.cacher import Cacher
 from downstream.downloader.core.cdm.choice import (
     choose_cdm,
     drm_system,
@@ -360,6 +362,7 @@ class SessionLaunch:
     auth_only: bool = False
     local_server_auth: bool = False
     cdm_clients: tuple[str, ...] | None = None
+    lending: Lending = field(default_factory=Lending)
 
 
 class Launched(NamedTuple):
@@ -416,14 +419,20 @@ def launch_served(
                 server_config, client_config, data.get("service_config")
             )
 
-        def lend_server_device() -> Any:
+        def take_server_identity() -> None:
             if service_config is not server_config:
                 requested = {
                     k: service_config.get(k) for k in SERVICE_LOCALE_KEYS if locale[k.removeprefix("default_")]
                 }
                 service_config.clear()
                 service_config.update(server_config, **requested)
-            return load_full_cdm(service, profile, None, key_config)
+            if session_cache is not None:
+                session_cache.route = own_cache(session, client_identity=False).route
+
+        def lend_server_device() -> Any:
+            device = load_full_cdm(service, profile, None, key_config)
+            session.lending.lend(take_server_identity)
+            return device
 
         cdm = client_device_cdm(data, session.input_bridge, lend_server_device)
     else:
@@ -453,6 +462,19 @@ def launch_served(
 
     server_licenses = session.licensing.server_cdm if session else eff_policy.allows("server_cdm", service)
     service_instance: Any = None
+    session_cache: Cacher | None = None
+
+    def own_cache(launch: SessionLaunch, client_identity: bool) -> Cacher:
+        """The cache of a remote session with no server login, with the identity keys of the server's device apart."""
+        return request_cache_mod.keyed_cache(
+            launch.cache_dir,
+            service_instance,
+            service,
+            api_key,
+            eff_policy,
+            temporary=True,
+            client_identity=client_identity,
+        )
 
     def server_cdm_for(system: str, quality: int | None = None) -> Any:
         """The server's device of ``system``; when the device of the session's height is of another system, the whole
@@ -527,11 +549,18 @@ def launch_served(
     if session:
         served = getattr(getattr(service_instance, "ctx", None), "obj", None)
         stand_in = getattr(served, "cdm", None)
-        if getattr(stand_in, "lent", False) is True:
+        if session.lending.lent or getattr(stand_in, "lent", False) is True:
             licensing = session.licensing.lent()
         elif served is not None and session.licensing.client_device and not plugins.get(data.get("cdm_type")):
             # set after the launch: the client answers a relayed call only once its session exists
-            served.follow_client = relayed_follow(session.input_bridge, lend_server_device)
+            follow_relayed = relayed_follow(session.input_bridge, lend_server_device)
+
+            def follow_until_lent(served: Any) -> None:
+                """On the server's device the service follows no client kind, as after a lend during the launch."""
+                if not session.lending.lent:
+                    follow_relayed(served)
+
+            served.follow_client = follow_until_lent
 
     if account:
         account_tag = f"_accounts/{service}/{account}"
@@ -541,15 +570,9 @@ def launch_served(
     elif session and session.local_server_auth:
         service_instance.cache = request_cache_mod.keyed_cache(service, service_instance, service, api_key, eff_policy)
     elif session and licensing:
-        service_instance.cache = request_cache_mod.keyed_cache(
-            session.cache_dir,
-            service_instance,
-            service,
-            api_key,
-            eff_policy,
-            temporary=True,
-            client_identity=licensing.client_identity,
-        )
+        with session.lending.lock:
+            session_cache = own_cache(session, licensing.client_identity and not session.lending.lent)
+        service_instance.cache = session_cache
     elif request_cache is not None:
         client_login = cookies is not None or credential is not None
         request_cache.attach(service_instance, data, service, client_login, eff_policy)
