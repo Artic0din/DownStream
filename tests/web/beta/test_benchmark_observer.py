@@ -8,8 +8,9 @@ from types import SimpleNamespace
 import pytest
 from aiohttp import web
 from conftest import serve
-from playwright.sync_api import Browser, Page
 from playwright.sync_api import Error as BrowserError
+from playwright.sync_api import Page
+from pytest_playwright import CreateContextCallback
 
 from tools.ci import benchmark_frontend as runner
 from tools.ci import benchmark_observer as observer
@@ -81,9 +82,9 @@ def site(hits):
 
 
 @pytest.fixture
-def tab(browser: Browser, site: str):
+def tab(new_context: CreateContextCallback, site: str):
     # The beta suite adds a route to its page fixture. Keep the observer's cache behaviour intact.
-    with browser.new_context() as context:
+    with new_context() as context:
         page = context.new_page()
         page.add_init_script("""window.violations = 0;
             addEventListener("securitypolicyviolation", () => window.violations++);""")
@@ -288,8 +289,8 @@ def test_interruption_retains_failed_reads_and_available_progress(tab, failure):
 
 
 @pytest.mark.parametrize("trigger", ["click", "navigation"])
-def test_closed_page_preserves_observed_evidence_without_inventing_final_state(browser, site, trigger):
-    with browser.new_context() as context:
+def test_closed_page_preserves_observed_evidence_without_inventing_final_state(new_context, site, trigger):
+    with new_context() as context:
         page = context.new_page()
         observer.install(page)
         page.goto(site)
@@ -782,6 +783,7 @@ def register_worker(page, fail=False):
     )
 
 
+@pytest.mark.browser_context_args(service_workers="allow")
 @pytest.mark.parametrize("trigger", ["click", "navigation"])
 @pytest.mark.parametrize("fail", [False, True])
 def test_worker_registration_and_warm_revisit(tab, site, hits, browser_name, trigger, fail):
@@ -815,6 +817,7 @@ def test_worker_registration_and_warm_revisit(tab, site, hits, browser_name, tri
     assert warm["requests"] == warm["transfer_bytes"] == 0
 
 
+@pytest.mark.browser_context_args(service_workers="allow")
 @pytest.mark.parametrize("finish", ["cancel", "timeout", "success", "reconnect"])
 def test_worker_error_before_trigger_is_retained_only_on_interruption(tab, hits, browser_name, finish):
     observer.arm(tab, READY, "click")
@@ -846,6 +849,7 @@ def test_worker_error_before_trigger_is_retained_only_on_interruption(tab, hits,
     assert attempt(tab, lambda: click(tab))[1]["worker_requests"] == 0
 
 
+@pytest.mark.browser_context_args(service_workers="allow")
 def test_page_fetch_of_worker_script_and_other_tabs_are_not_worker_traffic(tab, hits):
     with serve_site(hits) as other_site, tab.context.new_page() as other:
         other.goto(other_site)
@@ -863,6 +867,7 @@ def test_page_fetch_of_worker_script_and_other_tabs_are_not_worker_traffic(tab, 
     assert sample["transfer_bytes"] > 0
 
 
+@pytest.mark.browser_context_args(service_workers="allow")
 def test_shared_origin_cannot_attribute_a_frameless_worker_to_one_tab(tab, site, hits, browser_name):
     with tab.context.new_page() as other:
         other.goto(site)

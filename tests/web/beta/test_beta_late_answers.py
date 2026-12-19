@@ -206,7 +206,6 @@ def settled(page: Page) -> str:
     return last
 
 
-@pytest.mark.browser_context_args(service_workers="block")
 @pytest.mark.parametrize(("hash", "module", "answer"), CASES)
 def test_an_answer_after_the_screen_was_left_draws_and_says_nothing(downstream, tmp_path, page, hash, module, answer):
     elsewhere = next(h for h in ELSEWHERE if next(f for p, f in ROUTES if matches(p, h)) != module)
@@ -286,7 +285,6 @@ def test_a_series_gone_from_sonarr_says_so_on_its_own_screen(downstream, tmp_pat
     expect(on_screen(page, "Can’t Find This Series")).to_be_visible()
 
 
-@pytest.mark.browser_context_args(service_workers="block")
 @pytest.mark.parametrize(
     ("hash", "answer"),
     [

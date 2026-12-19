@@ -3,6 +3,7 @@
 import json
 import re
 
+import pytest
 from playwright.sync_api import Page, expect
 
 from beta_harness import (
@@ -55,6 +56,7 @@ def _install_csp_collector(page: Page) -> list[str]:
     return errors
 
 
+@pytest.mark.browser_context_args(service_workers="allow")
 def test_strict_csp_allows_ui_sse_terminal_ws_pwa_and_blocks_injections(downstream, tmp_path, page: Page):
     page_errors = _install_csp_collector(page)
     page.add_init_script(FAKE_PUSH_SCRIPT)
