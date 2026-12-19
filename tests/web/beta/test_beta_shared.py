@@ -7,6 +7,7 @@ Pure helper and client-boundary unit tests live in Vitest (frontend/src/**/*.tes
 import json
 import re
 
+import pytest
 from playwright.sync_api import Page, expect
 
 from beta_harness import (
@@ -226,7 +227,10 @@ def test_a_stream_refused_once_the_session_ended_goes_to_sign_in(downstream, tmp
     expect(screen.get_by_role("heading", name=re.compile(r"^(Sign in|Session expired)$"))).to_be_visible()
 
 
-def test_session_boundary_clears_held_refresh_downloads_and_setup_drafts(downstream, tmp_path, page: Page):
+@pytest.mark.parametrize("late", [False, True], ids=["normal", "late-replies"])
+def test_session_boundary_clears_held_refresh_downloads_and_setup_drafts(
+    downstream, tmp_path, page: Page, playwright, late
+):
     seed_downloads(tmp_path)
     config = configured(tmp_path)
     config["series"][900002] = {"managed": True}
@@ -249,11 +253,25 @@ def test_session_boundary_clears_held_refresh_downloads_and_setup_drafts(downstr
     held_state = []
     held_session2 = []
 
+    def record_logout(request):  # not its response: the server can refuse another request before that arrives
+        if request.url == f"{server.url}/api/logout":
+            phase["stage"] = "signed_out"
+
+    def fetch_session_response(route):
+        resp = route.fetch()
+        if resp.status == 401 and phase["stage"] == "signed_out":
+            route.fulfill(response=resp)
+            return None
+        assert resp.ok, f"{route.request.url} returned {resp.status} during {phase['stage']}"
+        return resp
+
     def handle_state(route):
         if phase["stage"] == "hold_state":
             held_state.append(route)
             return
-        resp = route.fetch()
+        resp = fetch_session_response(route)
+        if resp is None:
+            return
         body = resp.json()
         if phase["stage"] == "needs_signin":
             body["authentication"] = {
@@ -266,7 +284,9 @@ def test_session_boundary_clears_held_refresh_downloads_and_setup_drafts(downstr
         if phase["stage"] == "session2_delayed":
             held_session2.append(route)
             return
-        resp = route.fetch()
+        resp = fetch_session_response(route)
+        if resp is None:
+            return
         body = resp.json()
         if phase["stage"] in {"session1", "needs_signin", "hold_state"}:
             body["approvals"] = [
@@ -284,6 +304,7 @@ def test_session_boundary_clears_held_refresh_downloads_and_setup_drafts(downstr
             return
         route.continue_()
 
+    page.on("request", record_logout)
     page.route(re.compile(r"/api/state$"), handle_state)
     page.route(re.compile(r"/api/busy$"), handle_busy)
     page.route(re.compile(r"/api/(?:runs|leftovers)(\?.*)?$"), handle_runs_or_leftovers)
@@ -350,14 +371,32 @@ def test_session_boundary_clears_held_refresh_downloads_and_setup_drafts(downstr
     page.goto(f"{server.url}/#/series")
     expect(page.get_by_role("button", name="Sort & filter (1)")).to_be_visible()
     _until_route(page, lambda: len(held_state) >= 1)
-    stale_answer = held_state[0].fetch().json()
+    stale_response = fetch_session_response(held_state[0])
+    assert stale_response is not None
+    stale_answer = stale_response.json()
     page.goto(f"{server.url}/#/settings/account")
     expect(page.get_by_role("button", name="Sign Out", exact=True)).to_be_visible()
     page.get_by_role("button", name="Sign Out", exact=True).click()
+    held_late = []
+    if late:
+        page.route(re.compile(r"/api/(?:busy|state)\?late$"), lambda route: held_late.append(route))
+        page.evaluate("() => { void fetch('/api/busy?late'); void fetch('/api/state?late') }")
+        _until_route(page, lambda: len(held_late) == 2)
+    old_session = playwright.request.new_context(storage_state=page.context.storage_state(), extra_http_headers=HEADERS)
+    assert old_session.get(f"{server.url}/api/session").json()["logged_in"]
     page.get_by_role("alertdialog", name="Sign out of this browser?").get_by_role(
         "button", name="Sign out", exact=True
     ).click()
     expect(page.get_by_label("Password")).to_be_visible()
+    # Ask the server: any 401 shows the sign-in screen, and the page then drops its own logout request.
+    assert not old_session.get(f"{server.url}/api/session").json()["logged_in"]
+    old_session.dispose()
+    for route in held_late:
+        name, handle = ("busy", handle_busy) if "/api/busy" in route.request.url else ("state", handle_state)
+        with page.expect_response(f"**/api/{name}?late") as reply:
+            handle(route)
+        assert reply.value.status == 401
+        assert reply.value.text() == "Sign in first"
 
     # Critical ordering: ds:* sessionStorage keys must be empty AFTER sign-out.
     remaining_ds_keys = page.evaluate("() => Object.keys(sessionStorage).filter(k => k.startsWith('ds:'))")

@@ -1,7 +1,7 @@
 import pytest
 from playwright.sync_api import expect
 
-from beta_harness import SERIES, assert_accessible, configured, jobs_for, on_screen, wait_until
+from beta_harness import SERIES, SETTLED, assert_accessible, configured, jobs_for, on_screen, wait_until
 from downstream.web.profiles import templates
 from downstream.web.sources import listing_id
 
@@ -46,6 +46,7 @@ def test_download_profiles_from_settings(downstream, tmp_path, screen):
     presets = main.get_by_role("region", name="Presets")
     expect(presets.get_by_role("link")).to_have_text([p["name"] for p in templates()["quality_ladders"]])
     expect(on_screen(page, "No Saved Profiles")).to_be_visible()
+    page.wait_for_function(SETTLED)
     assert_accessible(page)
     preset = presets.get_by_role("link", name="1080p Quality HDR")
     preset.click()

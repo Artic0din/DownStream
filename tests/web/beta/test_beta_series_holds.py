@@ -6,6 +6,7 @@ import pytest
 from playwright.sync_api import Page, expect
 
 from beta_harness import (
+    SETTLED,
     SONARR_URL,
     assert_accessible,
     configured,
@@ -13,8 +14,6 @@ from beta_harness import (
     on_screen,
     wait_until,
 )
-
-SETTLED = "() => document.getAnimations().every(a => a.effect.getTiming().iterations === Infinity)"
 
 ORDERS = {
     "seasonType": "dvd",
@@ -92,6 +91,7 @@ def test_unmonitored_series_lists_nothing_missing(downstream, tmp_path, screen: 
         "href", f"{SONARR_URL}/series/harbor-lights"
     )
     expect(screen.locator('[data-episode-row="1004"] input[type="checkbox"]')).to_be_enabled()  # still pickable by hand
+    screen.wait_for_function(SETTLED)
     assert_accessible(screen)
 
 
