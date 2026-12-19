@@ -11,7 +11,7 @@ import pytest
 from playwright.sync_api import Page, expect
 
 import downstream.web.sync as web_sync
-from beta_harness import PASSWORD, ask_audio, assert_accessible, configured, rich, with_radarr
+from beta_harness import PASSWORD, ask_audio, assert_accessible, configured, rich, tab_key, with_radarr
 
 FIVE = ["Home", "Library", "Schedule", "Downloads", "Settings"]
 FIVE_TITLES = {
@@ -457,7 +457,7 @@ def test_tab_from_the_last_episode_picked_goes_to_download(downstream, tmp_path,
     screen.goto(f"{server.url}/#/series/900001/episodes")
     screen.get_by_role("checkbox").last.focus()
     screen.keyboard.press("Space")
-    screen.keyboard.press("Tab")
+    screen.keyboard.press(tab_key(screen))
     bar = screen.get_by_role("toolbar", name="Selection")
     get = bar.get_by_role("button", name="Download")
     expect(get).to_be_focused()

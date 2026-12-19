@@ -5,7 +5,7 @@ import re
 import pytest
 from playwright.sync_api import Page, expect
 
-from beta_harness import FILM, with_radarr
+from beta_harness import FILM, tab_key, with_radarr
 
 
 @pytest.fixture(params=[("series", "Harbor Lights"), ("movies", "The Long Harbor")], ids=["series", "movies"])
@@ -70,8 +70,8 @@ def test_touch_press_cancels_without_hover_and_a_tap_opens_the_title(page, tile)
 def test_keyboard_focus_outlines_the_tile_and_enter_opens_the_title(page, tile):
     destination = tile.evaluate("a => a.href")
     tile.focus()
-    page.keyboard.press("Shift+Tab")
-    page.keyboard.press("Tab")
+    page.keyboard.press(f"Shift+{tab_key(page)}")
+    page.keyboard.press(tab_key(page))
     expect(tile).to_be_focused()
     expect(tile).to_have_css("outline-style", "solid")
     page.keyboard.press("Enter")
