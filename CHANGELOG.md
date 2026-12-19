@@ -6,6 +6,12 @@ Every change worth knowing, newest first. The format follows
 
 ## [Unreleased]
 
+## [2.0.5] - 2026-12-19
+
+### Fixed
+
+- Reloading the downloader's configuration no longer fails when `server_accounts` names a service you added by hand to a Git service repository by its alias or in a different letter case. (#591)
+
 ## [2.0.4] - 2026-12-19
 
 ### Fixed

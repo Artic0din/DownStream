@@ -556,6 +556,8 @@ def test_ambiguous_match_and_unverified_episodes_are_not_offered(downstream, tmp
     expect(avail.get_by_role("region", name="Stan")).to_contain_text("Needs Confirmation")
     expect(avail.get_by_role("region", name="Paramount+")).to_contain_text("Needs Confirmation")
     expect(avail.get_by_role("region", name="Binge")).to_contain_text("Payment required")
+    # saving redraws the page, which would undo the season picked below
+    expect(avail.get_by_role("button", name="Stop Managing")).to_be_visible()
     screen.locator('[data-season-tab="8"]').click()
     screen.locator('[data-ep-pick="2081"]').click()
     dialog = screen.locator("dialog.detail-dialog[open]")
