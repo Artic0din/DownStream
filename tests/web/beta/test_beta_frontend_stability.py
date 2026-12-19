@@ -482,7 +482,8 @@ def test_stale_async_modals_and_timers_do_not_leak_after_route_leave(downstream,
     held_ref: list[Route] = []
     held_opts: list[Route] = []
     page.route(re.compile(r"/api/downloader/log\?ref="), lambda r: held_ref.append(r))
-    page.route("**/api/jobs/job-1/options", lambda r: held_opts.append(r))
+    options_url = "**/api/jobs/job-1/options"
+    page.route(options_url, lambda r: held_opts.append(r))
     run_with_ref = {
         "id": FAILED_RUN,
         "series": "Harbor Lights",
@@ -529,7 +530,8 @@ def test_stale_async_modals_and_timers_do_not_leak_after_route_leave(downstream,
     expect(retry_options).to_be_visible()
     job_options = page.get_by_role("button", name="Options", exact=True)
     expect(job_options).to_be_visible()
-    job_options.click()
+    with page.expect_request(options_url, timeout=5000):
+        job_options.click()
     _until_route(page, lambda: len(held_opts) == 1)
     page.evaluate("location.hash = '#/downloads/stats'")
     expect(page.get_by_role("heading", name="Stats", level=1)).to_be_visible()
