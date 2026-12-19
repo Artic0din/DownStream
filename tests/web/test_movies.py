@@ -3391,6 +3391,18 @@ def test_a_changed_file_is_replaced_only_after_a_new_search(page, env, monkeypat
     assert [(r.service, r.title_id) for r in sent] == [("AA", "AA-603")]
 
 
+@responses.activate
+def test_a_replacement_with_no_service_picked_searches_for_the_file_there_now(env, monkeypatch):
+    sync, movies, _, fake, _ = env
+    in_mode(sync, fake, "off")
+    film = radarr_has(5)
+    sent = sent_by(movies, monkeypatch)
+    movies.search_movie(603, sync.COORDINATOR)
+    put(film, 6)
+    movies.download_now(603, sync.COORDINATOR, replace=True, reviewed_file=6)
+    assert [(r.service, r.title_id) for r in sent] == [("AA", "AA-603")]
+
+
 @pytest.mark.parametrize("mode", ["legacy", "off"])
 @responses.activate
 def test_a_file_that_arrived_after_the_search_needs_a_new_one(env, monkeypatch, mode):
