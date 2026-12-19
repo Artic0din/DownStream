@@ -104,14 +104,15 @@ def test_drift_check_does_not_execute_the_installed_hook(tmp_path, monkeypatch, 
 
 def test_list_warns_on_stderr_and_still_prints_selected_tests(tmp_path, monkeypatch, capsys):
     repo, _, _ = prepare_repo(tmp_path, monkeypatch, drifted_copy())
-    (repo / "docs").mkdir()
-    (repo / "docs/guide.md").write_text("note\n")
-    git(repo, "add", "docs/guide.md")
-    git(repo, "commit", "-m", "docs")
+    inbox = repo / "frontend/src/features/inbox"
+    inbox.mkdir(parents=True)
+    (inbox / "InboxPage.tsx").write_text("note\n")
+    git(repo, "add", "frontend/src/features/inbox/InboxPage.tsx")
+    git(repo, "commit", "-m", "ui")
     monkeypatch.setattr(sys, "argv", ["check_local.py", "--list"])
     check_local.main()
     captured = capsys.readouterr()
-    assert captured.out == "\n"
+    assert "tests/web/beta/test_beta_navigation.py" in captured.out
     assert "differs from tools/ci/pre-push" in captured.err
 
 
@@ -137,14 +138,16 @@ def test_local_lint_still_runs_when_the_installed_hook_has_drifted(tmp_path, mon
     assert calls == [("uv", "run", "python", "tools/ci/check_zero_residue.py")]
 
 
-@pytest.mark.parametrize("hooks_path", ["custom-hooks"])
-def test_custom_hooks_path_is_the_installed_copy_that_is_compared(tmp_path, monkeypatch, capsys, hooks_path):
+@pytest.mark.parametrize("absolute", [False, True])
+def test_custom_hooks_path_is_the_installed_copy_that_is_compared(tmp_path, monkeypatch, capsys, absolute):
     repo, default_hook, _ = prepare_repo(tmp_path, monkeypatch, HOOK.read_bytes())
-    custom_dir = repo / hooks_path
+    custom_dir = repo / "custom-hooks"
     custom_dir.mkdir()
     custom_hook = custom_dir / "pre-push"
     custom_hook.write_bytes(drifted_copy())
-    git(repo, "config", "core.hooksPath", hooks_path)
+    git(repo, "config", "core.hooksPath", str(custom_dir) if absolute else "custom-hooks")
+    git_path = Path(git(repo, "rev-parse", "--git-path", "hooks/pre-push"))
+    assert git_path.is_absolute() is absolute
     check_local.warn_if_pre_push_drifted()
     err = capsys.readouterr().err
     assert "differs from tools/ci/pre-push" in err
