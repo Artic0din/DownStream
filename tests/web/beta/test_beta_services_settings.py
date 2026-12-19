@@ -1365,6 +1365,30 @@ def test_a_leave_prompt_open_when_a_restore_is_answered_saves_nothing_typed_befo
     assert saved(server, "late_warning_hours", "burst_minutes") == (37, None)
 
 
+@pytest.mark.parametrize("place", ["settings", "settings/automation"], ids=["index", "section"])
+def test_a_restore_answered_while_leaving_saves_nothing_typed_before_it(downstream, tmp_path, page: Page, place):
+    server = restorable(downstream, tmp_path, page, "automation")
+    page.get_by_role("main").get_by_label("Frequent Release Checks For (minutes)").fill("12")
+    open_place(page, "Maintenance")
+    restores = hold(page, "/api/restore", "POST")
+    ask_to_restore(tmp_path, page)
+    restore = next_held(page, restores)
+    page.evaluate(f"location.hash = '#/{place}'")
+    expect(page.get_by_role("main").get_by_text("Automation", exact=True).first).to_be_visible()
+    loads, saves = hold(page, "/api/ui/config", "GET"), hold(page, "/api/ui/config", "PUT")
+    leave_settings(page)
+    page.get_by_role("dialog").get_by_role("button", name="Save Changes").click()
+    load = next_held(page, loads)  # the settings read again for the save
+    page.unroute(re.compile("/api/ui/config$"))
+    page.on("request", lambda r: saves.append(r) if r.method == "PUT" and r.url.endswith("/api/ui/config") else None)
+    restore.continue_()
+    expect(live(page)).to_have_text("Backup restored")
+    load.continue_()
+    expect(page.get_by_role("heading", name="Library", exact=True)).to_be_visible()
+    assert saves == []
+    assert saved(server, "late_warning_hours", "burst_minutes") == (37, None)
+
+
 def test_a_save_refused_after_a_restore_does_not_come_back_as_a_draft(downstream, tmp_path, page: Page):
     server = restorable(downstream, tmp_path, page, "automation")
     main = page.get_by_role("main")
