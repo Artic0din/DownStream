@@ -67,7 +67,6 @@ import {
   TEST_URLS,
   buildSettingsUnits,
   computeWorkerRoutes,
-  normField,
   prioOf,
   toStr,
   type HealthItem,
@@ -613,12 +612,13 @@ export function SettingsScreen({ part }: SettingsScreenProps) {
       restDraftRef.current =
         isDraftHeld(rest) || (rest?.fieldErrors.length ?? 0) > 0 ? rest : null;
 
-      typedOverRef.current = { ...keptDraft?.typedOver };
-      for (const [key, typed, value] of here ? editsAgainst(here, cfg) : []) {
-        if (Object.is(typed, value)) {
-          delete typedOverRef.current[key]; // saved already, so typing here starts again from it
-        }
-      }
+      // An edit that is saved already is left out, so typing there starts again from the saved value
+      const saved = (here ? editsAgainst(here, cfg) : [])
+        .filter(([, typed, value]) => Object.is(typed, value))
+        .map(([key]) => key);
+      typedOverRef.current = Object.fromEntries(
+        Object.entries(keptDraft?.typedOver ?? {}).filter(([key]) => !saved.includes(key)),
+      );
 
       const movedErrors = computeMovedErrors(here, here ? store.changedElsewhere(here, cfg) : []);
       const allErrors = [...movedErrors, ...(here?.fieldErrors ?? [])];
