@@ -69,7 +69,9 @@ class CacheRoots:
         self._first = Path(config.directories.cache)
 
     def __iter__(self) -> Iterator[Path]:
-        roots = [self._first, *_cache_moves[self._earlier_moves :], Path(config.directories.cache)]
+        # Read the live root first. Reloads run one at a time, so once another root is live, this one is recorded.
+        live = Path(config.directories.cache)
+        roots = [self._first, *_cache_moves[self._earlier_moves :], live]
         return reversed(dict.fromkeys(reversed(roots)))
 
 
@@ -628,13 +630,14 @@ class SessionStore:
             return
         import shutil
 
-        for base_dir in cache_roots or (Path(config.directories.cache),):
+        for base_dir in (Path(config.directories.cache),) if cache_roots is None else cache_roots:
             cache_dir = base_dir / cache_tag
-            if cache_dir.is_dir():
-                try:
-                    shutil.rmtree(cache_dir)
-                except Exception as e:
-                    log.warning(f"Failed to remove session cache {cache_dir}: {e}")
+            try:
+                shutil.rmtree(cache_dir)
+            except FileNotFoundError:
+                pass
+            except Exception as e:
+                log.warning(f"Failed to remove session cache {cache_dir}: {e}")
             for parent in cache_dir.parents:
                 if parent == base_dir:
                     break

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import os
 import threading
 import time
 import zlib
@@ -18,7 +19,7 @@ from tests.downloader.remote.sessions import stub_service_build
 from downstream.downloader.core.api import auth_policy
 from downstream.downloader.core.api import session_store as session_store_module
 from downstream.downloader.core.api.input_bridge import AUTH_INPUT_TIMEOUT, InputBridge
-from downstream.downloader.core.api.request_cache import write_client_cache
+from downstream.downloader.core.api.request_cache import collect_cache_files, write_client_cache
 from downstream.downloader.core.api.session_store import PendingCreate, SessionEntry, SessionStore
 from downstream.downloader.core.cacher import Cacher
 from downstream.downloader.core.config import config
@@ -275,6 +276,16 @@ async def test_remove_cache_dirs_still_takes_plain_tags(moved_cache: tuple[Path,
     _assert_no_session_cache(old)
 
 
+def test_an_empty_list_of_roots_leaves_the_live_root_alone(moved_cache: tuple[Path, Path]) -> None:
+    old, _ = moved_cache
+    _seed(old)
+
+    assert collect_cache_files(TAG, cache_roots=[]) == {}
+    SessionStore.cleanup_cache_dir(TAG, cache_roots=[])
+
+    assert (old / TAG / "tokens.json").exists()
+
+
 async def test_delete_returns_the_client_cache_from_both_roots_and_removes_them(
     store: SessionStore, moved_cache: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -284,6 +295,7 @@ async def test_delete_returns_the_client_cache_from_both_roots_and_removes_them(
     await store.create("EXAMPLE", None, session_id="s", cache_tag=TAG, client_auth=True)
     _seed(old, "tokens", '{"v": "old"}')
     _seed(old, "profile", '{"v": "kept"}')
+    os.utime(old / TAG / "tokens.json", (1, 1))
     monkeypatch.setattr(config.directories, "cache", new)
     _seed(new, "tokens", '{"v": "new"}')
 

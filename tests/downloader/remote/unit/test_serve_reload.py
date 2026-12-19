@@ -6,10 +6,13 @@ import asyncio
 import base64
 import importlib
 import logging
+import os
+import sys
 import threading
 import uuid
 import zlib
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -189,11 +192,17 @@ def move_cache(
 
 
 def _cache_file(root: Path, tag: str, key: str, value: str) -> Path:
+    """Write one session cache file. ``value`` is also its modification time, so a higher value is a newer file."""
     directory = root / tag
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / f"{key}.json"
     path.write_text(value, encoding="utf8")
+    os.utime(path, (int(value), int(value)))
     return path
+
+
+def _values(cache: dict[str, str]) -> dict[str, bytes]:
+    return {key: zlib.decompress(base64.b64decode(value)) for key, value in cache.items()}
 
 
 @pytest.mark.parametrize("last", ["c", "a"])
@@ -217,7 +226,7 @@ async def test_delete_after_cache_moves_returns_the_latest_files_and_preserves_o
 
     auth = EmbeddedEngine().auth
     cache = await auth.close_session("s")
-    assert {k: zlib.decompress(base64.b64decode(v)) for k, v in cache.items()} == {
+    assert _values(cache) == {
         "profile": b"2",
         "middle": b"5",
         "tokens": b"6",
@@ -234,6 +243,24 @@ async def test_delete_after_cache_moves_returns_the_latest_files_and_preserves_o
     else:
         assert set(other_cache) == {"sibling", "old"}
         assert not retired.exists()
+
+
+async def test_a_file_not_written_again_after_the_cache_moves_back_returns_its_newest_value(
+    move_cache: Callable[[Path], None], tmp_path: Path
+) -> None:
+    tag = "_sessions/k/s/EXAMPLE"
+    a, b = tmp_path / "a", tmp_path / "b"
+    await session_store.get_session_store().create("EXAMPLE", None, session_id="s", cache_tag=tag, client_auth=True)
+    _cache_file(a, tag, "tokens", "1")
+    await asyncio.to_thread(move_cache, b)
+    _cache_file(b, tag, "tokens", "2")
+    _cache_file(b, tag, "tied", "3")
+    await asyncio.to_thread(move_cache, a)
+    os.utime(_cache_file(a, tag, "tied", "4"), (3, 3))
+
+    assert _values(await EmbeddedEngine().auth.close_session("s")) == {"tokens": b"2", "tied": b"4"}
+    for root in (a, b):
+        assert not (root / "_sessions").exists()
 
 
 async def test_a_session_ignores_the_roots_retired_before_it_opened(
@@ -420,6 +447,99 @@ async def test_sessions_can_open_and_end_while_a_reload_thread_moves_the_cache(
     assert set(await auth.close_session("opens")) == {"first"}
     for root in (a, b, c):
         assert not (root / "_sessions").exists()
+
+
+@pytest.mark.parametrize("moment", ["before", "after"])
+@pytest.mark.parametrize("ending", ["close", "delete"])
+async def test_no_root_is_missed_when_the_cache_moves_again_as_a_session_ends(
+    move_cache: Callable[[Path], None], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ending: str, moment: str
+) -> None:
+    """A session ends before the move to B is recorded. That record and the move to C then land around its list read."""
+    store = session_store.get_session_store()
+    tag = "_sessions/k/s/EXAMPLE"
+    a, b, c = tmp_path / "a", tmp_path / "b", tmp_path / "c"
+    moved, resume = threading.Event(), threading.Event()
+    reloads = ThreadPoolExecutor(1)
+
+    def paused_record(root: Path) -> None:
+        moved.set()
+        assert resume.wait(5)
+        session_store.record_cache_move(root)
+
+    def finish_the_moves() -> None:
+        if not resume.is_set():
+            resume.set()
+            reloads.submit(move_cache, c).result(5)
+
+    class Moves(list[Path]):
+        def __getitem__(self, index):  # type: ignore[no-untyped-def]
+            if moment == "before":
+                finish_the_moves()
+            found = super().__getitem__(index)
+            finish_the_moves()
+            return found
+
+    monkeypatch.setattr(session_store, "_cache_moves", Moves(session_store._cache_moves))
+    monkeypatch.setattr(server_runtime, "record_cache_move", paused_record)
+    await store.create("EXAMPLE", None, session_id="s", cache_tag=tag, client_auth=True)
+    _cache_file(a, tag, "first", "1")
+    first_move = reloads.submit(move_cache, b)
+    assert await asyncio.to_thread(moved.wait, 5)
+    _cache_file(b, tag, "second", "2")
+
+    if ending == "close":
+        assert set(await EmbeddedEngine().auth.close_session("s")) == {"first", "second"}
+    else:
+        assert await store.delete("s")
+    first_move.result(5)
+    assert config.directories.cache == c
+    for root in (a, b):
+        assert not (root / "_sessions").exists()
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or getattr(os, "geteuid", lambda: -1)() == 0,
+    reason="requires POSIX directory permissions as non-root",
+)
+@pytest.mark.parametrize("ending", ["close", "expire", "shutdown"])
+async def test_an_unreadable_root_is_skipped_with_a_warning(
+    move_cache: Callable[[Path], None], tmp_path: Path, caplog: pytest.LogCaptureFixture, ending: str
+) -> None:
+    store = session_store.get_session_store()
+    tag, other = "_sessions/k/s/EXAMPLE", "_sessions/k/other/EXAMPLE"
+    a, b, c = tmp_path / "a", tmp_path / "b", tmp_path / "c"
+    spans = await store.create("EXAMPLE", None, session_id="s", cache_tag=tag, client_auth=True)
+    _cache_file(a, tag, "first", "1")
+    await asyncio.to_thread(move_cache, b)
+    _cache_file(b, tag, "lost", "987654321")
+    await asyncio.to_thread(move_cache, c)
+    _cache_file(c, tag, "last", "3")
+    opened_later = await store.create("EXAMPLE", None, session_id="other", cache_tag=other)
+    _cache_file(c, other, "last", "3")
+    login = asyncio.create_task(asyncio.to_thread(lambda: None))
+    store.track_login(login)
+
+    b.chmod(0)
+    try:
+        with caplog.at_level(logging.WARNING):
+            if ending == "close":
+                cache = await EmbeddedEngine().auth.close_session("s")
+                assert _values(cache) == {"first": b"1", "last": b"3"}
+                assert await store.delete("other")
+            elif ending == "expire":
+                for entry in (spans, opened_later):
+                    entry.idle_since -= store.ttl + 1
+                assert await store.cleanup_expired() == 2
+            else:
+                await store.close()
+                assert login.done()
+    finally:
+        b.chmod(0o700)
+    for root in (a, c):
+        assert not (root / "_sessions").exists()
+    warnings = [record.getMessage() for record in caplog.records]
+    assert len(warnings) == (2 if ending == "close" else 1)  # a close reads the files, then removes them
+    assert all(str(b / tag) in warning and "987654321" not in warning for warning in warnings)
 
 
 def test_reload_with_a_limit_changes_the_job_share_only(running: tuple[web.Application, Path]) -> None:
