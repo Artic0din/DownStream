@@ -235,8 +235,8 @@ def test_a_stream_refused_once_the_session_ended_goes_to_sign_in(downstream, tmp
     expect(screen.get_by_role("heading", name=re.compile(r"^(Sign in|Session expired)$"))).to_be_visible()
 
 
-@pytest.mark.parametrize("late_busy", [False, True], ids=["normal", "late-busy"])
-def test_session_boundary_clears_held_refresh_downloads_and_setup_drafts(downstream, tmp_path, page: Page, late_busy):
+@pytest.mark.parametrize("late", [False, True], ids=["normal", "late-replies"])
+def test_session_boundary_clears_held_refresh_downloads_and_setup_drafts(downstream, tmp_path, page: Page, late):
     seed_downloads(tmp_path)
     config = configured(tmp_path)
     config["series"][900002] = {"managed": True}
@@ -259,8 +259,8 @@ def test_session_boundary_clears_held_refresh_downloads_and_setup_drafts(downstr
     held_state = []
     held_session2 = []
 
-    def record_logout(response):
-        if response.url == f"{server.url}/api/logout" and response.ok:
+    def record_logout(request):  # not its response: the server can refuse another request before that arrives
+        if request.url == f"{server.url}/api/logout":
             phase["stage"] = "signed_out"
 
     def fetch_session_response(route):
@@ -310,7 +310,7 @@ def test_session_boundary_clears_held_refresh_downloads_and_setup_drafts(downstr
             return
         route.continue_()
 
-    page.on("response", record_logout)
+    page.on("request", record_logout)
     page.route(re.compile(r"/api/state$"), handle_state)
     page.route(re.compile(r"/api/busy$"), handle_busy)
     page.route(re.compile(r"/api/(?:runs|leftovers)(\?.*)?$"), handle_runs_or_leftovers)
@@ -383,18 +383,19 @@ def test_session_boundary_clears_held_refresh_downloads_and_setup_drafts(downstr
     page.goto(f"{server.url}/#/settings/account")
     expect(page.get_by_role("button", name="Sign Out", exact=True)).to_be_visible()
     page.get_by_role("button", name="Sign Out", exact=True).click()
-    if late_busy:
-        held_busy = []
-        page.route("**/api/busy?late", lambda route: held_busy.append(route))
-        page.evaluate("() => { void fetch('/api/busy?late') }")
-        _until_route(page, lambda: len(held_busy) == 1)
+    held_late = []
+    if late:
+        page.route(re.compile(r"/api/(?:busy|state)\?late$"), lambda route: held_late.append(route))
+        page.evaluate("() => { void fetch('/api/busy?late'); void fetch('/api/state?late') }")
+        _until_route(page, lambda: len(held_late) == 2)
     page.get_by_role("alertdialog", name="Sign out of this browser?").get_by_role(
         "button", name="Sign out", exact=True
     ).click()
     expect(page.get_by_label("Password")).to_be_visible()
-    if late_busy:
-        with page.expect_response("**/api/busy?late") as reply:
-            handle_busy(held_busy.pop())
+    for route in held_late:
+        name, handle = ("busy", handle_busy) if "/api/busy" in route.request.url else ("state", handle_state)
+        with page.expect_response(f"**/api/{name}?late") as reply:
+            handle(route)
         assert reply.value.status == 401
         assert reply.value.text() == "Sign in first"
 
