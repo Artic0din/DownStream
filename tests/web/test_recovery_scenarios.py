@@ -302,6 +302,7 @@ def attempt_run(world: World, attempt: Attempt) -> sync.EpisodeRun:
     run = sync.EpisodeRun({}, {"service": SERVICE}, "direct", batch=job.id, direct_child=child, coordinator=world.coord)
     run.card.update(job_id=attempt.attempt_id, backend=attempt.backend)
     run.attempt_generation = attempt.generation
+    run.save()
     return run
 
 
@@ -362,23 +363,18 @@ def download(world: World, attempt: Attempt, run: sync.EpisodeRun) -> Path:
 
 def publish(world: World, attempt: Attempt, run: sync.EpisodeRun) -> str:
     """Move the download into the library through the publish journal, as a direct run does. A resumed run whose
-    attempt an earlier process already moved (it died before marking the item complete) finds the files there."""
+    attempt an earlier process already moved (it died before marking the item complete) finds its record there."""
     _, child = fresh(world, attempt.job_id, attempt.item_id)
     library = world.library
     covered = covered_episodes(world, child)
     out = world.downloads / "series"
     video = library.outputs(covered[0])[0]
     assert attempt.staging is not None
-    if sync._staging_has_files(attempt.staging) or sync._publish_journal_path(attempt.staging, world.coord).exists():
-        outcome, _ = sync._publish_staged_direct_outputs(
-            run, attempt.staging, out, [video], str(attempt.staging), require_video=True
-        )
-    else:
-        out.mkdir(parents=True, exist_ok=True)
-        with sync._publish_lock(out):
-            run.verify_ownership()
-            outcome, _, _ = sync._direct_output_outcome([video], [], [], out, str(out), require_video=True)
+    if owns(world, attempt) and sync._published_attempt(child, world.coord):
         world.trace.append(f"redeliver {attempt.attempt_id}")
+    outcome, _ = sync._publish_staged_direct_outputs(
+        run, attempt.staging, out, [video], str(attempt.staging), require_video=True
+    )
     rescan(world)  # told to import: Sonarr takes the one file for every episode it covers
     return outcome
 
@@ -490,14 +486,17 @@ def base_options(job: jobs.DownstreamJob) -> dict:
 
 
 def restart(world: World) -> None:
-    """The process dies: the built-in engine's downloads die with it, a remote worker's keep running and it keeps the
-    ones that finished. A fresh process reconciles every attempt it had, then settles each publish a kill left part
+    """The process dies: the built-in engine's downloads die with it, save one already published, which its record
+    answers for; a remote worker's keep running and it keeps the ones that finished. A fresh process reconciles every attempt it had, then settles each publish a kill left part
     done whose attempt will not resume, before resubmitting anything."""
     before = world.store.load()
-    lost = world.running[BUILTIN]
+    published = {
+        child.attempt_job_id for _, child in world.children() if sync._published_attempt(child, world.coord) is not None
+    }
+    lost = world.running[BUILTIN] - published
     world.inflight = [a for a in world.inflight if a.attempt_id not in lost]
     world.finished -= lost
-    world.running[BUILTIN] = set()
+    world.running[BUILTIN] -= lost
     world.open_process()
     assert world.store.load() == before, "jobs changed across restart"
     unconfirmed = dict(world.unconfirmed)
@@ -508,10 +507,10 @@ def restart(world: World) -> None:
             return observe(world, (child.attempt_job_id, child.attempt_backend or BUILTIN))
         return observe(world, unconfirmed.get((job.id, child.id)))
 
-    records = world.coord.reconcile_startup(probe)
+    world.coord.reconcile_startup(probe)
     journals = world.coord.runs_dir() / "publish-journals"
     left = len(list(journals.glob("*.json")))
-    sync.settle_publish_journals(records, world.coord)
+    sync.settle_publish_journals(world.coord)
     settled = left - len(list(journals.glob("*.json")))
     world.trace.append(f"restart lost={sorted(lost)}" + (f" settled={settled}" if settled else ""))
 

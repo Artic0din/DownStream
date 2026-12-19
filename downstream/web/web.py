@@ -18124,7 +18124,7 @@ def resume_queue(coordinator: JobCoordinator | None = None) -> int:
         return 0
 
     # Before relaunching: a publish killed part way whose worker forgot the attempt has no run left to settle it.
-    sonarr_sync.settle_publish_journals(records, active)
+    sonarr_sync.settle_publish_journals(active)
     return launch_durable_records(records, mark_paused=True, coordinator=active)
 
 

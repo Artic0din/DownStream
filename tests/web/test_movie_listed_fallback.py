@@ -159,7 +159,7 @@ class Film:
 
     def killed_run(self) -> None:
         with self.monkeypatch.context() as patch, pytest.raises(Killed):
-            patch.setattr(self.sync, "_discard_staging", lambda *a: False)  # a killed process cleans nothing up
+            patch.setattr(self.sync, "_discard_staging", lambda *a, **k: False)  # a killed process cleans nothing up
             self.run()
 
     def restart(self) -> str:
