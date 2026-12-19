@@ -83,6 +83,10 @@ interface ProfileReviewPending {
   resolve: (groups: DownloadPreviewBody[]) => void;
 }
 
+function fileKey(item: LanguageItem): string {
+  return `${String(item.episodeId)}:${String(item.episodeFileId ?? '')}`;
+}
+
 const pause = (ms: number) => new Promise<void>((resolve) => window.setTimeout(resolve, ms));
 
 function formatLangNames(codes: readonly string[]): string {
@@ -136,6 +140,8 @@ export function LanguagesScreen() {
   const [prefer, setPrefer] = useState('');
   const [isSet, setIsSet] = useState(true);
   const [selected, setSelected] = useState<Set<number>>(() => new Set());
+  // Files already queued to be replaced: the server lists them until a later check, so a redraw brings them back.
+  const [sent, setSent] = useState<Set<string>>(() => new Set());
   const [askedMap, setAskedMap] = useState<Record<number, AskedState>>({});
   const [loadError, setLoadError] = useState<string | null>(null);
   const [pollError, setPollError] = useState('');
@@ -301,6 +307,11 @@ export function LanguagesScreen() {
     fetchInitial();
   }, [fetchInitial]);
 
+  const offered = useMemo(
+    () => (data?.items ?? []).filter((item) => !sent.has(fileKey(item))),
+    [data, sent],
+  );
+
   const seriesList = useMemo(() => asSeriesArt(appState?.series), [appState?.series]);
 
   const hasProfileLadder = useMemo(() => {
@@ -384,10 +395,10 @@ export function LanguagesScreen() {
 
   const handleGo = useCallback(
     async (kind: 'accepted' | 'preferred') => {
-      if (!data || busyBtn !== null) {
+      if (busyBtn !== null) {
         return;
       }
-      const picked = data.items.filter((i) => i.lacks === kind && selected.has(i.episodeId));
+      const picked = offered.filter((i) => i.lacks === kind && selected.has(i.episodeId));
       if (picked.length === 0) {
         return;
       }
@@ -399,33 +410,28 @@ export function LanguagesScreen() {
         }
       }
 
-      if (kind !== 'preferred') {
-        const confirmed = await confirm({
-          title: `Replace ${plural(picked.length, 'Episode')}?`,
-          action: 'Replace',
-          text: `Replaces the file on disk of ${picked.map((i) => `${i.series} ${i.sxxeyy}`).join(', ')}.`,
-        });
-        if (!confirmed || !mountedRef.current) {
-          return;
-        }
-      }
-
-      let groups: DownloadPreviewBody[] = [{ episodeIds, replace: true, episodeFileIds }];
-      if (kind !== 'preferred' && hasProfileLadder) {
-        try {
-          groups = await reviewDownload(groups[0] as DownloadPreviewBody);
-        } catch (caught: unknown) {
-          say(caught instanceof Error ? caught.message : String(caught));
-          return;
-        }
-        if (groups.length === 0 || !mountedRef.current) {
-          return;
-        }
-      }
-
-      const key = `go:${kind}`;
-      setBusyBtn(key);
+      const queued = new Set<number>();
+      setBusyBtn(`go:${kind}`);
       try {
+        if (kind !== 'preferred') {
+          const confirmed = await confirm({
+            title: `Replace ${plural(picked.length, 'Episode')}?`,
+            action: 'Replace',
+            text: `Replaces the file on disk of ${picked.map((i) => `${i.series} ${i.sxxeyy}`).join(', ')}.`,
+          });
+          if (!confirmed || !mountedRef.current) {
+            return;
+          }
+        }
+
+        let groups: DownloadPreviewBody[] = [{ episodeIds, replace: true, episodeFileIds }];
+        if (kind !== 'preferred' && hasProfileLadder) {
+          groups = await reviewDownload(groups[0] as DownloadPreviewBody);
+          if (groups.length === 0) {
+            return;
+          }
+        }
+
         if (kind === 'preferred') {
           await runtime.http.request('/api/languages/wait', {
             method: 'POST',
@@ -433,38 +439,43 @@ export function LanguagesScreen() {
           });
         } else {
           for (const group of groups) {
+            if (!mountedRef.current) {
+              return;
+            }
             await runtime.http.request('/api/ui/download', {
               method: 'POST',
               body: group,
             });
+            for (const id of group.episodeIds) {
+              queued.add(Number(id));
+            }
           }
         }
         if (!mountedRef.current) {
           return;
         }
         setGoError(null);
-        const idSet = new Set(episodeIds);
-        setSelected((prev) => {
-          const next = new Set(prev);
-          for (const id of idSet) {
-            next.delete(id);
-          }
-          return next;
-        });
-        setData((prev) => {
-          if (!prev) {
-            return prev;
-          }
-          const nextItems =
-            kind === 'preferred'
-              ? prev.items.map((item) =>
-                  idSet.has(item.episodeId) ? { ...item, waiting: true } : item,
-                )
-              : prev.items.filter((item) => !idSet.has(item.episodeId));
-          const updated = { ...prev, items: nextItems };
-          dataRef.current = updated;
-          return updated;
-        });
+        if (kind === 'preferred') {
+          const idSet = new Set(episodeIds);
+          setSelected((prev) => {
+            const next = new Set(prev);
+            for (const id of idSet) {
+              next.delete(id);
+            }
+            return next;
+          });
+          setData((prev) => {
+            if (!prev) {
+              return prev;
+            }
+            const nextItems = prev.items.map((item) =>
+              idSet.has(item.episodeId) ? { ...item, waiting: true } : item,
+            );
+            const updated = { ...prev, items: nextItems };
+            dataRef.current = updated;
+            return updated;
+          });
+        }
         focusSelector('h1');
         say(
           kind === 'preferred'
@@ -483,14 +494,19 @@ export function LanguagesScreen() {
         queueMicrotask(() => {
           calloutRef.current?.focus();
         });
-        say(message);
+        say(queued.size > 0 ? `${plural(queued.size, 'episode')} queued. ${message}` : message);
       } finally {
         if (mountedRef.current) {
+          if (queued.size > 0) {
+            const files = picked.filter((i) => queued.has(i.episodeId)).map(fileKey);
+            setSent((prev) => new Set([...prev, ...files]));
+            setSelected((prev) => new Set([...prev].filter((id) => !queued.has(id))));
+          }
           setBusyBtn(null);
         }
       }
     },
-    [busyBtn, confirm, data, focusSelector, hasProfileLadder, reviewDownload, runtime.http, selected],
+    [busyBtn, confirm, focusSelector, hasProfileLadder, offered, reviewDownload, runtime.http, selected],
   );
 
   const handleAnswer = useCallback(
@@ -756,7 +772,7 @@ export function LanguagesScreen() {
   };
 
   const renderPart = (kind: 'accepted' | 'preferred') => {
-    const items = data.items.filter((i) => i.lacks === kind);
+    const items = offered.filter((i) => i.lacks === kind);
     if (items.length === 0) {
       return null;
     }
@@ -1011,24 +1027,24 @@ export function LanguagesScreen() {
               {data.stopped ? 'Stopped' : 'Checked'} {when(data.checked)}
             </p>
           ) : null}
-          {goError ? (
-            <div ref={calloutRef} className="group callout" role="alert" tabIndex={-1}>
-              <div className="banner">
-                <Glyph tone="bad" large icon="x" />
-                <div>
-                  <div className="t">{goError.title}</div>
-                  <div className="s">{goError.text}</div>
-                </div>
-                <span />
-              </div>
-            </div>
-          ) : null}
         </>
       )}
+      {goError ? (
+        <div ref={calloutRef} className="group callout" role="alert" tabIndex={-1}>
+          <div className="banner">
+            <Glyph tone="bad" large icon="x" />
+            <div>
+              <div className="t">{goError.title}</div>
+              <div className="s">{goError.text}</div>
+            </div>
+            <span />
+          </div>
+        </div>
+      ) : null}
 
       {questions.map(renderQuestion)}
 
-      {data.items.length > 0 ? (
+      {offered.length > 0 ? (
         <>
           {renderPart('accepted')}
           {renderPart('preferred')}
@@ -1052,7 +1068,7 @@ export function LanguagesScreen() {
             </button>
           }
         />
-      ) : data.stopped || data.scan.errors ? null : (
+      ) : data.stopped || data.scan.errors || data.items.length > 0 ? null : (
         <EmptyState
           icon="check"
           title="Every File Has Its Audio"

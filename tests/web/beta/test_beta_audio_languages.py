@@ -4,11 +4,13 @@ draws, some of the server's answers replaced to reach what the fakes do not give
 import json
 import re
 
-from playwright.sync_api import Page, expect
+import pytest
+from playwright.sync_api import Page, Route, expect
 
 from beta_harness import (
     AUDIO,
     SETTLED,
+    _until_route,
     ask_audio,
     assert_accessible,
     configured,
@@ -16,6 +18,7 @@ from beta_harness import (
     on_screen,
     wait_until,
 )
+from downstream.web.profiles import templates
 
 STALE = (
     "These settings were changed elsewhere since this page was loaded. Reload the page, then make your change again."
@@ -585,3 +588,323 @@ def test_a_folder_that_cannot_be_listed_goes_back_to_the_last_one(downstream, tm
         expect(sheet.get_by_role("button", name="Harbor Lights", exact=True)).to_be_visible()
     finally:
         locked.chmod(0o755)
+
+
+# #266: the same replacement is never sent twice. The review and the download are held until the test answers them.
+GO = "[data-go=accepted]"  # found the same way busy or not
+LACKING = [
+    {
+        "tvdbId": 900001,
+        "series": "Harbor Lights",
+        "episodeId": 1000 + n,
+        "episodeFileId": 5000 + n,
+        "season": 1,
+        "number": n,
+        "sxxeyy": f"S01E0{n}",
+        "file": f"Harbor Lights - S01E0{n}.mkv",
+        "audio": ["ja"],
+        "forced": [],
+        "lacks": "accepted",
+        "want": "en, fr",
+        "waiting": False,
+    }
+    for n in (1, 2, 3)
+]
+CHECKING = {"running": True, "done": 0, "total": 1, "series": "Harbor Lights", "errors": 0}
+
+
+def hold(page: Page, path: str, method: str = "POST") -> list[Route]:
+    """Every <method> /api/<path> from now on, each unanswered until the test answers it."""
+    held: list[Route] = []
+    page.route(
+        re.compile(rf"/api/{path}$"),
+        lambda route: held.append(route) if route.request.method == method else route.fallback(),
+    )
+    return held
+
+
+def reports(*episodes: int) -> list[dict]:
+    """The review's answer: two sources for each episode, so that a choice splits the download into two requests."""
+
+    def source(service: str) -> dict:
+        return {
+            "service": service,
+            "listing_id": f"{service}-harbor",
+            "tier": 1,
+            "score": 100,
+            "stamp": service.lower() * 8,
+            "parts": [{"video": {"height": 1080}, "audio": {"language": "en"}}],
+            "unknown": [],
+            "contributions": [],
+        }
+
+    return [
+        {
+            "id": episode,
+            "code": f"S01E0{episode - 1000}",
+            "complete": True,
+            "matches": [source("ATVP"), source("DSNP")],
+            "failures": [],
+        }
+        for episode in episodes
+    ]
+
+
+def languages_with_a_profile(downstream, tmp_path, page: Page):
+    """Languages with a streaming profile in use, so that Download Again asks for a review."""
+    config = configured(tmp_path)
+    config.update(templates())
+    config["settings"].update(AUDIO, quality_ladder="1080p Quality HDR")
+    server = downstream(config)
+    server.log_in(page)
+    page.goto(f"{server.url}/#/downloads/languages")
+    return server
+
+
+def tick(page: Page, n: int):
+    return page.get_by_role("checkbox", name=re.compile(f"S01E0{n}"))
+
+
+def download_again(page: Page, *numbers: int) -> None:
+    """Picks the episodes and answers the confirmation."""
+    for n in numbers:
+        tick(page, n).check()
+    page.locator(GO).click()
+    page.get_by_role("alertdialog").get_by_role("button", name="Replace").click()
+
+
+def redownload(page: Page, *, second_source_for: int | None = None) -> None:
+    """Accepts the review, with another source than the recommended one for an episode."""
+    sheet = page.get_by_role("dialog", name="Review Redownload")
+    if second_source_for:
+        sheet.locator(f"[name=source-{second_source_for}]").select_option("1")
+    sheet.get_by_role("button", name="Redownload", exact=True).click()
+
+
+def sent(downloads: list[Route]) -> list[list[int]]:
+    return [route.request.post_data_json["episodeIds"] for route in downloads]
+
+
+def test_a_second_click_while_the_review_loads_sends_nothing(downstream, tmp_path, page):
+    answer(page, "languages", scan(items=LACKING))
+    reviews, downloads = hold(page, "profiles/preview"), hold(page, "ui/download")
+    languages_with_a_profile(downstream, tmp_path, page)
+    download_again(page, 1, 3)
+    _until_route(page, lambda: len(reviews) == 1)
+
+    page.locator(GO).click()
+    expect(page.get_by_role("alertdialog")).to_have_count(0)  # it asks nothing again
+    page.locator(GO).press("Enter")
+    expect(page.get_by_role("alertdialog")).to_have_count(0)
+    busy = page.get_by_role("button", name="Queuing", exact=True)
+    expect(busy).to_have_attribute("aria-busy", "true")
+    assert_accessible(page)
+    reviews[0].fulfill(json=reports(1001, 1003))
+    redownload(page)
+    _until_route(page, lambda: len(downloads) == 1)
+    expect(busy).to_have_attribute("aria-busy", "true")  # still, while the download is being queued
+    page.locator(GO).click()
+    downloads[0].fulfill(json={})
+    expect(page.locator("#live")).to_have_text("2 episodes queued")
+    assert len(reviews) == 1
+    assert sent(downloads) == [[1001, 1003]]
+
+
+def test_a_redraw_at_any_stage_does_not_send_an_episode_twice(downstream, tmp_path, page):
+    polls = hold(page, "languages", "GET")
+    reviews, downloads = hold(page, "profiles/preview"), hold(page, "ui/download")
+    languages_with_a_profile(downstream, tmp_path, page)
+    _until_route(page, lambda: len(polls) == 1)
+
+    def redraw() -> None:
+        """The running check's next answer, still listing every file. It is drawn once the page asks for another."""
+        n = len(polls)
+        polls[-1].fulfill(json=scan(items=LACKING, scan=CHECKING))
+        _until_route(page, lambda: len(polls) > n)
+
+    redraw()
+    tick(page, 1).check()
+    tick(page, 3).check()
+    page.locator(GO).click()
+    confirm = page.get_by_role("alertdialog", name="Replace 2 Episodes?")
+    expect(confirm).to_be_visible()
+    redraw()
+    confirm.get_by_role("button", name="Replace").click()
+    _until_route(page, lambda: len(reviews) == 1)
+    redraw()
+    page.locator(GO).click()  # redrawn, yet still the first click's
+    expect(page.get_by_role("alertdialog")).to_have_count(0)
+    expect(page.get_by_role("button", name="Queuing", exact=True)).to_have_attribute("aria-busy", "true")
+    reviews[0].fulfill(json=reports(1001, 1003))
+    expect(page.get_by_role("dialog", name="Review Redownload")).to_be_visible()
+    redraw()
+    redownload(page)
+    _until_route(page, lambda: len(downloads) == 1)
+    redraw()
+    page.locator(GO).click()
+    downloads[0].fulfill(json={})
+    expect(page.locator("#live")).to_have_text("2 episodes queued")
+    redraw()  # the server lists them until its next check ends
+    expect(tick(page, 2)).to_be_visible()
+    expect(tick(page, 1)).to_have_count(0)
+    expect(tick(page, 3)).to_have_count(0)
+    polls[-1].fulfill(json=scan(items=LACKING))  # ended before the download did: the same files
+    expect(on_screen(page, re.compile(r"^Checked 2 Nov"))).to_be_visible()
+    expect(tick(page, 2)).to_be_visible()
+    expect(tick(page, 1)).to_have_count(0)
+    assert len(reviews) == 1
+    assert sent(downloads) == [[1001, 1003]]
+
+    answer(page, "languages/check", {"running": True}, method="POST")
+    n = len(polls)
+    page.get_by_role("button", name="Check", exact=True).click()
+    _until_route(page, lambda: len(polls) > n)
+    replaced = {**LACKING[0], "episodeFileId": 6001}  # downloaded, and still without an accepted language
+    polls[-1].fulfill(json=scan(items=[replaced, *LACKING[1:]]))
+    expect(tick(page, 1)).to_be_visible()  # another file: offered again
+    expect(tick(page, 3)).to_have_count(0)
+
+
+def test_a_download_refused_part_way_retries_only_what_was_refused(downstream, tmp_path, page):
+    answer(page, "languages", scan(items=LACKING))
+    reviews, downloads = hold(page, "profiles/preview"), hold(page, "ui/download")
+    languages_with_a_profile(downstream, tmp_path, page)
+    download_again(page, 1, 3)
+    _until_route(page, lambda: len(reviews) == 1)
+    reviews[0].fulfill(json=reports(1001, 1003))
+    redownload(page, second_source_for=1001)
+    _until_route(page, lambda: len(downloads) == 1)
+    downloads[0].fulfill(json={})
+    _until_route(page, lambda: len(downloads) == 2)
+    downloads[1].fulfill(status=429, body=BUSY, content_type="text/plain")
+    expect(page.get_by_role("alert").filter(has_text="Not Queued")).to_contain_text(BUSY)
+    assert sent(downloads) == [[1001], [1003]]
+    expect(tick(page, 1)).to_have_count(0)
+    expect(tick(page, 2)).not_to_be_checked()
+    expect(tick(page, 3)).to_be_checked()  # still to send
+    expect(page.locator("#live")).to_have_text(f"1 episode queued. {BUSY}")
+
+    page.get_by_role("button", name="Download Again 1").click()
+    confirm = page.get_by_role("alertdialog", name="Replace 1 Episode?")
+    expect(confirm).to_contain_text("Replaces the file on disk of Harbor Lights S01E03.")
+    confirm.get_by_role("button", name="Replace").click()
+    _until_route(page, lambda: len(reviews) == 2)
+    reviews[1].fulfill(json=reports(1003))
+    redownload(page)
+    _until_route(page, lambda: len(downloads) == 3)
+    downloads[2].fulfill(json={})
+    expect(page.locator("#live")).to_have_text("1 episode queued")
+    expect(page.get_by_role("alert").filter(has_text="Not Queued")).to_have_count(0)
+    assert sent(downloads) == [[1001], [1003], [1003]]
+
+
+def test_cancelling_the_confirmation_or_the_review_frees_download_again(downstream, tmp_path, page):
+    answer(page, "languages", scan(items=LACKING))
+    reviews, downloads = hold(page, "profiles/preview"), hold(page, "ui/download")
+    languages_with_a_profile(downstream, tmp_path, page)
+    tick(page, 1).check()
+    button = page.get_by_role("button", name="Download Again 1")
+    button.click()
+    page.get_by_role("alertdialog").get_by_role("button", name="Cancel").click()
+    expect(button).to_be_enabled()
+    expect(button).not_to_have_attribute("aria-busy", "true")
+    assert not reviews
+
+    download_again(page, 1)
+    _until_route(page, lambda: len(reviews) == 1)
+    reviews[0].fulfill(json=reports(1001))
+    sheet = page.get_by_role("dialog", name="Review Redownload")
+    sheet.get_by_role("button", name="Cancel").click()
+    expect(sheet).to_have_count(0)
+    expect(button).to_be_enabled()
+    expect(button).not_to_have_attribute("aria-busy", "true")
+    expect(tick(page, 1)).to_be_checked()  # still picked
+    assert not downloads
+
+    download_again(page, 1)  # and it works again
+    _until_route(page, lambda: len(reviews) == 2)
+    reviews[1].fulfill(json=reports(1001))
+    redownload(page)
+    _until_route(page, lambda: len(downloads) == 1)
+    downloads[0].fulfill(json={})
+    expect(page.locator("#live")).to_have_text("1 episode queued")
+
+
+@pytest.mark.parametrize("checking", [False, True], ids=["checked", "checking"])
+def test_a_review_that_fails_says_why_and_can_be_tried_again(downstream, tmp_path, page, checking):
+    answer(page, "languages", scan(items=LACKING[:1], **({"scan": CHECKING} if checking else {})))
+    reviews, downloads = hold(page, "profiles/preview"), hold(page, "ui/download")
+    languages_with_a_profile(downstream, tmp_path, page)
+    download_again(page, 1)
+    _until_route(page, lambda: len(reviews) == 1)
+    why = "The downloader could not be reached. Check that it is running, then try again."
+    reviews[0].fulfill(status=502, body=why, content_type="text/plain")
+    banner = page.get_by_role("alert").filter(has_text="Not Queued")
+    expect(banner).to_be_visible()
+    expect(banner).to_contain_text(why)
+    expect(page.locator("#live")).to_have_text(why)
+    button = page.get_by_role("button", name="Download Again 1")
+    expect(button).not_to_have_attribute("aria-busy", "true")
+    assert_accessible(page)
+
+    button.click()
+    page.get_by_role("alertdialog").get_by_role("button", name="Replace").click()
+    _until_route(page, lambda: len(reviews) == 2)
+    reviews[1].fulfill(json=reports(1001))
+    redownload(page)
+    _until_route(page, lambda: len(downloads) == 1)
+    downloads[0].fulfill(json={})
+    expect(page.locator("#live")).to_have_text("1 episode queued")
+    expect(banner).to_have_count(0)
+    expect(tick(page, 1)).to_have_count(0)
+    expect(page.get_by_role("heading", name="Every File Has Its Audio")).to_have_count(0)  # queued, not replaced yet
+
+
+def leave_then_return(page: Page, answer_late) -> None:
+    """Leaves Languages, answers what it was waiting for, and comes back."""
+    page.evaluate("location.hash = '#/downloads/upgrades'")
+    expect(page.get_by_role("heading", name="Upgrades", exact=True)).to_be_visible()
+    with page.expect_event("requestfinished", lambda request: request.method == "POST"):
+        answer_late()
+    page.evaluate("location.hash = '#/downloads/languages'")
+    expect(tick(page, 1)).not_to_be_checked()
+
+
+def test_leaving_while_the_review_loads_frees_download_again(downstream, tmp_path, page):
+    answer(page, "languages", scan(items=LACKING))
+    reviews, downloads = hold(page, "profiles/preview"), hold(page, "ui/download")
+    languages_with_a_profile(downstream, tmp_path, page)
+    download_again(page, 1)
+    _until_route(page, lambda: len(reviews) == 1)
+    leave_then_return(page, lambda: reviews[0].fulfill(status=502, body="Too late", content_type="text/plain"))
+
+    download_again(page, 1)
+    _until_route(page, lambda: len(reviews) == 2)
+    expect(page.locator("#live")).to_have_text("")  # the failure was the left screen's
+    reviews[1].fulfill(json=reports(1001))
+    redownload(page)
+    _until_route(page, lambda: len(downloads) == 1)
+    downloads[0].fulfill(json={})
+    expect(page.locator("#live")).to_have_text("1 episode queued")
+    assert sent(downloads) == [[1001]]
+
+
+def test_leaving_part_way_through_a_download_does_not_send_the_rest_twice(downstream, tmp_path, page):
+    answer(page, "languages", scan(items=LACKING))
+    reviews, downloads = hold(page, "profiles/preview"), hold(page, "ui/download")
+    languages_with_a_profile(downstream, tmp_path, page)
+    download_again(page, 1, 3)
+    _until_route(page, lambda: len(reviews) == 1)
+    reviews[0].fulfill(json=reports(1001, 1003))
+    redownload(page, second_source_for=1001)
+    _until_route(page, lambda: len(downloads) == 1)
+    leave_then_return(page, lambda: downloads[0].fulfill(json={}))  # S01E03 is not sent yet
+
+    download_again(page, 3)
+    _until_route(page, lambda: len(reviews) == 2)
+    reviews[1].fulfill(json=reports(1003))
+    redownload(page)
+    _until_route(page, lambda: len(downloads) >= 2)
+    downloads[-1].fulfill(json={})
+    expect(page.locator("#live")).to_have_text("1 episode queued")
+    assert sent(downloads) == [[1001], [1003]]  # once, not again for the screen that was left
