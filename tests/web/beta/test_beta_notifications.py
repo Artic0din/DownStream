@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from playwright.sync_api import Page, expect
 
-from beta_harness import FAILED_RUN, PASSWORD, assert_accessible, configured, on_screen, wait_until
+from beta_harness import FAILED_RUN, PASSWORD, SETTLED, assert_accessible, configured, on_screen, wait_until
 
 RETIRED = (
     'self.addEventListener("install", () => self.skipWaiting());\n'
@@ -151,6 +151,7 @@ def test_destinations_are_edited_and_tested_while_the_page_sees_them_masked(down
     destinations = screen.get_by_role("region", name="Destinations")
     expect(on_screen(destinations, "tgram://•••")).to_be_visible()
     assert "secret-token" not in screen.content()
+    screen.wait_for_function(SETTLED)
     assert_accessible(screen)
 
     destinations.get_by_role("button", name=re.compile(r"^tgram:")).click()
@@ -229,6 +230,7 @@ def test_this_device_turns_push_on_and_off_and_sees_it_revoked(downstream, tmp_p
     switch.click()
     expect(on_screen(screen, "Notifications weren’t allowed in this browser.")).to_be_visible()
     expect(on_screen(screen.get_by_role("region", name="This Device"), "Blocked in Browser Settings")).to_be_visible()
+    screen.wait_for_function(SETTLED)
     assert_accessible(screen)
 
 

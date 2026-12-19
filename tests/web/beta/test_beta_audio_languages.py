@@ -8,6 +8,7 @@ from playwright.sync_api import Page, expect
 
 from beta_harness import (
     AUDIO,
+    SETTLED,
     ask_audio,
     assert_accessible,
     configured,
@@ -75,6 +76,7 @@ def test_8_audio_and_languages(downstream, tmp_path, screen):
     expect(screen.get_by_role("heading", name="When French Is Missing")).to_be_visible()
     screen.get_by_text("Add the Track").click()
     expect(screen.get_by_role("heading", name="Library Folders")).to_be_visible()
+    screen.wait_for_function(SETTLED)
     assert_accessible(screen)
     screen.get_by_role("button", name="Save").click()
     wait_until(
@@ -92,6 +94,7 @@ def test_8_audio_and_languages(downstream, tmp_path, screen):
     expect(settings).to_have_accessible_name("Settings, 1 needs you")
     question = screen.get_by_role("region", name=QUESTION)
     expect(question).to_contain_text("Harbor Lights · S01E04")
+    screen.wait_for_function(SETTLED)
     assert_accessible(screen)
     question.get_by_role("button", name="Download Again, Harbor Lights S01E04").click()
     expect(question).to_have_count(0)
