@@ -949,9 +949,9 @@ def test_account_changes_are_heard_and_focus_returns(downstream, tmp_path, page:
     expect(page.get_by_role("heading", name="Account & Security")).to_be_focused()  # its row is gone
 
 
-def test_signing_out_other_devices_keeps_this_one(downstream, tmp_path, page: Page, browser):
+def test_signing_out_other_devices_keeps_this_one(downstream, tmp_path, page: Page, new_context):
     server = visit(downstream, tmp_path, page, "settings/account")
-    other = browser.new_context()
+    other = new_context()
     elsewhere = other.new_page()
     server.log_in(elsewhere)
     signed_in = lambda where: where.request.get(f"{server.url}/api/session", headers=HEADERS).json()["logged_in"]

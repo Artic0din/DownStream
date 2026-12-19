@@ -25,6 +25,13 @@ def test_a_missing_route_fails_after_the_playwright_timeout():
     assert sum(waits) == 100
 
 
+def test_browser_blocks_service_workers_by_default(downstream, tmp_path, page):
+    server = downstream(configured(tmp_path))
+    page.goto(server.url)
+    page.evaluate("navigator.serviceWorker.register('/sw.js')")
+    assert page.evaluate("navigator.serviceWorker.getRegistrations().then(registrations => registrations.length)") == 0
+
+
 def test_the_app_runs_offline_against_the_fakes(downstream, tmp_path, page, offline_page):
     server = downstream(configured(tmp_path))
     server.log_in(page)
