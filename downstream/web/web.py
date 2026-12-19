@@ -3598,8 +3598,7 @@ def _availability_service_signatures(
             ],
             key=lambda item: item["profile"],
         )
-        raw_auth = auth_status.get(tag)
-        auth_info = raw_auth if isinstance(raw_auth, Mapping) else {}
+        auth_info = sonarr_sync.probe_authentication(tag, auth_status, config)
         listings = [
             {k: s[k] for k in sources.SOURCE_OWN_KEYS if k in s and k != "ladder"}
             for s in sources.series_sources(show)
@@ -3962,6 +3961,7 @@ async def _refresh_series(
         service_signatures,
         cached_entry,
         auth_status=auth_status,
+        config=config,
         force_refresh=force_refresh,
         only_services=only_services,
         now=plan_now,
