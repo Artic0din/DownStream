@@ -34,6 +34,7 @@ from beta_harness import (
     PASSWORD,
     PLAYREADY,
     SERIES,
+    SETTLED,
     WIDEVINE,
     assert_accessible,
     configured,
@@ -281,7 +282,6 @@ def _assert_accessible_settled(page: Page) -> None:
     assert_accessible(page)
 
 
-@pytest.mark.browser_context_args(service_workers="block")
 def test_hero_banners_full_bleed_no_veil_no_split_slab(downstream, tmp_path, screen: Page):
     page = screen
     fanart = _seed_art_svg(page)
@@ -679,19 +679,23 @@ def test_downloads_live_tracks_idle_collapse_history_filters_and_job_controls(do
     expect(page.locator("main")).to_contain_text("1080p")
     page.get_by_role("button", name=re.compile(r"^Pause\b.*Harbor Lights|Pause Job")).first.click()
     wait_until(lambda: any("/api/jobs/job-42/pause" in u for u in job_actions))
+    busy = page.locator("main [aria-busy=true]")  # the button fades back once this clears
+    expect(busy).to_have_count(0)
     stop = page.get_by_role("button", name=re.compile(r"^Stop Job\b|Stop.*Harbor Lights.*job", re.I)).first
     if page.evaluate("matchMedia('(hover: hover)').matches"):
         try:
             for scheme in ("light", "dark"):
                 page.emulate_media(color_scheme=scheme)
                 stop.hover()
-                stop.evaluate("el => Promise.all(el.getAnimations().map(a => a.finished))")
+                page.wait_for_function(SETTLED)
                 assert_accessible(page)
         finally:
             page.emulate_media(color_scheme=None)
     stop.click()
     page.get_by_role("button", name="Cancel job", exact=True).click()
     wait_until(lambda: any("/api/jobs/job-42/stop" in u for u in job_actions))
+    expect(busy).to_have_count(0)
+    page.wait_for_function(SETTLED)
     assert_accessible(page)
 
     # 2. Idle state: empty left column collapses + History filters + Show more + Clear History

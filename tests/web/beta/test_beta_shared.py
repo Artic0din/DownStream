@@ -305,6 +305,10 @@ def test_session_boundary_clears_held_refresh_downloads_and_setup_drafts(
         route.continue_()
 
     page.on("request", record_logout)
+    open_state = []  # state requests the page is still waiting on
+    page.on("request", lambda r: open_state.append(r) if r.url == f"{server.url}/api/state" else None)
+    for ended in ("requestfinished", "requestfailed"):
+        page.on(ended, lambda r: open_state.remove(r) if r in open_state else None)
     page.route(re.compile(r"/api/state$"), handle_state)
     page.route(re.compile(r"/api/busy$"), handle_busy)
     page.route(re.compile(r"/api/(?:runs|leftovers)(\?.*)?$"), handle_runs_or_leftovers)
@@ -367,6 +371,7 @@ def test_session_boundary_clears_held_refresh_downloads_and_setup_drafts(
     expect(on_screen(page, "Harbor Lights").first).to_be_visible()
 
     # 4. Mount Series (so its unmount writes ds:series:state), hold its refresh, and sign out via Settings -> Account.
+    _until_route(page, lambda: not open_state)  # Series would reuse an open request instead of sending one to hold
     phase["stage"] = "hold_state"
     page.goto(f"{server.url}/#/series")
     expect(page.get_by_role("button", name="Sort & filter (1)")).to_be_visible()

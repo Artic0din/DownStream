@@ -97,6 +97,14 @@ def test_large_library_defers_distant_posters_and_restores_position(
             )
         )
     monkeypatch.setattr(server.web, "sonarr_series", lambda: shows)
+    # Real posters are 2:3, like their placeholders. A square image would shrink its row as it loads.
+    page.route(
+        "**/services/ATVP.png?poster=*",
+        lambda route: route.fulfill(
+            content_type="image/svg+xml",
+            body='<svg xmlns="http://www.w3.org/2000/svg" width="200" height="300"/>',
+        ),
+    )
     requested = set()
     page.on("request", lambda req: requested.add(req.url) if "?poster=" in req.url else None)
     server.log_in(page)
