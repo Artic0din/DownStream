@@ -148,6 +148,7 @@ def plan_availability_refresh(
     cached_entry: Mapping[str, Any] | None,
     *,
     auth_status: Mapping[str, Mapping[str, Any]] | None = None,
+    config: Mapping[str, Any] | None = None,
     force_refresh: bool = False,
     only_services: Sequence[str] | None = None,
     partial: bool = False,
@@ -224,8 +225,8 @@ def plan_availability_refresh(
         for row in rows:
             row_ts = _effective_timestamp(row.get("probed_at"), entry_checked)
             if row.get("status") == "needs_auth":
-                info = auth_map.get(tag)
-                validated = _parse_utc_timestamp(info.get("validated_at")) if isinstance(info, Mapping) else None
+                info = sync.probe_authentication(tag, auth_map, config)
+                validated = _parse_utc_timestamp(info.get("validated_at"))
                 if validated is not None and (row_ts is None or validated > row_ts):
                     force = True
             if row_ts is None or now_utc - row_ts >= service_ttl:
