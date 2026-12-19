@@ -3110,6 +3110,23 @@ def configured_worker_for_service(
     return str(entry.get("worker") or "").strip()
 
 
+def probe_authentication(
+    service: str,
+    auth_status: Mapping[str, Mapping[str, object]],
+    config: Mapping | None,
+) -> Mapping[str, object]:
+    """The ``authentication_status`` entry of the engine that probes ``service``: its worker, else the built-in one."""
+    cfg = config or {}
+    name = configured_worker_for_service(service, cfg)
+    if name:
+        # Records use the name in Settings, as resolve_worker does: the route may differ in case.
+        workers = (cfg.get("settings") or {}).get("workers") or ()
+        name = str((current_coordinator().worker_config(name, workers=workers) or {}).get("name") or name)
+    record = auth_status.get(_authentication_setup_key(service, name))
+    # A worker never signed in to has no entry. Read it as authentication_status reads a service without evidence.
+    return record if isinstance(record, Mapping) else {"state": "unknown"}
+
+
 def seen_by_worker(
     backend_name: str,
     folder: Path,

@@ -10,8 +10,11 @@ import {
   say,
 } from '../../ui/index';
 import {
+  UNSEARCHED_FILE,
   displayTag,
   isUpgradeHit,
+  searchCoversFile,
+  searchedAnotherFile,
   spokenLine,
   statusWord,
   type MovieItem,
@@ -36,7 +39,7 @@ export type QuickPickerTarget =
 export interface QuickPickerDialogProps {
   readonly target: QuickPickerTarget | null;
   readonly onClose: () => void;
-  readonly onMoviesChanged?: () => void;
+  readonly onMoviesChanged?: (refresh?: boolean) => void;
   readonly onDownloadSeriesMissing?: (series: SeriesItem) => Promise<void> | void;
   readonly seriesDownloadBusy?: boolean;
   readonly onNavigateDetail?: (href: string, key: string) => void;
@@ -97,6 +100,7 @@ export function QuickPickerDialog({
     const { movie } = target;
     const imported = movie.status === 'imported';
     const downloading = movie.status === 'downloading';
+    const covered = searchCoversFile(movie);
     const disk = fullFile(movie.file);
     const matches = movie.search?.matches ?? [];
     const failures = movie.search?.failures ?? [];
@@ -115,7 +119,7 @@ export function QuickPickerDialog({
         ...(hit.catalog ? { catalog: hit.catalog } : {}),
         ...(hit.decision?.stamp !== undefined ? { profile_stamp: hit.decision.stamp } : {}),
         ...(imported
-          ? { replace: true, movieFileId: hit.decision?.movieFileId ?? movie.movieFileId }
+          ? { replace: true, movieFileId: hit.decision?.movieFileId ?? movie.search?.movie_file_id }
           : {}),
         ...(isUpgradeHit(hit) ? { profile_upgrade: true } : {}),
       };
@@ -150,10 +154,10 @@ export function QuickPickerDialog({
           body: {},
         })
         .then(
-          () => {
+          (answer) => {
             setBusyKey(null);
             say(`Checked availability for ${movie.title}`);
-            onMoviesChanged?.();
+            onMoviesChanged?.(searchedAnotherFile(answer, movie));
           },
           (caught: unknown) => {
             setBusyKey(null);
@@ -177,6 +181,7 @@ export function QuickPickerDialog({
           <div className="lib-picker-heading">
             <h2 id="lib-picker-title">{movie.title}</h2>
             <small className="lib-picker-sub">{statusLine}</small>
+            {covered || errorMsg ? null : <small className="lib-picker-sub">{UNSEARCHED_FILE}</small>}
           </div>
           <button
             ref={closeBtnRef}
@@ -225,7 +230,7 @@ export function QuickPickerDialog({
                   <button
                     type="button"
                     className="lib-pill-btn primary"
-                    disabled={downloading || busyKey !== null}
+                    disabled={downloading || !covered || busyKey !== null}
                     aria-busy={busyKey === rowKey ? 'true' : undefined}
                     onClick={() => {
                       handleMovieDownload(hit, idx);

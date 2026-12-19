@@ -460,6 +460,7 @@ describe('MovieDetailScreen, SeriesOverviewView, and EpisodeDetailView (details2
           search: {
             searched: ['ATVP', 'NF'],
             searched_at: 1_700_000_000,
+            movie_file_id: 567,
             matches: [
               {
                 service: 'ATVP',

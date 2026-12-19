@@ -45,6 +45,7 @@ import {
   endedMarker,
   isUpgradeHit,
   movieRunIds,
+  searchCoversFile,
   statusWord,
   type MovieItem,
   type TypedMoviesPayload,
@@ -150,13 +151,13 @@ function MoviesShelfView() {
   const lastEndedRef = useRef<number | null>(null);
 
   const fetchMovies = useCallback(
-    (initialSnapshot: TypedMoviesPayload | null = null) => {
+    (initialSnapshot: TypedMoviesPayload | null = null, refresh = false) => {
       const run = (snapshot: TypedMoviesPayload | null) => {
         const now = ++askedRef.current;
         const source = snapshot
           ? Promise.resolve(snapshot)
           : runtime.http
-              .request<MoviesPayload>('/api/movies')
+              .request<MoviesPayload>(refresh ? '/api/movies?refresh=1' : '/api/movies')
               .then((res) => asMoviesPayload(res) ?? { radarr: false, movies: [] });
 
         void source.then(
@@ -386,7 +387,9 @@ function MoviesShelfView() {
         ? 'Already downloading'
         : hit
           ? [svc(displayTag(hit)), qual].filter(Boolean).join(' · ')
-          : 'Check availability first';
+          : searchCoversFile(rec.movie)
+            ? 'Check availability first'
+            : 'Check availability for this file first';
 
       out.push({
         key: rec.key,
@@ -418,7 +421,7 @@ function MoviesShelfView() {
           ...(hit.catalog ? { catalog: hit.catalog } : {}),
           ...(hit.decision?.stamp !== undefined ? { profile_stamp: hit.decision.stamp } : {}),
           ...(imported
-            ? { replace: true, movieFileId: hit.decision?.movieFileId ?? rec.movie.movieFileId }
+            ? { replace: true, movieFileId: hit.decision?.movieFileId ?? rec.movie.search?.movie_file_id }
             : {}),
           ...(isUpgradeHit(hit) ? { profile_upgrade: true } : {}),
         };
@@ -775,8 +778,8 @@ function MoviesShelfView() {
         onClose={() => {
           setPickerTmdb(null);
         }}
-        onMoviesChanged={() => {
-          fetchMovies(null);
+        onMoviesChanged={(refresh) => {
+          fetchMovies(null, refresh);
         }}
         onNavigateDetail={(to, key) => {
           controller.handleOpenTitleAnchor(key);

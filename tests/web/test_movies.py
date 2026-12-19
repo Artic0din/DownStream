@@ -2449,6 +2449,7 @@ def test_on_disk_replacement_guards_against_file_change_server_change_and_wrong_
     # 9. Stale pending scan from a previously Missing movie does not block a fresh On Disk Redownload at admission
     movies.change_state(coord, 603, pending={"old": None, "at": 1.0, "url": URL}, replace=None)
     on_services(env[3], {"AA": [video(1080)]})
+    movies.search_movie(603, coord)
     env[3].on_call("jobs.get", lambda *a, **kw: {"status": "failed", "error_message": "done"})
     before_starts = len(env[3].recorded("jobs.start"))
     movies.download_now(603, coord, service="AA", title="AA-603", replace=True, reviewed_file=5)
@@ -2535,6 +2536,7 @@ def test_download_movie_api_validates_replace_and_allows_on_disk_redownload(env,
     _, run = page
     on_services(fake, {"AA": [video(1080)]})
     radarr_list([{**MATRIX, "hasFile": True, "movieFile": {"id": 5}}])
+    movies.search_movie(603, sync.COORDINATOR)
     release = threading.Event()
     fake.on_call(
         "jobs.get", lambda *a, **kw: {"status": "downloading"} if not release.is_set() else {"status": "failed"}
@@ -2984,7 +2986,9 @@ def test_one_movie_track_selection_preserves_defaults_for_the_next_download(env)
 def test_removed_movie_file_stops_replacement_before_job_start(env):
     sync, movies, _, fake, _ = env
     on_services(fake, {"AA": [video(1080)]})
-    radarr_list([{**MATRIX, "hasFile": True, "movieFile": {"id": 5}}])
+    on_disk = {**MATRIX, "hasFile": True, "movieFile": {"id": 5}}
+    movies.search_movie(603, sync.COORDINATOR, movie=on_disk)
+    radarr_list([on_disk])
     radarr_list([{**MATRIX, "hasFile": False}])
     with pytest.raises(movies.NotNow, match="removed the file"):
         movies.download_now(603, sync.COORDINATOR, service="AA", title="AA-603", replace=True, reviewed_file=5)
@@ -3051,6 +3055,7 @@ def test_movie_upgrades_refuse_a_changed_file_without_a_profile(page, env, monke
     web, run = page
     on_services(env[3], {"AA": [video(1080)]})
     radarr_list([matrix_on_disk()])
+    web.movies.search_movie(603, env[0].COORDINATOR)
     sent = sent_by(web.movies, monkeypatch)
 
     async def steps(web, browser, script):
@@ -3336,3 +3341,305 @@ def test_stopped_scan_retains_unvisited_movies_and_service_change_forces_recheck
     before = len(fake.recorded("catalogue.search"))
     assert web.scan_upgrades()
     assert len(fake.recorded("catalogue.search")) == before + 1
+
+
+# ---- A replacement is approved only for the file its search was made for (#401) ----
+
+UNSEARCHED = "The last search doesn't cover the file Radarr has now. Search again before replacing it."
+
+
+def in_mode(sync, fake, mode: str) -> None:
+    """The Matrix on AA, judged by a quality ladder, by none or by a streaming profile."""
+    from downstream.web.profiles import templates
+
+    ladders = {
+        "legacy": {"quality_ladders": [LADDER], "settings": {"quality_ladder": LADDER["name"]}},
+        "off": {"settings": {"quality_ladder": ""}},
+        "profile": {**templates(), "settings": {"quality_ladder": "1080p Quality HDR"}},
+    }
+    radarr = {"radarr_url": URL, "radarr_api_key": KEY, "radarr_downloads": "/radarr-dl"}  # a search reads them again
+    settings = {**sync.read_file().get("settings", {}), **radarr, **ladders[mode]["settings"]}
+    set_config(sync, **{**ladders[mode], "settings": settings})
+    on_services(fake, {"AA": [video(1080, "HDR10" if mode == "profile" else "SDR", 5000)]})
+    fake.catalogue.tracks[("AA", "AA-603")].update(
+        audio=[{"codec": "EC3", "channels": "5.1", "language": "fr", "is_original": True, "bitrate": 768}],
+        subtitles=[{"language": "en"}],
+    )
+
+
+def radarr_has(file_id: int | None) -> dict:
+    """Radarr's one movie, with this file or none: a later put() is what it answers from then on."""
+    film = dict(MATRIX)
+    put(film, file_id)
+    responses.add_callback(responses.GET, f"{URL}/api/v3/movie", callback=lambda _req: (200, {}, json.dumps([film])))
+    return film
+
+
+def put(film: dict, file_id: int | None) -> None:
+    film.pop("movieFile", None)
+    film.update({"hasFile": True, "movieFile": {"id": file_id}} if file_id else {"hasFile": False})
+
+
+def replacing(movies, sync, file_id: int) -> None:
+    movies.download_now(603, sync.COORDINATOR, service="AA", title="AA-603", replace=True, reviewed_file=file_id)
+
+
+def forget_the_searched_file(movies, sync) -> None:
+    """The stored search as a DownStream before #401 saved it."""
+    search = dict(movies.read_movie_state(sync.COORDINATOR, 603)["search"])
+    search.pop("movie_file_id", None)
+    movies.change_state(sync.COORDINATOR, 603, search=search)
+
+
+@pytest.mark.parametrize("mode", ["legacy", "off", "profile"])
+@responses.activate
+def test_a_changed_file_is_replaced_only_after_a_new_search(page, env, monkeypatch, mode):
+    web, run = page
+    in_mode(web.sonarr_sync, env[3], mode)
+    film = radarr_has(5)
+    sent = sent_by(web.movies, monkeypatch)
+
+    async def steps(web, browser, script):
+        await browser.post("/api/login", headers=PAGE, json={"password": "pw-for-tests"})
+
+        async def ask(action, **body):
+            answer = await browser.post(f"/api/movies/603/{action}", headers=PAGE, json=body)
+            return answer.status, await answer.text()
+
+        async def replace(file_id):
+            return await ask("download", service="AA", title="AA-603", replace=True, movieFileId=file_id)
+
+        assert (await ask("search"))[0] == 200
+        put(film, 6)
+        assert await replace(5) == (409, "Radarr changed the file on disk. Search again before replacing it.")
+        assert await replace(6) == (409, UNSEARCHED)  # the second click, or a request of its own
+        reopened = await (await browser.get("/api/movies?refresh=1", headers=PAGE)).json()
+        (listed,) = reopened["movies"]
+        assert (listed["movieFileId"], listed["search"]["movie_file_id"]) == (6, 5)  # what the page explains it by
+        assert await replace(6) == (409, UNSEARCHED)
+        assert not sent
+
+        assert (await ask("search"))[0] == 200
+        assert (await replace(5))[0] == 409  # a tab left open on the old file
+        assert not sent
+        assert (await replace(6))[0] == 200
+
+    run(steps)
+    assert [(r.service, r.title_id) for r in sent] == [("AA", "AA-603")]
+
+
+@responses.activate
+def test_a_replacement_with_no_service_picked_searches_for_the_file_there_now(env, monkeypatch):
+    sync, movies, _, fake, _ = env
+    in_mode(sync, fake, "off")
+    film = radarr_has(5)
+    sent = sent_by(movies, monkeypatch)
+    movies.search_movie(603, sync.COORDINATOR)
+    put(film, 6)
+    movies.download_now(603, sync.COORDINATOR, replace=True, reviewed_file=6)
+    assert [(r.service, r.title_id) for r in sent] == [("AA", "AA-603")]
+
+
+@pytest.mark.parametrize("mode", ["legacy", "off"])
+@responses.activate
+def test_a_file_that_arrived_after_the_search_needs_a_new_one(env, monkeypatch, mode):
+    sync, movies, _, fake, _ = env
+    in_mode(sync, fake, mode)
+    film = radarr_has(None)
+    sent = sent_by(movies, monkeypatch)
+    movies.search_movie(603, sync.COORDINATOR)
+    put(film, 6)
+    with pytest.raises(movies.NotNow) as refused:
+        replacing(movies, sync, 6)
+    assert str(refused.value) == UNSEARCHED and not sent
+    movies.search_movie(603, sync.COORDINATOR)
+    replacing(movies, sync, 6)
+    assert len(sent) == 1
+
+
+@pytest.mark.parametrize("mode", ["legacy", "off"])
+@responses.activate
+def test_a_search_saved_without_its_file_still_downloads_a_missing_movie_but_replaces_nothing(env, monkeypatch, mode):
+    sync, movies, _, fake, _ = env
+    in_mode(sync, fake, mode)
+    film = radarr_has(None)
+    sent = sent_by(movies, monkeypatch)
+    movies.search_movie(603, sync.COORDINATOR)
+    forget_the_searched_file(movies, sync)
+    searches = len(fake.recorded("catalogue.search"))
+    movies.download_now(603, sync.COORDINATOR, service="AA", title="AA-603")
+    assert len(sent) == 1 and len(fake.recorded("catalogue.search")) == searches
+
+    put(film, 5)
+    with pytest.raises(movies.NotNow) as refused:
+        replacing(movies, sync, 5)
+    assert str(refused.value) == UNSEARCHED and len(sent) == 1
+    assert [m["service"] for m in movies.listing(URL, KEY, sync.COORDINATOR)[0]["search"]["matches"]] == ["AA"]
+    movies.search_movie(603, sync.COORDINATOR)
+    replacing(movies, sync, 5)
+    assert len(sent) == 2
+
+
+@responses.activate
+def test_a_movie_never_searched_is_not_replaced(env, monkeypatch):
+    sync, movies, _, fake, _ = env
+    in_mode(sync, fake, "off")
+    radarr_has(5)
+    sent = sent_by(movies, monkeypatch)
+    with pytest.raises(movies.NotNow) as refused:
+        replacing(movies, sync, 5)
+    assert str(refused.value) == UNSEARCHED and not sent
+
+
+@pytest.mark.parametrize("mode", ["legacy", "off"])
+@responses.activate
+def test_a_file_deleted_after_the_search_is_not_replaced_and_the_movie_still_downloads(env, monkeypatch, mode):
+    sync, movies, _, fake, _ = env
+    in_mode(sync, fake, mode)
+    film = radarr_has(5)
+    sent = sent_by(movies, monkeypatch)
+    movies.search_movie(603, sync.COORDINATOR)
+    put(film, None)
+    with pytest.raises(movies.NotNow, match="Radarr changed the file on disk. Search again before replacing it."):
+        replacing(movies, sync, 5)
+    assert not sent
+    movies.download_now(603, sync.COORDINATOR, service="AA", title="AA-603")
+    assert len(sent) == 1
+    put(film, 6)  # and the file that then arrives is not the one searched for either
+    with pytest.raises(movies.NotNow) as refused:
+        replacing(movies, sync, 6)
+    assert str(refused.value) == UNSEARCHED and len(sent) == 1
+
+
+@responses.activate
+def test_a_file_changed_while_the_search_runs_needs_a_new_one(env, monkeypatch):
+    sync, movies, _, fake, _ = env
+    in_mode(sync, fake, "off")
+    film = radarr_has(5)
+    sent = sent_by(movies, monkeypatch)
+    search_service = movies.search_service
+
+    def changed_meanwhile(*args, **kwargs):
+        put(film, 6)
+        return search_service(*args, **kwargs)
+
+    monkeypatch.setattr(movies, "search_service", changed_meanwhile)
+    movies.search_movie(603, sync.COORDINATOR)
+    with pytest.raises(movies.NotNow) as refused:
+        replacing(movies, sync, 6)
+    assert str(refused.value) == UNSEARCHED and not sent
+    movies.search_movie(603, sync.COORDINATOR)
+    replacing(movies, sync, 6)
+    assert len(sent) == 1
+
+
+@responses.activate
+def test_a_search_for_the_old_file_that_ends_last_never_undoes_the_new_ones_approval(env, monkeypatch):
+    sync, movies, _, fake, _ = env
+    in_mode(sync, fake, "off")
+    film = radarr_has(5)
+    sent = sent_by(movies, monkeypatch)
+    search_service = movies.search_service
+
+    def overtaken(*args, **kwargs):
+        """The file changes and another tab searches from start to end while this search waits for its service."""
+        monkeypatch.setattr(movies, "search_service", search_service)
+        put(film, 6)
+        movies.search_movie(603, sync.COORDINATOR)
+        return search_service(*args, **kwargs)
+
+    monkeypatch.setattr(movies, "search_service", overtaken)
+    assert movies.search_movie(603, sync.COORDINATOR).movie_file_id == 5
+    assert movies.read_movie_state(sync.COORDINATOR, 603)["search"]["movie_file_id"] == 6
+    replacing(movies, sync, 6)
+    assert len(sent) == 1
+
+
+@pytest.mark.parametrize("mode", ["legacy", "off"])
+@responses.activate
+def test_a_failed_replacement_is_tried_again_from_the_same_search(env, mode):
+    sync, movies, _, fake, _ = env
+    in_mode(sync, fake, mode)
+    radarr_has(5)
+    fake.on_call("jobs.get", lambda *a, **kw: {"status": "failed", "error_message": "stopped"})
+    movies.search_movie(603, sync.COORDINATOR)
+    for tries in (1, 2):
+        replacing(movies, sync, 5)
+        join_downloads(sync)
+        assert len(fake.recorded("jobs.start")) == tries
+        assert movies.read_movie_state(sync.COORDINATOR, 603)["failed"]["old"] == 5
+
+
+@responses.activate
+def test_a_replacement_that_waits_is_handed_to_radarr_again_whatever_the_search_covers(env, monkeypatch):
+    sync, movies, downloads, fake, _ = env
+    in_mode(sync, fake, "off")
+    radarr_has(5)
+    movies.search_movie(603, sync.COORDINATOR)
+    forget_the_searched_file(movies, sync)
+    waiting_file(downloads)
+    movies.change_state(sync.COORDINATOR, 603, replace={"old": 5, "at": 10.0, "url": URL})
+    handed = []
+    monkeypatch.setattr(movies, "import_and_tell", lambda movie, *a: handed.append(movie["tmdbId"]))
+    movies.download_now(603, sync.COORDINATOR, replace=True, retry=True, reviewed_file=5)
+    assert handed == [603]
+
+
+@pytest.mark.parametrize("mode", ["legacy", "off"])
+def test_a_recheck_never_passes_an_older_files_matches_on_to_the_new_file(env, mode):
+    from downstream.web import recheck
+
+    sync, movies, _, fake, _ = env
+    in_mode(sync, fake, mode)
+    coord = sync.COORDINATOR
+    on_services(fake, {"AA": [video(1080)], "BB": [video(1080)]})
+    film = dict(MATRIX)
+
+    def check(**policy):
+        searches = len(fake.recorded("catalogue.search"))
+        result = movies.recheck_movie(
+            film,
+            coord,
+            ["AA", "BB"],
+            recheck.Policy(**policy),
+            1800000000,
+            config=sync.read_file(),
+            entry={},
+            own=movies.read_movie_state(coord, 603),
+        )
+        if result:
+            movies.save_search_report(coord, 603, result[0])
+        saved = movies.read_movie_state(coord, 603)["search"]
+        return len(fake.recorded("catalogue.search")) - searches, saved["movie_file_id"], sorted(saved["searched"])
+
+    put(film, 5)
+    assert check() == (2, 5, ["AA", "BB"])
+    assert check() == (0, 5, ["AA", "BB"])
+    assert check(mode="full", services=("AA",)) == (1, 5, ["AA", "BB"])  # BB's match, for the same file, is kept
+    put(film, 6)
+    assert check(mode="full", services=("AA",)) == (1, 6, ["AA"])  # BB's was for file 5
+    assert check() == (1, 6, ["AA", "BB"])
+    put(film, None)
+    assert check() == (0, 6, ["AA", "BB"])  # nothing left to replace
+
+
+@responses.activate
+def test_the_upgrade_check_searches_again_for_a_file_changed_without_a_profile(page, env, monkeypatch):
+    web, _ = page
+    sync, movies, _, fake, _ = env
+    coord = sync.COORDINATOR
+    monkeypatch.setattr(sync, "SONARR", "")
+    monkeypatch.setattr(web, "UPGRADE_PAUSE", 0)
+    on_services(fake, {"AA": [video(1080)]})
+    movie = matrix_on_disk()
+    responses.add_callback(responses.GET, f"{URL}/api/v3/movie", callback=lambda _req: (200, {}, json.dumps([movie])))
+    assert web.scan_upgrades() and web.scan_upgrades()
+    assert len(fake.recorded("catalogue.search")) == 1
+    movie["movieFile"]["id"] = 43
+    assert movies.upgrade_listing(coord, [movie], [], URL) == []  # the search was for file 42
+    assert web.scan_upgrades()
+    assert len(fake.recorded("catalogue.search")) == 2
+    assert [item["movieFileId"] for item in movies.upgrade_listing(coord, [movie], [], URL)] == [43]
+    sent = sent_by(movies, monkeypatch)
+    replacing(movies, sync, 43)
+    assert len(sent) == 1
