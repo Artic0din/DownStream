@@ -4734,15 +4734,17 @@ def test_checking_a_series_asks_through_its_proxy_with_the_saved_credentials(tmp
                     json={"show": show, "seriesId": 0, "tvdbId": tvdb, "title": "Show"},
                     headers=page,
                 )
-                replies.append((r.status, await r.text()))
+                replies.append((r.status, await r.text(), len(fake.calls)))
             return replies
 
     checked, other_proxy, unsaved = asyncio.run(go())
     assert checked[0] == 200, checked[1]
     listed = [kw["options"] for _, kw in fake.recorded("catalogue.list_titles")]
     assert len(listed) == 1 and listed[0]["proxy"] == proxy  # once: the two refused below never reach Downloader
-    assert fake.calls[-1][0] == "catalogue.list_titles"  # nothing after it
-    for status, text in (other_proxy, unsaved):
+    # nothing asked after it: saving it only reads DownStream's own download settings, and the refused ones nothing
+    assert [call[0] for call in fake.calls if call[0] != "system.config"][-1] == "catalogue.list_titles"
+    assert other_proxy[2] == unsaved[2] == checked[2]
+    for status, text, _ in (other_proxy, unsaved):
         assert status == 400 and "Type the proxy's credentials of --proxy again" in text
 
 
