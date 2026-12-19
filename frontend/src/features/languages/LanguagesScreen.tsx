@@ -2,7 +2,12 @@ import { useQuery } from '@tanstack/react-query';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { HttpError, type LiveRunCard } from '../../api/index';
 import { useAppRuntime, useAppState, useCounts } from '../../app/index';
-import { runsLiveQueryOptions, type InboxPayload, type UiConfigPayload } from '../../query/index';
+import {
+  queryKeys,
+  runsLiveQueryOptions,
+  type InboxPayload,
+  type UiConfigPayload,
+} from '../../query/index';
 import {
   EmptyState,
   FailedScreen,
@@ -161,12 +166,17 @@ export function LanguagesScreen() {
   const loadsRef = useRef(0);
   const focusSeqRef = useRef(0);
   const dataRef = useRef<LanguagesPayload | null>(null);
+  const sentRef = useRef(sent);
   const headingRef = useRef<HTMLHeadingElement | null>(null);
   const calloutRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     dataRef.current = data;
   }, [data]);
+
+  useEffect(() => {
+    sentRef.current = sent;
+  }, [sent]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -234,14 +244,23 @@ export function LanguagesScreen() {
       try {
         const got = await runtime.http.request<LanguagesPayload>('/api/languages');
         const finished = wasRunning && !got.scan.running;
-        const runs = finished
-          ? await runtime.queryClient.query(runsLiveQueryOptions(runtime.http))
-          : [];
+        const before = sentRef.current;
+        let runs: LiveRunCard[] | null = null;
+        if (finished) {
+          try {
+            // A read already on its way can be older than a download just queued, so start another.
+            await runtime.queryClient.cancelQueries({ queryKey: queryKeys.runs.live });
+            runs = await runtime.queryClient.query(runsLiveQueryOptions(runtime.http));
+          } catch {
+            // The check still counts. What was queued before it stays hidden until the next one.
+          }
+        }
         if (!mountedRef.current || mine !== loadsRef.current) {
           return;
         }
-        if (finished) {
-          setSent(new Set()); // what a new check still lists is offered, unless it is going on now
+        if (runs) {
+          // What a new check still lists is offered, unless it is going on now or was queued during that read.
+          setSent((prev) => new Set([...prev].filter((id) => !before.has(id))));
         }
         setPollError('');
         dataRef.current = got;
@@ -258,7 +277,10 @@ export function LanguagesScreen() {
             void loadRef.current();
           }, 1000);
         } else if (finished) {
-          const busy = new Set(episodesOf(runs));
+          const busy = new Set([
+            ...episodesOf(runs ?? runtime.queryClient.getQueryData(queryKeys.runs.live) ?? []),
+            ...[...sentRef.current].filter((id) => !runs || !before.has(id)),
+          ]);
           const free = got.items.filter((item) => !busy.has(item.episodeId)).length;
           say(
             got.stopped
