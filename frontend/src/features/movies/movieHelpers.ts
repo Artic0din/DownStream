@@ -34,6 +34,7 @@ export interface MovieSearchInfo {
   matches: MovieSearchMatch[];
   failures: MovieSearchFailure[];
   ladder_name?: string;
+  movie_file_id?: number | null;
 }
 
 export interface MovieSetup {
@@ -89,12 +90,28 @@ export function isUpgradeHit(hit: MovieSearchMatch | null | undefined): boolean 
   return Boolean(hit?.decision?.comparison?.upgrade);
 }
 
+export const UNSEARCHED_FILE =
+  'The last search doesn’t cover the file Radarr has now. Search again before replacing it.';
+
+/** As the server decides it: a search approves a replacement only for the file it was made for. */
+export function searchCoversFile(m: MovieItem): boolean {
+  return (
+    m.status !== 'imported' || !m.search || (m.search.movie_file_id ?? null) === (m.movieFileId ?? null)
+  );
+}
+
+/** The search just answered saw a file the page doesn't list yet. */
+export function searchedAnotherFile(answer: unknown, m: MovieItem): boolean {
+  const fileId = (answer as Partial<MovieSearchInfo> | null)?.movie_file_id ?? null;
+  return fileId !== (m.movieFileId ?? null);
+}
+
 export function suggestionHit(search: MovieSearchInfo | null | undefined): MovieSearchMatch | undefined {
   return search?.matches.find((h) => Boolean(h.ladder_fit) && isUpgradeHit(h));
 }
 
 export function bestHit(m: MovieItem): MovieSearchMatch | undefined {
-  if (m.status === 'downloading') {
+  if (m.status === 'downloading' || !searchCoversFile(m)) {
     return undefined;
   }
   return suggestionHit(m.search) ?? m.search?.matches.find((h) => Boolean(h.ladder_fit));
